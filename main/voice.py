@@ -1,0 +1,762 @@
+"""
+음성 인식 및 음성 합성 모듈
+"""
+import threading
+import queue
+from typing import Optional, Callable, List, Dict
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
+def scan_tts_models(base_path: Optional[Path] = None) -> List[Dict[str, str]]:
+    """
+    TTS_Models 폴더에서 사용 가능한 모델 목록 스캔
+    
+    Returns:
+        List[Dict[str, str]]: 모델 정보 리스트. 각 항목은 {"name": 모델명, "path": 경로} 형식
+    """
+    if base_path is None:
+        base_path = Path(__file__).parent.parent / "TTS_Models"
+    else:
+        base_path = Path(base_path)
+    
+    if not base_path.exists():
+        logger.warning(f"TTS_Models 폴더를 찾을 수 없습니다: {base_path}")
+        return []
+    
+    models = []
+    for model_dir in base_path.iterdir():
+        if not model_dir.is_dir():
+            continue
+        
+        # 모델 디렉토리 구조 확인
+        # logs_s1_v2Pro/ckpt/*.ckpt와 logs_s2_v2Pro/G_*.pth가 있어야 함
+        gpt_dir = model_dir / "logs_s1_v2Pro" / "ckpt"
+        sovits_dir = model_dir / "logs_s2_v2Pro"
+        
+        has_gpt = gpt_dir.exists() and list(gpt_dir.glob("*.ckpt"))
+        has_sovits = sovits_dir.exists() and list(sovits_dir.glob("G_*.pth"))
+        
+        if has_gpt and has_sovits:
+            # 상대 경로로 저장
+            rel_path = model_dir.relative_to(base_path.parent)
+            models.append({
+                "name": model_dir.name,
+                "path": str(rel_path)
+            })
+            logger.debug(f"TTS 모델 발견: {model_dir.name} ({rel_path})")
+    
+    return sorted(models, key=lambda x: x["name"])
+
+
+class VoiceRecognition:
+    """음성 인식 (Speech-to-Text)"""
+    
+    def __init__(self):
+        self.is_listening = False
+        self.callback: Optional[Callable[[str], None]] = None
+        self._recognition_thread: Optional[threading.Thread] = None
+        
+    def initialize(self) -> bool:
+        """음성 인식 초기화"""
+        try:
+            import speech_recognition as sr
+            self.recognizer = sr.Recognizer()
+            self.microphone = sr.Microphone()
+            
+            # 마이크 캘리브레이션
+            logger.info("마이크 캘리브레이션 중...")
+            with self.microphone as source:
+                self.recognizer.adjust_for_ambient_noise(source, duration=1)
+            logger.info("음성 인식 초기화 완료")
+            return True
+        except ImportError:
+            logger.error("speech_recognition 라이브러리가 설치되지 않았습니다.")
+            logger.error("pip install SpeechRecognition pyaudio")
+            return False
+        except Exception as e:
+            logger.error(f"음성 인식 초기화 실패: {e}")
+            return False
+    
+    def set_callback(self, callback: Callable[[str], None]):
+        """음성 인식 결과 콜백 설정"""
+        self.callback = callback
+    
+    def start_listening(self) -> bool:
+        """음성 인식 시작"""
+        if self.is_listening:
+            return False
+        
+        if not hasattr(self, 'recognizer'):
+            if not self.initialize():
+                return False
+        
+        self.is_listening = True
+        self._recognition_thread = threading.Thread(target=self._listen_loop, daemon=True)
+        self._recognition_thread.start()
+        logger.info("음성 인식 시작")
+        return True
+    
+    def stop_listening(self):
+        """음성 인식 중지"""
+        self.is_listening = False
+        logger.info("음성 인식 중지")
+    
+    def _listen_loop(self):
+        """음성 인식 루프"""
+        import speech_recognition as sr
+        
+        while self.is_listening:
+            try:
+                with self.microphone as source:
+                    # 배경 소음 조정
+                    self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
+                    logger.debug("음성 대기 중...")
+                    audio = self.recognizer.listen(source, timeout=1, phrase_time_limit=5)
+                
+                try:
+                    # Google Speech Recognition 사용
+                    text = self.recognizer.recognize_google(audio, language='ko-KR')
+                    logger.info(f"음성 인식 결과: {text}")
+                    
+                    if self.callback:
+                        self.callback(text)
+                except sr.UnknownValueError:
+                    logger.debug("음성을 인식할 수 없습니다.")
+                except sr.RequestError as e:
+                    logger.error(f"음성 인식 서비스 오류: {e}")
+                    
+            except sr.WaitTimeoutError:
+                continue
+            except Exception as e:
+                logger.error(f"음성 인식 오류: {e}")
+                if self.is_listening:
+                    import time
+                    time.sleep(0.5)
+    
+    def listen_once(self) -> Optional[str]:
+        """한 번만 음성 인식 (동기)"""
+        if not hasattr(self, 'recognizer'):
+            if not self.initialize():
+                return None
+        
+        try:
+            import speech_recognition as sr
+            with self.microphone as source:
+                self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
+                logger.debug("음성 대기 중...")
+                audio = self.recognizer.listen(source, timeout=5, phrase_time_limit=10)
+            
+            text = self.recognizer.recognize_google(audio, language='ko-KR')
+            logger.info(f"음성 인식 결과: {text}")
+            return text
+        except sr.UnknownValueError:
+            logger.debug("음성을 인식할 수 없습니다.")
+            return None
+        except sr.RequestError as e:
+            logger.error(f"음성 인식 서비스 오류: {e}")
+            return None
+        except Exception as e:
+            logger.error(f"음성 인식 오류: {e}")
+            return None
+
+
+class VoiceSynthesis:
+    """음성 합성 (Text-to-Speech)"""
+    
+    def __init__(self, tts_type: str = "pyttsx3", model_path: Optional[str] = None, api_url: Optional[str] = None):
+        """
+        Args:
+            tts_type: "pyttsx3" 또는 "gpt-sovits"
+            model_path: GPT-SoVITS 모델 경로 (tts_type이 "gpt-sovits"일 때 필요)
+            api_url: GPT-SoVITS API 서버 URL (선택사항, 기본값: "http://localhost:9880/tts")
+        """
+        self.is_speaking = False
+        self._tts_engine = None
+        self._tts_type = tts_type
+        self._model_path = model_path
+        self._api_url = api_url or "http://localhost:9880/tts"
+        self._gpt_sovits_model = None
+        self._ref_audio_path = None
+        self._g_model_path = None
+        self._use_api_server = False
+        self._tts_pipeline = None
+        self._prompt_text = None
+        self._original_cwd = None
+        self._pygame_initialized = False
+    
+    def initialize(self) -> bool:
+        """음성 합성 초기화"""
+        if self._tts_type == "gpt-sovits":
+            return self._initialize_gpt_sovits()
+        else:
+            return self._initialize_pyttsx3()
+    
+    def _initialize_pyttsx3(self) -> bool:
+        """pyttsx3 초기화"""
+        try:
+            import pyttsx3
+            self._tts_engine = pyttsx3.init()
+            
+            # 음성 속도 설정
+            rate = self._tts_engine.getProperty('rate')
+            self._tts_engine.setProperty('rate', rate - 20)  # 조금 느리게
+            
+            # 음성 선택 (한국어 가능한 음성)
+            voices = self._tts_engine.getProperty('voices')
+            for voice in voices:
+                if 'korean' in voice.name.lower() or 'ko' in voice.id.lower():
+                    self._tts_engine.setProperty('voice', voice.id)
+                    break
+            
+            logger.info("음성 합성 초기화 완료 (pyttsx3)")
+            return True
+        except ImportError:
+            logger.error("pyttsx3 라이브러리가 설치되지 않았습니다.")
+            logger.error("pip install pyttsx3")
+            return False
+        except Exception as e:
+            logger.error(f"음성 합성 초기화 실패: {e}")
+            return False
+    
+    def _initialize_gpt_sovits(self) -> bool:
+        """GPT-SoVITS 초기화 (직접 라이브러리 사용)"""
+        try:
+            import sys
+            import os
+            import librosa
+            
+            # GPT-SoVITS 경로 설정
+            gpt_sovits_path = Path(__file__).parent.parent / "GPT-SoVITS"
+            if not gpt_sovits_path.exists():
+                logger.error(f"GPT-SoVITS 경로를 찾을 수 없습니다: {gpt_sovits_path}")
+                logger.warning("pyttsx3로 폴백합니다.")
+                return self._initialize_pyttsx3()
+            
+            # sys.path에 GPT-SoVITS 경로 추가
+            now_dir = str(gpt_sovits_path)
+            if now_dir not in sys.path:
+                sys.path.append(now_dir)
+            if f"{now_dir}/GPT_SoVITS" not in sys.path:
+                sys.path.append(f"{now_dir}/GPT_SoVITS")
+            
+            # 작업 디렉토리 변경 (GPT-SoVITS 내부 import를 위해 필요)
+            original_cwd = os.getcwd()
+            os.chdir(now_dir)
+            self._original_cwd = original_cwd
+            
+            # 모델 경로 설정
+            if self._model_path:
+                model_path = Path(self._model_path)
+                if not model_path.is_absolute():
+                    model_path = Path(__file__).parent.parent / model_path
+            else:
+                # 기본 모델 경로
+                model_path = Path(__file__).parent.parent / "TTS_Models" / "frieren"
+            
+            model_path = model_path.resolve()
+            
+            if not model_path.exists():
+                logger.error(f"GPT-SoVITS 모델 경로를 찾을 수 없습니다: {model_path}")
+                logger.warning("pyttsx3로 폴백합니다.")
+                os.chdir(original_cwd)
+                return self._initialize_pyttsx3()
+            
+            # GPT 모델 찾기: logs_s1_v2Pro/ckpt/*.ckpt
+            gpt_model_ckpt_dir = model_path / "logs_s1_v2Pro" / "ckpt"
+            gpt_model = None
+            if gpt_model_ckpt_dir.exists():
+                ckpt_files = list(gpt_model_ckpt_dir.glob("*.ckpt"))
+                if ckpt_files:
+                    gpt_model = sorted(ckpt_files, key=lambda x: x.name)[-1]  # 가장 최신 파일
+                    logger.info(f"GPT 모델 발견: {gpt_model.name}")
+            
+            if gpt_model is None:
+                logger.error(f"GPT 모델 파일을 찾을 수 없습니다: {gpt_model_ckpt_dir}")
+                logger.warning("pyttsx3로 폴백합니다.")
+                os.chdir(original_cwd)
+                return self._initialize_pyttsx3()
+            
+            # SoVITS 모델 찾기: logs_s2_v2Pro/G_*.pth
+            sovits_model_dir = model_path / "logs_s2_v2Pro"
+            sovits_model = None
+            if sovits_model_dir.exists():
+                sovits_files = list(sovits_model_dir.glob("G_*.pth"))
+                if sovits_files:
+                    sovits_model = sorted(sovits_files, key=lambda x: x.name)[-1]  # 가장 최신 파일
+                    logger.info(f"SoVITS 모델 발견: {sovits_model.name}")
+            
+            if sovits_model is None:
+                logger.error(f"SoVITS 모델 파일을 찾을 수 없습니다: {sovits_model_dir}")
+                logger.warning("pyttsx3로 폴백합니다.")
+                os.chdir(original_cwd)
+                return self._initialize_pyttsx3()
+            
+            # 3~10초 범위의 참조 오디오 찾기
+            wav_dir = model_path / "5-wav32k"
+            ref_audio = None
+            prompt_text = "안녕하세요"  # 기본값
+            
+            if wav_dir.exists():
+                # 먼저 output0.wav 확인
+                test_audio = wav_dir / "output0.wav"
+                if test_audio.exists():
+                    try:
+                        audio, sr = librosa.load(str(test_audio), sr=16000)
+                        duration = len(audio) / sr
+                        if 3 <= duration <= 10:
+                            ref_audio = test_audio
+                            logger.info(f"참조 오디오: {test_audio.name} ({duration:.2f}초)")
+                    except Exception as e:
+                        logger.debug(f"output0.wav 로드 실패: {e}")
+                
+                # 적절한 파일이 없으면 다른 파일 찾기
+                if ref_audio is None:
+                    for wav_file in sorted(wav_dir.glob("*.wav")):
+                        try:
+                            audio, sr = librosa.load(str(wav_file), sr=16000)
+                            duration = len(audio) / sr
+                            if 3 <= duration <= 10:
+                                ref_audio = wav_file
+                                logger.info(f"참조 오디오: {wav_file.name} ({duration:.2f}초)")
+                                break
+                        except Exception as e:
+                            logger.debug(f"{wav_file.name} 로드 실패: {e}")
+                            continue
+                
+                # 참조 텍스트 찾기
+                if ref_audio:
+                    ref_name = ref_audio.name
+                    name2text_file = model_path / "2-name2text.txt"
+                    if name2text_file.exists():
+                        try:
+                            with open(name2text_file, 'r', encoding='utf-8') as f:
+                                for line in f:
+                                    if line.startswith(ref_name):
+                                        parts = line.strip().split('\t')
+                                        if len(parts) >= 4:
+                                            prompt_text = parts[3]
+                                        break
+                        except Exception as e:
+                            logger.debug(f"참조 텍스트 로드 실패: {e}")
+            
+            if ref_audio is None:
+                logger.error("3~10초 범위의 참조 오디오를 찾을 수 없습니다!")
+                logger.warning("pyttsx3로 폴백합니다.")
+                os.chdir(original_cwd)
+                return self._initialize_pyttsx3()
+            
+            self._ref_audio_path = str(ref_audio.resolve())
+            self._prompt_text = prompt_text
+            
+            # TTS 파이프라인 초기화
+            try:
+                from GPT_SoVITS.TTS_infer_pack.TTS import TTS, TTS_Config
+                
+                # GPU 자동 감지
+                try:
+                    import torch
+                    device = "cuda" if torch.cuda.is_available() else "cpu"
+                    is_half = device == "cuda"  # GPU에서만 half precision 사용
+                    logger.info(f"TTS 디바이스: {device}")
+                except ImportError:
+                    device = "cpu"
+                    is_half = False
+
+                config_dict = {
+                    "device": device,
+                    "is_half": is_half,
+                    "version": "v2Pro",
+                    "t2s_weights_path": str(gpt_model.resolve()),
+                    "vits_weights_path": str(sovits_model.resolve()),
+                    "cnhuhbert_base_path": "GPT_SoVITS/pretrained_models/chinese-hubert-base",
+                    "bert_base_path": "GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large",
+                }
+                
+                logger.info("TTS 파이프라인 초기화 중...")
+                tts_config = TTS_Config(config_dict)
+                self._tts_pipeline = TTS(tts_config)
+                logger.info("GPT-SoVITS 초기화 완료!")
+
+                # pygame.mixer 사전 초기화 (fragment 재생 시 재사용)
+                try:
+                    import pygame
+                    if not pygame.mixer.get_init():
+                        pygame.mixer.init(frequency=32000, size=-16, channels=1, buffer=1024)
+                    self._pygame_initialized = True
+                    logger.info("pygame.mixer 사전 초기화 완료")
+                except Exception as e:
+                    logger.warning(f"pygame 사전 초기화 실패: {e}")
+
+                # 성공 시 CWD 복원 (변경하지 않으면 이후 상대경로 파일 접근이 전부 GPT-SoVITS 폴더 기준이 됨)
+                os.chdir(original_cwd)
+                return True
+                
+            except ImportError as e:
+                logger.error(f"GPT-SoVITS 라이브러리 import 실패: {e}")
+                logger.warning("pyttsx3로 폴백합니다.")
+                os.chdir(original_cwd)
+                return self._initialize_pyttsx3()
+            except Exception as e:
+                logger.error(f"TTS 파이프라인 초기화 실패: {e}")
+                import traceback
+                traceback.print_exc()
+                logger.warning("pyttsx3로 폴백합니다.")
+                os.chdir(original_cwd)
+                return self._initialize_pyttsx3()
+            
+        except Exception as e:
+            logger.error(f"GPT-SoVITS 초기화 실패: {e}")
+            import traceback
+            traceback.print_exc()
+            if hasattr(self, '_original_cwd'):
+                os.chdir(self._original_cwd)
+            logger.warning("pyttsx3로 폴백합니다.")
+            return self._initialize_pyttsx3()
+    
+    def speak(self, text: str, async_mode: bool = True):
+        """텍스트를 음성으로 변환하여 재생"""
+        if not self._tts_engine:
+            if not self.initialize():
+                return False
+        
+        if async_mode:
+            # 비동기로 재생
+            thread = threading.Thread(target=self._speak_sync, args=(text,), daemon=True)
+            thread.start()
+        else:
+            self._speak_sync(text)
+        
+        return True
+    
+    def _speak_sync(self, text: str):
+        """동기 음성 재생"""
+        try:
+            self.is_speaking = True
+            logger.info(f"음성 재생: {text}")
+            
+            if self._tts_type == "gpt-sovits":
+                self._speak_gpt_sovits(text)
+            else:
+                self._speak_pyttsx3(text)
+            
+            self.is_speaking = False
+        except Exception as e:
+            logger.error(f"음성 재생 오류: {e}")
+            self.is_speaking = False
+    
+    def _speak_pyttsx3(self, text: str):
+        """pyttsx3로 음성 재생"""
+        if not self._tts_engine:
+            if not self._initialize_pyttsx3():
+                return
+        self._tts_engine.say(text)
+        self._tts_engine.runAndWait()
+    
+    def _speak_gpt_sovits(self, text: str):
+        """GPT-SoVITS로 음성 재생 (직접 라이브러리 사용)"""
+        try:
+            # 직접 라이브러리 사용 모드
+            if hasattr(self, '_tts_pipeline') and self._tts_pipeline:
+                import os
+                import soundfile as sf
+                
+                try:
+                    import pygame
+                    # 사전 초기화가 안 됐으면 여기서 init
+                    if not self._pygame_initialized and not pygame.mixer.get_init():
+                        pygame.mixer.init(frequency=32000, size=-16, channels=1, buffer=1024)
+                        self._pygame_initialized = True
+                    pygame_available = True
+                except ImportError:
+                    pygame_available = False
+                    logger.warning("pygame이 설치되지 않았습니다. Windows 기본 오디오를 사용합니다.")
+
+                # 텍스트 언어 자동 감지 (간단한 휴리스틱)
+                text_lang = "ko"
+                if any(ord(c) >= 0x3040 and ord(c) <= 0x309F for c in text) or \
+                   any(ord(c) >= 0x30A0 and ord(c) <= 0x30FF for c in text):
+                    text_lang = "ja"
+                elif any(ord(c) >= 0x4E00 and ord(c) <= 0x9FFF for c in text):
+                    text_lang = "zh"
+                
+                # 프롬프트 언어 자동 감지
+                prompt_lang = "ko"
+                if self._prompt_text:
+                    if any(ord(c) >= 0x3040 and ord(c) <= 0x309F for c in self._prompt_text) or \
+                       any(ord(c) >= 0x30A0 and ord(c) <= 0x30FF for c in self._prompt_text):
+                        prompt_lang = "ja"
+                    elif any(ord(c) >= 0x4E00 and ord(c) <= 0x9FFF for c in self._prompt_text):
+                        prompt_lang = "zh"
+                
+                logger.debug(f"TTS 생성: text_lang={text_lang}, prompt_lang={prompt_lang}")
+                
+                # TTS 생성 (fragment 모드로 각 문장별로 순차 재생 - 최적화 설정)
+                req = {
+                    "text": text,
+                    "text_lang": text_lang,
+                    "ref_audio_path": self._ref_audio_path,
+                    "prompt_text": self._prompt_text,
+                    "prompt_lang": prompt_lang,
+                    "text_split_method": "cut5",
+                    "batch_size": 5,  # 병렬 처리 증가 (1 → 5)
+                    "parallel_infer": True,  # 병렬 추론 명시적 활성화
+                    "return_fragment": True,  # 각 문장별로 오디오 반환
+                    "fragment_interval": 0.2,  # fragment 간 간격 감소 (0.3 → 0.2초)
+                    "streaming_mode": False,
+                }
+                
+                tts_generator = self._tts_pipeline.run(req)
+
+                # 재생 큐 생성 (fragment를 저장)
+                play_queue = queue.Queue()
+
+                def generate_fragments():
+                    """Generator에서 fragment를 받아서 큐에 넣는 스레드"""
+                    try:
+                        fragment_count = 0
+                        for frag_sr, audio_fragment in tts_generator:
+                            fragment_count += 1
+                            logger.debug(f"TTS fragment {fragment_count} 생성 완료 (길이: {len(audio_fragment)/frag_sr:.2f}초)")
+                            play_queue.put((frag_sr, audio_fragment, fragment_count))
+
+                        play_queue.put(None)  # 종료 신호
+                        logger.info(f"TTS fragment 생성 완료 (총 {fragment_count}개)")
+                    except Exception as e:
+                        logger.error(f"TTS fragment 생성 오류: {e}")
+                        play_queue.put(None)
+
+                def play_fragments():
+                    """큐에서 fragment를 꺼내서 순차적으로 재생하는 스레드"""
+                    import io
+                    fragment_count = 0
+                    while True:
+                        item = play_queue.get()
+                        if item is None:  # 종료 신호
+                            break
+
+                        frag_sr, audio_fragment, frag_num = item
+                        fragment_count += 1
+                        logger.debug(f"TTS fragment {frag_num} 재생 시작 (길이: {len(audio_fragment)/frag_sr:.2f}초)")
+
+                        if pygame_available:
+                            try:
+                                # 메모리 버퍼로 재생 (파일 I/O 없음)
+                                buf = io.BytesIO()
+                                sf.write(buf, audio_fragment, frag_sr, format='WAV')
+                                buf.seek(0)
+                                pygame.mixer.music.load(buf)
+                                pygame.mixer.music.play()
+                                while pygame.mixer.music.get_busy():
+                                    pygame.time.wait(10)
+                            except Exception as e:
+                                logger.error(f"pygame fragment 재생 오류: {e}")
+                        else:
+                            # pygame이 없으면 임시 파일 경유
+                            import tempfile, subprocess, platform
+                            with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp_file:
+                                tmp_path = tmp_file.name
+                                sf.write(tmp_path, audio_fragment, frag_sr)
+                            try:
+                                if platform.system() == "Windows":
+                                    import winsound
+                                    winsound.PlaySound(tmp_path, winsound.SND_FILENAME)
+                                else:
+                                    subprocess.run(["aplay", tmp_path], check=False)
+                            finally:
+                                try:
+                                    os.unlink(tmp_path)
+                                except Exception:
+                                    pass
+
+                        play_queue.task_done()
+
+                    logger.info(f"TTS 재생 완료 (총 {fragment_count}개 fragment)")
+                
+                # 생성 스레드 시작 (백그라운드에서 fragment 생성)
+                gen_thread = threading.Thread(target=generate_fragments, daemon=True)
+                gen_thread.start()
+                
+                # 재생 스레드 시작 (큐에서 순차적으로 재생)
+                play_thread = threading.Thread(target=play_fragments, daemon=True)
+                play_thread.start()
+                
+                # 재생 완료까지 대기
+                play_thread.join()
+                
+                return
+            
+            # 방법 1: GPT-SoVITS API 서버 사용 (폴백)
+            if self._use_api_server:
+                # 필요한 모듈 import 확인
+                try:
+                    import requests
+                except ImportError:
+                    logger.error("requests 모듈이 설치되지 않았습니다.")
+                    logger.error("다음 명령어로 설치하세요: pip install requests")
+                    logger.warning("pyttsx3로 폴백합니다.")
+                    self._speak_pyttsx3(text)
+                    return
+                
+                try:
+                    import tempfile
+                    import os
+                except ImportError:
+                    logger.error("필수 모듈을 import할 수 없습니다.")
+                    self._speak_pyttsx3(text)
+                    return
+                
+                try:
+                    import pygame
+                    pygame_available = True
+                except ImportError:
+                    pygame_available = False
+                    logger.warning("pygame이 설치되지 않았습니다. Windows 기본 오디오를 사용합니다.")
+                
+                # API 서버에 요청
+                try:
+                    # GPT-SoVITS API 형식에 맞게 요청
+                    # 엔드포인트는 루트(/)이고, refer_wav_path를 사용
+                    api_endpoint = self._api_url.rstrip('/tts') if self._api_url.endswith('/tts') else self._api_url.rstrip('/')
+                    if not api_endpoint.endswith('/'):
+                        api_endpoint += '/'
+                    
+                    # 참조 오디오 경로를 절대 경로로 변환
+                    ref_audio_abs_path = str(Path(self._ref_audio_path).resolve()) if self._ref_audio_path else None
+                    
+                    # 참조 오디오의 텍스트 찾기 (2-name2text.txt에서)
+                    prompt_text = ""
+                    if self._ref_audio_path:
+                        try:
+                            ref_audio_name = Path(self._ref_audio_path).stem
+                            name2text_file = Path(self._ref_audio_path).parent.parent / "2-name2text.txt"
+                            if name2text_file.exists():
+                                with open(name2text_file, 'r', encoding='utf-8') as f:
+                                    for line in f:
+                                        if line.startswith(ref_audio_name):
+                                            parts = line.strip().split('|', 1)
+                                            if len(parts) > 1:
+                                                prompt_text = parts[1].strip()
+                                                break
+                        except Exception as e:
+                            logger.debug(f"참조 텍스트 로드 실패: {e}")
+                    
+                    # prompt_text가 없으면 기본값 사용
+                    if not prompt_text:
+                        prompt_text = "안녕하세요"  # 기본값
+                    
+                    logger.debug(f"GPT-SoVITS API 요청: text={text[:50]}..., refer_wav_path={ref_audio_abs_path}, prompt_text={prompt_text}")
+                    
+                    response = requests.post(
+                        api_endpoint,
+                        json={
+                            "text": text,
+                            "text_language": "ko",  # 한국어
+                            "refer_wav_path": ref_audio_abs_path,
+                            "prompt_text": prompt_text,
+                            "prompt_language": "ko"  # 한국어
+                        },
+                        timeout=60,  # 타임아웃 증가 (모델 추론 시간 고려)
+                        stream=False  # 스트리밍 비활성화
+                    )
+                    
+                    if response.status_code == 200:
+                        # 오디오 데이터 받기
+                        audio_data = response.content
+                        
+                        if not audio_data or len(audio_data) < 100:
+                            logger.error(f"GPT-SoVITS API 응답이 비어있거나 너무 짧습니다: {len(audio_data) if audio_data else 0} bytes")
+                            self._speak_pyttsx3(text)
+                            return
+                        
+                        # 임시 파일로 저장
+                        with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp_file:
+                            tmp_file.write(audio_data)
+                            tmp_path = tmp_file.name
+                        
+                        logger.debug(f"오디오 파일 저장 완료: {tmp_path} ({len(audio_data)} bytes)")
+                        
+                        # pygame으로 재생
+                        if pygame_available:
+                            pygame.mixer.init()
+                            pygame.mixer.music.load(tmp_path)
+                            pygame.mixer.music.play()
+                            while pygame.mixer.music.get_busy():
+                                pygame.time.wait(100)
+                            pygame.mixer.quit()
+                        else:
+                            # pygame이 없으면 다른 방법 시도
+                            import subprocess
+                            import platform
+                            if platform.system() == "Windows":
+                                import winsound
+                                winsound.PlaySound(tmp_path, winsound.SND_FILENAME)
+                            else:
+                                subprocess.run(["aplay", tmp_path], check=False)
+                        
+                        # 임시 파일 삭제
+                        try:
+                            os.unlink(tmp_path)
+                        except:
+                            pass
+                    else:
+                        logger.error(f"GPT-SoVITS API 오류: {response.status_code} - {response.text}")
+                        # 폴백: pyttsx3 사용
+                        self._speak_pyttsx3(text)
+                        
+                except requests.exceptions.ConnectionError as e:
+                    logger.error(f"GPT-SoVITS API 서버에 연결할 수 없습니다: {e}")
+                    logger.error("API 서버가 실행 중인지 확인하세요: python start_gpt_sovits_server.py")
+                    logger.warning("pyttsx3로 폴백합니다.")
+                    # 폴백: pyttsx3 사용
+                    self._speak_pyttsx3(text)
+                except requests.exceptions.Timeout as e:
+                    logger.error(f"GPT-SoVITS API 서버 응답 시간 초과 (60초): {e}")
+                    logger.warning("서버가 모델을 로드하는 중일 수 있습니다. 잠시 후 다시 시도하세요.")
+                    logger.warning("pyttsx3로 폴백합니다.")
+                    self._speak_pyttsx3(text)
+                except requests.exceptions.ChunkedEncodingError as e:
+                    logger.error(f"GPT-SoVITS API 응답 수신 중 오류: {e}")
+                    logger.warning("서버가 응답을 생성하는 중 문제가 발생했습니다.")
+                    logger.warning("pyttsx3로 폴백합니다.")
+                    self._speak_pyttsx3(text)
+                except requests.exceptions.RequestException as e:
+                    logger.error(f"GPT-SoVITS API 서버 오류: {e}")
+                    logger.warning("pyttsx3로 폴백합니다.")
+                    # 폴백: pyttsx3 사용
+                    self._speak_pyttsx3(text)
+            
+            else:
+                logger.error("GPT-SoVITS가 초기화되지 않았습니다.")
+                # 폴백: pyttsx3 사용
+                self._speak_pyttsx3(text)
+                    
+        except Exception as e:
+            logger.error(f"GPT-SoVITS 음성 재생 오류: {e}")
+            import traceback
+            traceback.print_exc()
+            # 폴백: pyttsx3 사용
+            self._speak_pyttsx3(text)
+    
+    def stop(self):
+        """음성 재생 중지"""
+        if self._tts_engine:
+            try:
+                self._tts_engine.stop()
+                self.is_speaking = False
+            except:
+                pass
+        # pygame 재생 중지
+        try:
+            import pygame
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()
+                pygame.mixer.quit()
+        except:
+            pass
+        self.is_speaking = False
+
+
+

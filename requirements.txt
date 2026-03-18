@@ -1,0 +1,41 @@
+# MCU 제어 프로그램 의존성
+# .exe 빌드 시 필요한 패키지들
+
+# 블루투스 통신 (아두이노와 블루투스 통신용)
+# Windows에서는 블루투스 시리얼 포트(SPP)를 사용하거나 소켓 통신 사용
+pyserial>=3.5  # 블루투스 시리얼 포트 지원
+# pybluez>=0.23  # 순수 블루투스 소켓 통신 (Windows에서는 설치 어려울 수 있음)
+
+# GUI (선택사항 - tkinter는 표준 라이브러리)
+# PyQt5>=5.15.0  # 또는 tkinter 사용 시 주석 처리
+
+# 음성 인식 및 합성
+SpeechRecognition>=3.10.0  # 음성 인식
+pyaudio>=0.2.11  # 오디오 입출력 (음성 인식에 필요)
+pyttsx3>=2.90  # 음성 합성 (TTS)
+
+# LLM 클라이언트
+openai>=1.0.0  # OpenAI API
+anthropic>=0.18.0  # Anthropic (Claude) API
+
+# .exe 빌드 도구
+pyinstaller>=5.0
+
+# 기타 유틸리티
+typing-extensions>=4.0.0
+
+# Unity 통합 (선택사항)
+numpy>=1.20.0  # 립싱크 분석용 (선택사항)
+
+# GPT-SoVITS TTS 관련
+requests>=2.31.0  # GPT-SoVITS API 서버 통신용
+pygame>=2.5.0  # 오디오 재생용
+soundfile>=0.12.0  # 오디오 파일 처리용
+librosa>=0.10.0  # 오디오 분석용 (참조 오디오 길이 확인)
+
+# 구글 캘린더 API 관련
+google-auth>=2.23.0  # 구글 인증
+google-auth-oauthlib>=1.1.0  # OAuth 2.0 클라이언트
+google-auth-httplib2>=0.1.1  # HTTP 클라이언트
+google-api-python-client>=2.100.0  # 구글 API 클라이언트# 위치 및 교통 정보 서비스 관련
+geocoder>=1.38.1  # GPS/IP 기반 위치 감지용
