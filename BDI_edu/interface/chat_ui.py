@@ -1,0 +1,3656 @@
+# 최종수정 2025-10-06, 21:13
+
+# --- Python 3.10+ 호환성 패치 ---
+import collections, collections.abc
+for name in ["Hashable","Iterable","Iterator","Mapping","MutableMapping"]:
+    if not hasattr(collections, name):
+        setattr(collections, name, getattr(collections.abc, name))
+
+# FastAPI
+from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, field_validator, EmailStr
+import logging
+import os
+import sqlite3
+import hashlib
+import secrets
+from datetime import datetime, timezone
+from typing import Dict, Any, Optional, List
+
+# 내부 로직 import
+from .bdi_flow_components import BDIFlowOrchestrator
+from .nl_to_neo_query import NEOQueryRAG
+from belief.neo_kb_loader import NEOKBLoader
+from belief.state_manager import StateManager
+
+# 로깅 설정 — BDI 파이프라인 상세 출력
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] %(levelname)s [%(name)s] %(message)s",
+    datefmt="%H:%M:%S",
+    force=True,
+)
+logger = logging.getLogger(__name__)
+
+# 외부 라이브러리 로그 레벨 조정 (노이즈 줄이기)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("openai").setLevel(logging.WARNING)
+logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+
+# ==== 간단한 학생/사용자 관리용 DB & 인증 ====
+DB_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "students.db"))
+STUDENTS_DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "students"))
+
+# students 디렉터리 생성
+os.makedirs(STUDENTS_DB_DIR, exist_ok=True)
+
+
+def get_db_connection():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_student_db_path(email: str) -> str:
+    """학생별 개인 DB 파일 경로 반환"""
+    # 이메일을 파일명으로 사용 가능한 형태로 변환 (@ -> _)
+    safe_email = email.replace("@", "_").replace(".", "_")
+    db_filename = f"{safe_email}.db"
+    return os.path.join(STUDENTS_DB_DIR, db_filename)
+
+
+def get_student_db_connection(email: str):
+    """학생별 개인 DB 연결 반환"""
+    db_path = get_student_db_path(email)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_student_db(email: str):
+    """학생별 개인 DB 초기화 (테이블 생성)"""
+    conn = get_student_db_connection(email)
+    try:
+        # 대화 이력 테이블
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                question TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                intention TEXT,
+                topic TEXT
+            )
+            """
+        )
+        
+        # 학습 이력 테이블
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS learning_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic TEXT NOT NULL,
+                question_count INTEGER DEFAULT 0,
+                correct_count INTEGER DEFAULT 0,
+                last_question TEXT,
+                last_answer TEXT,
+                last_updated TEXT NOT NULL
+            )
+            """
+        )
+        
+        # BDI 상태 테이블
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bdi_state (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                belief_data TEXT,
+                desire_data TEXT,
+                intention_data TEXT,
+                last_updated TEXT NOT NULL
+            )
+            """
+        )
+
+        # 단원별 학습 진행 테이블 (한국사능력검정시험 단원)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS unit_progress (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                unit_id       TEXT NOT NULL,
+                unit_name     TEXT NOT NULL,
+                study_count   INTEGER DEFAULT 0,
+                quiz_count    INTEGER DEFAULT 0,
+                correct_count INTEGER DEFAULT 0,
+                mastery_level TEXT DEFAULT 'unknown',
+                last_studied  TEXT,
+                last_updated  TEXT NOT NULL,
+                UNIQUE(unit_id)
+            )
+            """
+        )
+
+        # 퀴즈/문제 이력 테이블
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quiz_history (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                unit_id        TEXT,
+                unit_name      TEXT,
+                question       TEXT NOT NULL,
+                user_answer    TEXT,
+                correct_answer TEXT,
+                is_correct     INTEGER,
+                score          REAL,
+                feedback       TEXT,
+                timestamp      TEXT NOT NULL
+            )
+            """
+        )
+
+        conn.commit()
+        logger.info(f"학생 DB 초기화 완료: {email}")
+    finally:
+        conn.close()
+
+
+def init_user_table():
+    """학생/사용자 정보를 저장할 테이블 초기화"""
+    conn = get_db_connection()
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT UNIQUE NOT NULL,
+                full_name TEXT,
+                hashed_password TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_tokens (
+                token TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def hash_password(password: str) -> str:
+    """간단한 솔트+SHA256 해시 (데모용)"""
+    salt = secrets.token_hex(16)
+    digest = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+    return f"{salt}${digest}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        salt, digest = stored.split("$", 1)
+    except ValueError:
+        return False
+    check = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+    return secrets.compare_digest(check, digest)
+
+
+# 매우 단순한 인메모리 토큰 저장소 (서비스 재시작 시 초기화됨)
+active_tokens: Dict[str, str] = {}  # token -> email
+
+
+def create_token(email: str) -> str:
+    token = secrets.token_urlsafe(32)
+    active_tokens[token] = email
+    # DB에도 저장 (서버 재시작 후 복원 가능)
+    try:
+        conn = get_db_connection()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO user_tokens (token, email, created_at) VALUES (?, ?, ?)",
+                (token, email, datetime.now(timezone.utc).isoformat())
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"토큰 DB 저장 실패: {e}")
+    return token
+
+
+def get_email_from_token(token: str) -> Optional[str]:
+    # 인메모리 우선 조회
+    if token in active_tokens:
+        return active_tokens[token]
+    # 서버 재시작 후 DB에서 복원
+    try:
+        conn = get_db_connection()
+        try:
+            cur = conn.execute("SELECT email FROM user_tokens WHERE token = ?", (token,))
+            row = cur.fetchone()
+            if row:
+                active_tokens[token] = row["email"]  # 메모리 캐시 복원
+                return row["email"]
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"토큰 DB 조회 실패: {e}")
+    return None
+
+
+# DB 테이블 초기화
+init_user_table()
+
+# 전역 상태 관리 (학생별 BDI 상태)
+user_sessions: Dict[str, StateManager] = {}
+conversation_history: Dict[str, List[Dict[str, str]]] = {}
+
+# FastAPI 앱 객체
+app = FastAPI(title="BDI Tutor Chat", version="1.0.0")
+
+# CORS 미들웨어
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# 전역 예외 핸들러 (네트워크 오류 대신 JSON 응답)
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error(f"[전역 예외] {request.method} {request.url.path} → {type(exc).__name__}: {exc}")
+    return JSONResponse(status_code=500, content={"success": False, "error": str(exc)})
+
+# 정적 파일 서빙 (로컬 JS 라이브러리)
+_static_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static")
+if os.path.isdir(_static_dir):
+    app.mount("/static", StaticFiles(directory=_static_dir), name="static")
+
+# ==== 헬퍼 함수 ====
+def get_user_state(user_id: str = "default") -> StateManager:
+    """사용자별 상태 관리자 반환"""
+    if user_id not in user_sessions:
+        user_sessions[user_id] = StateManager()
+        conversation_history[user_id] = []
+        logger.info(f"새 사용자 세션 생성: {user_id}")
+    return user_sessions[user_id]
+
+def get_conversation_context(user_id: str, max_history: int = 3) -> str:
+    """사용자의 대화 이력을 컨텍스트로 반환 (DB에서 로드)"""
+    # user_id가 이메일인 경우 DB에서 로드
+    if "@" in user_id and user_id != "default":
+        try:
+            conn = get_student_db_connection(user_id)
+            try:
+                cur = conn.execute(
+                    "SELECT question, answer FROM conversations ORDER BY id DESC LIMIT ?",
+                    (max_history,)
+                )
+                rows = cur.fetchall()
+                context_parts = []
+                for row in reversed(rows):  # 오래된 것부터
+                    if row["question"]:
+                        context_parts.append(f"이전 질문: {row['question']}")
+                    if row["answer"]:
+                        context_parts.append(f"이전 답변: {row['answer'][:100]}...")
+                return "\n".join(context_parts) if context_parts else ""
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"DB에서 대화 이력 로드 실패 ({user_id}): {str(e)}")
+    
+    # 인메모리 fallback
+    if user_id not in conversation_history:
+        return ""
+    
+    history = conversation_history[user_id][-max_history:]
+    context_parts = []
+    
+    for entry in history:
+        if entry.get("question"):
+            context_parts.append(f"이전 질문: {entry['question']}")
+        if entry.get("answer"):
+            context_parts.append(f"이전 답변: {entry['answer'][:100]}...")
+    
+    return "\n".join(context_parts) if context_parts else ""
+
+def add_to_conversation_history(user_id: str, question: str, answer: str, intention: str = None, topic: str = None):
+    """대화 이력에 추가 (DB에 저장)"""
+    timestamp = datetime.now(timezone.utc).isoformat()
+    
+    # user_id가 이메일인 경우 DB에 저장
+    if "@" in user_id and user_id != "default":
+        try:
+            # DB가 없으면 먼저 초기화
+            student_db_path = get_student_db_path(user_id)
+            if not os.path.exists(student_db_path):
+                logger.info(f"학생 DB가 없어서 생성: {user_id}")
+                init_student_db(user_id)
+            
+            conn = get_student_db_connection(user_id)
+            try:
+                # 테이블이 있는지 확인
+                cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='conversations'")
+                if not cur.fetchone():
+                    logger.warning(f"conversations 테이블이 없어서 재생성: {user_id}")
+                    init_student_db(user_id)
+                    conn = get_student_db_connection(user_id)  # 재연결
+                
+                conn.execute(
+                    "INSERT INTO conversations (question, answer, timestamp, intention, topic) VALUES (?, ?, ?, ?, ?)",
+                    (question, answer, timestamp, intention, topic)
+                )
+                conn.commit()
+                logger.info(f"대화 이력 DB 저장 완료: {user_id} - 질문: {question[:50]}...")
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.error(f"DB에 대화 이력 저장 실패 ({user_id}): {str(e)}", exc_info=True)
+    
+    # 인메모리에도 저장 (호환성)
+    if user_id not in conversation_history:
+        conversation_history[user_id] = []
+    
+    conversation_history[user_id].append({
+        "question": question,
+        "answer": answer,
+        "timestamp": timestamp
+    })
+    
+    # 최대 10개까지만 유지 (인메모리)
+    if len(conversation_history[user_id]) > 10:
+        conversation_history[user_id] = conversation_history[user_id][-10:]
+
+def save_learning_history(user_id: str, topic: str, question: str, answer: str, is_correct: bool = None):
+    """학습 이력 저장"""
+    if "@" not in user_id or user_id == "default":
+        return
+    
+    try:
+        conn = get_student_db_connection(user_id)
+        try:
+            # 기존 학습 이력 확인
+            cur = conn.execute("SELECT * FROM learning_history WHERE topic = ?", (topic,))
+            existing = cur.fetchone()
+            
+            timestamp = datetime.now(timezone.utc).isoformat()
+            
+            if existing:
+                # 업데이트
+                new_question_count = existing["question_count"] + 1
+                new_correct_count = existing["correct_count"] + (1 if is_correct else 0)
+                conn.execute(
+                    """UPDATE learning_history 
+                       SET question_count = ?, correct_count = ?, 
+                           last_question = ?, last_answer = ?, last_updated = ?
+                       WHERE topic = ?""",
+                    (new_question_count, new_correct_count, question, answer, timestamp, topic)
+                )
+            else:
+                # 새로 생성
+                conn.execute(
+                    """INSERT INTO learning_history 
+                       (topic, question_count, correct_count, last_question, last_answer, last_updated)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (topic, 1, 1 if is_correct else 0, question, answer, timestamp)
+                )
+            
+            conn.commit()
+            logger.info(f"학습 이력 저장 완료: {user_id} - {topic}")
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.error(f"학습 이력 저장 실패 ({user_id}): {str(e)}")
+
+# ===== 한국사능력검정시험 단원 체계 =====
+
+UNIT_KEYWORDS = {
+    "1": {
+        "name": "선사시대와 국가의 형성",
+        "keywords": ["구석기", "신석기", "청동기", "철기", "고조선", "단군",
+                     "부여", "동예", "옥저", "삼한", "선사", "빗살무늬", "비파형동검",
+                     "세형동검", "고인돌", "반달돌칼", "위만조선", "한사군"]
+    },
+    "2": {
+        "name": "고대 국가의 발전",
+        "keywords": ["고구려", "백제", "신라", "가야", "삼국", "통일신라", "남북국",
+                     "발해", "을지문덕", "광개토대왕", "장수왕", "살수대첩", "계백",
+                     "김유신", "원효", "의상", "불국사", "석굴암", "황산벌", "나당연합",
+                     "진흥왕", "근초고왕", "호족", "선종", "골품제", "화랑도"]
+    },
+    "3": {
+        "name": "고려의 성립과 변천",
+        "keywords": ["고려", "왕건", "광종", "성종", "무신", "무신정권", "최씨",
+                     "거란", "여진", "금", "몽골", "원", "공민왕", "강감찬",
+                     "귀주대첩", "팔만대장경", "직지심체요절", "고려청자",
+                     "삼별초", "강화도천도", "과거제", "음서", "전시과", "노비안검법",
+                     "신돈", "홍건적", "왜구", "이성계"]
+    },
+    "4": {
+        "name": "조선의 성립과 발전",
+        "keywords": ["조선", "이성계", "정도전", "태종", "세종", "훈민정음", "한글",
+                     "사림", "훈구", "사화", "붕당", "임진왜란", "이순신", "한산도",
+                     "행주대첩", "병자호란", "인조", "실학", "탕평", "영조", "정조",
+                     "수원화성", "규장각", "경국대전", "6조직계제", "의정부서사제",
+                     "장영실", "측우기", "혼천의", "훈요10조"]
+    },
+    "5": {
+        "name": "국제 질서의 변동과 근대 국가 수립 운동",
+        "keywords": ["흥선대원군", "병인양요", "신미양요", "강화도", "척화비", "개항",
+                     "강화도조약", "갑신정변", "동학농민운동", "전봉준", "갑오개혁",
+                     "을미사변", "아관파천", "독립협회", "대한제국", "을사조약",
+                     "통리기무아문", "별기군", "임오군란", "김옥균", "개화파",
+                     "고종", "명성황후", "민씨", "헤이그밀사"]
+    },
+    "6": {
+        "name": "일제 강점과 민족 운동의 전개",
+        "keywords": ["한일합방", "경술국치", "3.1운동", "삼일운동", "만세운동",
+                     "임시정부", "독립운동", "안중근", "윤봉길", "이봉창", "김구",
+                     "청산리", "봉오동", "홍범도", "신간회", "물산장려", "조선어학회",
+                     "토지조사사업", "산미증식계획", "징용", "징병", "위안부",
+                     "광주학생운동", "6.10만세운동", "의열단", "김원봉"]
+    },
+    "7": {
+        "name": "대한민국의 발전",
+        "keywords": ["광복", "해방", "미소군정", "6.25", "한국전쟁", "인천상륙작전",
+                     "휴전", "4.19혁명", "5.16", "박정희", "유신", "민주화운동",
+                     "5.18광주", "6월항쟁", "경제발전", "새마을운동", "대한민국",
+                     "이승만", "장면", "전두환", "노태우", "분단", "38선"]
+    }
+}
+
+def detect_unit_from_topic(text: str) -> tuple:
+    """텍스트에서 한국사능력검정 단원 감지. 반환: (unit_id, unit_name) 또는 (None, None)"""
+    if not text:
+        return (None, None)
+    text_lower = text.lower()
+    for unit_id, info in UNIT_KEYWORDS.items():
+        if any(kw in text_lower for kw in info["keywords"]):
+            return (unit_id, info["name"])
+    return (None, None)
+
+def _calc_mastery_level(quiz_count: int, correct_count: int) -> str:
+    """정답률로 숙련도 계산"""
+    if quiz_count == 0:
+        return "unknown"
+    ratio = correct_count / quiz_count
+    if ratio >= 0.8:
+        return "excellent"
+    elif ratio >= 0.6:
+        return "good"
+    elif ratio >= 0.4:
+        return "fair"
+    else:
+        return "weak"
+
+def save_unit_progress(user_id: str, unit_id: str, unit_name: str,
+                       is_quiz: bool = False, is_correct: bool = None):
+    """단원별 학습 진행 저장/업데이트"""
+    if "@" not in user_id or user_id == "default":
+        return
+    try:
+        timestamp = datetime.now(timezone.utc).isoformat()
+        conn = get_student_db_connection(user_id)
+        try:
+            cur = conn.execute("SELECT * FROM unit_progress WHERE unit_id = ?", (unit_id,))
+            existing = cur.fetchone()
+            if existing:
+                new_study = existing["study_count"] + (0 if is_quiz else 1)
+                new_quiz = existing["quiz_count"] + (1 if is_quiz else 0)
+                new_correct = existing["correct_count"] + (1 if is_quiz and is_correct else 0)
+                mastery = _calc_mastery_level(new_quiz, new_correct)
+                conn.execute(
+                    """UPDATE unit_progress
+                       SET study_count=?, quiz_count=?, correct_count=?,
+                           mastery_level=?, last_studied=?, last_updated=?
+                       WHERE unit_id=?""",
+                    (new_study, new_quiz, new_correct, mastery, timestamp, timestamp, unit_id)
+                )
+            else:
+                study = 0 if is_quiz else 1
+                quiz = 1 if is_quiz else 0
+                correct = 1 if (is_quiz and is_correct) else 0
+                mastery = _calc_mastery_level(quiz, correct)
+                conn.execute(
+                    """INSERT INTO unit_progress
+                       (unit_id, unit_name, study_count, quiz_count, correct_count,
+                        mastery_level, last_studied, last_updated)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    (unit_id, unit_name, study, quiz, correct, mastery, timestamp, timestamp)
+                )
+            conn.commit()
+            logger.info(f"단원 진행 저장: {user_id} - {unit_id} {unit_name}")
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.error(f"단원 진행 저장 실패 ({user_id}): {str(e)}")
+
+def save_quiz_result(user_id: str, unit_id: str, unit_name: str,
+                     question: str, user_answer: str, correct_answer: str,
+                     is_correct: bool, score: float, feedback: str):
+    """퀴즈 채점 결과를 quiz_history에 저장하고 unit_progress 업데이트"""
+    if "@" not in user_id or user_id == "default":
+        return
+    try:
+        timestamp = datetime.now(timezone.utc).isoformat()
+        conn = get_student_db_connection(user_id)
+        try:
+            conn.execute(
+                """INSERT INTO quiz_history
+                   (unit_id, unit_name, question, user_answer, correct_answer,
+                    is_correct, score, feedback, timestamp)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (unit_id, unit_name, question, user_answer, correct_answer,
+                 1 if is_correct else 0, score, feedback, timestamp)
+            )
+            conn.commit()
+            logger.info(f"퀴즈 이력 저장: {user_id} - 정답={is_correct}")
+        finally:
+            conn.close()
+        # unit_progress도 함께 업데이트
+        if unit_id:
+            save_unit_progress(user_id, unit_id, unit_name or "미분류",
+                               is_quiz=True, is_correct=is_correct)
+    except Exception as e:
+        logger.error(f"퀴즈 결과 저장 실패 ({user_id}): {str(e)}")
+
+def get_unit_progress_summary(user_id: str) -> dict:
+    """단원별 학습 현황 반환"""
+    if "@" not in user_id or user_id == "default":
+        return {"units": [], "weak_units": [], "next_recommended": None}
+    try:
+        conn = get_student_db_connection(user_id)
+        try:
+            cur = conn.execute(
+                "SELECT unit_id, unit_name, study_count, quiz_count, correct_count, "
+                "mastery_level, last_studied FROM unit_progress ORDER BY unit_id"
+            )
+            rows = cur.fetchall()
+            units = [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+        studied_ids = {u["unit_id"] for u in units}
+        all_units = [
+            {"unit_id": uid, "unit_name": info["name"], "study_count": 0,
+             "quiz_count": 0, "correct_count": 0, "mastery_level": "unknown", "last_studied": None}
+            for uid, info in UNIT_KEYWORDS.items() if uid not in studied_ids
+        ]
+        all_units = sorted(units + all_units, key=lambda x: x["unit_id"])
+
+        weak_units = [u for u in units if u["mastery_level"] in ("weak", "fair")]
+        # 다음 추천 단원: 취약 단원이 있으면 가장 오래된 취약 단원, 없으면 아직 안 한 단원
+        next_rec = None
+        if weak_units:
+            next_rec = weak_units[0]["unit_id"]
+        else:
+            for uid in sorted(UNIT_KEYWORDS.keys()):
+                if uid not in studied_ids:
+                    next_rec = uid
+                    break
+
+        return {
+            "units": all_units,
+            "weak_units": [u["unit_id"] for u in weak_units],
+            "next_recommended": next_rec
+        }
+    except Exception as e:
+        logger.error(f"단원 현황 조회 실패 ({user_id}): {str(e)}")
+        return {"units": [], "weak_units": [], "next_recommended": None}
+
+
+def _substitute_atom(atom, bindings):
+    """Atom의 변수를 바인딩 값으로 대체 (bdi_flow_components에서 import)"""
+    new_args = []
+    for arg in atom.arguments:
+        if hasattr(arg, 'name'):
+            var_name = arg.name
+            new_args.append(bindings.get(var_name, arg) if isinstance(bindings, dict) else arg)
+        else:
+            new_args.append(arg)
+    return type('Atom', (), {'predicate': atom.predicate, 'arguments': new_args})()
+
+
+def load_student_conversation_history(email: str, limit: int = 50):
+    """학생의 대화 이력을 DB에서 로드하여 인메모리에 복원"""
+    if "@" not in email:
+        return
+    
+    try:
+        conn = get_student_db_connection(email)
+        try:
+            cur = conn.execute(
+                "SELECT question, answer, timestamp FROM conversations ORDER BY id DESC LIMIT ?",
+                (limit,)
+            )
+            rows = cur.fetchall()
+            
+            if email not in conversation_history:
+                conversation_history[email] = []
+            
+            # 최신 것부터 추가 (역순)
+            for row in reversed(rows):
+                conversation_history[email].append({
+                    "question": row["question"],
+                    "answer": row["answer"],
+                    "timestamp": row["timestamp"]
+                })
+            
+            logger.info(f"학생 대화 이력 로드 완료: {email} ({len(rows)}개)")
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"학생 대화 이력 로드 실패 ({email}): {str(e)}")
+
+
+def analyze_question_type(question: str) -> str:
+    """질문 유형 분석"""
+    question_lower = question.lower()
+    if any(word in question_lower for word in ["언제", "몇 년", "년도"]):
+        return "temporal"
+    elif any(word in question_lower for word in ["누구", "누가", "인물"]):
+        return "person"
+    elif any(word in question_lower for word in ["왜", "원인", "이유"]):
+        return "causal"
+    elif any(word in question_lower for word in ["어떻게", "방법", "과정"]):
+        return "process"
+    else:
+        return "general"
+
+import re as _re
+
+# 반드시 학습 가이드로 처리할 강한 구문
+STRONG_GUIDANCE_PHRASES = [
+    "어디서부터", "어디부터", "뭐부터", "무엇부터", "처음인데", "처음이라",
+    "어떻게 공부", "어디서 시작", "한국사 공부", "한능검 공부",
+    "시험 준비", "커리큘럼", "무슨 단원부터", "몇 단원부터",
+    "뭐부터 해야", "무엇을 공부", "뭘 공부", "목차", "단원 목차",
+    "단원별 내용", "공부 순서", "학습 순서", "단원 소개",
+    # 학습 현황/수준 확인
+    "학습 현황", "학습현황", "내 수준", "내 실력", "내 진도",
+    "어떤 질문", "무슨 질문", "질문을 할 수", "질문할 수",
+    "모의 테스트", "실력 테스트", "현재 실력", "실전 테스트",
+    "실전 모의", "한능검 실전",
+]
+
+# 단독으로 등장하면 가이드로 볼 수 있는 약한 신호 (짧은 질문에서만)
+WEAK_GUIDANCE_KEYWORDS = ["공부", "학습", "입문", "가이드", "추천", "순서", "계획"]
+
+
+def is_study_guidance_question(question: str) -> bool:
+    """학습 방향/순서 관련 질문인지 확인 (구체적 단원 질문은 제외)"""
+    q = question.lower()
+
+    # 특정 단원 번호 언급 → 구체적 내용 질문이므로 가이드 아님
+    if _re.search(r'\d+\s*단원', q):
+        return False
+
+    # 강한 구문이 있으면 확실히 가이드
+    if any(phrase in q for phrase in STRONG_GUIDANCE_PHRASES):
+        return True
+
+    # 약한 신호는 짧고 한국사 고유명사가 없을 때만 가이드로 처리
+    if any(kw in q for kw in WEAK_GUIDANCE_KEYWORDS) and len(q.strip()) <= 20:
+        return True
+
+    return False
+
+
+def generate_study_guidance_response(user_id: str) -> str:
+    """학습 가이드 응답 생성 (진도 기반 개인화)"""
+    progress = get_unit_progress_summary(user_id)
+    units = progress.get("units", [])
+    weak_units = progress.get("weak_units", [])
+    next_rec_id = progress.get("next_recommended")
+
+    # 신규 학생 (학습 이력 없음)
+    has_history = any(u.get("study_count", 0) > 0 or u.get("quiz_count", 0) > 0 for u in units)
+    if not has_history:
+        return (
+            "한국사능력검정시험은 7개 단원으로 구성되어 있습니다. "
+            "처음이라면 **순서대로** 학습하는 것을 권장합니다!\n\n"
+            "**📚 학습 순서:**\n"
+            "1️⃣ **선사시대와 국가의 형성** — 구석기, 신석기, 고조선\n"
+            "2️⃣ **고대 국가의 발전** — 삼국시대, 통일신라, 발해\n"
+            "3️⃣ **고려의 성립과 변천** — 고려 건국, 무신정권, 원 간섭기\n"
+            "4️⃣ **조선의 성립과 발전** — 조선 건국, 임진왜란, 실학\n"
+            "5️⃣ **근대 국가 수립 운동** — 개항, 갑신정변, 동학농민운동\n"
+            "6️⃣ **일제 강점과 민족 운동** — 3.1운동, 임시정부, 독립운동\n"
+            "7️⃣ **대한민국의 발전** — 광복, 6.25전쟁, 민주화\n\n"
+            "먼저 **1단원(선사시대)**부터 시작해보세요! "
+            "궁금한 내용을 질문하거나 \"1단원 퀴즈 내줘\"라고 해보세요 📖"
+        )
+
+    # 진도가 있는 학생: 개인화된 응답
+    response = "학습 현황을 분석해드릴게요!\n\n"
+    mastery_label = {"excellent": "⭐⭐⭐ 우수", "good": "⭐⭐ 양호", "fair": "⭐ 보통", "weak": "⚠️ 취약", "unknown": "❓ 미평가"}
+    studied = [u for u in units if u.get("study_count", 0) > 0 or u.get("quiz_count", 0) > 0]
+    if studied:
+        response += f"**학습한 단원 ({len(studied)}개):**\n"
+        for u in studied:
+            label = mastery_label.get(u.get("mastery_level", "unknown"), "❓")
+            response += f"  - {u['unit_id']}단원 {u['unit_name']}: {label}\n"
+
+    if weak_units:
+        # weak_units는 unit_id 문자열 목록 (예: ["3", "5"])
+        names = ", ".join([
+            f"{uid}단원 {UNIT_KEYWORDS.get(uid, {}).get('name', uid)}"
+            for uid in weak_units
+        ])
+        response += f"\n**⚠️ 취약 단원:** {names}\n→ 우선 복습이 필요합니다.\n"
+
+    if next_rec_id:
+        next_name = UNIT_KEYWORDS.get(next_rec_id, {}).get("name", "")
+        response += (
+            f"\n**💡 다음 추천 단원:** {next_rec_id}단원 {next_name}\n"
+            f"→ \"{next_name}에 대해 알려줘\" 또는 \"퀴즈 내줘\"로 시작해보세요!"
+        )
+
+    return response
+
+
+def assess_user_level(progress_summary: dict) -> dict:
+    """DB 학습 현황으로 사용자 수준(초급/중급/고급) 판정.
+    반환: {level, label, emoji, description, score(0-100)}
+    """
+    units = progress_summary.get("units", [])
+    studied = [u for u in units if u.get("study_count", 0) > 0 or u.get("quiz_count", 0) > 0]
+
+    total_quizzes  = sum(u.get("quiz_count", 0)   for u in units)
+    total_correct  = sum(u.get("correct_count", 0) for u in units)
+    excellent_cnt  = sum(1 for u in units if u.get("mastery_level") == "excellent")
+    good_cnt       = sum(1 for u in units if u.get("mastery_level") == "good")
+    weak_cnt       = sum(1 for u in units if u.get("mastery_level") == "weak")
+
+    # 점수 계산 (0-100)
+    score = 0
+    score += min(len(studied) * 6, 42)                       # 단원 폭 (최대 42)
+    if total_quizzes > 0:
+        score += int((total_correct / total_quizzes) * 38)   # 정답률 (최대 38)
+    score += excellent_cnt * 4 + good_cnt * 2 - weak_cnt * 2 # 숙련도 보정
+    score = max(0, min(score, 100))
+
+    if score < 25 or len(studied) == 0:
+        return {"level": "beginner",     "label": "초급", "emoji": "🌱",
+                "description": "기초를 다지는 단계", "score": score}
+    elif score < 60:
+        return {"level": "intermediate", "label": "중급", "emoji": "📘",
+                "description": "핵심 개념을 이해하는 단계", "score": score}
+    else:
+        return {"level": "advanced",     "label": "고급", "emoji": "🏆",
+                "description": "심화 학습이 가능한 단계", "score": score}
+
+
+def generate_suggestions(intention: str, unit_id: Optional[str],
+                          progress_summary: dict) -> list:
+    """수준(초급/중급/고급)에 맞는 다음 단계 클릭 제안 목록 생성 (최대 4개)"""
+    level_info = assess_user_level(progress_summary)
+    level = level_info["level"]   # "beginner" | "intermediate" | "advanced"
+    suggestions = []
+
+    next_id = str(int(unit_id) + 1) if unit_id and int(unit_id) < 7 else None
+
+    if intention in ("qa", "unknown"):
+        if unit_id:
+            if level == "beginner":
+                suggestions.append({"text": f"📖 {unit_id}단원 개념 다시 읽기",      "action": f"{unit_id}단원 핵심 개념 쉽게 설명해줘"})
+                suggestions.append({"text": f"📝 {unit_id}단원 쉬운 퀴즈",           "action": f"{unit_id}단원 쉬운 퀴즈 내줘"})
+                suggestions.append({"text": "🔍 더 쉽게 설명해줘",                   "action": "더 쉽고 자세하게 설명해줘"})
+                if next_id:
+                    suggestions.append({"text": f"➡️ {next_id}단원 맛보기",          "action": f"{next_id}단원 간략히 알려줘"})
+            elif level == "intermediate":
+                suggestions.append({"text": f"📝 {unit_id}단원 퀴즈 풀기",           "action": f"{unit_id}단원 퀴즈 내줘"})
+                suggestions.append({"text": "🔍 더 자세히 알아보기",                 "action": "더 자세히 설명해줘"})
+                if next_id:
+                    suggestions.append({"text": f"➡️ {next_id}단원으로 이동",        "action": f"{next_id}단원 알려줘"})
+                suggestions.append({"text": "👤 핵심 인물 알려줘",                   "action": f"{unit_id}단원 핵심 인물 알려줘"})
+            else:  # advanced
+                suggestions.append({"text": f"🎯 {unit_id}단원 실전 문제",           "action": f"{unit_id}단원 실전 수준 어려운 문제 내줘"})
+                suggestions.append({"text": "🔬 심화 분석 요청",                     "action": "심화 내용으로 자세히 분석해줘"})
+                if next_id:
+                    suggestions.append({"text": f"⚔️ {unit_id}·{next_id}단원 비교",  "action": f"{unit_id}단원과 {next_id}단원 연계해서 설명해줘"})
+                suggestions.append({"text": "📊 시험 핵심 포인트 정리",              "action": f"{unit_id}단원 한능검 출제 포인트 정리해줘"})
+        else:
+            if level == "beginner":
+                suggestions.append({"text": "🚀 1단원부터 차근차근",  "action": "1단원 핵심 개념 쉽게 알려줘"})
+                suggestions.append({"text": "📋 전체 단원 목차",       "action": "단원 목차 보여줘"})
+                suggestions.append({"text": "✏️ 내 수준 파악하기",     "action": "현재 실력 테스트 해줘"})
+            elif level == "intermediate":
+                suggestions.append({"text": "📊 학습 현황 확인",       "action": "학습 현황 알려줘"})
+                suggestions.append({"text": "⚠️ 취약 단원 복습",       "action": "취약한 단원 알려줘"})
+                suggestions.append({"text": "✏️ 실력 테스트",          "action": "현재 실력 테스트 해줘"})
+            else:
+                suggestions.append({"text": "🎯 실전 모의 테스트",     "action": "한능검 실전 수준 모의 테스트 해줘"})
+                suggestions.append({"text": "📊 전 단원 비교 정리",    "action": "7개 단원 핵심 비교 정리해줘"})
+                suggestions.append({"text": "🔬 심화 주제 탐구",       "action": "심화 주제로 설명해줘"})
+
+    elif intention == "quiz":
+        if unit_id:
+            if level == "beginner":
+                suggestions.append({"text": "➡️ 비슷한 난이도 다음 문제",            "action": f"{unit_id}단원 비슷한 쉬운 문제 내줘"})
+                suggestions.append({"text": f"📖 {unit_id}단원 개념 다시 보기",       "action": f"{unit_id}단원 핵심 개념 다시 알려줘"})
+                if next_id:
+                    suggestions.append({"text": f"🆕 {next_id}단원 기초 시작",        "action": f"{next_id}단원 기초 알려줘"})
+            elif level == "intermediate":
+                suggestions.append({"text": "➡️ 다음 문제",                           "action": f"{unit_id}단원 다음 퀴즈 내줘"})
+                suggestions.append({"text": f"📖 {unit_id}단원 핵심 정리",            "action": f"{unit_id}단원 핵심 내용 정리해줘"})
+                if next_id:
+                    suggestions.append({"text": f"🆕 {next_id}단원 시작",             "action": f"{next_id}단원 알려줘"})
+            else:
+                suggestions.append({"text": "🎯 더 어려운 문제",                      "action": f"{unit_id}단원 어려운 심화 문제 내줘"})
+                suggestions.append({"text": "📊 출제 경향 분석",                      "action": f"{unit_id}단원 한능검 출제 경향 알려줘"})
+                if next_id:
+                    suggestions.append({"text": f"⚔️ {unit_id}·{next_id}단원 연계 문제", "action": f"{unit_id}단원과 {next_id}단원 연계 문제 내줘"})
+        else:
+            suggestions.append({"text": "➡️ 다음 문제", "action": "다음 문제 내줘"})
+
+    elif intention == "guidance":
+        weak_units = progress_summary.get("weak_units", [])
+        next_rec = progress_summary.get("next_recommended")
+        if weak_units:
+            uid = weak_units[0]
+            if level == "beginner":
+                suggestions.append({"text": f"⚠️ {uid}단원 기초부터 복습",  "action": f"{uid}단원 기초 개념부터 알려줘"})
+            else:
+                suggestions.append({"text": f"⚠️ {uid}단원 집중 복습",      "action": f"{uid}단원 핵심 내용 정리해줘"})
+        if next_rec:
+            suggestions.append({"text": f"🚀 {next_rec}단원 시작",           "action": f"{next_rec}단원 알려줘"})
+        if level == "advanced":
+            suggestions.append({"text": "🎯 실전 모의 테스트",               "action": "한능검 실전 수준 모의 테스트 해줘"})
+        else:
+            suggestions.append({"text": "📋 전체 단원 목차",                 "action": "단원 목차 보여줘"})
+        suggestions.append({"text": "✏️ 실력 테스트",                        "action": "현재 실력 테스트 해줘"})
+
+    elif intention == "incorrect":
+        if level == "beginner":
+            suggestions.append({"text": "🚀 1단원부터 시작",    "action": "1단원 핵심 개념 쉽게 알려줘"})
+            suggestions.append({"text": "📋 단원 목차 보기",    "action": "단원 목차 보여줘"})
+        else:
+            suggestions.append({"text": "📊 학습 현황 보기",    "action": "학습 현황 알려줘"})
+            suggestions.append({"text": "✏️ 실력 테스트",       "action": "현재 실력 테스트 해줘"})
+        suggestions.append({"text": "❓ 어떤 걸 물어볼 수 있어?", "action": "어떤 질문을 할 수 있어?"})
+
+    return suggestions[:4]
+
+
+def is_korean_history_related(question: str) -> bool:
+    """한국사 관련 질문인지 확인 (키워드 매칭 + LLM 보조 분류)"""
+    question_lower = question.lower()
+    q_stripped = question.strip()
+
+    # ── 1순위: 단원 번호 명시 → 무조건 통과 ──────────────────
+    if _re.search(r'\d+\s*단원', question_lower):
+        return True
+
+    # ── 2순위: 명백히 무관한 주제 → 먼저 차단 ────────────────
+    clearly_unrelated = [
+        "날씨", "요리", "레시피", "음식 만들기", "프로그래밍", "코딩", "파이썬", "자바",
+        "주식", "코인", "암호화폐", "스포츠 경기", "축구 선수", "야구 선수",
+        "유튜브", "인스타", "틱톡", "넷플릭스", "드라마 줄거리", "영화 줄거리",
+        "게임 공략", "게임 아이템"
+    ]
+    if any(kw in question_lower for kw in clearly_unrelated):
+        return False
+
+    # ── 3순위: 튜터 대화 문맥 패턴 → 통과 ───────────────────
+    # 시스템이 생성한 제안 칩이나 자연스러운 학습 대화를 차단하지 않음
+    tutor_context_keywords = [
+        # 문제/퀴즈 요청
+        "문제", "퀴즈", "시험", "테스트", "문항",
+        # 설명 요청
+        "설명", "알려줘", "알려주세요", "가르쳐", "알고 싶",
+        # 계속/다음 요청
+        "다음", "계속", "더 알려", "다시", "한 번 더", "이어서",
+        # 정리/요약 요청
+        "정리", "요약", "핵심", "중요", "포인트",
+        # 학습 관련
+        "복습", "예습", "학습", "공부", "이해",
+        # 인물/사건 탐구
+        "인물", "사건", "배경", "원인", "결과", "의미", "영향",
+        # 비교/분석
+        "비교", "분석", "차이", "공통점", "연계", "연결",
+        # 능력/범위 확인
+        "질문", "어떤", "무슨", "뭐", "뭘", "어디",
+        # 학습 현황
+        "현황", "진도", "상태", "수준", "실력", "취약", "약점",
+        # 목차/커리큘럼
+        "목차", "커리큘럼", "단원", "과정", "범위",
+        # 채점/정답
+        "정답", "채점", "맞아", "틀려", "오답",
+        # 심화/기초
+        "심화", "기초", "기본", "초급", "고급", "어려운", "쉬운",
+    ]
+    if any(kw in question_lower for kw in tutor_context_keywords):
+        logger.info(f"튜터 문맥 키워드 매칭 → 통과: '{q_stripped}'")
+        return True
+
+    # ── 4순위: 짧은 문장(8자 이하) → 통과 (버튼 클릭 단답 대응) ──
+    if len(q_stripped) <= 8:
+        logger.info(f"짧은 문장 → 통과: '{q_stripped}'")
+        return True
+
+    # 한국사 키워드 목록 (대폭 확장)
+    korean_history_keywords = [
+        # 시대
+        "고조선", "삼국", "고구려", "백제", "신라", "가야", "통일신라", "발해",
+        "고려", "조선", "대한제국", "일제", "일제강점기", "해방", "광복",
+        "삼국시대", "고려시대", "조선시대", "근현대",
+        # 왕조/왕
+        "세종", "태조", "태종", "세조", "성종", "연산군", "중종", "선조",
+        "광해군", "인조", "효종", "현종", "숙종", "영조", "정조", "순조",
+        "헌종", "철종", "고종", "순종", "왕건", "이성계", "단군",
+        # 인물
+        "이순신", "이황", "이이", "정약용", "김정호", "장영실", "신사임당",
+        "흥선대원군", "민씨", "명성황후", "안중근", "윤봉길", "김구",
+        "이봉창", "박은식", "신채호", "전봉준", "김옥균", "박영효",
+        "강감찬", "을지문덕", "계백", "김유신", "원효", "의상",
+        # 사건
+        "임진왜란", "병자호란", "한산도대첩", "행주대첩", "살수대첩",
+        "병인양요", "신미양요", "갑신정변", "동학농민운동", "갑오개혁",
+        "을미사변", "아관파천", "을사조약", "한일합방", "3.1운동", "삼일운동",
+        "만세운동", "봉오동전투", "청산리전투", "임오군란", "임술농민봉기",
+        "홍경래의 난", "위화도회군",
+        # 제도/문화
+        "훈민정음", "한글", "과거제", "과거시험", "골품제", "공민왕",
+        "경복궁", "창덕궁", "불국사", "석굴암", "팔만대장경",
+        "쇄국", "개화", "척화비", "통리기무아문", "별기군",
+        "독립협회", "독립신문", "독립운동",
+        # 대외관계
+        "왜", "왜구", "청", "명", "원", "몽골", "여진", "거란", "송",
+        "강화도 조약", "조미수호통상조약", "열강", "제국주의", "식민지",
+        # 시기/세기
+        "19세기", "20세기", "구석기", "신석기", "청동기", "철기",
+        "삼국통일", "후삼국",
+        # 일반 역사 용어
+        "역사", "한국사", "국사", "왕조", "왕", "신하", "백성", "양반",
+        "노비", "농민", "수취제도", "토지제도", "군사제도"
+    ]
+
+    for keyword in korean_history_keywords:
+        if keyword in question_lower:
+            logger.info(f"한국사 키워드 매칭: {keyword}")
+            return True
+
+    # ── 5순위: LLM 보조 분류 (한국사 키워드 없는 긴 문장만 도달) ──
+    try:
+        from .kqml2nl import get_connector
+        connector = get_connector()
+        llm_prompt = f"""다음 메시지가 한국사 AI 튜터와의 대화에서 허용해야 하는 메시지인지 판단하세요.
+
+허용 기준 (하나라도 해당하면 '예'):
+- 한국사 관련 질문 (역사적 사건, 인물, 왕조, 문화, 제도 등)
+- 학습 진행 요청 (문제 내줘, 설명해줘, 다음으로 등)
+- 튜터에게 할 수 있는 자연스러운 대화 (어떤 걸 물어볼 수 있어? 등)
+- 학습 상태 확인 (내 수준, 진도, 현황 등)
+
+차단 기준 (완전히 무관한 경우만 '아니오'):
+- 날씨, 요리, 스포츠, IT/프로그래밍, 연예, 게임 등 한국사와 전혀 무관한 주제
+
+메시지: {question}
+
+반드시 '예' 또는 '아니오' 중 하나만 답하세요."""
+        response = connector.ask_with_fallback(
+            prompt=llm_prompt,
+            system="당신은 한국사 튜터 챗봇의 입력 필터입니다. '예' 또는 '아니오'로만 답하세요.",
+            fallback_response="예"
+        )
+        result = "아니오" not in response.strip()  # 아니오가 없으면 통과
+        logger.info(f"LLM 분류 결과: {result} - '{question}'")
+        return result
+    except Exception as e:
+        logger.warning(f"LLM 분류 실패, 기본값 True 반환: {str(e)}")
+        return True
+
+# ==== BDI 플로우 오케스트레이터 ====
+bdi_orchestrator = BDIFlowOrchestrator()
+
+# ==== NEO Query RAG 시스템 ====
+neo_rag = None
+neo_kb_loader = None
+
+def initialize_neo_rag():
+    """NEO Query RAG 시스템 초기화"""
+    global neo_rag, neo_kb_loader
+    try:
+        neo_rag = NEOQueryRAG()
+        neo_kb_loader = NEOKBLoader()
+        
+        # .nkb 파일들 찾기 (한국사능력검정 단원 KB 우선)
+        nkb_files = [
+            "sample_history_units.nkb",   # 7대 단원 전체 KB (우선)
+            "sample_history.nkb",
+            "data/history.nkb",
+            "kb_generator/sample_history.nkb"
+        ]
+        
+        for nkb_file in nkb_files:
+            if os.path.exists(nkb_file):
+                logger.info(f"NEO KB 파일 발견: {nkb_file}")
+                if neo_rag.load_nkb_file(nkb_file) and neo_kb_loader.load_kb_file(nkb_file):
+                    logger.info("✅ NEO Query RAG 시스템 초기화 완료")
+                    return True
+                else:
+                    logger.warning(f"NEO KB 파일 로드 실패: {nkb_file}")
+        
+        logger.warning("NEO KB 파일을 찾을 수 없습니다. 기본 BDI 시스템만 사용합니다.")
+        return False
+        
+    except Exception as e:
+        logger.error(f"NEO Query RAG 시스템 초기화 실패: {str(e)}")
+        return False
+
+# NEO RAG 시스템 초기화
+initialize_neo_rag()
+
+def run_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
+    """BDI 플로우차트 기반 파이프라인 실행 (NEO Query RAG 통합)"""
+    try:
+        logger.info(f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        logger.info(f"[BDI 파이프라인 시작] user={user_id} | 입력: {question[:80]}")
+        logger.info(f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        # 입력 검증
+        if not question or len(question.strip()) < 2:
+            logger.warning("[BDI] 입력 검증 실패: 질문 너무 짧음")
+            return {"error": "질문이 너무 짧습니다. 2글자 이상 입력해주세요."}
+
+        if len(question) > 1000:
+            logger.warning("[BDI] 입력 검증 실패: 질문 너무 김")
+            return {"error": "질문이 너무 깁니다. 1000글자 이하로 입력해주세요."}
+        
+        # NEO Query RAG 시스템이 사용 가능한 경우
+        neo_query_result = None
+        neo_query_execution_result = None
+        
+        if neo_rag and neo_kb_loader:
+            logger.info("[BDI STEP 1] NEO Query RAG 시스템 활성 — 지식베이스 검색 시작")
+            try:
+                # 1. 자연어 질문을 NEO query로 변환
+                neo_query_result = neo_rag.convert_to_neo_query(question)
+                logger.info(f"[BDI STEP 1] NEO Query 변환 결과: {neo_query_result}")
+                
+                # 2. NEO query 실행
+                if neo_query_result and neo_query_result.get("success"):
+                    neo_query = neo_query_result["query"]
+                    logger.info(f"NEO Query 실행: {neo_query}")
+                    
+                    # NEO 엔진에서 query 실행
+                    try:
+                        # 간단한 매칭 방식으로 query 실행 (실제 NEO 엔진 대신)
+                        execution_results = neo_kb_loader.get_engine().query_simple(neo_query)
+                        neo_query_execution_result = {
+                            "success": True,
+                            "results": execution_results,
+                            "query": neo_query
+                        }
+                        logger.info(f"NEO Query 실행 성공: {len(execution_results)}개 결과")
+                    except Exception as e:
+                        logger.warning(f"NEO Query 실행 실패: {str(e)}")
+                        neo_query_execution_result = {
+                            "success": False,
+                            "error": str(e),
+                            "query": neo_query
+                        }
+                        
+            except Exception as e:
+                logger.warning(f"NEO Query 변환 실패: {str(e)}")
+        
+        # 학습 방향/시작 안내 질문은 항상 통과 (한국사 키워드 없어도 OK)
+        logger.info("[BDI STEP 2] 학습 가이드 질문 여부 확인")
+        if is_study_guidance_question(question):
+            logger.info("[BDI STEP 2] → 학습 가이드 질문 감지 — 진도 기반 안내 응답 생성")
+            progress = get_unit_progress_summary(user_id)
+            level_info = assess_user_level(progress)
+            guidance = generate_study_guidance_response(user_id)
+            return {
+                "success": True,
+                "final_answer": guidance,
+                "intention": "guidance",
+                "refined_input": question,
+                "suggestions": generate_suggestions("guidance", None, progress),
+                "bdi_assessment": {
+                    "is_study_guidance": True,
+                    "detected_unit": None,
+                    "unit_saved": False,
+                    "weak_units": [UNIT_KEYWORDS.get(u, {}).get("name", u) for u in progress.get("weak_units", [])],
+                    "next_recommended": progress.get("next_recommended"),
+                    "intention": "guidance",
+                    "topic_matched": "학습가이드",
+                    "user_level": level_info,
+                }
+            }
+
+        # 한국사 관련 질문인지 확인
+        logger.info("[BDI STEP 3] 한국사 관련성 판별 중...")
+        is_korean_history_question = is_korean_history_related(question)
+        logger.info(f"[BDI STEP 3] 한국사 관련 여부: {is_korean_history_question}")
+
+        if not is_korean_history_question:
+            # 한국사와 관련이 없는 질문인 경우
+            logger.info("[BDI STEP 3] → 한국사 무관 질문으로 차단")
+            _inc_progress = get_unit_progress_summary(user_id)
+            return {
+                "success": False,
+                "error": "한국사 교육 과정에 해당하지 않는 질문입니다. 한국사 관련 질문을 해주세요!",
+                "final_answer": "오류가 발생했습니다.",
+                "intention": "incorrect",
+                "refined_input": question,
+                "suggestions": generate_suggestions("incorrect", None, _inc_progress),
+                "bdi_assessment": {
+                    "is_study_guidance": False,
+                    "detected_unit": None,
+                    "unit_saved": False,
+                    "weak_units": [],
+                    "next_recommended": None,
+                    "intention": "incorrect",
+                    "topic_matched": None,
+                }
+            }
+
+        # BDI 플로우 실행
+        logger.info("[BDI STEP 4] BDI 오케스트레이터 실행 시작")
+        result = bdi_orchestrator.process(question, user_id)
+        logger.info(f"[BDI STEP 4] BDI 오케스트레이터 완료 | intention={result.get('intention')} | success={result.get('success')}")
+        
+        # NEO Query 정보 추가
+        if neo_query_result and neo_query_result.get("success"):
+            result["neo_query"] = neo_query_result["query"]
+            result["neo_predicates"] = neo_query_result.get("predicates_used", [])
+            result["neo_relevant_facts"] = neo_query_result.get("relevant_facts", [])
+            logger.info(f"NEO Query 정보 추가: {result['neo_query']}")
+            
+            # NEO Query 실행 결과도 추가
+            if neo_query_execution_result:
+                result["neo_execution"] = neo_query_execution_result
+                logger.info(f"NEO Query 실행 결과 추가: {neo_query_execution_result}")
+                
+                # NEO RAG에서 관련 정보를 찾았으면 LLM으로 자연어 답변 생성
+                if neo_query_execution_result.get("success"):
+                    try:
+                        from .kqml2nl import get_connector
+                        connector = get_connector()
+                        
+                        # neo_relevant_facts에서 실제 KB 내용 사용 (있으면 사용, 없으면 그냥 진행)
+                        relevant_facts = []
+                        if "neo_relevant_facts" in result:
+                            for fact in result["neo_relevant_facts"]:
+                                if "keep" in fact and "source=한국사 교재" in fact:
+                                    relevant_facts.append(fact)
+                        
+                        context_info = "\n".join(relevant_facts) if relevant_facts else "관련 정보를 찾을 수 없습니다."
+                        
+                        system_prompt = """당신은 한국사 교육 전문가이자 대화형 튜터입니다. 
+주어진 한국사 관련 정보를 바탕으로 학생이 이해하기 쉬운 자연스러운 한국어로 답변하고, 대화를 이끌어가세요.
+
+답변 규칙:
+1. 정확한 역사적 사실에 기반한 설명 (반드시 제공된 참고 자료에만 기반)
+2. 교육적이고 이해하기 쉬운 언어 사용
+3. 관련 배경과 맥락 설명
+4. 학습에 도움이 되는 추가 정보 제공
+5. 한국어로 작성
+6. 가독성을 위해 섹션별로 구분하여 작성
+7. 핵심 내용은 불릿 포인트로 정리
+8. 적절한 길이로 간결하게 작성
+
+중요: "왜?"에 대한 설명 강화
+- 단순히 "무엇이 있었는가"만 설명하지 말고, 반드시 "왜" 그런 일이 일어났는지 설명하세요
+- 원인과 구조 설명을 포함해야 합니다:
+  * 왜 그 시점에 그런 일이 일어났는지 (시기적 배경)
+  * 왜 그 주체가 그런 행동을 했는지 (행위자의 동기와 상황)
+  * 왜 그 결과를 막지 못했는지 (구조적 한계)
+  * 국제적 맥락에서 어떤 위치인지 (청·일·서구 열강 관계 속에서)
+- 예시:
+  * "왜 일본은 이 시점에 조선을 열려고 했는지" → 메이지 유신 후 서구 열강과의 경쟁, 자원 확보 필요성 등
+  * "왜 조선은 이 조약을 막지 못했는지" → 군사력 차이, 국제적 고립, 내부 분열 등
+  * "이게 청·일·서구 열강 흐름에서 어떤 위치인지" → 동아시아 질서 재편 과정에서의 위치
+
+출력 형식:
+## [주제명]
+**핵심 요약**: [한 줄 요약]
+
+### 기본 정보
+- [핵심 사실 1]
+- [핵심 사실 2]
+- [핵심 사실 3]
+
+### 원인과 배경
+- [왜 일어났는지 - 시기적 배경]
+- [왜 그 주체가 그런 행동을 했는지 - 동기와 상황]
+- [국제적 맥락에서의 위치 - 청·일·서구 열강 관계]
+
+### 주요 특징
+- [특징 1]
+- [특징 2]
+- [특징 3]
+
+### 역사적 의미
+[간단한 의미 설명]"""
+
+                        user_prompt = f"""다음 한국사 관련 정보를 바탕으로 교육적이고 이해하기 쉬운 답변을 작성해주세요:
+
+참고 자료 (반드시 이 자료에만 기반하여 답변하세요):
+{context_info}
+
+질문: {question}
+
+위 참고 자료를 바탕으로:
+1. 학생이 이해하기 쉬운 자연스러운 한국어로 답변 작성
+2. 반드시 "왜?"에 대한 설명을 포함하세요 (원인, 배경, 구조적 맥락)
+3. 국제적 관계 속에서의 위치도 설명하세요
+
+중요: 참고 자료에 없는 내용은 답변하지 마세요. 제안은 별도로 추가되므로 답변에는 포함하지 마세요."""
+                        
+                        # LLM 호출
+                        llm_answer = connector.ask_with_fallback(
+                            prompt=user_prompt,
+                            system=system_prompt,
+                            fallback_response=f"관련 정보: {context_info}"
+                        )
+                        
+                        # 대화형 제안 추가 (일반화된 함수 사용)
+                        # LLM 답변에 이미 제안이 포함되어 있는지 확인
+                        has_existing_suggestion = "다음 단계 제안" in llm_answer or "💡" in llm_answer
+                        
+                        if not has_existing_suggestion:
+                            from .bdi_flow_components import generate_conversational_suggestion
+                            suggestion = generate_conversational_suggestion(
+                                answer=llm_answer,
+                                reference_info=context_info,
+                                question=question
+                            )
+                            
+                            # 제안이 있으면 추가
+                            if suggestion and suggestion.strip():
+                                llm_answer = llm_answer + "\n\n" + suggestion
+                                logger.info("대화형 제안 추가 완료")
+                            else:
+                                logger.warning("대화형 제안 생성 실패 또는 없음")
+                        else:
+                            logger.info("LLM 답변에 이미 제안이 포함되어 있어 추가하지 않음")
+                        
+                        # BDI 결과를 LLM 답변으로 덮어쓰기
+                        result["final_answer"] = llm_answer
+                        result["llm_enhanced"] = True
+                        logger.info(f"LLM 기반 답변 생성 완료: {llm_answer[:100]}...")
+                        
+                    except Exception as e:
+                        logger.warning(f"LLM 답변 생성 실패: {str(e)}")
+        
+        # bdi_assessment 구성 (디버그 패널용)
+        logger.info("[BDI STEP 5] 단원 감지 및 학습 진도 계산 중...")
+        intention = result.get("intention", "unknown")
+        detected_unit_id, detected_unit_name = detect_unit_from_topic(question)
+        logger.info(f"[BDI STEP 5] 감지된 단원: {detected_unit_id} - {detected_unit_name or '없음'}")
+        unit_saved = False
+        progress_summary = get_unit_progress_summary(user_id)
+        logger.info(f"[BDI STEP 5] 학습 진도: 취약단원={progress_summary.get('weak_units', [])} | 다음추천={progress_summary.get('next_recommended')}")
+
+        if result["success"]:
+            # 대화 이력에 추가 (DB에 저장)
+            topic = None
+            if neo_query_result and neo_query_result.get("predicates_used"):
+                topic = ", ".join(neo_query_result["predicates_used"][:3])
+
+            add_to_conversation_history(
+                user_id,
+                question,
+                result["final_answer"],
+                intention=intention,
+                topic=topic
+            )
+
+            # 학습 이력 저장
+            if topic:
+                save_learning_history(user_id, topic, question, result["final_answer"])
+
+            # 단원별 학습 진행 자동 추적 (로그인 사용자만)
+            if "@" in user_id and user_id != "default" and detected_unit_id:
+                is_quiz = (intention == "quiz")
+                save_unit_progress(user_id, detected_unit_id, detected_unit_name, is_quiz=is_quiz)
+                unit_saved = True
+                logger.info(f"[BDI STEP 6] DB 저장 완료: {user_id} → {detected_unit_id}단원 ({detected_unit_name}) | is_quiz={is_quiz}")
+            elif "@" not in user_id:
+                logger.info(f"[BDI STEP 6] 비로그인 사용자 — DB 저장 건너뜀 (user_id={user_id})")
+            elif not detected_unit_id:
+                logger.info("[BDI STEP 6] 단원 감지 실패 — DB 저장 건너뜀")
+
+            logger.info(f"[BDI 파이프라인 완료] user={user_id} | intention={intention} | answer_len={len(result.get('final_answer',''))}")
+
+        level_info = assess_user_level(progress_summary)
+        result["bdi_assessment"] = {
+            "is_study_guidance": False,
+            "detected_unit": {"unit_id": detected_unit_id, "unit_name": detected_unit_name} if detected_unit_id else None,
+            "unit_saved": unit_saved,
+            "weak_units": [UNIT_KEYWORDS.get(u, {}).get("name", u) for u in progress_summary.get("weak_units", [])],
+            "next_recommended": progress_summary.get("next_recommended"),
+            "intention": intention,
+            "topic_matched": detected_unit_name if detected_unit_id else None,
+            "user_level": level_info,
+        }
+
+        # 다음 단계 클릭 제안 (수준별)
+        result["suggestions"] = generate_suggestions(intention, detected_unit_id, progress_summary)
+
+        return result
+        
+    except Exception as e:
+        import traceback
+        logger.error(f"[BDI 파이프라인 오류] {type(e).__name__}: {e}")
+        logger.error(traceback.format_exc())
+        return {"error": f"시스템 오류가 발생했습니다: {str(e)}"}
+
+# ==== FastAPI 엔드포인트 ====
+class QueryInput(BaseModel):
+    text: str
+    user_id: Optional[str] = "default"
+    
+    @field_validator('text')
+    @classmethod
+    def validate_text(cls, v):
+        if not v or len(v.strip()) < 2:
+            raise ValueError('질문은 2글자 이상이어야 합니다.')
+        if len(v) > 1000:
+            raise ValueError('질문은 1000글자 이하여야 합니다.')
+        return v.strip()
+
+class QueryResponse(BaseModel):
+    success: bool
+    message: Optional[str] = None
+    error: Optional[str] = None
+    data: Optional[Dict[str, Any]] = None
+
+
+class UserCreate(BaseModel):
+    email: EmailStr
+    password: str
+    full_name: Optional[str] = None
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        if len(v) < 4:
+            raise ValueError("비밀번호는 4자 이상이어야 합니다.")
+        return v
+
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    email: EmailStr
+
+@app.get("/")
+def root():
+    return {
+        "message": "BDI Tutor Chat API",
+        "version": "1.0.0",
+        "status": "running",
+        "endpoints": {
+            "chat": "/chat",
+            "ask": "/ask (POST)",
+            "health": "/health"
+        }
+    }
+
+
+# ==== 인증 관련 API ====
+@app.post("/auth/signup", response_model=TokenResponse)
+def signup(user: UserCreate):
+    """학생/사용자 회원가입"""
+    conn = get_db_connection()
+    try:
+        cur = conn.execute("SELECT id FROM users WHERE email = ?", (user.email,))
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail="이미 가입된 이메일입니다.")
+
+        hashed = hash_password(user.password)
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO users (email, full_name, hashed_password, created_at) VALUES (?, ?, ?, ?)",
+            (user.email, user.full_name, hashed, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 학생별 개인 DB 초기화
+    try:
+        init_student_db(user.email)
+        logger.info(f"학생 DB 생성 완료: {user.email}")
+    except Exception as e:
+        logger.error(f"학생 DB 생성 실패 ({user.email}): {str(e)}")
+
+    token = create_token(user.email)
+    return TokenResponse(access_token=token, email=user.email)
+
+
+@app.post("/auth/login", response_model=TokenResponse)
+def login(user: UserLogin):
+    """로그인"""
+    conn = get_db_connection()
+    try:
+        cur = conn.execute(
+            "SELECT email, hashed_password FROM users WHERE email = ?", (user.email,)
+        )
+        row = cur.fetchone()
+    finally:
+        conn.close()
+
+    if not row or not verify_password(user.password, row["hashed_password"]):
+        raise HTTPException(status_code=401, detail="이메일 또는 비밀번호가 올바르지 않습니다.")
+
+    email = row["email"]
+    
+    # 학생별 개인 DB 확인 및 초기화 (없으면 생성)
+    try:
+        student_db_path = get_student_db_path(email)
+        if not os.path.exists(student_db_path):
+            init_student_db(email)
+            logger.info(f"학생 DB 생성 완료 (로그인 시): {email}")
+        else:
+            # 기존 DB가 있으면 대화 이력 로드
+            load_student_conversation_history(email)
+            logger.info(f"학생 DB 확인 완료: {email}")
+    except Exception as e:
+        logger.error(f"학생 DB 확인/생성 실패 ({email}): {str(e)}")
+
+    token = create_token(email)
+    return TokenResponse(access_token=token, email=email)
+
+
+@app.post("/auth/logout")
+def logout(authorization: Optional[str] = Header(None)):
+    """로그아웃 (토큰 무효화)"""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=400, detail="Authorization 헤더가 필요합니다.")
+
+    token = authorization.split(" ", 1)[1]
+    if token in active_tokens:
+        del active_tokens[token]
+    try:
+        conn = get_db_connection()
+        try:
+            conn.execute("DELETE FROM user_tokens WHERE token = ?", (token,))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return {"success": True}
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "healthy",
+        "active_sessions": len(user_sessions),
+        "timestamp": "2024-01-01T00:00:00Z"
+    }
+
+@app.post("/ask", response_model=QueryResponse)
+def ask_question(data: QueryInput, authorization: Optional[str] = Header(None)):
+    """사용자 질문을 처리하고 BDI 파이프라인을 실행합니다."""
+    try:
+        # 토큰에서 실제 이메일을 추출하여 user_id로 사용 (body의 user_id보다 우선)
+        user_id = data.user_id
+        if authorization and authorization.lower().startswith("bearer "):
+            token = authorization.split(" ", 1)[1]
+            email = get_email_from_token(token)
+            if email:
+                user_id = email
+        result = run_bdi_pipeline(data.text, user_id)
+        
+        if "error" in result and not result.get("success"):
+            return QueryResponse(
+                success=False,
+                error=result["error"],
+                data=result  # bdi_assessment 등 디버그 정보 포함
+            )
+        else:
+            return QueryResponse(
+                success=True,
+                message="질문이 성공적으로 처리되었습니다.",
+                data=result
+            )
+            
+    except Exception as e:
+        logger.error(f"API 엔드포인트 오류: {str(e)}")
+        return QueryResponse(
+            success=False,
+            error=f"서버 내부 오류가 발생했습니다: {str(e)}"
+        )
+
+class SubjectiveGradingInput(BaseModel):
+    question: str
+    user_answer: str
+    model_answer: str
+    reference: Optional[str] = None  # 문제 생성 시 사용된 참고 자료
+    user_id: Optional[str] = "default"  # 채점 결과 DB 저장용
+    unit_id: Optional[str] = None       # 단원 ID (자동 감지 가능)
+
+class SubjectiveGradingResponse(BaseModel):
+    success: bool
+    score: Optional[float] = None  # 0.0 ~ 1.0 (0% ~ 100%)
+    feedback: Optional[str] = None
+    is_correct: Optional[bool] = None
+    error: Optional[str] = None
+
+@app.post("/grade/subjective", response_model=SubjectiveGradingResponse)
+def grade_subjective_answer(data: SubjectiveGradingInput, authorization: Optional[str] = Header(None)):
+    """주관식 답안을 LLM을 사용하여 채점합니다."""
+    # 토큰에서 실제 이메일 추출 (body의 user_id보다 우선)
+    auth_user_id = None
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1]
+        auth_user_id = get_email_from_token(token)
+    try:
+        from .kqml2nl import get_connector
+        connector = get_connector()
+        
+        system_prompt = """당신은 한국사 교육 전문가이자 채점 교사입니다. 학생의 주관식 답안을 모범답안과 비교하여 채점해주세요.
+
+중요: 반드시 제공된 참고 자료(reference)에 기반해서만 채점해야 합니다. 참고 자료에 없는 내용은 정답으로 인정하지 않습니다.
+
+채점 규칙:
+1. 참고 자료 기반: 제공된 참고 자료에 명시된 내용만 정답으로 인정
+2. 정확성: 핵심 내용이 참고 자료와 모범답안에 일치하는지 확인
+3. 완전성: 중요한 포인트가 누락되지 않았는지 확인
+4. 표현: 의미가 통하는지 확인 (완벽한 문장일 필요는 없음)
+5. 관대한 채점: 핵심 내용이 참고 자료에 맞으면 부분 점수 부여
+6. 교육적 피드백: 개선점이나 보완할 내용을 친절하게 제시
+
+채점 기준:
+- 90-100점: 참고 자료의 핵심 내용이 모두 포함되고 정확함
+- 70-89점: 참고 자료의 핵심 내용 대부분 포함, 일부 누락 또는 부정확
+- 50-69점: 참고 자료의 핵심 내용 일부 포함, 상당 부분 누락 또는 부정확
+- 30-49점: 참고 자료의 핵심 내용 소수만 포함, 대부분 누락 또는 부정확
+- 0-29점: 참고 자료의 핵심 내용이 거의 없거나 전혀 관련 없음
+
+출력 형식 (JSON):
+{
+    "score": 0.0~1.0 (0.0은 0점, 1.0은 100점),
+    "is_correct": true/false (70점 이상이면 true),
+    "feedback": "채점 결과와 피드백을 한국어로 작성"
+}"""
+
+        # 참고 자료가 있으면 포함, 없으면 경고
+        reference_section = ""
+        if data.reference and data.reference.strip():
+            reference_section = f"""
+
+참고 자료 (반드시 이 자료에 기반해서만 채점하세요):
+{data.reference}
+
+중요: 위 참고 자료에 명시된 내용만 정답으로 인정하고, 참고 자료에 없는 내용은 정답으로 인정하지 마세요."""
+        else:
+            reference_section = "\n\n경고: 참고 자료가 제공되지 않았습니다. 모범답안을 기준으로 채점하되, 참고 자료 기반 채점이 권장됩니다."
+
+        user_prompt = f"""다음 주관식 문제의 학생 답안을 채점해주세요.
+
+문제: {data.question}
+
+모범답안: {data.model_answer}
+
+학생 답안: {data.user_answer}{reference_section}
+
+위 정보를 바탕으로 학생 답안을 채점하고, 점수(0.0~1.0), 정답 여부(true/false), 그리고 교육적 피드백을 제공해주세요. JSON 형식으로만 답변해주세요."""
+
+        response = connector.ask(user_prompt, system_prompt)
+        
+        # JSON 파싱 시도
+        import json
+        import re
+        
+        # JSON 부분만 추출
+        json_match = re.search(r'\{[^{}]*\}', response, re.DOTALL)
+        if json_match:
+            try:
+                grading_result = json.loads(json_match.group())
+                score = float(grading_result.get("score", 0.0))
+                is_correct = grading_result.get("is_correct", score >= 0.7)
+                feedback = grading_result.get("feedback", "채점이 완료되었습니다.")
+                
+                # 채점 결과 DB 저장
+                _save_grading_to_db(data, score, is_correct, feedback, auth_user_id)
+                return SubjectiveGradingResponse(
+                    success=True,
+                    score=score,
+                    is_correct=is_correct,
+                    feedback=feedback
+                )
+            except (json.JSONDecodeError, ValueError, KeyError) as e:
+                logger.warning(f"JSON 파싱 실패, 기본 채점 수행: {str(e)}")
+
+        # JSON 파싱 실패 시 간단한 키워드 매칭으로 폴백
+        user_answer_lower = data.user_answer.lower()
+        model_answer_lower = data.model_answer.lower()
+
+        keywords = [w for w in model_answer_lower.split() if len(w) > 2]
+        matched_keywords = sum(1 for kw in keywords[:10] if kw in user_answer_lower)
+        total_keywords = min(len(keywords), 10)
+        score = (matched_keywords / total_keywords) if total_keywords > 0 else 0.5
+        is_correct = score >= 0.7
+        feedback = f"키워드 매칭 기반 채점: {int(score * 100)}점. {'정답에 가깝습니다!' if is_correct else '모범답안을 참고하여 보완해주세요.'}"
+
+        _save_grading_to_db(data, score, is_correct, feedback)
+        return SubjectiveGradingResponse(
+            success=True,
+            score=score,
+            is_correct=is_correct,
+            feedback=feedback
+        )
+
+    except Exception as e:
+        logger.error(f"주관식 채점 오류: {str(e)}")
+        return SubjectiveGradingResponse(
+            success=False,
+            error=f"채점 중 오류가 발생했습니다: {str(e)}"
+        )
+
+
+def _save_grading_to_db(data: "SubjectiveGradingInput", score: float, is_correct: bool, feedback: str, auth_user_id: Optional[str] = None):
+    """채점 결과를 DB에 저장하는 헬퍼"""
+    try:
+        user_id = auth_user_id or data.user_id or "default"
+        if "@" not in user_id or user_id == "default":
+            return
+        # 단원 감지
+        unit_id = data.unit_id
+        unit_name = None
+        if not unit_id:
+            unit_id, unit_name = detect_unit_from_topic(data.question)
+        if unit_id and not unit_name:
+            unit_name = UNIT_KEYWORDS.get(unit_id, {}).get("name", "미분류")
+        save_quiz_result(
+            user_id=user_id,
+            unit_id=unit_id or "unknown",
+            unit_name=unit_name or "미분류",
+            question=data.question,
+            user_answer=data.user_answer,
+            correct_answer=data.model_answer,
+            is_correct=is_correct,
+            score=score,
+            feedback=feedback
+        )
+    except Exception as e:
+        logger.warning(f"채점 결과 DB 저장 실패: {str(e)}")
+
+
+@app.get("/progress")
+def get_progress(authorization: Optional[str] = Header(None)):
+    """학생의 단원별 학습 현황 조회"""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
+    token = authorization.split(" ", 1)[1]
+    email = get_email_from_token(token)
+    if not email:
+        raise HTTPException(status_code=401, detail="유효하지 않은 토큰입니다.")
+
+    summary = get_unit_progress_summary(email)
+    # 취약 단원에 대한 학습 권고 메시지 생성
+    recommendations = []
+    for uid in summary.get("weak_units", []):
+        uname = UNIT_KEYWORDS.get(uid, {}).get("name", uid)
+        recommendations.append(f"{uid}단원 '{uname}'의 집중 복습을 권장합니다.")
+    next_id = summary.get("next_recommended")
+    if next_id:
+        next_name = UNIT_KEYWORDS.get(next_id, {}).get("name", next_id)
+        recommendations.append(f"다음 학습 추천: {next_id}단원 '{next_name}'")
+
+    level_info = assess_user_level(summary)
+    return {
+        "success": True,
+        "units": summary["units"],
+        "weak_units": summary["weak_units"],
+        "next_recommended": summary.get("next_recommended"),
+        "recommendations": recommendations,
+        "user_level": level_info,
+    }
+
+
+@app.get("/history")
+def get_history(authorization: Optional[str] = Header(None)):
+    """학생의 대화 이력 조회 (최근 30건)"""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
+    token = authorization.split(" ", 1)[1]
+    email = get_email_from_token(token)
+    if not email:
+        raise HTTPException(status_code=401, detail="유효하지 않은 토큰입니다.")
+    try:
+        conn = get_student_db_connection(email)
+        try:
+            cur = conn.execute(
+                "SELECT question, answer, intention, timestamp "
+                "FROM conversations ORDER BY id DESC LIMIT 30"
+            )
+            rows = cur.fetchall()
+            messages = list(reversed([dict(r) for r in rows]))
+        finally:
+            conn.close()
+        return {"success": True, "messages": messages}
+    except Exception as e:
+        logger.warning(f"대화 이력 조회 실패 ({email}): {e}")
+        return {"success": True, "messages": []}
+
+
+# ==== CLI 인터페이스 ====
+def main():
+    print("🎓 BDI Tutor Chat - CLI 모드")
+    print("=" * 50)
+    print("한국사 AI 튜터와 대화해보세요!")
+    print("종료하려면 'quit' 또는 'exit'를 입력하세요.\n")
+    
+    user_id = "cli_user"
+    
+    while True:
+        try:
+            question = input("[You] ").strip()
+            
+            if question.lower() in ['quit', 'exit', '종료']:
+                print("안녕히 가세요!")
+                break
+                
+            if not question:
+                print("질문을 입력해주세요.")
+                continue
+                
+            print("AI가 답변을 생성하고 있습니다...")
+            results = run_bdi_pipeline(question, user_id)
+            
+            if "error" in results:
+                print(f"오류: {results['error']}")
+                continue
+                
+            # 성공 응답 출력
+            print("\n" + "="*50)
+            print("[답변]")
+            print(f"{results.get('final_answer', '답변을 생성할 수 없습니다.')}")
+            
+            print("\n🔍 [처리 과정]")
+            print(f"의도: {results.get('intention', 'N/A')}")
+            print(f"정제된 입력: {results.get('refined_input', 'N/A')}")
+            
+            result_data = results.get('result', {})
+            if result_data.get('type') == 'answer':
+                print(f"쿼리: {result_data.get('query', 'N/A')}")
+            elif result_data.get('type') == 'desire':
+                print(f"목표: {result_data.get('goal', 'N/A')}")
+            elif result_data.get('type') == 'task':
+                print(f"작업: {result_data.get('task', 'N/A')}")
+                print(f"계획: {result_data.get('plan', [])}")
+            
+            print("="*50 + "\n")
+            
+        except KeyboardInterrupt:
+            print("\n👋 안녕히 가세요!")
+            break
+        except Exception as e:
+            print(f"❌ 예상치 못한 오류가 발생했습니다: {str(e)}")
+            continue
+    
+from fastapi.responses import HTMLResponse
+
+@app.get("/chat", response_class=HTMLResponse)
+def chat_page():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <script src="/static/marked.min.js"></script>
+        <meta charset="utf-8"/>
+        <title>BDI Tutor Chat</title>
+        <style>
+            body { 
+                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
+                margin: 0; 
+                padding: 20px; 
+                background-color: #f5f5f5;
+            }
+            .container {
+                max-width: 1200px;
+                margin: 0 auto;
+                background: white;
+                border-radius: 10px;
+                box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+                overflow: hidden;
+                display: flex;
+                min-height: 600px;
+            }
+            .main-content {
+                flex: 1;
+                display: flex;
+                flex-direction: column;
+            }
+            .debug-sidebar {
+                width: 350px;
+                background: #f8f9fa;
+                border-left: 2px solid #dee2e6;
+                display: flex;
+                flex-direction: column;
+            }
+            .header {
+                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                color: white;
+                padding: 20px;
+                text-align: center;
+            }
+            .header h1 {
+                margin: 0;
+                font-size: 24px;
+            }
+            .header p {
+                margin: 5px 0 0 0;
+                opacity: 0.9;
+            }
+            #chat-box { 
+                border: none;
+                padding: 20px; 
+                height: 400px; 
+                overflow-y: auto; 
+                background: #fafafa;
+                flex: 1;
+            }
+            .message {
+                margin: 10px 0;
+                padding: 10px 15px;
+                border-radius: 15px;
+                max-width: 80%;
+                word-wrap: break-word;
+            }
+            .user { 
+                background: #007bff;
+                color: white;
+                margin-left: auto;
+                text-align: right;
+            }
+            .bot { 
+                background: #e9ecef;
+                color: #333;
+                margin-right: auto;
+            }
+            .error {
+                background: #dc3545;
+                color: white;
+            }
+            .input-area {
+                padding: 20px;
+                border-top: 1px solid #eee;
+                display: flex;
+                gap: 10px;
+            }
+            #user-input {
+                flex: 1;
+                padding: 12px 15px;
+                border: 1px solid #ddd;
+                border-radius: 25px;
+                outline: none;
+                font-size: 14px;
+            }
+            #user-input:focus {
+                border-color: #007bff;
+                box-shadow: 0 0 0 2px rgba(0,123,255,0.25);
+            }
+            .send-btn {
+                padding: 12px 25px;
+                background: #007bff;
+                color: white;
+                border: none;
+                border-radius: 25px;
+                cursor: pointer;
+                font-weight: bold;
+                transition: background 0.3s;
+            }
+            .send-btn:hover {
+                background: #0056b3;
+            }
+            .send-btn:disabled {
+                background: #6c757d;
+                cursor: not-allowed;
+            }
+            .loading {
+                display: none;
+                text-align: center;
+                color: #666;
+                font-style: italic;
+            }
+            .debug-sidebar-header {
+                background: #495057;
+                color: white;
+                padding: 10px;
+                text-align: center;
+                font-weight: bold;
+            }
+            .debug-info {
+                display: grid;
+                grid-template-columns: 1fr;
+                gap: 8px;
+                margin: 10px;
+            }
+            .debug-item {
+                background: #e9ecef;
+                padding: 6px;
+                border-radius: 3px;
+                border-left: 3px solid #007bff;
+                font-size: 11px;
+            }
+            .debug-item strong {
+                color: #495057;
+            }
+            .debug-log {
+                background: #000;
+                color: #00ff00;
+                padding: 10px;
+                border-radius: 5px;
+                margin: 10px;
+                white-space: pre-wrap;
+                word-wrap: break-word;
+                height: 200px;
+                overflow-y: auto;
+                font-family: 'Courier New', monospace;
+                font-size: 12px;
+                line-height: 1.4;
+            }
+            .assessment-section {
+                margin: 10px;
+                border: 1px solid #ced4da;
+                border-radius: 5px;
+                overflow: hidden;
+            }
+            .assessment-section-title {
+                background: #6f42c1;
+                color: white;
+                padding: 6px 10px;
+                font-size: 12px;
+                font-weight: bold;
+            }
+            .assessment-item {
+                background: #f1f0fb;
+                padding: 5px 8px;
+                border-bottom: 1px solid #e0daf5;
+                font-size: 11px;
+                word-break: break-word;
+            }
+            .assessment-item:last-child { border-bottom: none; }
+            .assessment-item strong { color: #5a3e8c; }
+            .assessment-tag {
+                display: inline-block;
+                background: #6f42c1;
+                color: white;
+                border-radius: 10px;
+                padding: 1px 7px;
+                font-size: 10px;
+                margin: 1px;
+            }
+            .assessment-tag.weak { background: #dc3545; }
+            .assessment-tag.ok { background: #28a745; }
+            
+            /* 퀴즈 스타일링 */
+            .quiz-container {
+                background: white;
+                border: 2px solid #e0e0e0;
+                border-radius: 8px;
+                padding: 20px;
+                margin: 10px 0;
+                box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+                max-width: 100%;
+            }
+            
+            .quiz-title {
+                font-weight: bold;
+                font-size: 16px;
+                color: #333;
+                margin-bottom: 15px;
+                border-bottom: 2px solid #007bff;
+                padding-bottom: 8px;
+            }
+            
+            .quiz-question {
+                color: #0066cc;
+                font-size: 15px;
+                font-weight: 500;
+                margin-bottom: 15px;
+                line-height: 1.4;
+            }
+            
+            .quiz-options {
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                gap: 8px;
+                margin-bottom: 15px;
+            }
+            
+            .quiz-option {
+                display: flex;
+                align-items: center;
+                padding: 8px 12px;
+                background: #f8f9fa;
+                border: 1px solid #dee2e6;
+                border-radius: 4px;
+                font-size: 14px;
+                transition: background-color 0.2s;
+            }
+            
+            .quiz-option:hover {
+                background: #e9ecef;
+            }
+            
+            .quiz-option.selected {
+                background: #fff3cd;
+                border-color: #ffc107;
+            }
+            
+            .quiz-option.correct {
+                background: #d4edda;
+                border-color: #28a745;
+            }
+            
+            .quiz-option.incorrect {
+                background: #f8d7da;
+                border-color: #dc3545;
+            }
+            
+            .quiz-option-number {
+                background: #007bff;
+                color: white;
+                border-radius: 50%;
+                width: 24px;
+                height: 24px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-size: 12px;
+                font-weight: bold;
+                margin-right: 10px;
+                flex-shrink: 0;
+            }
+            
+            .quiz-option.correct .quiz-option-number {
+                background: #28a745;
+            }
+            
+            .quiz-option.incorrect .quiz-option-number {
+                background: #dc3545;
+            }
+            
+            .quiz-result {
+                margin-top: 15px;
+                padding: 15px;
+                border-radius: 8px;
+                border: 2px solid #dee2e6;
+            }
+            
+            .quiz-feedback {
+                margin-bottom: 15px;
+                padding: 10px;
+                border-radius: 5px;
+                font-weight: bold;
+                text-align: center;
+            }
+            
+            .quiz-feedback.correct {
+                background: #d4edda;
+                border: 1px solid #c3e6cb;
+                color: #155724;
+            }
+            
+            .quiz-feedback.incorrect {
+                background: #f8d7da;
+                border: 1px solid #f5c6cb;
+                color: #721c24;
+            }
+            
+            .quiz-answer {
+                background: #e9ecef;
+                border: 1px solid #dee2e6;
+                border-radius: 4px;
+                padding: 10px;
+                font-size: 14px;
+            }
+            
+            .quiz-answer-label {
+                font-weight: bold;
+                color: #495057;
+                margin-bottom: 5px;
+            }
+            
+            .quiz-answer-content {
+                color: #6c757d;
+            }
+            
+            .quiz-user-answer {
+                background: #fff3cd;
+                border: 1px solid #ffc107;
+                border-radius: 4px;
+                padding: 10px;
+                margin-bottom: 10px;
+                font-size: 14px;
+            }
+            
+            .feedback-submitted {
+                text-align: center;
+            }
+            
+            .feedback-score {
+                font-size: 18px;
+                font-weight: bold;
+                margin-bottom: 8px;
+                color: #007bff;
+            }
+            
+            .feedback-result {
+                font-size: 16px;
+                font-weight: bold;
+                margin-bottom: 8px;
+            }
+            
+            .feedback-detail {
+                font-size: 14px;
+                line-height: 1.5;
+                margin-top: 10px;
+                padding: 10px;
+                background: #f8f9fa;
+                border-radius: 4px;
+            }
+            
+            .quiz-next-btn {
+                background: #dc3545;
+                color: white;
+                border: none;
+                border-radius: 50%;
+                width: 50px;
+                height: 50px;
+                font-size: 12px;
+                font-weight: bold;
+                cursor: pointer;
+                float: right;
+                margin-top: 10px;
+                transition: background-color 0.3s;
+            }
+            
+            .quiz-next-btn:hover {
+                background: #c82333;
+            }
+            
+            /* 주관식 문제 스타일링 */
+            .quiz-subjective-area {
+                margin: 15px 0;
+            }
+            
+            .quiz-subjective-input {
+                width: 100%;
+                padding: 12px;
+                border: 2px solid #dee2e6;
+                border-radius: 8px;
+                font-size: 14px;
+                font-family: inherit;
+                resize: vertical;
+                min-height: 100px;
+                box-sizing: border-box;
+            }
+            
+            .quiz-subjective-input:focus {
+                outline: none;
+                border-color: #007bff;
+                box-shadow: 0 0 0 3px rgba(0,123,255,0.25);
+            }
+            
+            .quiz-submit-btn {
+                margin-top: 10px;
+                padding: 10px 20px;
+                background: #007bff;
+                color: white;
+                border: none;
+                border-radius: 8px;
+                font-size: 14px;
+                font-weight: bold;
+                cursor: pointer;
+                transition: background-color 0.3s;
+            }
+            
+            .quiz-submit-btn:hover {
+                background: #0056b3;
+            }
+            
+            .quiz-submit-btn:disabled {
+                background: #6c757d;
+                cursor: not-allowed;
+            }
+
+            /* 인증 영역 스타일링 */
+            .auth-area {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 10px 20px 0 20px;
+            }
+            .auth-input {
+                padding: 6px 10px;
+                border-radius: 16px;
+                border: 1px solid #ddd;
+                font-size: 12px;
+            }
+            /* ── 로그인 페이지 ────────────────────────────── */
+            #login-page {
+                position: fixed; inset: 0;
+                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                display: flex; align-items: center; justify-content: center;
+                z-index: 9999;
+            }
+            .login-card {
+                background: white;
+                border-radius: 16px;
+                padding: 40px 48px;
+                width: 380px;
+                box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+                text-align: center;
+            }
+            .login-card .logo { font-size: 48px; margin-bottom: 8px; }
+            .login-card h2 { margin: 0 0 4px; color: #333; font-size: 22px; }
+            .login-card .subtitle { color: #888; font-size: 13px; margin-bottom: 28px; }
+            .login-tabs {
+                display: flex; border-radius: 8px; overflow: hidden;
+                border: 1px solid #dee2e6; margin-bottom: 24px;
+            }
+            .login-tab-btn {
+                flex: 1; padding: 10px; border: none; background: white;
+                cursor: pointer; font-size: 14px; font-weight: 500;
+                color: #6c757d; transition: all 0.2s;
+            }
+            .login-tab-btn.active {
+                background: #667eea; color: white;
+            }
+            .login-form-group { margin-bottom: 14px; text-align: left; }
+            .login-form-group label { font-size: 12px; color: #555; display: block; margin-bottom: 4px; }
+            .login-input {
+                width: 100%; padding: 11px 14px; border: 1px solid #dee2e6;
+                border-radius: 8px; font-size: 14px; box-sizing: border-box;
+                outline: none; transition: border-color 0.2s;
+            }
+            .login-input:focus { border-color: #667eea; box-shadow: 0 0 0 3px rgba(102,126,234,0.15); }
+            .login-submit-btn {
+                width: 100%; padding: 12px; border: none;
+                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                color: white; border-radius: 8px; font-size: 15px; font-weight: bold;
+                cursor: pointer; margin-top: 8px; transition: opacity 0.2s;
+            }
+            .login-submit-btn:hover { opacity: 0.9; }
+            .login-submit-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+            .login-error { color: #dc3545; font-size: 12px; margin-top: 10px; min-height: 18px; }
+            .login-success { color: #28a745; font-size: 12px; margin-top: 10px; min-height: 18px; }
+            /* ── 제안 칩 ────────────────────────────────────── */
+            .suggestion-chips {
+                display: flex; flex-wrap: wrap; gap: 8px;
+                padding: 8px 0 12px 4px; max-width: 85%;
+            }
+            .suggestion-chip {
+                padding: 7px 15px;
+                background: white;
+                border: 1.5px solid #667eea;
+                color: #667eea;
+                border-radius: 20px;
+                font-size: 13px;
+                cursor: pointer;
+                transition: all 0.18s;
+                white-space: nowrap;
+                font-family: inherit;
+            }
+            .suggestion-chip:hover {
+                background: #667eea; color: white;
+                transform: translateY(-1px);
+                box-shadow: 0 3px 8px rgba(102,126,234,0.35);
+            }
+            /* ── 이전 대화 구분선 ─────────────────────────── */
+            .history-separator {
+                text-align: center; font-size: 11px; color: #aaa;
+                background: transparent !important; box-shadow: none !important;
+                padding: 4px 0 !important; margin: 4px 0;
+            }
+            /* ── 수준 배지 ──────────────────────────────────── */
+            .level-badge {
+                display: inline-flex; align-items: center; gap: 4px;
+                padding: 3px 10px; border-radius: 12px;
+                font-size: 12px; font-weight: bold;
+                border: 1.5px solid;
+            }
+            .level-badge.beginner     { background:#e8f5e9; color:#2e7d32; border-color:#a5d6a7; }
+            .level-badge.intermediate { background:#e3f2fd; color:#1565c0; border-color:#90caf9; }
+            .level-badge.advanced     { background:#fff3e0; color:#e65100; border-color:#ffcc80; }
+            .level-bar-wrap { display:flex; align-items:center; gap:6px; margin-top:4px; }
+            .level-bar-bg { flex:1; height:6px; background:#e0e0e0; border-radius:3px; }
+            .level-bar-fill { height:100%; border-radius:3px;
+                background:linear-gradient(90deg,#667eea,#764ba2); transition:width 0.5s; }
+            /* ── 앱 상단 사용자 바 ─────────────────────────── */
+            .user-bar {
+                display: flex; align-items: center; justify-content: flex-end;
+                gap: 10px; padding: 8px 20px;
+                background: rgba(255,255,255,0.15);
+                border-bottom: 1px solid rgba(255,255,255,0.2);
+            }
+            .user-bar span { color: white; font-size: 13px; opacity: 0.9; }
+            .logout-btn {
+                padding: 4px 14px; border: 1px solid rgba(255,255,255,0.6);
+                background: transparent; color: white; border-radius: 12px;
+                cursor: pointer; font-size: 12px; transition: background 0.2s;
+            }
+            .logout-btn:hover { background: rgba(255,255,255,0.2); }
+        </style>
+    </head>
+    <body>
+        <!-- ── 로그인 페이지 ── -->
+        <div id="login-page">
+            <div class="login-card">
+                <div class="logo">🎓</div>
+                <h2>BDI Tutor</h2>
+                <p class="subtitle">한국사능력검정시험 AI 튜터</p>
+
+                <div class="login-tabs">
+                    <button class="login-tab-btn active" id="tab-login-btn" onclick="switchTab('login')">로그인</button>
+                    <button class="login-tab-btn" id="tab-signup-btn" onclick="switchTab('signup')">회원가입</button>
+                </div>
+
+                <!-- 로그인 폼 -->
+                <div id="login-form-section">
+                    <div class="login-form-group">
+                        <label>이메일</label>
+                        <input type="email" id="login-email" class="login-input" placeholder="example@email.com" />
+                    </div>
+                    <div class="login-form-group">
+                        <label>비밀번호</label>
+                        <input type="password" id="login-password" class="login-input" placeholder="비밀번호 입력" />
+                    </div>
+                    <button class="login-submit-btn" id="login-submit-btn" onclick="doLogin()">로그인</button>
+                    <p class="login-error" id="login-msg"></p>
+                </div>
+
+                <!-- 회원가입 폼 -->
+                <div id="signup-form-section" style="display:none">
+                    <div class="login-form-group">
+                        <label>이메일</label>
+                        <input type="email" id="signup-email" class="login-input" placeholder="example@email.com" />
+                    </div>
+                    <div class="login-form-group">
+                        <label>비밀번호 (4자 이상)</label>
+                        <input type="password" id="signup-password" class="login-input" placeholder="비밀번호 입력" />
+                    </div>
+                    <button class="login-submit-btn" id="signup-submit-btn" onclick="doSignup()">회원가입</button>
+                    <p class="login-error" id="signup-msg"></p>
+                </div>
+            </div>
+        </div>
+
+        <!-- ── 메인 앱 (로그인 후 표시) ── -->
+        <div id="app-container" class="container" style="display:none">
+            <!-- 좌측 디버깅 사이드바 -->
+            <div class="debug-sidebar">
+                <div class="debug-sidebar-header">
+                    🔍 BDI 디버그 로그
+                </div>
+                
+                <div class="debug-info" id="debug-info">
+                    <div class="debug-item">
+                        <strong>시스템 상태:</strong> <span id="system-status">대기 중</span>
+                    </div>
+                    <div class="debug-item">
+                        <strong>처리 시간:</strong> <span id="processing-time">-</span>
+                    </div>
+                    <div class="debug-item">
+                        <strong>의도 분류:</strong> <span id="intention-type">-</span>
+                    </div>
+                    <div class="debug-item">
+                        <strong>KB 상태:</strong> <span id="kb-status">-</span>
+                    </div>
+                </div>
+                <!-- 학습 분석 패널 -->
+                <div class="assessment-section">
+                    <div class="assessment-section-title">🧠 LLM 사용자 판단 · 학습 분석</div>
+                    <div class="assessment-item">
+                        <strong>학습 수준:</strong> <span id="assess-level">-</span>
+                        <div class="level-bar-wrap">
+                            <div class="level-bar-bg"><div class="level-bar-fill" id="assess-level-bar" style="width:0%"></div></div>
+                            <span id="assess-level-score" style="font-size:11px;color:#888">0점</span>
+                        </div>
+                    </div>
+                    <div class="assessment-item">
+                        <strong>의도 분류:</strong> <span id="assess-intention">-</span>
+                    </div>
+                    <div class="assessment-item">
+                        <strong>감지된 단원:</strong> <span id="assess-unit">-</span>
+                    </div>
+                    <div class="assessment-item">
+                        <strong>DB 저장 여부:</strong> <span id="assess-saved">-</span>
+                    </div>
+                    <div class="assessment-item">
+                        <strong>취약 단원:</strong> <span id="assess-weak">-</span>
+                    </div>
+                    <div class="assessment-item">
+                        <strong>추천 단원:</strong> <span id="assess-next">-</span>
+                    </div>
+                </div>
+                <div class="debug-log" id="debug-log">디버그 로그가 여기에 표시됩니다...</div>
+            </div>
+            
+            <div class="main-content">
+                <div class="header">
+                    <h1>🎓 BDI Tutor Chat</h1>
+                    <p>한국사 AI 튜터와 대화해보세요</p>
+                    <div class="user-bar">
+                        <span id="logged-user-email"></span>
+                        <span id="user-level-badge"></span>
+                        <button class="logout-btn" id="logout-btn">로그아웃</button>
+                    </div>
+                </div>
+
+                <div id="chat-box">
+                    <div class="message bot">
+                        안녕하세요! 한국사 AI 튜터입니다. 궁금한 한국사 질문을 해주세요.
+                    </div>
+                </div>
+
+                <div class="loading" id="loading">AI가 답변을 생성하고 있습니다...</div>
+
+                <div class="input-area">
+                    <input type="text" id="user-input" placeholder="한국사 질문을 입력하세요..." />
+                    <button class="send-btn" id="send-btn">전송</button>
+                </div>
+            </div>
+        </div>
+
+        <script>
+            // ── 전역 변수 ──────────────────────────────────────
+            var debugLogs = [];
+            var quizHistory = [];
+            var currentQuizTopic = '';
+            var accessToken = null;
+            var currentUserEmail = null;
+
+            // ── 페이지 전환 ────────────────────────────────────
+            function showApp(skipWelcome) {
+                document.getElementById("login-page").style.display = "none";
+                document.getElementById("app-container").style.display = "flex";
+                var emailEl = document.getElementById("logged-user-email");
+                if (emailEl) emailEl.textContent = currentUserEmail || "";
+                if (!skipWelcome) {
+                    generateWelcomeMessage();
+                }
+            }
+
+            function generateWelcomeMessage() {
+                var progressData = null;
+
+                fetch("/progress", {
+                    headers: { "Authorization": "Bearer " + accessToken }
+                })
+                .then(function(res) {
+                    if (res.status === 401) {
+                        // 토큰 만료 → 로그인 화면으로
+                        localStorage.removeItem("bdi_access_token");
+                        localStorage.removeItem("bdi_user_email");
+                        accessToken = null;
+                        currentUserEmail = null;
+                        showLoginPage();
+                        return Promise.reject("401");
+                    }
+                    return res.json();
+                })
+                .then(function(data) {
+                    progressData = data;
+                    // 수준 배지 및 분석 패널 업데이트
+                    if (data.user_level) { updateLevelBadge(data.user_level); }
+                    updateAssessmentFromProgress(data);
+                    // 대화 이력 로드
+                    return fetch("/history", {
+                        headers: { "Authorization": "Bearer " + accessToken }
+                    }).then(function(res) { return res.json(); });
+                })
+                .then(function(histData) {
+                    var chatBox = document.getElementById("chat-box");
+                    if (!chatBox) return;
+                    chatBox.innerHTML = "";
+
+                    var messages = (histData && histData.messages) || [];
+
+                    // 이전 대화 이력 렌더링
+                    if (messages.length > 0) {
+                        var sepDiv = document.createElement("div");
+                        sepDiv.className = "message bot history-separator";
+                        sepDiv.textContent = "── 이전 대화 기록 ──";
+                        chatBox.appendChild(sepDiv);
+
+                        messages.forEach(function(msg) {
+                            var userDiv = document.createElement("div");
+                            userDiv.className = "message user";
+                            userDiv.textContent = msg.question;
+                            chatBox.appendChild(userDiv);
+
+                            var botDiv = document.createElement("div");
+                            botDiv.className = "message bot";
+                            if (window.marked) {
+                                botDiv.innerHTML = marked.parse(msg.answer);
+                            } else {
+                                botDiv.textContent = msg.answer;
+                            }
+                            chatBox.appendChild(botDiv);
+                        });
+
+                        var endDiv = document.createElement("div");
+                        endDiv.className = "message bot history-separator";
+                        endDiv.textContent = "── 새 대화 시작 ──";
+                        chatBox.appendChild(endDiv);
+                    }
+
+                    // 환영/현황 메시지
+                    var result = buildWelcomeContent(progressData);
+                    var msgDiv = document.createElement("div");
+                    msgDiv.className = "message bot";
+                    msgDiv.style.whiteSpace = "pre-wrap";
+                    msgDiv.textContent = result.text;
+                    chatBox.appendChild(msgDiv);
+
+                    renderSuggestions(result.suggestions, chatBox);
+                    chatBox.scrollTop = chatBox.scrollHeight;
+                })
+                .catch(function(err) {
+                    if (err === "401") return;
+                    // /progress 실패 시 최소한 환영 메시지라도 표시
+                    var chatBox = document.getElementById("chat-box");
+                    if (!chatBox) return;
+                    chatBox.innerHTML = "";
+                    var msgDiv = document.createElement("div");
+                    msgDiv.className = "message bot";
+                    msgDiv.textContent = (currentUserEmail || "") + "님, 환영합니다! 질문을 입력해주세요.";
+                    chatBox.appendChild(msgDiv);
+                });
+            }
+
+            function updateAssessmentFromProgress(data) {
+                var setEl = function(id, val) {
+                    var el = document.getElementById(id);
+                    if (el) el.innerHTML = val;
+                };
+                var lvl = data.user_level || {};
+                if (lvl.level) {
+                    setEl("assess-level",
+                        "<span class='level-badge " + lvl.level + "'>" +
+                        lvl.emoji + " " + lvl.label + " (" + lvl.description + ")</span>");
+                    var barEl = document.getElementById("assess-level-bar");
+                    if (barEl) barEl.style.width = (lvl.score || 0) + "%";
+                    setEl("assess-level-score", (lvl.score || 0) + "점");
+                }
+                var units = data.units || [];
+                var weakUids = data.weak_units || [];
+                if (weakUids.length > 0) {
+                    var weakHtml = weakUids.map(function(uid) {
+                        var u = units.find(function(x) { return x.unit_id === uid; });
+                        return "<span class='assessment-tag weak'>" + (u ? u.unit_name : uid) + "</span>";
+                    }).join(" ");
+                    setEl("assess-weak", weakHtml);
+                } else {
+                    setEl("assess-weak", "<span style='color:#999'>없음</span>");
+                }
+                setEl("assess-intention", "<span style='color:#999'>--</span>");
+                setEl("assess-unit", "<span style='color:#999'>--</span>");
+                setEl("assess-saved", "<span style='color:#999'>--</span>");
+            }
+
+            function buildWelcomeContent(data) {
+                var units    = data.units      || [];
+                var weakUnits= data.weak_units || [];
+                var nextId   = data.next_recommended || null;
+                var lvl      = (data.user_level || {}).level || "beginner";
+                var unitNames = {
+                    "1": "선사시대와 국가의 형성", "2": "고대 국가의 발전",
+                    "3": "고려의 성립과 변천",    "4": "조선의 성립과 발전",
+                    "5": "국제 질서의 변동과 근대 국가 수립 운동",
+                    "6": "일제 강점과 민족 운동의 전개", "7": "대한민국의 발전"
+                };
+
+                var studied = units.filter(function(u) {
+                    return u.study_count > 0 || u.quiz_count > 0;
+                });
+
+                // ── 신규 사용자 ──────────────────────────────────
+                if (studied.length === 0) {
+                    var newSugg = [
+                        { text: "🚀 1단원부터 차근차근", action: "1단원 핵심 개념 쉽게 알려줘" },
+                        { text: "📋 전체 단원 목차 보기",  action: "단원 목차 보여줘" },
+                        { text: "✏️ 내 실력 먼저 확인",   action: "현재 실력 테스트 해줘" }
+                    ];
+                    return {
+                        text: currentUserEmail + "님, 환영합니다! 🎓\\n\\n"
+                            + "한국사능력검정시험은 총 7개 단원으로 구성되어 있습니다.\\n"
+                            + "어디서부터 시작할까요?",
+                        suggestions: newSugg
+                    };
+                }
+
+                // ── 복귀 사용자 ──────────────────────────────────
+                var masteryLabel = {
+                    "excellent": "⭐⭐⭐ 우수", "good": "⭐⭐ 양호",
+                    "fair": "⭐ 보통", "weak": "⚠️ 취약", "unknown": "❓ 미평가"
+                };
+
+                var lines = [];
+                lines.push(currentUserEmail + "님, 다시 오셨군요! 👋");
+                lines.push("");
+                lines.push("📊 학습 현황 (" + studied.length + "/7단원):");
+                studied.forEach(function(u) {
+                    var label = masteryLabel[u.mastery_level] || "❓";
+                    var quizInfo = u.quiz_count > 0
+                        ? " (퀴즈 " + u.correct_count + "/" + u.quiz_count + "정답)"
+                        : " (퀴즈 미응시)";
+                    lines.push("  " + u.unit_id + "단원 " + u.unit_name + ": " + label + quizInfo);
+                });
+                if (weakUnits.length > 0) {
+                    lines.push("\\n⚠️ 취약 단원: " + weakUnits.map(function(uid) {
+                        return uid + "단원 " + (unitNames[uid] || uid);
+                    }).join(", "));
+                }
+                if (nextId) {
+                    lines.push("\\n💡 오늘의 추천: " + nextId + "단원 [" + (unitNames[nextId] || nextId) + "]");
+                }
+
+                // ── 수준별 복귀 제안 칩 ────────────────────────
+                var suggestions = [];
+                if (weakUnits.length > 0) {
+                    var wuid = weakUnits[0];
+                    if (lvl === "beginner") {
+                        suggestions.push({ text: "⚠️ " + wuid + "단원 기초 복습", action: wuid + "단원 기초 개념부터 알려줘" });
+                    } else {
+                        suggestions.push({ text: "⚠️ " + wuid + "단원 집중 복습", action: wuid + "단원 핵심 내용 정리해줘" });
+                    }
+                }
+                if (nextId) {
+                    if (lvl === "advanced") {
+                        suggestions.push({ text: "🎯 " + nextId + "단원 실전 문제", action: nextId + "단원 실전 수준 문제 내줘" });
+                    } else {
+                        suggestions.push({ text: "🚀 " + nextId + "단원 계속하기", action: nextId + "단원 알려줘" });
+                    }
+                    suggestions.push({ text: "📝 " + nextId + "단원 퀴즈", action: nextId + "단원 퀴즈 내줘" });
+                }
+                if (lvl === "advanced") {
+                    suggestions.push({ text: "📊 전 단원 비교 정리", action: "7개 단원 핵심 비교 정리해줘" });
+                } else {
+                    suggestions.push({ text: "📋 전체 단원 목차", action: "단원 목차 보여줘" });
+                }
+
+                return { text: lines.join("\\n"), suggestions: suggestions.slice(0, 4) };
+            }
+
+            function escapeHtml(text) {
+                return text
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;");
+            }
+
+            function showLoginPage() {
+                document.getElementById("login-page").style.display = "flex";
+                document.getElementById("app-container").style.display = "none";
+                // 채팅 초기화
+                var chatBox = document.getElementById("chat-box");
+                if (chatBox) { chatBox.innerHTML = ""; }
+                quizHistory = [];
+                currentQuizTopic = '';
+            }
+
+            function switchTab(tab) {
+                var loginSec = document.getElementById("login-form-section");
+                var signupSec = document.getElementById("signup-form-section");
+                var tabLogin = document.getElementById("tab-login-btn");
+                var tabSignup = document.getElementById("tab-signup-btn");
+                if (tab === "login") {
+                    loginSec.style.display = "block";
+                    signupSec.style.display = "none";
+                    tabLogin.classList.add("active");
+                    tabSignup.classList.remove("active");
+                    document.getElementById("login-msg").textContent = "";
+                } else {
+                    loginSec.style.display = "none";
+                    signupSec.style.display = "block";
+                    tabLogin.classList.remove("active");
+                    tabSignup.classList.add("active");
+                    document.getElementById("signup-msg").textContent = "";
+                }
+            }
+
+            // ── 로컬 스토리지 ──────────────────────────────────
+            function saveAuthToStorage() {
+                try {
+                    if (accessToken && currentUserEmail) {
+                        localStorage.setItem("bdi_access_token", accessToken);
+                        localStorage.setItem("bdi_user_email", currentUserEmail);
+                    } else {
+                        localStorage.removeItem("bdi_access_token");
+                        localStorage.removeItem("bdi_user_email");
+                    }
+                } catch (e) {}
+            }
+
+            function loadAuthFromStorage() {
+                try {
+                    accessToken = localStorage.getItem("bdi_access_token");
+                    currentUserEmail = localStorage.getItem("bdi_user_email");
+                } catch (e) {
+                    accessToken = null;
+                    currentUserEmail = null;
+                }
+            }
+
+            // ── 로그인 전역 함수 (onclick에서 직접 호출) ──────
+            function doLogin() {
+                var email = document.getElementById("login-email").value.trim();
+                var password = document.getElementById("login-password").value;
+                var msgEl = document.getElementById("login-msg");
+                var btn = document.getElementById("login-submit-btn");
+                if (!email || !password) {
+                    msgEl.textContent = "이메일과 비밀번호를 입력해주세요.";
+                    return;
+                }
+                msgEl.textContent = "";
+                btn.disabled = true;
+                btn.textContent = "로그인 중...";
+                fetch("/auth/login", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ email: email, password: password })
+                })
+                .then(function(res) { return res.json(); })
+                .then(function(data) {
+                    btn.disabled = false;
+                    btn.textContent = "로그인";
+                    if (data.access_token) {
+                        accessToken = data.access_token;
+                        currentUserEmail = data.email;
+                        saveAuthToStorage();
+                        showApp();
+                    } else {
+                        msgEl.textContent = data.detail || "로그인에 실패했습니다.";
+                    }
+                })
+                .catch(function() {
+                    btn.disabled = false;
+                    btn.textContent = "로그인";
+                    msgEl.textContent = "서버 오류가 발생했습니다.";
+                });
+            }
+
+            function doSignup() {
+                var email = document.getElementById("signup-email").value.trim();
+                var password = document.getElementById("signup-password").value;
+                var msgEl = document.getElementById("signup-msg");
+                var btn = document.getElementById("signup-submit-btn");
+                if (!email || !password) {
+                    msgEl.textContent = "이메일과 비밀번호를 입력해주세요.";
+                    return;
+                }
+                if (password.length < 4) {
+                    msgEl.textContent = "비밀번호는 4자 이상이어야 합니다.";
+                    return;
+                }
+                msgEl.textContent = "";
+                btn.disabled = true;
+                btn.textContent = "가입 중...";
+                fetch("/auth/signup", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ email: email, password: password })
+                })
+                .then(function(res) { return res.json(); })
+                .then(function(data) {
+                    btn.disabled = false;
+                    btn.textContent = "회원가입";
+                    if (data.access_token) {
+                        accessToken = data.access_token;
+                        currentUserEmail = data.email;
+                        saveAuthToStorage();
+                        showApp();
+                    } else {
+                        msgEl.textContent = data.detail || "회원가입에 실패했습니다.";
+                    }
+                })
+                .catch(function() {
+                    btn.disabled = false;
+                    btn.textContent = "회원가입";
+                    msgEl.textContent = "서버 오류가 발생했습니다.";
+                });
+            }
+            
+            // 디버그 로그 함수들
+            function startDebugging() {
+                debugLogs = [];
+                var debugLog = document.getElementById("debug-log");
+                if (debugLog) {
+                    debugLog.textContent = "디버깅 시작...\\n";
+                }
+            }
+            
+            function addDebugLog(message) {
+                var debugLog = document.getElementById("debug-log");
+                if (!debugLog) return;
+                
+                var timestamp = new Date().toLocaleTimeString();
+                var logEntry = "[" + timestamp + "] " + message;
+                debugLogs.push(logEntry);
+                debugLog.textContent = debugLogs.join("\\n");
+                debugLog.scrollTop = debugLog.scrollHeight;
+            }
+            
+            // 제안 칩 전부 제거
+            function clearSuggestions() {
+                document.querySelectorAll(".suggestion-chips").forEach(function(el) { el.remove(); });
+            }
+
+            // 제안 칩 렌더링
+            function renderSuggestions(suggestions, chatBox) {
+                if (!suggestions || suggestions.length === 0) return;
+                var wrap = document.createElement("div");
+                wrap.className = "suggestion-chips";
+                suggestions.forEach(function(s) {
+                    var btn = document.createElement("button");
+                    btn.className = "suggestion-chip";
+                    btn.textContent = s.text;
+                    btn.addEventListener("click", function() {
+                        clearSuggestions();
+                        sendMessageText(s.action);
+                    });
+                    wrap.appendChild(btn);
+                });
+                chatBox.appendChild(wrap);
+                chatBox.scrollTop = chatBox.scrollHeight;
+            }
+
+            // 텍스트를 직접 input에 넣고 전송
+            function sendMessageText(text) {
+                var userInput = document.getElementById("user-input");
+                if (userInput) {
+                    userInput.value = text;
+                    sendMessage();
+                }
+            }
+
+            // 메시지 추가 함수
+            function addMessage(text, type, suggestions) {
+                var chatBox = document.getElementById("chat-box");
+                if (!chatBox) return;
+
+                var messageDiv = document.createElement("div");
+                messageDiv.className = "message " + type;
+
+                // ⭐ markdown 렌더링
+                if (type === "bot" && window.marked) {
+                    messageDiv.innerHTML = marked.parse(text);
+                } else {
+                    messageDiv.textContent = text;
+                }
+
+                chatBox.appendChild(messageDiv);
+
+                // 봇 응답 뒤에 제안 칩 렌더링
+                if (type === "bot") {
+                    renderSuggestions(suggestions, chatBox);
+                }
+
+                chatBox.scrollTop = chatBox.scrollHeight;
+            }
+
+            
+            // 퀴즈 HTML 생성 함수
+            function createQuizHTML(quizContent, quizData) {
+                var question = '';
+                var answer = '';
+                var options = [];
+                var correctAnswerNumber = 0;
+                var quizType = 'objective'; // 기본값은 객관식
+                
+                // 구조화된 퀴즈 데이터가 있으면 사용
+                if (quizData && quizData.success) {
+                    question = quizData.question || '';
+                    answer = quizData.answer || '';
+                    options = quizData.options || [];
+                    quizType = quizData.quiz_type || 'objective';
+                    
+                    // 객관식인 경우 정답 번호 추출 (한글 숫자 기호 지원)
+                    if (quizType === 'objective') {
+                        var answerMatch = answer.match(/^([①②③④⑤⑥⑦⑧⑨⑩]|\d+)/) || answer.match(/(\d+)\s*번/) || answer.match(/(\d+)\s*-/);
+                        if (answerMatch) {
+                            var answerSymbol = answerMatch[1];
+                            // 한글 숫자 기호를 숫자로 변환
+                            var symbolToNumber = {
+                                '①': 1, '②': 2, '③': 3, '④': 4, '⑤': 5,
+                                '⑥': 6, '⑦': 7, '⑧': 8, '⑨': 9, '⑩': 10
+                            };
+                            if (symbolToNumber[answerSymbol]) {
+                                correctAnswerNumber = symbolToNumber[answerSymbol];
+                            } else {
+                                correctAnswerNumber = parseInt(answerSymbol);
+                            }
+                        }
+                        console.log('정답 문자열:', answer, '추출된 번호:', correctAnswerNumber);
+                    }
+                } else {
+                    // 기존 방식으로 파싱
+                    var lines = quizContent.split('\\n');
+                    
+                    for (var i = 0; i < lines.length; i++) {
+                        var line = lines[i].trim();
+                        if (line.startsWith('문제:')) {
+                            question = line.replace('문제:', '').trim();
+                        } else if (line.startsWith('정답') || line.startsWith('모범답안')) {
+                            answer = line.replace(/정답.*?:/, '').replace(/모범답안.*?:/, '').trim();
+                            // 객관식인 경우 정답 번호 추출 (한글 숫자 기호 지원)
+                            var answerMatch = answer.match(/^([①②③④⑤⑥⑦⑧⑨⑩]|\d+)/);
+                            if (answerMatch) {
+                                quizType = 'objective';
+                                var answerSymbol = answerMatch[1];
+                                // 한글 숫자 기호를 숫자로 변환
+                                var symbolToNumber = {
+                                    '①': 1, '②': 2, '③': 3, '④': 4, '⑤': 5,
+                                    '⑥': 6, '⑦': 7, '⑧': 8, '⑨': 9, '⑩': 10
+                                };
+                                if (symbolToNumber[answerSymbol]) {
+                                    correctAnswerNumber = symbolToNumber[answerSymbol];
+                                } else {
+                                    correctAnswerNumber = parseInt(answerSymbol);
+                                }
+                            } else {
+                                quizType = 'subjective';
+                            }
+                        } else if (line.match(/^[①②③④⑤⑥⑦⑧⑨⑩]/)) {
+                            options.push(line);
+                            quizType = 'objective';
+                        }
+                    }
+                }
+                
+                // reference 및 unit_id 정보 추출 (quizData에서)
+                var reference = '';
+                if (quizData && quizData.reference) {
+                    reference = quizData.reference;
+                }
+                var unitId = (quizData && quizData.unit_id) ? quizData.unit_id : '';
+
+                var quizHTML = '<div class="quiz-container" data-quiz-type="' + quizType + '" data-unit-id="' + unitId + '" data-correct-answer="' + correctAnswerNumber + '" data-reference="' + (reference ? encodeURIComponent(reference) : '') + '">';
+                quizHTML += '<div class="quiz-title">문제 1' + (quizType === 'subjective' ? ' (주관식)' : '') + '</div>';
+                quizHTML += '<div class="quiz-question">' + (question || '다음 중 올바른 답을 선택하세요.') + '</div>';
+                
+                if (quizType === 'subjective') {
+                    // 주관식 문제 렌더링
+                    quizHTML += '<div class="quiz-subjective-area">';
+                    quizHTML += '<textarea class="quiz-subjective-input" placeholder="답을 작성해주세요..." rows="4"></textarea>';
+                    quizHTML += '<button class="quiz-submit-btn" onclick="submitSubjectiveAnswer(this)">답안 제출</button>';
+                    quizHTML += '</div>';
+                } else {
+                    // 객관식 문제 렌더링
+                    // 기본 옵션 생성 (만약 파싱된 옵션이 없다면)
+                    if (options.length === 0) {
+                        options = [
+                            '① 출력 기능',
+                            '② 판단 기능', 
+                            '③ 기억 기능',
+                            '④ 연산 기능',
+                            '⑤ 입력 기능'
+                        ];
+                        correctAnswerNumber = 1; // 기본 정답
+                    }
+                    
+                    quizHTML += '<div class="quiz-options">';
+                    
+                    for (var j = 0; j < options.length; j++) {
+                        var optionText = options[j].replace(/^[①②③④⑤⑥⑦⑧⑨⑩]\\s*/, '');
+                        var optionNumber = j + 1;
+                        quizHTML += '<div class="quiz-option" data-option="' + optionNumber + '" onclick="selectQuizOption(this)">';
+                        quizHTML += '<div class="quiz-option-number">' + optionNumber + '</div>';
+                        quizHTML += '<span>' + optionText + '</span>';
+                        quizHTML += '</div>';
+                    }
+                    
+                    quizHTML += '</div>';
+                }
+                
+                // 정답 표시 영역 (처음에는 숨김)
+                quizHTML += '<div class="quiz-result" style="display: none;">';
+                quizHTML += '<div class="quiz-feedback"></div>';
+                quizHTML += '<div class="quiz-answer">';
+                quizHTML += '<div class="quiz-answer-label">' + (quizType === 'subjective' ? '모범답안:' : '정답:') + '</div>';
+                quizHTML += '<div class="quiz-answer-content">' + (answer || '정답 정보가 없습니다.') + '</div>';
+                quizHTML += '</div>';
+                quizHTML += '</div>';
+                
+                quizHTML += '<button class="quiz-next-btn" onclick="nextQuiz()" style="display: none;">다음</button>';
+                quizHTML += '</div>';
+                
+                return quizHTML;
+            }
+            
+            // 퀴즈 메시지 추가 함수
+            function addQuizMessage(quizContent, quizData, suggestions) {
+                var chatBox = document.getElementById("chat-box");
+                if (!chatBox) return;
+
+                var messageDiv = document.createElement("div");
+                messageDiv.className = "message bot";
+                messageDiv.innerHTML = createQuizHTML(quizContent, quizData);
+                chatBox.appendChild(messageDiv);
+                renderSuggestions(suggestions, chatBox);
+                chatBox.scrollTop = chatBox.scrollHeight;
+            }
+            
+            // 지도 메시지 추가 함수
+            // 지도 메시지 추가 함수 (Google Maps iframe - 디버그용 추후 네이버 지도로 변경
+            function addMapMessage(mapContent, mapData) {
+                var chatBox = document.getElementById("chat-box");
+                if (!chatBox) return;
+
+                var messageDiv = document.createElement("div");
+                messageDiv.className = "message bot";
+
+                // 기본 위치: 강화도
+                var lat = 37.7074;
+                var lng = 126.4463;
+                var label = "강화도";
+
+                // mapData에 좌표가 있으면 사용
+                if (mapData && mapData.lat && mapData.lng) {
+                    lat = mapData.lat;
+                    lng = mapData.lng;
+                    label = mapData.location || label;
+                }
+
+                var iframe = document.createElement("iframe");
+                iframe.src =
+                    "https://www.google.com/maps?q=" +
+                    lat + "," + lng +
+                    "&z=11&output=embed";
+
+                iframe.style.width = "100%";
+                iframe.style.height = "300px";
+                iframe.style.border = "0";
+                iframe.style.borderRadius = "8px";
+
+                messageDiv.appendChild(iframe);
+                chatBox.appendChild(messageDiv);
+                chatBox.scrollTop = chatBox.scrollHeight;
+            }
+
+
+            
+            // 퀴즈 답안 선택 함수
+            function selectQuizOption(selectedOption) {
+                console.log('답안 선택됨:', selectedOption);
+                
+                var quizContainer = selectedOption.closest('.quiz-container');
+                var correctAnswer = parseInt(quizContainer.getAttribute('data-correct-answer'));
+                var selectedAnswer = parseInt(selectedOption.getAttribute('data-option'));
+                var allOptions = quizContainer.querySelectorAll('.quiz-option');
+                var resultDiv = quizContainer.querySelector('.quiz-result');
+                var feedbackDiv = quizContainer.querySelector('.quiz-feedback');
+                var nextBtn = quizContainer.querySelector('.quiz-next-btn');
+                
+                console.log('정답 번호:', correctAnswer);
+                console.log('선택한 답안:', selectedAnswer);
+                
+                // 모든 옵션 비활성화
+                allOptions.forEach(function(option) {
+                    option.style.pointerEvents = 'none';
+                    option.classList.remove('selected', 'correct', 'incorrect');
+                });
+                
+                // 선택된 옵션 표시
+                selectedOption.classList.add('selected');
+                
+                // 정답 표시
+                var correctOption = quizContainer.querySelector('[data-option="' + correctAnswer + '"]');
+                if (correctOption) {
+                    correctOption.classList.add('correct');
+                }
+                
+                // 정답/오답 판정
+                if (selectedAnswer === correctAnswer) {
+                    selectedOption.classList.add('correct');
+                    feedbackDiv.innerHTML = '<div class="feedback-correct">✅ 정답입니다!</div>';
+                    feedbackDiv.className = 'quiz-feedback correct';
+                } else {
+                    selectedOption.classList.add('incorrect');
+                    feedbackDiv.innerHTML = '<div class="feedback-incorrect">❌ 틀렸습니다. 정답은 ' + correctAnswer + '번입니다.</div>';
+                    feedbackDiv.className = 'quiz-feedback incorrect';
+                }
+                
+                // 결과 표시
+                resultDiv.style.display = 'block';
+                nextBtn.style.display = 'block';
+                
+                console.log('결과 표시 완료');
+            }
+            
+            // 주관식 답안 제출 함수
+            function submitSubjectiveAnswer(button) {
+                var quizContainer = button.closest('.quiz-container');
+                var textarea = quizContainer.querySelector('.quiz-subjective-input');
+                var userAnswer = textarea ? textarea.value.trim() : '';
+                var resultDiv = quizContainer.querySelector('.quiz-result');
+                var feedbackDiv = quizContainer.querySelector('.quiz-feedback');
+                var nextBtn = quizContainer.querySelector('.quiz-next-btn');
+                var answerContent = quizContainer.querySelector('.quiz-answer-content');
+                var question = quizContainer.querySelector('.quiz-question').textContent;
+                var modelAnswer = answerContent ? answerContent.textContent : '';
+                
+                // reference 정보 가져오기 (문제 생성 시 사용된 참고 자료)
+                var reference = '';
+                var referenceAttr = quizContainer.getAttribute('data-reference');
+                if (referenceAttr) {
+                    reference = decodeURIComponent(referenceAttr);
+                }
+                
+                if (!userAnswer) {
+                    alert('답을 작성해주세요.');
+                    return;
+                }
+                
+                // 답안 제출 버튼 비활성화 및 로딩 표시
+                button.disabled = true;
+                textarea.disabled = true;
+                button.textContent = '채점 중...';
+                
+                // 사용자 답안 표시
+                var userAnswerDiv = document.createElement('div');
+                userAnswerDiv.className = 'quiz-user-answer';
+                userAnswerDiv.innerHTML = '<div class="quiz-answer-label">제출한 답안:</div><div class="quiz-answer-content">' + userAnswer + '</div>';
+                resultDiv.insertBefore(userAnswerDiv, answerContent.parentElement);
+                
+                // 서버에 채점 요청 (reference 포함)
+                var headers = { "Content-Type": "application/json" };
+                if (accessToken) {
+                    headers["Authorization"] = "Bearer " + accessToken;
+                }
+                
+                var gradingPayload = {
+                    question: question,
+                    user_answer: userAnswer,
+                    model_answer: modelAnswer,
+                    user_id: currentUserEmail || "default"
+                };
+
+                // unit_id가 있으면 포함
+                var unitIdAttr = quizContainer.getAttribute('data-unit-id');
+                if (unitIdAttr) {
+                    gradingPayload.unit_id = unitIdAttr;
+                }
+
+                // reference가 있으면 포함
+                if (reference) {
+                    gradingPayload.reference = reference;
+                    addDebugLog('채점 요청: 참고 자료 포함 (' + reference.length + '자)');
+                } else {
+                    addDebugLog('채점 요청: 참고 자료 없음 (경고)');
+                }
+                
+                fetch("/grade/subjective", {
+                    method: "POST",
+                    headers: headers,
+                    body: JSON.stringify(gradingPayload)
+                })
+                .then(function(response) {
+                    return response.json();
+                })
+                .then(function(data) {
+                    // 결과 표시
+                    resultDiv.style.display = 'block';
+                    nextBtn.style.display = 'block';
+                    
+                    if (data.success) {
+                        var score = Math.round((data.score || 0) * 100);
+                        var isCorrect = data.is_correct || false;
+                        var feedback = data.feedback || '';
+                        
+                        // 점수 및 피드백 표시
+                        var scoreText = '점수: ' + score + '점';
+                        var resultText = isCorrect ? '✅ 정답입니다!' : '❌ 다시 확인해주세요.';
+                        
+                        feedbackDiv.innerHTML = '<div class="feedback-score">' + scoreText + '</div>' +
+                                               '<div class="feedback-result">' + resultText + '</div>' +
+                                               '<div class="feedback-detail">' + (feedback || '') + '</div>';
+                        feedbackDiv.className = 'quiz-feedback ' + (isCorrect ? 'correct' : 'incorrect');
+                        
+                        addDebugLog('주관식 채점 완료: ' + score + '점 (' + (isCorrect ? '정답' : '오답') + ')');
+                    } else {
+                        // 채점 실패 시 기본 메시지
+                        feedbackDiv.innerHTML = '<div class="feedback-submitted">✅ 답안이 제출되었습니다. 모범답안을 확인해주세요.</div>';
+                        feedbackDiv.className = 'quiz-feedback correct';
+                        addDebugLog('채점 실패: ' + (data.error || '알 수 없는 오류'));
+                    }
+                    
+                    button.textContent = '답안 제출';
+                })
+                .catch(function(error) {
+                    // 네트워크 오류 시 기본 메시지
+                    resultDiv.style.display = 'block';
+                    nextBtn.style.display = 'block';
+                    feedbackDiv.innerHTML = '<div class="feedback-submitted">✅ 답안이 제출되었습니다. 모범답안을 확인해주세요.</div>';
+                    feedbackDiv.className = 'quiz-feedback correct';
+                    button.textContent = '답안 제출';
+                    addDebugLog('채점 네트워크 오류: ' + error.message);
+                });
+                
+                console.log('주관식 답안 제출 및 채점 요청 완료');
+            }
+            
+            // 다음 퀴즈 함수
+            function nextQuiz() {
+                console.log('다음 퀴즈 요청됨');
+                addDebugLog('다음 퀴즈 생성 요청');
+                
+                // 현재 퀴즈를 히스토리에 추가
+                var currentQuiz = document.querySelector('.quiz-container');
+                if (currentQuiz) {
+                    var question = currentQuiz.querySelector('.quiz-question').textContent;
+                    quizHistory.push(question);
+                    console.log('퀴즈 히스토리에 추가:', question);
+                    addDebugLog('퀴즈 히스토리 업데이트: ' + quizHistory.length + '개 문제');
+                }
+                
+                // 새로운 퀴즈 생성 요청
+                generateNextQuiz();
+            }
+            
+            // 다음 퀴즈 생성 함수
+            function generateNextQuiz() {
+                addDebugLog('새로운 퀴즈 생성 중...');
+                
+                // 히스토리 정보를 포함한 요청 메시지 생성
+                var historyInfo = '';
+                if (quizHistory.length > 0) {
+                    historyInfo = ' (이미 나온 문제들: ' + quizHistory.slice(-3).join(', ') + ')';
+                }
+                
+                var nextQuizRequest = '다음 문제를 만들어주세요' + historyInfo;
+                if (currentQuizTopic) {
+                    nextQuizRequest = currentQuizTopic + '에 대한 ' + nextQuizRequest;
+                }
+                
+                console.log('퀴즈 요청 메시지:', nextQuizRequest);
+                addDebugLog('퀴즈 요청: ' + nextQuizRequest);
+                
+                // 서버에 요청
+                var headers = { "Content-Type": "application/json" };
+                if (accessToken) {
+                    headers["Authorization"] = "Bearer " + accessToken;
+                }
+                fetch("/ask", {
+                    method: "POST",
+                    headers: headers,
+                    body: JSON.stringify({ 
+                        text: nextQuizRequest,
+                        user_id: currentUserEmail || "web_user"
+                    })
+                })
+                .then(function(response) {
+                    return response.json();
+                })
+                .then(function(data) {
+                    if (data.success) {
+                        var bdi = data.data || {};
+                        var botMessage = data.data["final_answer"] || "새로운 문제를 생성했습니다.";
+                        var suggestions = data.data["suggestions"] || [];
+
+                        if (bdi.result && bdi.result.type === "quiz") {
+                            var quizData = bdi.result.quiz_data || {};
+                            var assess = bdi.bdi_assessment || {};
+                            if (assess.detected_unit && assess.detected_unit.unit_id) {
+                                quizData.unit_id = assess.detected_unit.unit_id;
+                            }
+                            addQuizMessage(botMessage, quizData, suggestions);
+                            addDebugLog("새로운 퀴즈 생성 완료");
+                        } else {
+                            addMessage(botMessage, "bot", suggestions);
+                            addDebugLog("일반 답변: " + botMessage);
+                        }
+                    } else {
+                        addMessage("퀴즈 생성 중 오류가 발생했습니다: " + data.error, "error");
+                        addDebugLog("퀴즈 생성 오류: " + data.error);
+                    }
+                })
+                .catch(function(error) {
+                    addMessage("네트워크 오류가 발생했습니다.", "error");
+                    addDebugLog("네트워크 오류: " + error.message);
+                });
+            }
+            
+            // 상단 수준 배지 업데이트
+            function updateLevelBadge(lvl) {
+                var badgeEl = document.getElementById("user-level-badge");
+                if (!badgeEl || !lvl || !lvl.level) return;
+                badgeEl.innerHTML = "<span class='level-badge " + lvl.level + "' style='opacity:0.9'>" +
+                    lvl.emoji + " " + lvl.label + "</span>";
+            }
+
+            // 전송 함수
+            function sendMessage() {
+                console.log("sendMessage 함수 호출됨");
+
+                // 이전 제안 칩 제거
+                clearSuggestions();
+
+                startDebugging();
+                addDebugLog("sendMessage 함수 호출됨");
+
+                var userInput = document.getElementById("user-input");
+                if (!userInput) {
+                    console.error("userInput 요소를 찾을 수 없습니다!");
+                    addDebugLog("userInput 요소를 찾을 수 없습니다!");
+                    return;
+                }
+
+                var message = userInput.value.trim();
+                console.log("입력된 메시지:", message);
+                addDebugLog("입력된 메시지: " + message);
+
+                if (!message) {
+                    console.log("메시지가 비어있습니다.");
+                    addDebugLog("메시지가 비어있습니다.");
+                    return;
+                }
+                
+                console.log("sendMessage 처리 시작:", message);
+                addDebugLog("메시지 처리 시작");
+
+                // 사용자 메시지 표시
+                addMessage(message, "user");
+                userInput.value = "";
+                
+                // 서버 요청
+                addDebugLog("서버 요청 전송 중...");
+                var t0 = Date.now();
+                
+                var headers = { "Content-Type": "application/json" };
+                if (accessToken) {
+                    headers["Authorization"] = "Bearer " + accessToken;
+                }
+                fetch("/ask", {
+                    method: "POST",
+                    headers: headers,
+                    body: JSON.stringify({ 
+                        text: message,
+                        user_id: currentUserEmail || "web_user"
+                    })
+                })
+                .then(function(response) {
+                    return response.json();
+                })
+                .then(function(data) {
+                    var elapsed = Date.now() - t0;
+                    addDebugLog("처리 시간: " + elapsed + "ms");
+                    
+                    if (data.success) {
+                        var bdi = data.data || {};
+
+                        // ── 학습 분석 패널 업데이트 ──────────────────────────────
+                        var assess = bdi.bdi_assessment || {};
+                        var setEl = function(id, val) {
+                            var el = document.getElementById(id);
+                            if (el) el.innerHTML = val;
+                        };
+
+                        // 수준 배지
+                        var lvl = assess.user_level || {};
+                        if (lvl.level) {
+                            setEl("assess-level",
+                                "<span class='level-badge " + lvl.level + "'>" +
+                                lvl.emoji + " " + lvl.label + " (" + lvl.description + ")</span>");
+                            var barEl = document.getElementById("assess-level-bar");
+                            if (barEl) barEl.style.width = (lvl.score || 0) + "%";
+                            setEl("assess-level-score", (lvl.score || 0) + "점");
+                            // 상단 사용자 바 배지도 업데이트
+                            updateLevelBadge(lvl);
+                        }
+
+                        // 의도
+                        var intentionLabels = {
+                            "qa": "💬 질문·답변 (QA)", "quiz": "📝 퀴즈 요청",
+                            "guidance": "🗺️ 학습 가이드", "map": "🗺️ 지도",
+                            "incorrect": "❌ 교육과정 외", "unknown": "❓ 미분류"
+                        };
+                        setEl("assess-intention", intentionLabels[assess.intention] || assess.intention || "-");
+                        // 감지된 단원
+                        if (assess.detected_unit && assess.detected_unit.unit_id) {
+                            setEl("assess-unit", "<span class='assessment-tag ok'>" +
+                                assess.detected_unit.unit_id + "단원 " + assess.detected_unit.unit_name + "</span>");
+                        } else {
+                            setEl("assess-unit", "<span style='color:#999'>감지 안됨</span>");
+                        }
+                        // DB 저장
+                        setEl("assess-saved", assess.unit_saved ? "✅ 저장됨" : "⬜ 미저장 (비로그인 또는 단원 미감지)");
+                        // 취약 단원
+                        if (assess.weak_units && assess.weak_units.length > 0) {
+                            var weakHtml = assess.weak_units.map(function(n){ return "<span class='assessment-tag weak'>" + n + "</span>"; }).join(" ");
+                            setEl("assess-weak", weakHtml);
+                        } else {
+                            setEl("assess-weak", "<span style='color:#999'>없음</span>");
+                        }
+                        // 추천 단원
+                        if (assess.next_recommended) {
+                            setEl("assess-next", "<span class='assessment-tag'>" + assess.next_recommended + "단원</span>");
+                        } else {
+                            setEl("assess-next", "<span style='color:#999'>없음</span>");
+                        }
+                        // ─────────────────────────────────────────────────────────
+
+                        // BDI 플로우 정보 표시
+                        addDebugLog("=== BDI 플로우 결과 ===");
+                        if (bdi.intention) {
+                            addDebugLog("의도 분류: " + bdi.intention);
+                        }
+                        if (bdi.refined_input) {
+                            addDebugLog("정제된 입력: " + bdi.refined_input);
+                        }
+                        
+                        // NEO Query RAG 정보 표시
+                        if (bdi.neo_query || bdi.neo_execution) {
+                            addDebugLog("=== NEO Query RAG 정보 ===");
+                        }
+                        if (bdi.neo_query) {
+                            addDebugLog("NEO Query 변환: " + bdi.neo_query);
+                        }
+                        if (bdi.neo_predicates && bdi.neo_predicates.length > 0) {
+                            addDebugLog("사용된 predicate: " + bdi.neo_predicates.join(", "));
+                        }
+                        if (bdi.neo_execution && bdi.neo_execution.success) {
+                            addDebugLog("NEO Query 실행 성공: " + bdi.neo_execution.results.length + "개 매칭된 사실");
+                            if (bdi.neo_execution.results && bdi.neo_execution.results.length > 0) {
+                                addDebugLog("매칭된 사실들:");
+                                for (var i = 0; i < Math.min(bdi.neo_execution.results.length, 5); i++) {
+                                    var result = bdi.neo_execution.results[i];
+                                    addDebugLog("  - " + result.fact_string);
+                                }
+                                if (bdi.neo_execution.results.length > 5) {
+                                    addDebugLog("  ... 및 " + (bdi.neo_execution.results.length - 5) + "개 더");
+                                }
+                            }
+                        }
+                        if (bdi.neo_relevant_facts && bdi.neo_relevant_facts.length > 0) {
+                            addDebugLog("관련 사실들 (" + bdi.neo_relevant_facts.length + "개):");
+                            for (var i = 0; i < Math.min(bdi.neo_relevant_facts.length, 3); i++) {
+                                addDebugLog("  - " + bdi.neo_relevant_facts[i]);
+                            }
+                            if (bdi.neo_relevant_facts.length > 3) {
+                                addDebugLog("  ... 및 " + (bdi.neo_relevant_facts.length - 3) + "개 더");
+                            }
+                        }
+                        
+                        // 결과 정보 표시
+                        addDebugLog("=== 최종 결과 ===");
+                        if (bdi.result) {
+                            addDebugLog("결과 타입: " + bdi.result.type);
+                            if (bdi.result.query) {
+                                addDebugLog("KQML 쿼리: " + bdi.result.query);
+                            }
+                            if (bdi.result.goal) {
+                                addDebugLog("설정된 목표: " + bdi.result.goal);
+                            }
+                            if (bdi.result.plan && bdi.result.plan.length > 0) {
+                                addDebugLog("생성된 계획 (" + bdi.result.plan.length + "단계):");
+                                for (var i = 0; i < Math.min(bdi.result.plan.length, 3); i++) {
+                                    addDebugLog("  " + (i+1) + ". " + bdi.result.plan[i]);
+                                }
+                                if (bdi.result.plan.length > 3) {
+                                    addDebugLog("  ... 및 " + (bdi.result.plan.length - 3) + "단계 더");
+                                }
+                            }
+                        }
+                        
+                        var botMessage = data.data["final_answer"] || "답변을 생성했습니다.";
+                        var suggestions = data.data["suggestions"] || [];
+
+                        // 퀴즈 타입인지 확인
+                        if (bdi.result && bdi.result.type === "quiz") {
+                            var quizData = bdi.result.quiz_data || {};
+                            var quizAssess = bdi.bdi_assessment || {};
+                            if (quizAssess.detected_unit && quizAssess.detected_unit.unit_id) {
+                                quizData.unit_id = quizAssess.detected_unit.unit_id;
+                            }
+
+                            // 퀴즈 주제 추적 (첫 번째 퀴즈인 경우)
+                            if (quizHistory.length === 0) {
+                                var userInput = document.getElementById("user-input");
+                                if (userInput) {
+                                    var inputValue = userInput.value.trim();
+                                    if (inputValue) {
+                                        currentQuizTopic = inputValue.replace(/[퀴즈|문제|내줘|만들어|생성|해줘]/g, '').trim();
+                                        if (currentQuizTopic) {
+                                            addDebugLog("퀴즈 주제 설정: " + currentQuizTopic);
+                                        }
+                                    }
+                                }
+                            }
+
+                            addQuizMessage(botMessage, quizData, suggestions);
+                            addDebugLog("퀴즈 렌더링: " + botMessage);
+                        } else if (bdi.result && bdi.result.type === "map") {
+                            addMapMessage(botMessage, bdi.result);
+                            addDebugLog("지도 렌더링: " + (bdi.result.location || "위치 정보 없음"));
+                        } else {
+                            addMessage(botMessage, "bot", suggestions);
+                            addDebugLog("최종 답변: " + botMessage);
+                        }
+                    } else {
+                        // 에러 응답에도 bdi_assessment 표시
+                        var errAssess = (data.data || {}).bdi_assessment || {};
+                        var intentionLabels2 = {
+                            "incorrect": "❌ 교육과정 외", "unknown": "❓ 미분류",
+                            "guidance": "🗺️ 학습 가이드"
+                        };
+                        var setEl2 = function(id, val) { var el = document.getElementById(id); if (el) el.innerHTML = val; };
+                        if (errAssess.intention) {
+                            setEl2("assess-intention", intentionLabels2[errAssess.intention] || errAssess.intention);
+                        }
+                        setEl2("assess-unit", "<span style='color:#999'>감지 안됨</span>");
+                        setEl2("assess-saved", "⬜ 미저장");
+                        setEl2("assess-weak", "<span style='color:#999'>-</span>");
+                        setEl2("assess-next", "<span style='color:#999'>-</span>");
+                        var errSuggestions = (data.data || {}).suggestions || [
+                            { text: "🚀 1단원부터 시작", action: "1단원 알려줘" },
+                            { text: "📋 단원 목차 보기", action: "단원 목차 보여줘" }
+                        ];
+                        addMessage("오류: " + data.error, "bot", errSuggestions);
+                        addDebugLog("서버 오류: " + data.error);
+                    }
+                })
+                .catch(function(error) {
+                    addMessage("네트워크 오류가 발생했습니다.", "error");
+                    var errorMsg = error && error.message ? error.message : error;
+                    addDebugLog("네트워크 오류: " + errorMsg);
+                });
+            }
+            
+            // DOM 로드 완료 후 초기화
+            document.addEventListener("DOMContentLoaded", function() {
+                console.log("DOM 로드 완료");
+                
+                // 입력 필드 이벤트 리스너
+                var userInput = document.getElementById("user-input");
+                if (userInput) {
+                    userInput.addEventListener("keypress", function(e) {
+                        if (e.key === "Enter") {
+                            console.log("Enter 키 감지");
+                            sendMessage();
+                        }
+                    });
+                }
+                
+                // 전송 버튼 이벤트 리스너
+                var sendBtn = document.getElementById("send-btn");
+                if (sendBtn) {
+                    sendBtn.addEventListener("click", function(e) {
+                        console.log("전송 버튼 클릭");
+                        e.preventDefault();
+                        sendMessage();
+                    });
+                }
+
+                // Enter 키로 로그인/회원가입
+                ["login-email", "login-password"].forEach(function(id) {
+                    var el = document.getElementById(id);
+                    if (el) el.addEventListener("keypress", function(e) {
+                        if (e.key === "Enter") doLogin();
+                    });
+                });
+                ["signup-email", "signup-password"].forEach(function(id) {
+                    var el = document.getElementById(id);
+                    if (el) el.addEventListener("keypress", function(e) {
+                        if (e.key === "Enter") doSignup();
+                    });
+                });
+
+                // ── 로그아웃 버튼 ──────────────────────────────
+                var logoutBtn = document.getElementById("logout-btn");
+                if (logoutBtn) {
+                    logoutBtn.addEventListener("click", function() {
+                        if (accessToken) {
+                            fetch("/auth/logout", {
+                                method: "POST",
+                                headers: { "Authorization": "Bearer " + accessToken }
+                            }).catch(function() {});
+                        }
+                        accessToken = null;
+                        currentUserEmail = null;
+                        saveAuthToStorage();
+                        showLoginPage();
+                    });
+                }
+
+                // ── 초기 상태: 저장된 토큰 확인 ───────────────
+                loadAuthFromStorage();
+                if (accessToken && currentUserEmail) {
+                    showApp(); // 재방문 시에도 학습 현황 로드
+                } else {
+                    showLoginPage();
+                }
+
+                // 디버그 로그 초기화
+                var debugLog = document.getElementById("debug-log");
+                if (debugLog) {
+                    debugLog.textContent = "디버그 로그가 여기에 표시됩니다...\\n";
+                }
+
+                console.log("초기화 완료");
+            });
+        </script>
+    </body>
+    </html>
+    """
+
+if __name__ == "__main__":
+    main()

@@ -165,8 +165,9 @@ class NaverAPIClient:
         candidates = []
         for item in data.get("items", []):
             try:
-                lat = float(item.get("mapy", 0))
-                lng = float(item.get("mapx", 0))
+                # Naver Local Search API는 좌표를 1e7배 정수로 반환 → 실수 변환
+                lat = float(item.get("mapy", 0)) / 1e7
+                lng = float(item.get("mapx", 0)) / 1e7
                 
                 if lat == 0 and lng == 0:
                     continue

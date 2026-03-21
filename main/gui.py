@@ -1692,17 +1692,121 @@ class SettingsWindow:
         
         inner.columnconfigure(1, weight=1)
     
+    def _open_map_picker(self, address_var, lat_var, lng_var, title="위치 선택"):
+        """브라우저 Naver Maps에서 위치를 선택하고 address_var/lat_var/lng_var를 업데이트합니다."""
+        import tkinter.messagebox as messagebox
+        import threading
+
+        naver_config = self.current_config.get("naver", {})
+        ncp_client_id = naver_config.get("client_id", "")
+
+        if not ncp_client_id:
+            messagebox.showwarning(
+                "설정 필요",
+                "네이버 Maps API Client ID가 설정되지 않았습니다.\n설정에서 '네이버 Maps API' Client ID를 입력하세요."
+            )
+            return
+
+        try:
+            from .map_picker import open_map_picker
+        except ImportError:
+            messagebox.showerror("오류", "map_picker 모듈을 불러올 수 없습니다.")
+            return
+
+        # 현재 좌표를 지도 초기 중심으로 사용 (없으면 서울 시청)
+        try:
+            init_lat = lat_var.get() if lat_var.get() != 0.0 else 37.5665
+            init_lng = lng_var.get() if lng_var.get() != 0.0 else 126.9780
+        except Exception:
+            init_lat, init_lng = 37.5665, 126.9780
+
+        result_holder = {}
+
+        def run_picker():
+            lat, lng, address = open_map_picker(
+                ncp_client_id=ncp_client_id,
+                title=title,
+                init_lat=init_lat,
+                init_lng=init_lng,
+            )
+            result_holder['lat'] = lat
+            result_holder['lng'] = lng
+            result_holder['address'] = address
+
+        def apply_result():
+            lat = result_holder.get('lat')
+            lng = result_holder.get('lng')
+            address = result_holder.get('address', '')
+            if lat is not None and lng is not None:
+                address_var.set(address or f"{lat:.6f}, {lng:.6f}")
+                lat_var.set(lat)
+                lng_var.set(lng)
+
+        thread = threading.Thread(target=run_picker, daemon=True)
+        thread.start()
+
+        # 브라우저가 열렸음을 안내
+        messagebox.showinfo(
+            "지도 선택",
+            "브라우저에서 지도가 열립니다.\n위치를 클릭하거나 검색한 후 '선택 완료' 버튼을 누르세요.\n완료 후 이 창을 닫으세요."
+        )
+
+        # 스레드가 끝날 때까지 기다린 뒤 결과 적용
+        self.window.after(500, lambda: self._wait_map_picker(thread, apply_result))
+
+    def _wait_map_picker(self, thread, apply_result_fn, max_polls=600):
+        """백그라운드 map_picker 스레드 완료를 폴링하며 결과를 적용합니다."""
+        if not thread.is_alive():
+            apply_result_fn()
+            return
+        if max_polls > 0:
+            self.window.after(500, lambda: self._wait_map_picker(thread, apply_result_fn, max_polls - 1))
+
+    def _create_location_row(self, parent, row, label_text, addr_var, lat_var, lng_var, map_title, pady=(0, 5)):
+        """주소 입력 + 지도 선택 버튼 한 줄을 생성하는 헬퍼"""
+        tk.Label(
+            parent,
+            text=label_text,
+            bg=COLORS['bg_panel'],
+            fg=COLORS['text_primary'],
+            font=('Consolas', 10),
+            anchor='w'
+        ).grid(row=row, column=0, sticky='w', pady=pady)
+
+        entry = tk.Entry(
+            parent,
+            textvariable=addr_var,
+            bg=COLORS['bg_accent'],
+            fg=COLORS['neon_blue'],
+            insertbackground=COLORS['neon_blue'],
+            font=('Consolas', 10),
+            relief=tk.FLAT,
+            borderwidth=2
+        )
+        entry.grid(row=row, column=1, sticky='ew', pady=pady, padx=(0, 5))
+
+        tk.Button(
+            parent,
+            text="지도",
+            command=lambda: self._open_map_picker(addr_var, lat_var, lng_var, map_title),
+            bg=COLORS['bg_accent'],
+            fg=COLORS['neon_blue'],
+            font=('Consolas', 9, 'bold'),
+            relief=tk.FLAT,
+            padx=8
+        ).grid(row=row, column=2, sticky='w', pady=pady)
+
     def _create_location_section(self, parent):
         """위치 설정 섹션"""
         section = self._create_section_frame(parent, "위치 서비스 설정")
         inner = tk.Frame(section, bg=COLORS['bg_panel'])
         inner.pack(fill=tk.BOTH, expand=True, padx=15, pady=(0, 15))
-        
+
         location_config = self.current_config.get("location", {})
-        
+
         # 위치 서비스 활성화
         self.location_enabled_var = tk.BooleanVar(value=location_config.get("enabled", True))
-        location_check = tk.Checkbutton(
+        tk.Checkbutton(
             inner,
             text="위치 서비스 사용",
             variable=self.location_enabled_var,
@@ -1713,12 +1817,11 @@ class SettingsWindow:
             activeforeground=COLORS['neon_blue'],
             font=('Consolas', 10, 'bold'),
             anchor='w'
-        )
-        location_check.grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 10))
-        
+        ).grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 10))
+
         # GPS 사용 여부
         self.use_gps_var = tk.BooleanVar(value=location_config.get("use_gps", True))
-        gps_check = tk.Checkbutton(
+        tk.Checkbutton(
             inner,
             text="GPS/IP 기반 위치 사용",
             variable=self.use_gps_var,
@@ -1729,84 +1832,34 @@ class SettingsWindow:
             activeforeground=COLORS['text_primary'],
             font=('Consolas', 10),
             anchor='w'
-        )
-        gps_check.grid(row=1, column=0, columnspan=3, sticky='w', pady=(0, 10))
-        
+        ).grid(row=1, column=0, columnspan=3, sticky='w', pady=(0, 10))
+
+        # 좌표 저장용 숨김 변수
+        self.home_lat_var = tk.DoubleVar(value=location_config.get("home_lat", 0.0))
+        self.home_lng_var = tk.DoubleVar(value=location_config.get("home_lng", 0.0))
+        self.work_lat_var = tk.DoubleVar(value=location_config.get("work_lat", 0.0))
+        self.work_lng_var = tk.DoubleVar(value=location_config.get("work_lng", 0.0))
+        self.default_lat_var = tk.DoubleVar(value=location_config.get("default_lat", 0.0))
+        self.default_lng_var = tk.DoubleVar(value=location_config.get("default_lng", 0.0))
+
         # 기본 위치
-        default_location_label = tk.Label(
-            inner,
-            text="기본 위치:",
-            bg=COLORS['bg_panel'],
-            fg=COLORS['text_primary'],
-            font=('Consolas', 10),
-            anchor='w'
-        )
-        default_location_label.grid(row=2, column=0, sticky='w', pady=(0, 5))
-        
         self.default_location_var = tk.StringVar(value=location_config.get("default_location", ""))
-        default_location_entry = tk.Entry(
-            inner,
-            textvariable=self.default_location_var,
-            bg=COLORS['bg_accent'],
-            fg=COLORS['neon_blue'],
-            insertbackground=COLORS['neon_blue'],
-            font=('Consolas', 10),
-            relief=tk.FLAT,
-            borderwidth=2,
-            width=40
-        )
-        default_location_entry.grid(row=2, column=1, columnspan=2, sticky='ew', pady=(0, 5))
-        
+        self._create_location_row(inner, 2, "기본 위치:",
+                                  self.default_location_var, self.default_lat_var, self.default_lng_var,
+                                  "기본 위치 검색")
+
         # 집 위치
-        home_location_label = tk.Label(
-            inner,
-            text="집 위치:",
-            bg=COLORS['bg_panel'],
-            fg=COLORS['text_primary'],
-            font=('Consolas', 10),
-            anchor='w'
-        )
-        home_location_label.grid(row=3, column=0, sticky='w', pady=(0, 5))
-        
         self.home_location_var = tk.StringVar(value=location_config.get("home_location", ""))
-        home_location_entry = tk.Entry(
-            inner,
-            textvariable=self.home_location_var,
-            bg=COLORS['bg_accent'],
-            fg=COLORS['neon_blue'],
-            insertbackground=COLORS['neon_blue'],
-            font=('Consolas', 10),
-            relief=tk.FLAT,
-            borderwidth=2,
-            width=40
-        )
-        home_location_entry.grid(row=3, column=1, columnspan=2, sticky='ew', pady=(0, 5))
-        
+        self._create_location_row(inner, 3, "집 위치:",
+                                  self.home_location_var, self.home_lat_var, self.home_lng_var,
+                                  "집 위치 검색")
+
         # 회사 위치
-        work_location_label = tk.Label(
-            inner,
-            text="회사 위치:",
-            bg=COLORS['bg_panel'],
-            fg=COLORS['text_primary'],
-            font=('Consolas', 10),
-            anchor='w'
-        )
-        work_location_label.grid(row=4, column=0, sticky='w', pady=(0, 10))
-        
         self.work_location_var = tk.StringVar(value=location_config.get("work_location", ""))
-        work_location_entry = tk.Entry(
-            inner,
-            textvariable=self.work_location_var,
-            bg=COLORS['bg_accent'],
-            fg=COLORS['neon_blue'],
-            insertbackground=COLORS['neon_blue'],
-            font=('Consolas', 10),
-            relief=tk.FLAT,
-            borderwidth=2,
-            width=40
-        )
-        work_location_entry.grid(row=4, column=1, columnspan=2, sticky='ew', pady=(0, 10))
-        
+        self._create_location_row(inner, 4, "회사 위치:",
+                                  self.work_location_var, self.work_lat_var, self.work_lng_var,
+                                  "회사 위치 검색", pady=(0, 10))
+
         inner.columnconfigure(1, weight=1)
     
     def _toggle_advanced_calendar_settings(self, frame):
@@ -2114,7 +2167,13 @@ class SettingsWindow:
                     "default_location": self.default_location_var.get() if hasattr(self, 'default_location_var') else "",
                     "use_gps": self.use_gps_var.get() if hasattr(self, 'use_gps_var') else True,
                     "home_location": self.home_location_var.get() if hasattr(self, 'home_location_var') else "",
-                    "work_location": self.work_location_var.get() if hasattr(self, 'work_location_var') else ""
+                    "home_lat": self.home_lat_var.get() if hasattr(self, 'home_lat_var') else 0.0,
+                    "home_lng": self.home_lng_var.get() if hasattr(self, 'home_lng_var') else 0.0,
+                    "work_location": self.work_location_var.get() if hasattr(self, 'work_location_var') else "",
+                    "work_lat": self.work_lat_var.get() if hasattr(self, 'work_lat_var') else 0.0,
+                    "work_lng": self.work_lng_var.get() if hasattr(self, 'work_lng_var') else 0.0,
+                    "default_lat": self.default_lat_var.get() if hasattr(self, 'default_lat_var') else 0.0,
+                    "default_lng": self.default_lng_var.get() if hasattr(self, 'default_lng_var') else 0.0,
                 }
             
             # UI에서 수정하지 않는 기존 설정 키 전부 보존 (proactive, transport, unity 등)

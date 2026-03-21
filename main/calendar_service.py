@@ -174,7 +174,35 @@ class CalendarService:
         else:
             time_max = datetime(now.year, now.month + 1, 1, 0, 0, 0, tzinfo=now.tzinfo) - timedelta(seconds=1)
         return self.get_events(time_min, time_max)
-    
+
+    def get_upcoming_events(self, n: int = 5) -> List[Dict[str, Any]]:
+        """현재 시간 이후 가장 가까운 n개의 예정된 일정 조회"""
+        now = datetime.now(timezone.utc).astimezone()
+        with self.lock:
+            events = self.events_cache.copy()
+
+        upcoming = []
+        for event in events:
+            start = event.get('start', {})
+            event_time = None
+            if 'dateTime' in start:
+                try:
+                    event_time = datetime.fromisoformat(
+                        start['dateTime'].replace('Z', '+00:00')).astimezone()
+                except Exception:
+                    pass
+            elif 'date' in start:
+                try:
+                    event_time = datetime.fromisoformat(
+                        start['date']).replace(tzinfo=timezone.utc).astimezone()
+                except Exception:
+                    pass
+            if event_time and event_time >= now:
+                upcoming.append((event_time, event))
+
+        upcoming.sort(key=lambda x: x[0])
+        return [e for _, e in upcoming[:n]]
+
     def format_events_for_llm(self, events: Optional[List[Dict[str, Any]]] = None,
                               include_all: bool = False) -> str:
         """

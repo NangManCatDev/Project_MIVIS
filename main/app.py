@@ -10,7 +10,7 @@ import json
 import tkinter as tk
 from datetime import timedelta
 
-from .gui import JarvisMainGUI
+from .webview_gui import JarvisWebGUI as JarvisMainGUI
 from .voice import VoiceRecognition, VoiceSynthesis
 from .llm_client import create_llm_client, LLMClient
 from .prompt_manager import PromptManager
@@ -264,6 +264,7 @@ class JarvisApp:
             self.gui.register_callback("open_settings", self._open_settings)
             self.gui.register_callback("open_debug", self._open_debug)
             self.gui.register_callback("open_bdi_debug", self._open_bdi_debug)
+            self.gui.register_callback("open_bdi_edu", self._open_bdi_edu)
             self.gui.register_callback("send_chat_message", self._on_chat_message)
             
             # 음성 인식 초기화
@@ -333,7 +334,7 @@ class JarvisApp:
             self.logger.info(f"BDI 모드 활성화: 프롬프트 래핑 완료 (원본: {original_length}자 → 래핑: {new_length}자)")
             
             # BDI 템플릿이 제대로 로드되었는지 확인
-            if "[BDI Model" not in system_prompt:
+            if "[BDI 모델" not in system_prompt:
                 self.logger.warning("BDI 템플릿이 제대로 적용되지 않았습니다. 템플릿 파일을 확인하세요.")
         else:
             self.logger.info("BDI 모드 비활성화: 원본 프롬프트 사용")
@@ -476,7 +477,34 @@ class JarvisApp:
             },
             func=get_events_by_range
         )
-        
+
+        # 가장 가까운 예정 일정 조회 함수
+        def get_upcoming_events(count: str = "5") -> str:
+            """현재 시간 이후 가장 가까운 예정된 일정을 조회합니다."""
+            try:
+                n = int(count)
+            except Exception:
+                n = 5
+            events = self.calendar_service.get_upcoming_events(n)
+            return self.calendar_service.format_events_for_llm(events)
+
+        self.llm_client.register_function(
+            name="get_upcoming_events",
+            description="현재 시간 이후 가장 가까운 예정된 일정을 조회합니다. "
+                        "사용자가 '다음 일정', '가장 가까운 일정', '곧 있는 일정'을 물으면 이 함수를 호출하세요.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "count": {
+                        "type": "string",
+                        "description": "조회할 일정 개수 (기본값: 5)"
+                    }
+                },
+                "required": []
+            },
+            func=get_upcoming_events
+        )
+
         self.logger.info("캘린더 조회 함수 등록 완료")
     
     def _initialize_transport(self):
@@ -517,7 +545,13 @@ class JarvisApp:
                 default_location=location_config.get("default_location"),
                 home_location=location_config.get("home_location"),
                 work_location=location_config.get("work_location"),
-                use_gps=location_config.get("use_gps", True)
+                use_gps=location_config.get("use_gps", True),
+                home_lat=location_config.get("home_lat") or None,
+                home_lng=location_config.get("home_lng") or None,
+                work_lat=location_config.get("work_lat") or None,
+                work_lng=location_config.get("work_lng") or None,
+                default_lat=location_config.get("default_lat") or None,
+                default_lng=location_config.get("default_lng") or None,
             )
             
             # 교통 정보 서비스 초기화
@@ -664,17 +698,29 @@ class JarvisApp:
         """시스템 프롬프트에 일정 컨텍스트 추가"""
         if not self.calendar_service:
             return system_prompt
-        
+
         try:
-            # 오늘과 이번 주 일정 가져오기
-            calendar_context = self.calendar_service.format_events_for_llm(include_all=False)
-            
-            # 시스템 프롬프트에 추가
-            calendar_section = f"\n\n=== 사용자 일정 정보 ===\n{calendar_context}\n"
-            calendar_section += "\n사용자가 일정에 대해 질문하면 위 정보를 참고하여 답변하세요. "
-            calendar_section += "더 자세한 일정이 필요하면 get_today_events, get_week_events, get_month_events, "
-            calendar_section += "get_events_by_range 함수를 사용하여 조회할 수 있습니다.\n"
-            
+            # 전체 일정 현황 요약
+            summary = self.calendar_service.get_events_summary()
+
+            # 가장 가까운 예정 일정 3개 미리보기
+            upcoming = self.calendar_service.get_upcoming_events(3)
+            if upcoming:
+                upcoming_text = self.calendar_service.format_events_for_llm(upcoming)
+            else:
+                upcoming_text = "(현재 시간 이후 예정된 일정 없음 - 함수로 조회 필요)"
+
+            calendar_section = f"\n\n=== 캘린더 현황 ===\n{summary}\n"
+            calendar_section += f"\n[가장 가까운 예정 일정]\n{upcoming_text}\n"
+            calendar_section += "\n[캘린더 함수 사용 규칙]\n"
+            calendar_section += "- 사용자가 일정을 물으면 반드시 해당 함수를 호출하세요\n"
+            calendar_section += "- '가장 가까운/다음/곧 있는 일정' → get_upcoming_events\n"
+            calendar_section += "- '오늘 일정' → get_today_events\n"
+            calendar_section += "- '이번 주 일정' → get_week_events\n"
+            calendar_section += "- '이번 달 일정' → get_month_events\n"
+            calendar_section += "- 특정 날짜 범위 → get_events_by_range\n"
+            calendar_section += "- 절대 함수를 호출하지 않고 '일정이 없다'고 단정짓지 마세요\n"
+
             return system_prompt + calendar_section
         except Exception as e:
             self.logger.error(f"일정 컨텍스트 추가 오류: {e}")
@@ -698,7 +744,7 @@ class JarvisApp:
         system_prompt = self._load_system_prompt(prompt_name)
         
         # BDI 적용 여부 확인 (디버깅용)
-        bdi_applied = "[BDI Model" in system_prompt
+        bdi_applied = "[BDI 모델" in system_prompt
         self.logger.info(f"시스템 프롬프트 로드 완료 (프롬프트: {prompt_name}, BDI 적용: {bdi_applied}, 길이: {len(system_prompt)}자)")
         
         try:
@@ -1038,7 +1084,114 @@ class JarvisApp:
             self.logger.error(f"BDI 디버그 창 열기 실패: {e}")
             if self.gui:
                 self.gui.add_jarvis_message(f"BDI 디버그 창 열기 오류: {e}")
-    
+
+    def _open_bdi_edu(self):
+        """BDI-EDU 로컬 서버 시작 후 브라우저 열기"""
+        import subprocess
+        import sys
+        import time
+        import socket
+        import webbrowser
+        from pathlib import Path
+
+        BDI_EDU_PORT = 8000
+        BDI_EDU_URL = f"http://localhost:{BDI_EDU_PORT}/chat"
+        bdi_edu_dir = Path(__file__).parent.parent / "BDI_edu"
+
+        def _port_responding(port: int) -> bool:
+            """포트가 실제로 HTTP 응답을 주는지 확인"""
+            try:
+                import urllib.request
+                with urllib.request.urlopen(
+                    f"http://localhost:{port}/health", timeout=2
+                ) as r:
+                    return r.status == 200
+            except Exception:
+                return False
+
+        def _port_in_use(port: int) -> bool:
+            try:
+                with socket.create_connection(("localhost", port), timeout=0.5):
+                    return True
+            except OSError:
+                return False
+
+        def _kill_port(port: int):
+            """포트를 사용 중인 프로세스를 강제 종료"""
+            try:
+                result = subprocess.run(
+                    ["netstat", "-ano"],
+                    capture_output=True, text=True
+                )
+                for line in result.stdout.splitlines():
+                    if f":{port}" in line and "LISTENING" in line:
+                        pid = line.strip().split()[-1]
+                        subprocess.run(["taskkill", "/F", "/PID", pid],
+                                       capture_output=True)
+                        self.logger.info(f"BDI-EDU: 포트 {port} 점유 프로세스(PID {pid}) 종료")
+            except Exception as e:
+                self.logger.warning(f"포트 정리 실패: {e}")
+
+        # 우리가 시작한 프로세스가 살아있고 정상 응답하면 그냥 열기
+        proc: subprocess.Popen = getattr(self, "_bdi_edu_process", None)
+        if proc is not None and proc.poll() is None and _port_responding(BDI_EDU_PORT):
+            if self.gui:
+                self.gui.add_jarvis_message(f"BDI-EDU 서버가 이미 실행 중입니다.\n{BDI_EDU_URL}")
+            webbrowser.open(BDI_EDU_URL)
+            return
+
+        # 포트가 사용 중이지만 응답 없는 경우 → 좀비 프로세스 정리
+        if _port_in_use(BDI_EDU_PORT):
+            self.logger.warning(f"포트 {BDI_EDU_PORT} 이미 사용 중 (응답 없음) — 정리 후 재시작")
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            _kill_port(BDI_EDU_PORT)
+            time.sleep(1)
+
+        if not bdi_edu_dir.exists():
+            if self.gui:
+                self.gui.add_jarvis_message("BDI_edu 디렉토리를 찾을 수 없습니다.")
+            return
+
+        if self.gui:
+            self.gui.add_jarvis_message("BDI-EDU 서버를 시작하는 중입니다...")
+
+        try:
+            import os as _os
+            env = {**_os.environ, "PYTHONPATH": str(bdi_edu_dir)}
+            self._bdi_edu_process = subprocess.Popen(
+                [sys.executable, "-m", "uvicorn",
+                 "interface.chat_ui:app",
+                 "--host", "0.0.0.0",
+                 "--port", str(BDI_EDU_PORT)],
+                cwd=str(bdi_edu_dir),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.logger.info(f"BDI-EDU 서버 시작 (PID {self._bdi_edu_process.pid})")
+
+            # 서버가 응답할 때까지 최대 8초 대기
+            for _ in range(16):
+                time.sleep(0.5)
+                if _port_responding(BDI_EDU_PORT):
+                    break
+
+            webbrowser.open(BDI_EDU_URL)
+            if self.gui:
+                self.gui.add_jarvis_message(
+                    f"BDI-EDU 서버가 시작되었습니다.\n"
+                    f"브라우저: {BDI_EDU_URL}\n"
+                    f"API 문서: http://localhost:{BDI_EDU_PORT}/docs"
+                )
+        except Exception as e:
+            self.logger.error(f"BDI-EDU 서버 시작 실패: {e}")
+            if self.gui:
+                self.gui.add_jarvis_message(f"BDI-EDU 서버 시작 실패: {e}")
+
     def _on_settings_save(self, new_config: Dict[str, Any]):
         """설정 저장 콜백"""
         try:
@@ -1423,8 +1576,14 @@ class JarvisApp:
         if self.lipsync_handler:
             self.lipsync_handler.stop_capture()
         
+        # BDI-EDU 서버 종료
+        bdi_edu_proc = getattr(self, "_bdi_edu_process", None)
+        if bdi_edu_proc and bdi_edu_proc.poll() is None:
+            bdi_edu_proc.terminate()
+            self.logger.info("BDI-EDU 서버 종료")
+
         if self.gui:
             self.gui.close()
-        
+
         self.logger.info("JARVIS 종료 완료")
 

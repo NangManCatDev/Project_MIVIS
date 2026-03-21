@@ -23,11 +23,17 @@ logger = logging.getLogger(__name__)
 class LocationService:
     """위치 서비스"""
     
-    def __init__(self, db_path: str = "jarvis_state.db", 
+    def __init__(self, db_path: str = "jarvis_state.db",
                  default_location: Optional[str] = None,
                  home_location: Optional[str] = None,
                  work_location: Optional[str] = None,
-                 use_gps: bool = True):
+                 use_gps: bool = True,
+                 home_lat: Optional[float] = None,
+                 home_lng: Optional[float] = None,
+                 work_lat: Optional[float] = None,
+                 work_lng: Optional[float] = None,
+                 default_lat: Optional[float] = None,
+                 default_lng: Optional[float] = None):
         """
         Args:
             db_path: SQLite 데이터베이스 파일 경로
@@ -35,12 +41,24 @@ class LocationService:
             home_location: 집 위치
             work_location: 회사 위치
             use_gps: GPS 사용 여부
+            home_lat: 집 위도 (미리 geocoding된 좌표)
+            home_lng: 집 경도
+            work_lat: 회사 위도
+            work_lng: 회사 경도
+            default_lat: 기본 위치 위도
+            default_lng: 기본 위치 경도
         """
         self.db_path = Path(db_path)
         self.default_location = default_location
         self.home_location = home_location
         self.work_location = work_location
         self.use_gps = use_gps
+        self.home_lat = home_lat
+        self.home_lng = home_lng
+        self.work_lat = work_lat
+        self.work_lng = work_lng
+        self.default_lat = default_lat
+        self.default_lng = default_lng
         
         # 위치 캐시 (메모리)
         self._current_location_cache: Optional[Tuple[LocationDTO, float]] = None
@@ -134,34 +152,40 @@ class LocationService:
         """기본 위치 가져오기 (home/work 또는 default_location)"""
         # home_location 우선
         if self.home_location:
+            has_coords = (self.home_lat is not None and self.home_lng is not None
+                          and self.home_lat != 0.0 and self.home_lng != 0.0)
             return LocationDTO(
-                lat=0.0,  # 좌표는 나중에 geocoding으로 변환
-                lng=0.0,
+                lat=self.home_lat if has_coords else 0.0,
+                lng=self.home_lng if has_coords else 0.0,
                 address=self.home_location,
-                accuracy_level=ConfidenceLevel.MEDIUM,
+                accuracy_level=ConfidenceLevel.HIGH if has_coords else ConfidenceLevel.MEDIUM,
                 source=LocationSource.DEFAULT
             )
-        
+
         # work_location 다음
         if self.work_location:
+            has_coords = (self.work_lat is not None and self.work_lng is not None
+                          and self.work_lat != 0.0 and self.work_lng != 0.0)
             return LocationDTO(
-                lat=0.0,
-                lng=0.0,
+                lat=self.work_lat if has_coords else 0.0,
+                lng=self.work_lng if has_coords else 0.0,
                 address=self.work_location,
-                accuracy_level=ConfidenceLevel.MEDIUM,
+                accuracy_level=ConfidenceLevel.HIGH if has_coords else ConfidenceLevel.MEDIUM,
                 source=LocationSource.DEFAULT
             )
-        
+
         # default_location 마지막
         if self.default_location:
+            has_coords = (self.default_lat is not None and self.default_lng is not None
+                          and self.default_lat != 0.0 and self.default_lng != 0.0)
             return LocationDTO(
-                lat=0.0,
-                lng=0.0,
+                lat=self.default_lat if has_coords else 0.0,
+                lng=self.default_lng if has_coords else 0.0,
                 address=self.default_location,
-                accuracy_level=ConfidenceLevel.MEDIUM,
+                accuracy_level=ConfidenceLevel.HIGH if has_coords else ConfidenceLevel.MEDIUM,
                 source=LocationSource.DEFAULT
             )
-        
+
         return None
     
     def get_current_location(self, naver_client=None) -> Tuple[Optional[LocationDTO], ConfidenceLevel, str]:

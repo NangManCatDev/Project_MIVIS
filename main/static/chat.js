@@ -1,0 +1,395 @@
+/**
+ * JARVIS Chat UI - Frontend Logic
+ * - KakaoTalk style bubble messages
+ * - HTML/Markdown rendering
+ * - Streaming support
+ * - Naver Maps / Leaflet map embed
+ */
+
+'use strict';
+
+// ─── 상태 ───────────────────────────────────────────────────────────────────
+const state = {
+    isListening: false,
+    isThinking: false,
+    streamingId: null,
+    streamingBuffer: '',
+    streamingBubble: null,
+    naverMapsReady: false,
+    naverClientId: '',
+    mapCounter: 0,
+    pendingMaps: {},   // mapId → {lat, lng, zoom, title}
+};
+
+// MAP 마커 패턴: [[MAP:lat,lng,zoom,title]]
+const MAP_PATTERN = /\[\[MAP:([-\d.]+),([-\d.]+),(\d+),([^\]]*)\]\]/g;
+
+// ─── 초기화 ─────────────────────────────────────────────────────────────────
+document.addEventListener('DOMContentLoaded', function () {
+    // pywebview가 준비될 때까지 대기
+    waitForPywebview(function () {
+        window.pywebview.api.get_map_client_id().then(function (clientId) {
+            state.naverClientId = clientId || '';
+            if (state.naverClientId) {
+                loadNaverMaps(state.naverClientId);
+            }
+            // Python에 JS가 준비됐음을 알림 (큐 플러시)
+            window.pywebview.api.on_ready();
+        }).catch(function () {
+            window.pywebview.api.on_ready();
+        });
+    });
+});
+
+function waitForPywebview(callback) {
+    if (window.pywebview && window.pywebview.api) {
+        callback();
+    } else {
+        setTimeout(function () { waitForPywebview(callback); }, 50);
+    }
+}
+
+// ─── Naver Maps 로딩 ────────────────────────────────────────────────────────
+function loadNaverMaps(clientId) {
+    var script = document.createElement('script');
+    script.type = 'text/javascript';
+    script.src = 'https://openapi.map.naver.com/openapi/v3/maps.js?ncpClientId=' + clientId + '&submodules=geocoder';
+    script.onload = function () {
+        state.naverMapsReady = true;
+        // 대기 중인 지도 초기화
+        Object.keys(state.pendingMaps).forEach(function (mapId) {
+            initNaverMap(mapId, state.pendingMaps[mapId]);
+        });
+        state.pendingMaps = {};
+    };
+    script.onerror = function () {
+        // Naver Maps 로드 실패 시 Leaflet으로 전환
+        state.naverClientId = '';
+        Object.keys(state.pendingMaps).forEach(function (mapId) {
+            initLeafletMap(mapId, state.pendingMaps[mapId]);
+        });
+        state.pendingMaps = {};
+    };
+    document.head.appendChild(script);
+}
+
+// ─── 메시지 포맷 ────────────────────────────────────────────────────────────
+function formatMessage(text) {
+    if (!text) return '';
+
+    // [[MAP:...]] 패턴을 지도 placeholder로 교체
+    var mapPlaceholders = {};
+    var processed = text.replace(MAP_PATTERN, function (match, lat, lng, zoom, title) {
+        var mapId = 'map_' + (++state.mapCounter);
+        mapPlaceholders[mapId] = {
+            lat: parseFloat(lat),
+            lng: parseFloat(lng),
+            zoom: parseInt(zoom, 10),
+            title: title.trim()
+        };
+        return '<MAP_PLACEHOLDER id="' + mapId + '">';
+    });
+
+    // Markdown → HTML
+    var html;
+    try {
+        html = marked.parse(processed);
+    } catch (e) {
+        html = processed.replace(/\n/g, '<br>');
+    }
+
+    // XSS 방지 (MAP_PLACEHOLDER 태그 보존)
+    var safe = DOMPurify.sanitize(html, {
+        ADD_TAGS: ['MAP_PLACEHOLDER'],
+        ADD_ATTR: ['id']
+    });
+
+    // MAP_PLACEHOLDER를 실제 지도 div로 변환
+    Object.keys(mapPlaceholders).forEach(function (mapId) {
+        var info = mapPlaceholders[mapId];
+        var mapHtml =
+            '<div class="map-title">📍 ' + escapeHtml(info.title) + '</div>' +
+            '<div class="map-embed" id="' + mapId + '" ' +
+            'data-lat="' + info.lat + '" ' +
+            'data-lng="' + info.lng + '" ' +
+            'data-zoom="' + info.zoom + '" ' +
+            'data-title="' + escapeHtml(info.title) + '">' +
+            '<div class="map-loading">지도를 불러오는 중...</div>' +
+            '</div>';
+        safe = safe.replace('<MAP_PLACEHOLDER id="' + mapId + '">', mapHtml);
+    });
+
+    return safe;
+}
+
+function escapeHtml(text) {
+    return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+// ─── 지도 초기화 ────────────────────────────────────────────────────────────
+function initMapsInElement(el) {
+    var mapDivs = el.querySelectorAll('.map-embed');
+    mapDivs.forEach(function (div) {
+        var mapId = div.id;
+        var info = {
+            lat: parseFloat(div.dataset.lat),
+            lng: parseFloat(div.dataset.lng),
+            zoom: parseInt(div.dataset.zoom, 10),
+            title: div.dataset.title
+        };
+        if (state.naverClientId) {
+            if (state.naverMapsReady) {
+                initNaverMap(mapId, info);
+            } else {
+                state.pendingMaps[mapId] = info;
+            }
+        } else {
+            initLeafletMap(mapId, info);
+        }
+    });
+}
+
+function initNaverMap(mapId, info) {
+    var container = document.getElementById(mapId);
+    if (!container) return;
+    container.innerHTML = '';
+    try {
+        var mapObj = new naver.maps.Map(container, {
+            center: new naver.maps.LatLng(info.lat, info.lng),
+            zoom: info.zoom,
+            mapTypeId: naver.maps.MapTypeId.NORMAL
+        });
+        new naver.maps.Marker({
+            position: new naver.maps.LatLng(info.lat, info.lng),
+            map: mapObj,
+            title: info.title
+        });
+    } catch (e) {
+        initLeafletMap(mapId, info);
+    }
+}
+
+function initLeafletMap(mapId, info) {
+    var container = document.getElementById(mapId);
+    if (!container) return;
+    container.innerHTML = '';
+    try {
+        var map = L.map(container, {
+            center: [info.lat, info.lng],
+            zoom: info.zoom,
+            zoomControl: true
+        });
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '© OpenStreetMap contributors'
+        }).addTo(map);
+        L.marker([info.lat, info.lng])
+            .addTo(map)
+            .bindPopup(info.title)
+            .openPopup();
+    } catch (e) {
+        container.innerHTML = '<div class="map-loading">지도를 불러올 수 없습니다.</div>';
+    }
+}
+
+// ─── 메시지 생성 헬퍼 ───────────────────────────────────────────────────────
+function getTimestamp() {
+    var d = new Date();
+    return d.getHours().toString().padStart(2, '0') + ':' +
+           d.getMinutes().toString().padStart(2, '0');
+}
+
+function createMessageRow(role, htmlContent, ts) {
+    var isUser = (role === 'user');
+    var row = document.createElement('div');
+    row.className = 'message-row ' + (isUser ? 'user-row' : 'jarvis-row');
+
+    // 아바타 (JARVIS만)
+    if (!isUser) {
+        var avatar = document.createElement('div');
+        avatar.className = 'avatar';
+        avatar.textContent = '◈';
+        row.appendChild(avatar);
+    }
+
+    // 버블 래퍼
+    var wrap = document.createElement('div');
+    wrap.className = 'bubble-wrap';
+
+    var bubble = document.createElement('div');
+    bubble.className = 'bubble ' + (isUser ? 'user-bubble' : 'jarvis-bubble');
+    bubble.innerHTML = htmlContent;
+
+    var timestamp = document.createElement('div');
+    timestamp.className = 'timestamp';
+    timestamp.textContent = ts || getTimestamp();
+
+    wrap.appendChild(bubble);
+    wrap.appendChild(timestamp);
+    row.appendChild(wrap);
+
+    return { row: row, bubble: bubble };
+}
+
+function scrollToBottom() {
+    var area = document.getElementById('chat-area');
+    area.scrollTop = area.scrollHeight;
+}
+
+// ─── Public API (Python → JS) ────────────────────────────────────────────────
+
+window.addUserMessage = function (htmlText, timestamp) {
+    var ts = timestamp || getTimestamp();
+    var result = createMessageRow('user', htmlText, ts);
+    document.getElementById('chat-area').appendChild(result.row);
+    scrollToBottom();
+};
+
+window.addJarvisMessage = function (htmlText, timestamp) {
+    var ts = timestamp || getTimestamp();
+    var formatted = formatMessage(htmlText);
+    var result = createMessageRow('jarvis', formatted, ts);
+    var chatArea = document.getElementById('chat-area');
+    chatArea.appendChild(result.row);
+    initMapsInElement(result.bubble);
+    scrollToBottom();
+};
+
+window.startJarvisStreaming = function (messageId) {
+    state.streamingId = messageId;
+    state.streamingBuffer = '';
+
+    var ts = getTimestamp();
+    var result = createMessageRow('jarvis', '', ts);
+    result.bubble.classList.add('streaming-cursor');
+    result.bubble.setAttribute('data-streaming-id', messageId);
+
+    document.getElementById('chat-area').appendChild(result.row);
+    state.streamingBubble = result.bubble;
+    scrollToBottom();
+};
+
+window.appendToStreaming = function (messageId, chunk) {
+    if (state.streamingId !== messageId) return;
+    state.streamingBuffer += chunk;
+    if (state.streamingBubble) {
+        state.streamingBubble.innerHTML = formatMessage(state.streamingBuffer);
+        scrollToBottom();
+    }
+};
+
+window.finishStreaming = function (messageId) {
+    if (state.streamingId !== messageId) return;
+    if (state.streamingBubble) {
+        state.streamingBubble.classList.remove('streaming-cursor');
+        // 최종 렌더링 (지도 포함)
+        state.streamingBubble.innerHTML = formatMessage(state.streamingBuffer);
+        initMapsInElement(state.streamingBubble);
+        scrollToBottom();
+    }
+    state.streamingId = null;
+    state.streamingBuffer = '';
+    state.streamingBubble = null;
+};
+
+window.setThinking = function (isThinking) {
+    state.isThinking = isThinking;
+    var indicator = document.getElementById('thinking-indicator');
+    var sendBtn = document.getElementById('send-btn');
+
+    if (isThinking) {
+        indicator.classList.remove('hidden');
+        sendBtn.disabled = true;
+        document.body.classList.add('thinking');
+        document.getElementById('status-dot').className = 'dot-thinking';
+        document.getElementById('status-text').textContent = 'THINKING...';
+        scrollToBottom();
+    } else {
+        indicator.classList.add('hidden');
+        sendBtn.disabled = false;
+        document.body.classList.remove('thinking');
+        if (!state.isListening) {
+            document.getElementById('status-dot').className = 'dot-online';
+            document.getElementById('status-text').textContent = 'ONLINE';
+        }
+    }
+};
+
+window.setListening = function (isListening) {
+    state.isListening = isListening;
+    var btn = document.getElementById('btn-voice');
+    var label = document.getElementById('voice-label');
+
+    if (isListening) {
+        btn.classList.add('listening');
+        label.textContent = '음성 인식 중지';
+        document.getElementById('status-dot').className = 'dot-listening';
+        document.getElementById('status-text').textContent = '음성 인식 중...';
+    } else {
+        btn.classList.remove('listening');
+        label.textContent = '음성 인식 시작';
+        if (!state.isThinking) {
+            document.getElementById('status-dot').className = 'dot-online';
+            document.getElementById('status-text').textContent = 'ONLINE';
+        }
+    }
+};
+
+window.clearConversation = function () {
+    document.getElementById('chat-area').innerHTML = '';
+    state.streamingId = null;
+    state.streamingBuffer = '';
+    state.streamingBubble = null;
+};
+
+// ─── 입력 핸들러 ────────────────────────────────────────────────────────────
+window.handleSend = function () {
+    if (state.isThinking) return;
+    var input = document.getElementById('chat-input');
+    var text = input.value.trim();
+    if (!text) return;
+
+    input.value = '';
+    autoResize(input);
+
+    window.pywebview.api.on_send_message(text);
+};
+
+window.handleInputKeydown = function (event) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        handleSend();
+    }
+};
+
+window.autoResize = function (el) {
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 120) + 'px';
+};
+
+window.handleVoice = function () {
+    window.pywebview.api.on_voice_toggle();
+};
+
+window.handleReset = function () {
+    window.pywebview.api.on_reset();
+};
+
+window.handleDebug = function () {
+    window.pywebview.api.on_open_debug();
+};
+
+window.handleBdi = function () {
+    window.pywebview.api.on_open_bdi_debug();
+};
+
+window.handleBdiEdu = function () {
+    window.pywebview.api.on_open_bdi_edu();
+};
+
+window.handleSettings = function () {
+    window.pywebview.api.on_open_settings();
+};

@@ -1,0 +1,37 @@
+version: '3.8'
+
+services:
+  # chat_ui.py 서비스 (NEO Query RAG 기반)
+  bdi-chat:
+    build:
+      context: .
+      dockerfile: Dockerfile.chat
+    ports:
+      - "8000:8000"
+    container_name: bdi-chat-service
+    environment:
+      - PYTHONPATH=/app
+    volumes:
+      - ./libNeoDLL.so:/app/libNeoDLL.so
+      - ./sample_history.nkb:/app/sample_history.nkb
+      - ./sample_history.kb:/app/sample_history.kb
+    restart: unless-stopped
+
+  # chat_ui_prompt.py 서비스 (프롬프트 기반)
+  bdi-prompt:
+    build:
+      context: .
+      dockerfile: Dockerfile.prompt
+    ports:
+      - "8001:8000"
+    container_name: bdi-prompt-service
+    environment:
+      - PYTHONPATH=/app
+    volumes:
+      - ./interface/chat_ui_prompt.txt:/app/interface/chat_ui_prompt.txt
+    restart: unless-stopped
+
+networks:
+  default:
+    name: bdi-network
+

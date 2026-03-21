@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>JARVIS - Just A Rather Very Intelligent System</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="leaflet.css">
+</head>
+<body>
+    <!-- 헤더 -->
+    <div id="header">
+        <div id="header-left">
+            <div id="logo">◈ JARVIS</div>
+            <div id="status-area">
+                <span id="status-dot" class="dot-online">●</span>
+                <span id="status-text">ONLINE</span>
+            </div>
+        </div>
+        <div id="header-right">
+            <button class="toolbar-btn" id="btn-voice" onclick="handleVoice()" title="음성 인식">
+                🎤 <span id="voice-label">음성 인식 시작</span>
+            </button>
+            <button class="toolbar-btn" id="btn-reset" onclick="handleReset()" title="대화 초기화">🔄</button>
+            <button class="toolbar-btn" id="btn-debug" onclick="handleDebug()" title="MCU 디버그">🔧</button>
+            <button class="toolbar-btn" id="btn-bdi" onclick="handleBdi()" title="BDI 디버그">🧠</button>
+            <button class="toolbar-btn" id="btn-bdi-edu" onclick="handleBdiEdu()" title="BDI 교육 시스템">📚 BDI-EDU</button>
+            <button class="toolbar-btn" id="btn-settings" onclick="handleSettings()" title="설정">⚙️</button>
+        </div>
+    </div>
+
+    <!-- 채팅 영역 -->
+    <div id="chat-area" role="log" aria-live="polite"></div>
+
+    <!-- 생각 중 인디케이터 -->
+    <div id="thinking-indicator" class="hidden">
+        <div class="thinking-bubble">
+            <span class="thinking-dot"></span>
+            <span class="thinking-dot"></span>
+            <span class="thinking-dot"></span>
+        </div>
+    </div>
+
+    <!-- 입력 영역 -->
+    <div id="input-area">
+        <textarea
+            id="chat-input"
+            placeholder="메시지를 입력하세요... (Enter: 전송, Shift+Enter: 줄바꿈)"
+            rows="1"
+            onkeydown="handleInputKeydown(event)"
+            oninput="autoResize(this)"
+        ></textarea>
+        <button id="send-btn" onclick="handleSend()" title="전송">전송</button>
+    </div>
+
+    <!-- JS 라이브러리 -->
+    <script src="marked.min.js"></script>
+    <script src="dompurify.min.js"></script>
+    <script src="leaflet.js"></script>
+    <script src="chat.js"></script>
+</body>
+</html>

@@ -1,0 +1,281 @@
+"""
+JARVIS WebView GUI - 카카오톡 스타일 대화형 인터페이스
+pywebview 기반 HTML/CSS/JS 채팅 UI
+"""
+import json
+import threading
+import uuid
+import logging
+import tkinter as tk
+from pathlib import Path
+from typing import Optional, Callable, Dict, Any
+
+import webview
+
+from .gui import SettingsWindow
+
+logger = logging.getLogger(__name__)
+
+# 정적 파일 경로
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+class JsApi:
+    """JavaScript → Python 브리지 클래스"""
+
+    def __init__(self, gui: 'JarvisWebGUI'):
+        self._gui = gui
+
+    def on_ready(self):
+        """JS 로드 완료 → 큐에 쌓인 JS 호출 플러시"""
+        self._gui._on_webview_ready()
+
+    def on_send_message(self, text: str):
+        cb = self._gui.callbacks.get("send_chat_message")
+        if cb:
+            threading.Thread(target=cb, args=(text,), daemon=True).start()
+
+    def on_voice_toggle(self):
+        cb = self._gui.callbacks.get("toggle_listening")
+        if cb:
+            threading.Thread(target=cb, daemon=True).start()
+
+    def on_reset(self):
+        cb = self._gui.callbacks.get("reset_conversation")
+        if cb:
+            threading.Thread(target=cb, daemon=True).start()
+
+    def on_open_settings(self):
+        cb = self._gui.callbacks.get("open_settings")
+        if cb:
+            # 설정 창은 Tk 스레드에서 열어야 함
+            self._gui.root.after(0, cb)
+
+    def on_open_debug(self):
+        cb = self._gui.callbacks.get("open_debug")
+        if cb:
+            self._gui.root.after(0, cb)
+
+    def on_open_bdi_debug(self):
+        cb = self._gui.callbacks.get("open_bdi_debug")
+        if cb:
+            self._gui.root.after(0, cb)
+
+    def on_open_bdi_edu(self):
+        cb = self._gui.callbacks.get("open_bdi_edu")
+        if cb:
+            threading.Thread(target=cb, daemon=True).start()
+
+    def get_map_client_id(self) -> str:
+        naver_cfg = self._gui.config.get("naver", {})
+        return naver_cfg.get("client_id", "")
+
+
+class JarvisWebGUI:
+    """
+    JARVIS 메인 GUI - pywebview 기반 카카오톡 스타일 채팅 UI.
+    JarvisMainGUI와 동일한 public interface를 제공합니다.
+    """
+
+    def __init__(self, config: Optional[Dict[str, Any]] = None):
+        self.config = config or {}
+
+        # 콜백 함수들 (app.py가 register_callback으로 등록)
+        self.callbacks: Dict[str, Callable] = {}
+
+        # 상태
+        self.is_listening = False
+        self.is_thinking = False
+
+        # 내부 상태
+        self._webview_window: Optional[webview.Window] = None
+        self._js_queue: list = []          # webview 준비 전 쌓이는 JS 호출
+        self._js_queue_lock = threading.Lock()
+        self._webview_ready = threading.Event()
+
+        # 숨겨진 Tk root - 설정/디버그 다이얼로그용
+        self.root: Optional[tk.Tk] = None
+
+        # 스트리밍 상태
+        self._streaming_id: Optional[str] = None
+
+    # ─── 생명주기 ─────────────────────────────────────────────────────────────
+
+    def initialize(self) -> bool:
+        """GUI 초기화"""
+        try:
+            # 숨겨진 Tk root (다이얼로그 전용)
+            self.root = tk.Tk()
+            self.root.withdraw()
+            self.root.title("JARVIS Dialogs")
+
+            # 창 제목 (종료 시 처리)
+            self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+            # pywebview 창 생성 (아직 시작하지 않음)
+            width = self.config.get("ui", {}).get("window_width", 1000)
+            height = self.config.get("ui", {}).get("window_height", 700)
+
+            js_api = JsApi(self)
+            html_path = (STATIC_DIR / "index.html").as_uri()
+            self._webview_window = webview.create_window(
+                title="JARVIS - Just A Rather Very Intelligent System",
+                url=html_path,
+                js_api=js_api,
+                width=width,
+                height=height,
+                min_size=(600, 400),
+                background_color='#0a0a0a',
+                text_select=True,
+            )
+            self._webview_window.events.closing += self._on_window_closing
+
+            return True
+        except Exception as e:
+            logger.error(f"WebViewGUI 초기화 실패: {e}")
+            return False
+
+    def run(self):
+        """GUI 실행 (메인 스레드 blocking)"""
+        # Tk mainloop는 daemon 스레드에서 실행 (다이얼로그용)
+        tk_thread = threading.Thread(target=self._tk_mainloop, daemon=True)
+        tk_thread.start()
+
+        # pywebview는 반드시 메인 스레드에서 실행
+        webview.start(debug=False)
+
+    def close(self):
+        """GUI 종료"""
+        try:
+            if self._webview_window:
+                self._webview_window.destroy()
+        except Exception:
+            pass
+        try:
+            if self.root:
+                self.root.quit()
+        except Exception:
+            pass
+
+    def _tk_mainloop(self):
+        """Tk mainloop (daemon 스레드) - 다이얼로그 전용"""
+        try:
+            if self.root:
+                self.root.mainloop()
+        except Exception:
+            pass
+
+    def _on_window_closing(self):
+        """pywebview 창 닫기 이벤트"""
+        try:
+            if self.root:
+                self.root.quit()
+        except Exception:
+            pass
+
+    # ─── pywebview 준비 완료 ──────────────────────────────────────────────────
+
+    def _on_webview_ready(self):
+        """JS의 on_ready() 호출 시 실행 - 큐에 쌓인 JS 플러시"""
+        self._webview_ready.set()
+        with self._js_queue_lock:
+            queue = list(self._js_queue)
+            self._js_queue.clear()
+        for js in queue:
+            self._eval_js(js)
+
+    def _call_js(self, js: str):
+        """스레드 안전한 JS 평가. 아직 준비 안 됐으면 큐에 저장."""
+        if self._webview_ready.is_set():
+            self._eval_js(js)
+        else:
+            with self._js_queue_lock:
+                self._js_queue.append(js)
+
+    def _eval_js(self, js: str):
+        """실제 evaluate_js 호출"""
+        try:
+            if self._webview_window:
+                self._webview_window.evaluate_js(js)
+        except Exception as e:
+            logger.debug(f"evaluate_js 오류: {e}")
+
+    # ─── 메시지 API ───────────────────────────────────────────────────────────
+
+    def add_user_message(self, message: str):
+        """사용자 메시지 추가"""
+        safe = _js_str(message)
+        self._call_js(f"addUserMessage({safe})")
+
+    def add_jarvis_message(self, message: str):
+        """JARVIS 메시지 추가"""
+        safe = _js_str(message)
+        self._call_js(f"addJarvisMessage({safe})")
+
+    def start_jarvis_message_streaming(self):
+        """스트리밍 JARVIS 메시지 시작"""
+        msg_id = str(uuid.uuid4())[:8]
+        self._streaming_id = msg_id
+        safe_id = _js_str(msg_id)
+        self._call_js(f"startJarvisStreaming({safe_id})")
+
+    def append_to_last_message(self, text: str):
+        """스트리밍 청크 추가"""
+        if self._streaming_id is None:
+            return
+        safe_id = _js_str(self._streaming_id)
+        safe_chunk = _js_str(text)
+        self._call_js(f"appendToStreaming({safe_id}, {safe_chunk})")
+
+    def finish_last_message(self):
+        """스트리밍 완료"""
+        if self._streaming_id is None:
+            return
+        safe_id = _js_str(self._streaming_id)
+        self._call_js(f"finishStreaming({safe_id})")
+        self._streaming_id = None
+
+    # ─── 상태 API ─────────────────────────────────────────────────────────────
+
+    def set_thinking(self, is_thinking: bool):
+        """생각 중 상태"""
+        self.is_thinking = is_thinking
+        val = "true" if is_thinking else "false"
+        self._call_js(f"setThinking({val})")
+
+    def set_listening(self, is_listening: bool):
+        """음성 인식 상태"""
+        self.is_listening = is_listening
+        val = "true" if is_listening else "false"
+        self._call_js(f"setListening({val})")
+
+    def clear_conversation(self):
+        """대화 초기화"""
+        self._call_js("clearConversation()")
+        # 초기화 안내 메시지
+        self.add_jarvis_message("대화가 초기화되었습니다. 무엇을 도와드릴까요?")
+
+    # ─── 설정 창 ──────────────────────────────────────────────────────────────
+
+    def open_settings_window(self, current_config: Dict[str, Any],
+                             on_save: Callable[[Dict[str, Any]], None]):
+        """설정 창 열기 (기존 Tkinter SettingsWindow 재사용)"""
+        def _open():
+            try:
+                SettingsWindow(self.root, current_config, on_save)
+            except Exception as e:
+                logger.error(f"설정 창 오류: {e}")
+        self.root.after(0, _open)
+
+    # ─── 콜백 등록 ────────────────────────────────────────────────────────────
+
+    def register_callback(self, event: str, callback: Callable):
+        """이벤트 콜백 등록"""
+        self.callbacks[event] = callback
+
+
+# ─── 유틸 ──────────────────────────────────────────────────────────────────────
+
+def _js_str(value: str) -> str:
+    """Python 문자열을 안전한 JS 문자열 리터럴로 변환 (json.dumps 활용)"""
+    return json.dumps(str(value), ensure_ascii=False)

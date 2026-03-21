@@ -8,6 +8,7 @@ pyserial>=3.5  # 블루투스 시리얼 포트 지원
 
 # GUI (선택사항 - tkinter는 표준 라이브러리)
 # PyQt5>=5.15.0  # 또는 tkinter 사용 시 주석 처리
+pywebview>=4.4.1  # 카카오톡 스타일 웹뷰 채팅 UI용
 
 # 음성 인식 및 합성
 SpeechRecognition>=3.10.0  # 음성 인식
