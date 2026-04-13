@@ -1,6 +1,7 @@
 """
 시스템 프롬프트 관리 모듈
 """
+import sys
 from pathlib import Path
 from typing import List, Optional, Dict
 import logging
@@ -17,10 +18,13 @@ class PromptManager:
             prompt_dir: 프롬프트 디렉토리 경로 (None이면 프로젝트 루트의 system_prompt 사용)
         """
         if prompt_dir is None:
-            # 프로젝트 루트 기준으로 system_prompt 경로 설정
-            # __file__은 이 파일의 위치, parent.parent는 프로젝트 루트
-            project_root = Path(__file__).parent.parent
-            self.prompt_dir = project_root / "system_prompt"
+            if getattr(sys, "frozen", False):
+                # PyInstaller exe: exe 옆 system_prompt 우선, 없으면 번들 기본값 사용
+                exe_dir = Path(sys.executable).parent
+                candidate = exe_dir / "system_prompt"
+                self.prompt_dir = candidate if candidate.exists() else Path(sys._MEIPASS) / "system_prompt"
+            else:
+                self.prompt_dir = Path(__file__).parent.parent / "system_prompt"
         else:
             self.prompt_dir = Path(prompt_dir)
         

@@ -4,11 +4,7 @@ openai
 fastapi
 uvicorn[standard]
 email-validator
-pylo
-numpy
-Pillow
+bcrypt
 
-kanren==0.2.3
-unification==0.2.2
-z3
 networkx
+numpy

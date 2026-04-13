@@ -3,6 +3,7 @@ JARVIS WebView GUI - 카카오톡 스타일 대화형 인터페이스
 pywebview 기반 HTML/CSS/JS 채팅 UI
 """
 import json
+import queue
 import threading
 import uuid
 import logging
@@ -48,18 +49,17 @@ class JsApi:
     def on_open_settings(self):
         cb = self._gui.callbacks.get("open_settings")
         if cb:
-            # 설정 창은 Tk 스레드에서 열어야 함
-            self._gui.root.after(0, cb)
+            self._gui.run_on_tk_thread(cb)
 
     def on_open_debug(self):
         cb = self._gui.callbacks.get("open_debug")
         if cb:
-            self._gui.root.after(0, cb)
+            self._gui.run_on_tk_thread(cb)
 
     def on_open_bdi_debug(self):
         cb = self._gui.callbacks.get("open_bdi_debug")
         if cb:
-            self._gui.root.after(0, cb)
+            self._gui.run_on_tk_thread(cb)
 
     def on_open_bdi_edu(self):
         cb = self._gui.callbacks.get("open_bdi_edu")
@@ -93,8 +93,14 @@ class JarvisWebGUI:
         self._js_queue_lock = threading.Lock()
         self._webview_ready = threading.Event()
 
-        # 숨겨진 Tk root - 설정/디버그 다이얼로그용
+        # 숨겨진 Tk root - 설정/디버그 다이얼로그용 (데몬 스레드에서 생성됨)
         self.root: Optional[tk.Tk] = None
+
+        # Tk 스레드에서 실행할 콜백 큐 (스레드 안전)
+        self._tk_queue: queue.Queue = queue.Queue()
+
+        # Tk root 준비 완료 신호
+        self._tk_root_ready = threading.Event()
 
         # 스트리밍 상태
         self._streaming_id: Optional[str] = None
@@ -104,15 +110,8 @@ class JarvisWebGUI:
     def initialize(self) -> bool:
         """GUI 초기화"""
         try:
-            # 숨겨진 Tk root (다이얼로그 전용)
-            self.root = tk.Tk()
-            self.root.withdraw()
-            self.root.title("JARVIS Dialogs")
-
-            # 창 제목 (종료 시 처리)
-            self.root.protocol("WM_DELETE_WINDOW", self.close)
-
             # pywebview 창 생성 (아직 시작하지 않음)
+            # tk.Tk()는 run()에서 시작하는 데몬 스레드 내부에서 생성됨
             width = self.config.get("ui", {}).get("window_width", 1000)
             height = self.config.get("ui", {}).get("window_height", 700)
 
@@ -138,8 +137,12 @@ class JarvisWebGUI:
     def run(self):
         """GUI 실행 (메인 스레드 blocking)"""
         # Tk mainloop는 daemon 스레드에서 실행 (다이얼로그용)
+        # tk.Tk()도 이 스레드 내부에서 생성해야 TCL 스레드 제약을 만족함
         tk_thread = threading.Thread(target=self._tk_mainloop, daemon=True)
         tk_thread.start()
+
+        # Tk root가 준비될 때까지 대기 (최대 5초)
+        self._tk_root_ready.wait(timeout=5)
 
         # pywebview는 반드시 메인 스레드에서 실행
         webview.start(debug=False)
@@ -158,12 +161,46 @@ class JarvisWebGUI:
             pass
 
     def _tk_mainloop(self):
-        """Tk mainloop (daemon 스레드) - 다이얼로그 전용"""
+        """Tk mainloop (daemon 스레드) - 다이얼로그 전용.
+        tk.Tk()를 이 스레드 내부에서 생성해야 TCL 스레드 제약을 만족함.
+        (TCL은 자신을 초기화한 스레드에서만 조작 가능)
+        """
         try:
-            if self.root:
-                self.root.mainloop()
-        except Exception:
+            # Tk root를 이 스레드(데몬 스레드)에서 직접 생성
+            self.root = tk.Tk()
+            self.root.withdraw()
+            self.root.title("JARVIS Dialogs")
+            self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+            # 큐 폴링 시작 후 준비 신호
+            self._poll_tk_queue()
+            self._tk_root_ready.set()
+
+            self.root.mainloop()
+        except Exception as e:
+            logger.error(f"Tk mainloop 오류: {e}")
+            self._tk_root_ready.set()  # 오류 시에도 블록 해제
+
+    def _poll_tk_queue(self):
+        """Tk 스레드에서 큐에 쌓인 콜백을 실행 (100ms 간격 폴링)"""
+        try:
+            while not self._tk_queue.empty():
+                func = self._tk_queue.get_nowait()
+                func()
+        except queue.Empty:
             pass
+        except Exception as e:
+            logger.error(f"Tk 큐 콜백 실행 오류: {e}")
+        finally:
+            if self.root:
+                try:
+                    self.root.after(100, self._poll_tk_queue)
+                except Exception:
+                    pass
+
+    def run_on_tk_thread(self, func: Callable):
+        """임의 스레드에서 호출 가능 - Tk mainloop 스레드에서 func를 실행"""
+        self._tk_queue.put(func)
 
     def _on_window_closing(self):
         """pywebview 창 닫기 이벤트"""
@@ -265,7 +302,7 @@ class JarvisWebGUI:
                 SettingsWindow(self.root, current_config, on_save)
             except Exception as e:
                 logger.error(f"설정 창 오류: {e}")
-        self.root.after(0, _open)
+        self.run_on_tk_thread(_open)
 
     # ─── 콜백 등록 ────────────────────────────────────────────────────────────
 

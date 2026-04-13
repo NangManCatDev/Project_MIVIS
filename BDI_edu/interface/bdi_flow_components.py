@@ -159,7 +159,7 @@ class IntentionClassifier:
         """LLM 실패 시 키워드 매칭으로 폴백"""
         message_lower = message.lower()
         
-        if any(k in message_lower for k in ["퀴즈", "문제", "내줘"]):
+        if any(k in message_lower for k in ["퀴즈", "문제", "내줘", "테스트", "모의고사", "실력", "시험 봐", "시험 보"]):
             return "quiz"
         if any(k in message_lower for k in ["어디", "위치", "장소", "지도", "지도 보여줘", "지도 보여", "지도 봐"]):
             return "where"
@@ -444,7 +444,7 @@ class DesireClassifier:
             self.goal_manager.add(goal, priority=2)
             
             # 진행 상황 업데이트
-            self.progress_tracker.update_progress(goal, 0.1)
+            self.progress_tracker.set_progress(goal, "in_progress")
             
             return {
                 "type": "desire",

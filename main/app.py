@@ -3,6 +3,7 @@ JARVIS 메인 애플리케이션
 LLM 기반 대화형 음성 인터페이스
 """
 import logging
+import sys
 import threading
 from typing import Optional, Dict, Any
 from pathlib import Path
@@ -62,7 +63,12 @@ class JarvisApp:
         # 항상 절대 경로로 변환 (CWD 변경에 영향받지 않도록)
         p = Path(config_path)
         if not p.is_absolute():
-            self.config_path = Path(__file__).parent.parent / config_path
+            if getattr(sys, "frozen", False):
+                # PyInstaller exe: exe 파일 옆에서 config.json 탐색
+                exe_dir = Path(sys.executable).parent
+                self.config_path = exe_dir / config_path
+            else:
+                self.config_path = Path(__file__).parent.parent / config_path
         else:
             self.config_path = p
         self.config = self._load_config()
@@ -346,10 +352,18 @@ class JarvisApp:
         calendar_config = self.config.get("calendar", {})
         
         # enabled가 false여도 token.json이 있으면 자동 활성화 (인증 완료 상태)
-        from pathlib import Path
-        token_file = calendar_config.get("token_file", "token.json")
-        credentials_file = calendar_config.get("credentials_file", "credentials.json")
-        
+        # frozen exe에서는 상대 경로를 exe 디렉토리 기준으로 해석
+        def _resolve_data_path(filename: str) -> Path:
+            p = Path(filename)
+            if p.is_absolute():
+                return p
+            if getattr(sys, "frozen", False):
+                return Path(sys.executable).parent / filename
+            return self.config_path.parent / filename
+
+        token_file = str(_resolve_data_path(calendar_config.get("token_file", "token.json")))
+        credentials_file = str(_resolve_data_path(calendar_config.get("credentials_file", "credentials.json")))
+
         auto_enable = False
         if not calendar_config.get("enabled", False):
             if Path(token_file).exists() and Path(credentials_file).exists():
@@ -358,14 +372,14 @@ class JarvisApp:
                 self.logger.info("인증 파일이 발견되어 캘린더를 자동으로 활성화합니다.")
                 # config에도 반영
                 calendar_config["enabled"] = True
-        
+
         if not calendar_config.get("enabled", False) and not auto_enable:
             self.logger.debug("캘린더 서비스가 비활성화되어 있습니다.")
             return
-        
+
         try:
-            credentials_file = calendar_config.get("credentials_file", "credentials.json")
-            token_file = calendar_config.get("token_file", "token.json")
+            credentials_file = str(_resolve_data_path(calendar_config.get("credentials_file", "credentials.json")))
+            token_file = str(_resolve_data_path(calendar_config.get("token_file", "token.json")))
             update_interval = calendar_config.get("update_interval_minutes", 5)
             
             self.calendar_service = CalendarService(

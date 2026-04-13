@@ -189,35 +189,41 @@ def init_user_table():
 
 
 def hash_password(password: str) -> str:
-    """간단한 솔트+SHA256 해시 (데모용)"""
-    salt = secrets.token_hex(16)
-    digest = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
-    return f"{salt}${digest}"
+    """bcrypt 해시 (work factor 기본 12)"""
+    import bcrypt
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
 def verify_password(password: str, stored: str) -> bool:
+    import bcrypt
     try:
+        # bcrypt 해시인 경우
+        if stored.startswith("$2"):
+            return bcrypt.checkpw(password.encode("utf-8"), stored.encode("utf-8"))
+        # 레거시 SHA256 해시 (마이그레이션 호환)
         salt, digest = stored.split("$", 1)
-    except ValueError:
+        check = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+        return secrets.compare_digest(check, digest)
+    except (ValueError, Exception):
         return False
-    check = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
-    return secrets.compare_digest(check, digest)
 
 
-# 매우 단순한 인메모리 토큰 저장소 (서비스 재시작 시 초기화됨)
-active_tokens: Dict[str, str] = {}  # token -> email
+# 인메모리 토큰 저장소: token -> (email, created_at)
+TOKEN_TTL_HOURS = 24
+active_tokens: Dict[str, tuple] = {}  # token -> (email, datetime)
 
 
 def create_token(email: str) -> str:
     token = secrets.token_urlsafe(32)
-    active_tokens[token] = email
+    now = datetime.now(timezone.utc)
+    active_tokens[token] = (email, now)
     # DB에도 저장 (서버 재시작 후 복원 가능)
     try:
         conn = get_db_connection()
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO user_tokens (token, email, created_at) VALUES (?, ?, ?)",
-                (token, email, datetime.now(timezone.utc).isoformat())
+                (token, email, now.isoformat())
             )
             conn.commit()
         finally:
@@ -227,18 +233,38 @@ def create_token(email: str) -> str:
     return token
 
 
+def _is_token_expired(created_at) -> bool:
+    """토큰 만료 여부 확인 (24시간 TTL)"""
+    from datetime import timedelta
+    if isinstance(created_at, str):
+        created_at = datetime.fromisoformat(created_at)
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - created_at > timedelta(hours=TOKEN_TTL_HOURS)
+
+
 def get_email_from_token(token: str) -> Optional[str]:
     # 인메모리 우선 조회
     if token in active_tokens:
-        return active_tokens[token]
+        email, created_at = active_tokens[token]
+        if _is_token_expired(created_at):
+            del active_tokens[token]
+            logger.info(f"토큰 만료: {email}")
+            return None
+        return email
     # 서버 재시작 후 DB에서 복원
     try:
         conn = get_db_connection()
         try:
-            cur = conn.execute("SELECT email FROM user_tokens WHERE token = ?", (token,))
+            cur = conn.execute("SELECT email, created_at FROM user_tokens WHERE token = ?", (token,))
             row = cur.fetchone()
             if row:
-                active_tokens[token] = row["email"]  # 메모리 캐시 복원
+                if _is_token_expired(row["created_at"]):
+                    conn.execute("DELETE FROM user_tokens WHERE token = ?", (token,))
+                    conn.commit()
+                    logger.info(f"만료 토큰 DB 삭제: {row['email']}")
+                    return None
+                active_tokens[token] = (row["email"], datetime.fromisoformat(row["created_at"]))
                 return row["email"]
         finally:
             conn.close()
@@ -258,9 +284,10 @@ conversation_history: Dict[str, List[Dict[str, str]]] = {}
 app = FastAPI(title="BDI Tutor Chat", version="1.0.0")
 
 # CORS 미들웨어
+_cors_origins = os.getenv("CORS_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -474,6 +501,15 @@ def detect_unit_from_topic(text: str) -> tuple:
     if not text:
         return (None, None)
     text_lower = text.lower()
+
+    # 1. "N단원" 패턴 우선 매칭 (사용자가 명시적으로 단원 번호를 지정한 경우)
+    m = _re.search(r'(\d)\s*단원', text_lower)
+    if m:
+        uid = m.group(1)
+        if uid in UNIT_KEYWORDS:
+            return (uid, UNIT_KEYWORDS[uid]["name"])
+
+    # 2. 키워드 매칭
     for unit_id, info in UNIT_KEYWORDS.items():
         if any(kw in text_lower for kw in info["keywords"]):
             return (unit_id, info["name"])
@@ -677,19 +713,34 @@ STRONG_GUIDANCE_PHRASES = [
     "뭐부터 해야", "무엇을 공부", "뭘 공부", "목차", "단원 목차",
     "단원별 내용", "공부 순서", "학습 순서", "단원 소개",
     # 학습 현황/수준 확인
-    "학습 현황", "학습현황", "내 수준", "내 실력", "내 진도",
+    "학습 현황", "학습현황", "내 수준", "내 진도",
     "어떤 질문", "무슨 질문", "질문을 할 수", "질문할 수",
-    "모의 테스트", "실력 테스트", "현재 실력", "실전 테스트",
-    "실전 모의", "한능검 실전",
+]
+
+# 테스트/퀴즈 의도로 분류해야 하는 키워드 (가이드에서 제외)
+_QUIZ_INTENT_KEYWORDS = [
+    "테스트", "모의 테스트", "실력 테스트", "현재 실력", "실전 테스트",
+    "실전 모의", "한능검 실전", "내 실력", "실력 확인", "실력 점검",
+    "시험 봐", "시험 보", "모의고사",
 ]
 
 # 단독으로 등장하면 가이드로 볼 수 있는 약한 신호 (짧은 질문에서만)
 WEAK_GUIDANCE_KEYWORDS = ["공부", "학습", "입문", "가이드", "추천", "순서", "계획"]
 
 
-def is_study_guidance_question(question: str) -> bool:
-    """학습 방향/순서 관련 질문인지 확인 (구체적 단원 질문은 제외)"""
+def _is_quiz_intent(question: str) -> bool:
+    """테스트/퀴즈 의도인지 확인"""
     q = question.lower()
+    return any(kw in q for kw in _QUIZ_INTENT_KEYWORDS)
+
+
+def is_study_guidance_question(question: str) -> bool:
+    """학습 방향/순서 관련 질문인지 확인 (퀴즈/테스트 의도 및 구체적 단원 질문은 제외)"""
+    q = question.lower()
+
+    # 테스트/퀴즈 의도 → 가이드 아님 (BDI 오케스트레이터가 quiz로 처리)
+    if _is_quiz_intent(q):
+        return False
 
     # 특정 단원 번호 언급 → 구체적 내용 질문이므로 가이드 아님
     if _re.search(r'\d+\s*단원', q):
@@ -706,12 +757,29 @@ def is_study_guidance_question(question: str) -> bool:
     return False
 
 
-def generate_study_guidance_response(user_id: str) -> str:
+_UNIT_LIST_TEXT = (
+    "**📚 한국사능력검정시험 단원 목차:**\n"
+    "1️⃣ **선사시대와 국가의 형성** — 구석기, 신석기, 고조선\n"
+    "2️⃣ **고대 국가의 발전** — 삼국시대, 통일신라, 발해\n"
+    "3️⃣ **고려의 성립과 변천** — 고려 건국, 무신정권, 원 간섭기\n"
+    "4️⃣ **조선의 성립과 발전** — 조선 건국, 임진왜란, 실학\n"
+    "5️⃣ **근대 국가 수립 운동** — 개항, 갑신정변, 동학농민운동\n"
+    "6️⃣ **일제 강점과 민족 운동** — 3.1운동, 임시정부, 독립운동\n"
+    "7️⃣ **대한민국의 발전** — 광복, 6.25전쟁, 민주화\n"
+)
+
+_TOC_KEYWORDS = ["목차", "단원 목차", "단원별 내용", "단원 소개", "전체 단원"]
+
+
+def generate_study_guidance_response(user_id: str, question: str = "") -> str:
     """학습 가이드 응답 생성 (진도 기반 개인화)"""
     progress = get_unit_progress_summary(user_id)
     units = progress.get("units", [])
     weak_units = progress.get("weak_units", [])
     next_rec_id = progress.get("next_recommended")
+
+    # "목차" 요청인지 확인
+    is_toc_request = any(kw in question for kw in _TOC_KEYWORDS)
 
     # 신규 학생 (학습 이력 없음)
     has_history = any(u.get("study_count", 0) > 0 or u.get("quiz_count", 0) > 0 for u in units)
@@ -719,20 +787,18 @@ def generate_study_guidance_response(user_id: str) -> str:
         return (
             "한국사능력검정시험은 7개 단원으로 구성되어 있습니다. "
             "처음이라면 **순서대로** 학습하는 것을 권장합니다!\n\n"
-            "**📚 학습 순서:**\n"
-            "1️⃣ **선사시대와 국가의 형성** — 구석기, 신석기, 고조선\n"
-            "2️⃣ **고대 국가의 발전** — 삼국시대, 통일신라, 발해\n"
-            "3️⃣ **고려의 성립과 변천** — 고려 건국, 무신정권, 원 간섭기\n"
-            "4️⃣ **조선의 성립과 발전** — 조선 건국, 임진왜란, 실학\n"
-            "5️⃣ **근대 국가 수립 운동** — 개항, 갑신정변, 동학농민운동\n"
-            "6️⃣ **일제 강점과 민족 운동** — 3.1운동, 임시정부, 독립운동\n"
-            "7️⃣ **대한민국의 발전** — 광복, 6.25전쟁, 민주화\n\n"
+            + _UNIT_LIST_TEXT + "\n"
             "먼저 **1단원(선사시대)**부터 시작해보세요! "
             "궁금한 내용을 질문하거나 \"1단원 퀴즈 내줘\"라고 해보세요 📖"
         )
 
+    # 목차 요청이면 단원 목록 + 학습 현황 함께 표시
+    response = ""
+    if is_toc_request:
+        response += _UNIT_LIST_TEXT + "\n---\n\n"
+
     # 진도가 있는 학생: 개인화된 응답
-    response = "학습 현황을 분석해드릴게요!\n\n"
+    response += "학습 현황을 분석해드릴게요!\n\n"
     mastery_label = {"excellent": "⭐⭐⭐ 우수", "good": "⭐⭐ 양호", "fair": "⭐ 보통", "weak": "⚠️ 취약", "unknown": "❓ 미평가"}
     studied = [u for u in units if u.get("study_count", 0) > 0 or u.get("quiz_count", 0) > 0]
     if studied:
@@ -1111,7 +1177,7 @@ def run_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
             logger.info("[BDI STEP 2] → 학습 가이드 질문 감지 — 진도 기반 안내 응답 생성")
             progress = get_unit_progress_summary(user_id)
             level_info = assess_user_level(progress)
-            guidance = generate_study_guidance_response(user_id)
+            guidance = generate_study_guidance_response(user_id, question)
             return {
                 "success": True,
                 "final_answer": guidance,
@@ -1811,6 +1877,7 @@ def chat_page():
     <html>
     <head>
         <script src="/static/marked.min.js"></script>
+        <script src="/static/purify.min.js"></script>
         <meta charset="utf-8"/>
         <title>BDI Tutor Chat</title>
         <style>
@@ -1828,7 +1895,7 @@ def chat_page():
                 box-shadow: 0 2px 10px rgba(0,0,0,0.1);
                 overflow: hidden;
                 display: flex;
-                min-height: 600px;
+                height: calc(100vh - 40px);
             }
             .main-content {
                 flex: 1;
@@ -1856,13 +1923,13 @@ def chat_page():
                 margin: 5px 0 0 0;
                 opacity: 0.9;
             }
-            #chat-box { 
+            #chat-box {
                 border: none;
-                padding: 20px; 
-                height: 400px; 
-                overflow-y: auto; 
+                padding: 20px;
+                overflow-y: auto;
                 background: #fafafa;
                 flex: 1;
+                min-height: 0;
             }
             .message {
                 margin: 10px 0;
@@ -2539,7 +2606,8 @@ def chat_page():
                             var botDiv = document.createElement("div");
                             botDiv.className = "message bot";
                             if (window.marked) {
-                                botDiv.innerHTML = marked.parse(msg.answer);
+                                var rawHTML = marked.parse(msg.answer);
+                                botDiv.innerHTML = window.DOMPurify ? DOMPurify.sanitize(rawHTML) : rawHTML;
                             } else {
                                 botDiv.textContent = msg.answer;
                             }
@@ -2892,7 +2960,8 @@ def chat_page():
 
                 // ⭐ markdown 렌더링
                 if (type === "bot" && window.marked) {
-                    messageDiv.innerHTML = marked.parse(text);
+                    var rawHTML = marked.parse(text);
+                    messageDiv.innerHTML = window.DOMPurify ? DOMPurify.sanitize(rawHTML) : rawHTML;
                 } else {
                     messageDiv.textContent = text;
                 }

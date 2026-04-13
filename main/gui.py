@@ -529,7 +529,7 @@ class SettingsWindow:
         
         # 윈도우 크기 및 위치
         self.window.geometry("600x800")
-        self.window.transient(parent)
+        # transient() 금지: 부모가 withdraw()된 상태면 자식도 숨겨짐
         self.window.grab_set()  # 모달 창
         
         # 화면 중앙에 배치

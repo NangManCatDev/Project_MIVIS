@@ -88,7 +88,7 @@ class TkinterGUI(GUIInterface):
             # 부모 윈도우가 있으면 Toplevel, 없으면 독립 창
             if parent_window:
                 self.root = tk.Toplevel(parent_window)
-                self.root.transient(parent_window)  # 부모 위에 표시
+                # transient() 금지: 부모가 withdraw()된 상태면 자식도 숨겨짐
             else:
                 self.root = tk.Tk()
             

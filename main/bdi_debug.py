@@ -53,7 +53,7 @@ class BDIDebugWindow:
             # 부모 윈도우가 있으면 Toplevel, 없으면 독립 창
             if self.parent_window:
                 self.root = tk.Toplevel(self.parent_window)
-                self.root.transient(self.parent_window)
+                # transient() 금지: 부모가 withdraw()된 상태면 자식도 숨겨짐
             else:
                 self.root = tk.Tk()
             

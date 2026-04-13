@@ -1,3 +1,8 @@
+# DEPRECATED: 이 파일은 더 이상 사용되지 않습니다.
+# pylo의 Atom/c_const/c_var 및 eng.query()는 현재 NEO 엔진과 호환되지 않습니다.
+# 활성 코드 경로에서 import되지 않으므로 안전하게 무시 가능합니다.
+raise ImportError("belief_evaluator.py is deprecated. Use bdi_flow_components.py instead.")
+
 from belief.knowledge_base import build_kb
 from belief.state_manager import StateManager
 from pylo.language.lp import Atom, c_const, c_var
