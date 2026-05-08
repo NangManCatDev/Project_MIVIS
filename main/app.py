@@ -268,7 +268,6 @@ class JarvisApp:
             self.gui.register_callback("toggle_listening", self._toggle_listening)
             self.gui.register_callback("reset_conversation", self._reset_conversation)
             self.gui.register_callback("open_settings", self._open_settings)
-            self.gui.register_callback("open_debug", self._open_debug)
             self.gui.register_callback("open_bdi_debug", self._open_bdi_debug)
             self.gui.register_callback("open_bdi_edu", self._open_bdi_edu)
             self.gui.register_callback("send_chat_message", self._on_chat_message)
@@ -960,81 +959,6 @@ class JarvisApp:
         """설정 창 열기"""
         if self.gui:
             self.gui.open_settings_window(self.config, self._on_settings_save)
-    
-    def _open_debug(self):
-        """MCU 디버그 창 열기"""
-        try:
-            # 이미 열려있는지 확인
-            if hasattr(self, '_debug_window') and self._debug_window:
-                try:
-                    if self._debug_window.root and self._debug_window.root.winfo_exists():
-                        self._debug_window.root.lift()
-                        self._debug_window.root.focus_force()
-                        if self.gui:
-                            self.gui.add_jarvis_message("MCU 디버그 창이 이미 열려있습니다.")
-                        return
-                except:
-                    pass  # 윈도우가 닫혔으면 새로 열기
-            
-            from debug_interface.app import Application as DebugApp
-            from debug_interface.gui import TkinterGUI as DebugGUI
-            
-            # 디버그 애플리케이션 생성
-            debug_app = DebugApp()
-            
-            # 디버그 GUI 생성
-            debug_gui = DebugGUI(debug_app.config._config)
-            
-            # 메인 GUI의 루트를 부모로 전달
-            parent_root = self.gui.root if self.gui else None
-            
-            if debug_gui.initialize(parent_window=parent_root):
-                # 디버그 애플리케이션에 GUI 연결
-                debug_app.gui = debug_gui
-                debug_app._setup_gui_callbacks()
-                
-                # MCU 목록 업데이트
-                if hasattr(debug_gui, 'update_mcu_list'):
-                    debug_gui.update_mcu_list(debug_app.mcu_manager.list_mcus())
-                
-                # 참조 저장
-                self._debug_window = debug_gui
-                self._debug_app = debug_app
-                
-                # 윈도우 닫기 이벤트 처리
-                if debug_gui.root:
-                    def on_close():
-                        try:
-                            # Toplevel 창인 경우 destroy()만 호출 (quit()는 호출하지 않음)
-                            if isinstance(debug_gui.root, tk.Toplevel):
-                                debug_gui.root.destroy()
-                            else:
-                                debug_gui.close()
-                        except Exception as e:
-                            self.logger.debug(f"디버그 창 닫기 오류: {e}")
-                        finally:
-                            # 참조 정리
-                            if hasattr(self, '_debug_window'):
-                                self._debug_window = None
-                            if hasattr(self, '_debug_app'):
-                                self._debug_app = None
-                    
-                    debug_gui.root.protocol("WM_DELETE_WINDOW", on_close)
-                
-                self.logger.info("MCU 디버그 창 열림")
-                if self.gui:
-                    self.gui.add_jarvis_message("MCU 디버그 창이 열렸습니다.")
-            else:
-                if self.gui:
-                    self.gui.add_jarvis_message("MCU 디버그 창 열기에 실패했습니다.")
-        except ImportError as e:
-            self.logger.error(f"디버그 인터페이스 import 실패: {e}")
-            if self.gui:
-                self.gui.add_jarvis_message("디버그 인터페이스를 불러올 수 없습니다.")
-        except Exception as e:
-            self.logger.error(f"MCU 디버그 창 열기 실패: {e}")
-            if self.gui:
-                self.gui.add_jarvis_message(f"MCU 디버그 창 열기 오류: {e}")
     
     def _open_bdi_debug(self):
         """BDI 디버그 창 열기"""

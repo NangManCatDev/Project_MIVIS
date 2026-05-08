@@ -378,10 +378,6 @@ window.handleReset = function () {
     window.pywebview.api.on_reset();
 };
 
-window.handleDebug = function () {
-    window.pywebview.api.on_open_debug();
-};
-
 window.handleBdi = function () {
     window.pywebview.api.on_open_bdi_debug();
 };

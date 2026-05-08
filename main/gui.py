@@ -212,15 +212,6 @@ class JarvisMainGUI:
             self.reset_btn = reset_btn
             reset_btn.pack(side=tk.LEFT, padx=(0, 10))
 
-            # MCU 디버그 버튼
-            debug_btn = self._create_button(
-                control_frame,
-                "🔧 MCU 디버그",
-                self._on_debug_click,
-                COLORS['neon_blue']
-            )
-            debug_btn.pack(side=tk.LEFT, padx=(0, 10))
-
             # BDI 디버그 버튼
             bdi_debug_btn = self._create_button(
                 control_frame,
@@ -471,11 +462,6 @@ class JarvisMainGUI:
         """대화 초기화 버튼 클릭"""
         if "reset_conversation" in self.callbacks:
             self.callbacks["reset_conversation"]()
-    
-    def _on_debug_click(self):
-        """MCU 디버그 버튼 클릭"""
-        if "open_debug" in self.callbacks:
-            self.callbacks["open_debug"]()
     
     def _on_bdi_debug_click(self):
         """BDI 디버그 버튼 클릭"""

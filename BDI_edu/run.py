@@ -1,3 +1,5 @@
+# NOTE: 이 파일은 CLI 테스트 전용 데모 스크립트입니다.
+# 웹 서버 실행은 start_local.bat / start_local.sh 를 사용하세요.
 from belief.state_manager import StateManager
 from belief.knowledge_base import build_kb
 

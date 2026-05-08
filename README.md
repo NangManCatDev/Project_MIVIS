@@ -66,25 +66,14 @@ pip install -r requirements.txt
 python run.py
 ```
 
-### MCU 디버그 인터페이스
-
-```bash
-python debug.py
-```
-
 ### .exe 빌드
 
 ```bash
-# 메인 프로그램
 python build_exe.py
-
-# 디버그 인터페이스
-python build_exe.py debug
 ```
 
 빌드 결과물은 `dist/` 폴더에 생성됩니다:
 - `Javis.exe`: 메인 프로그램
-- `Javis_Debug.exe`: 디버그 인터페이스
 
 ---
 
@@ -104,7 +93,7 @@ python build_exe.py debug
 │  [ 입력창                              ] [전송]      │
 ├─────────────────────────────────────────────────────┤
 │ 🎤 음성 인식 시작  🔊 TTS ON  🔄 대화 초기화        │
-│ 🔧 MCU 디버그  🧠 BDI 디버그  ⚙️ 설정               │
+│ 🧠 BDI 디버그  ⚙️ 설정                              │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -262,7 +251,6 @@ BDI 디버그 창(`🧠 BDI 디버그`)에서 원본 프롬프트, 래핑된 프
 ```
 Project_Javis/
 ├── run.py                          # 메인 진입점
-├── debug.py                        # MCU 디버그 진입점
 ├── config.json                     # 설정 파일 (자동 생성)
 ├── jarvis.log                      # 실행 로그
 ├── jarvis_state.db                 # 대화 상태 SQLite DB
@@ -296,12 +284,6 @@ Project_Javis/
 │   ├── technical.txt
 │   ├── emouto.txt
 │   └── bdi_template.txt            # BDI 래핑 템플릿
-│
-├── debug_interface/                # MCU 디버그 인터페이스
-│   ├── app.py
-│   ├── gui.py
-│   ├── interfaces.py
-│   └── config.py
 │
 ├── unity/                          # Unity 3D 캐릭터 통합
 │   ├── python/                     # Python ↔ Unity 통신 모듈
@@ -382,5 +364,4 @@ LLM 응답의 감정을 분석하여 Unity 3D 캐릭터가 반응하도록 연�
 |----------|------|
 | `jarvis.log` | 전체 실행 로그 (INFO 레벨) |
 | `jarvis_state.db` | 대화 상태 SQLite DB (발화 이력, 세션 정보) |
-| `🔧 MCU 디버그` 버튼 | MCU/블루투스 연결 상태 확인 |
 | `🧠 BDI 디버그` 버튼 | BDI 프롬프트 래핑 상태 확인 |

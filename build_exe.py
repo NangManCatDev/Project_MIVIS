@@ -82,16 +82,6 @@ def build_exe(script_name: str = "run.py", exe_name: str = "Javis", console_mode
         "--noconfirm",
     ] + data_options
 
-    # 디버그 인터페이스 관련 import (debug.py 빌드 시에만)
-    if script_name == "debug.py":
-        options.extend([
-            "--hidden-import=debug_interface",
-            "--hidden-import=debug_interface.interfaces",
-            "--hidden-import=debug_interface.config",
-            "--hidden-import=debug_interface.app",
-            "--hidden-import=debug_interface.gui",
-        ])
-
     # 메인 애플리케이션 관련 import (run.py 빌드 시에만)
     if script_name == "run.py":
         options.extend([
@@ -125,13 +115,6 @@ def build_exe(script_name: str = "run.py", exe_name: str = "Javis", console_mode
             "--hidden-import=webview.platforms.winforms",
             "--collect-data=webview",
         ])
-
-    # 블루투스 / 시리얼 관련 import
-    options.extend([
-        "--hidden-import=serial",
-        "--hidden-import=serial.tools.list_ports",
-        "--hidden-import=serial.tools.list_ports_windows",
-    ])
 
     # 콘솔 모드 설정
     if console_mode:
@@ -173,19 +156,5 @@ def build_main():
     build_exe("run.py", "Javis", console_mode=True)
 
 
-def build_debug():
-    """디버그 인터페이스 빌드"""
-    build_exe("debug.py", "Javis_Debug", console_mode=True)
-
-
 if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) > 1 and sys.argv[1] == "debug":
-        build_debug()
-    else:
-        build_main()
-        print("\n" + "=" * 50)
-        print("디버그 인터페이스를 빌드하려면:")
-        print("  python build_exe.py debug")
-        print("=" * 50)
+    build_main()

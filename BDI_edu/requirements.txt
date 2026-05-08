@@ -3,8 +3,11 @@ openai
 
 fastapi
 uvicorn[standard]
+python-multipart
 email-validator
 bcrypt
 
 networkx
 numpy
+
+pypdf

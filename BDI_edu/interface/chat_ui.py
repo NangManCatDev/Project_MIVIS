@@ -26,14 +26,41 @@ from .nl_to_neo_query import NEOQueryRAG
 from belief.neo_kb_loader import NEOKBLoader
 from belief.state_manager import StateManager
 
-# 로깅 설정 — BDI 파이프라인 상세 출력
+# === 전역 설정 (.env 기반) ===
+from config.settings import settings
+
+# 로깅 설정 — DEBUG 스위치, 콘솔 + 파일 저장
+_log_level = logging.DEBUG if settings.debug else logging.INFO
+_log_format = "[%(asctime)s] %(levelname)s [%(name)s] %(message)s"
+_date_format = "%Y-%m-%d %H:%M:%S"
+
+_handlers: list[logging.Handler] = [logging.StreamHandler()]
+try:
+    from logging.handlers import TimedRotatingFileHandler
+    _app_log = TimedRotatingFileHandler(
+        settings.log_dir / "bdi.log", when="midnight", backupCount=14, encoding="utf-8"
+    )
+    _app_log.setLevel(_log_level)
+    _handlers.append(_app_log)
+
+    _err_log = logging.FileHandler(settings.log_dir / "error.log", encoding="utf-8")
+    _err_log.setLevel(logging.ERROR)
+    _handlers.append(_err_log)
+except Exception as _log_err:  # 파일 로그 실패 시 콘솔만 사용
+    print(f"[warning] 파일 로깅 초기화 실패: {_log_err}")
+
 logging.basicConfig(
-    level=logging.INFO,
-    format="[%(asctime)s] %(levelname)s [%(name)s] %(message)s",
-    datefmt="%H:%M:%S",
+    level=_log_level,
+    format=_log_format,
+    datefmt=_date_format,
+    handlers=_handlers,
     force=True,
 )
 logger = logging.getLogger(__name__)
+logger.info(
+    f"BDI_edu 서버 시작 — debug={settings.debug}, readonly={settings.readonly_protect}, "
+    f"log_dir={settings.log_dir}"
+)
 
 # 외부 라이브러리 로그 레벨 조정 (노이즈 줄이기)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -302,6 +329,14 @@ async def global_exception_handler(request: Request, exc: Exception):
 _static_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static")
 if os.path.isdir(_static_dir):
     app.mount("/static", StaticFiles(directory=_static_dir), name="static")
+
+# 관리자(프롬프트/DB) 라우트 등록
+from .admin_routes import router as admin_router  # noqa: E402
+from .home_routes import router as home_router  # noqa: E402
+from .pdf_routes import router as pdf_router  # noqa: E402
+app.include_router(admin_router)
+app.include_router(home_router)
+app.include_router(pdf_router)
 
 # ==== 헬퍼 함수 ====
 def get_user_state(user_id: str = "default") -> StateManager:
@@ -1872,7 +1907,7 @@ from fastapi.responses import HTMLResponse
 
 @app.get("/chat", response_class=HTMLResponse)
 def chat_page():
-    return """
+    return r"""
     <!DOCTYPE html>
     <html>
     <head>
@@ -2414,6 +2449,26 @@ def chat_page():
                 cursor: pointer; font-size: 12px; transition: background 0.2s;
             }
             .logout-btn:hover { background: rgba(255,255,255,0.2); }
+            /* ── 상단 네비게이션 ─────────────────────────── */
+            .header-top {
+                display: flex; align-items: center; justify-content: space-between;
+                gap: 1rem; padding: 0 20px;
+            }
+            .header-title h1 { margin: 0; }
+            .header-title p { margin: 0.1rem 0 0.3rem; opacity: 0.9; font-size: 13px; }
+            .top-nav { display: flex; gap: 0.4rem; }
+            .top-nav a {
+                color: #fff; text-decoration: none; padding: 0.4rem 0.95rem;
+                border-radius: 20px; font-size: 13px; font-weight: 500;
+                background: rgba(255,255,255,0.1);
+                border: 1px solid rgba(255,255,255,0.25);
+                transition: all 0.15s;
+            }
+            .top-nav a:hover { background: rgba(255,255,255,0.25); }
+            .top-nav a.nav-active {
+                background: rgba(255,255,255,0.3); font-weight: 600;
+                border-color: rgba(255,255,255,0.55);
+            }
         </style>
     </head>
     <body>
@@ -2512,8 +2567,20 @@ def chat_page():
             
             <div class="main-content">
                 <div class="header">
-                    <h1>🎓 BDI Tutor Chat</h1>
-                    <p>한국사 AI 튜터와 대화해보세요</p>
+                    <div class="header-top">
+                        <div class="header-title">
+                            <h1>🎓 BDI Tutor Chat</h1>
+                            <p>한국사 AI 튜터와 대화해보세요</p>
+                        </div>
+                        <nav class="top-nav" id="top-nav">
+                            <a href="/home" class="admin-link" style="display:none">홈</a>
+                            <a href="/chat" class="nav-active">튜터 채팅</a>
+                            <a href="/pdf-study" class="admin-link" style="display:none">PDF 학습</a>
+                            <a href="/history-view" class="admin-link" style="display:none">학습 기록</a>
+                            <a href="/admin/prompts" class="admin-link" style="display:none">프롬프트 관리</a>
+                            <a href="/admin/db" class="admin-link" style="display:none">DB 상태</a>
+                        </nav>
+                    </div>
                     <div class="user-bar">
                         <span id="logged-user-email"></span>
                         <span id="user-level-badge"></span>
@@ -2550,6 +2617,11 @@ def chat_page():
                 document.getElementById("app-container").style.display = "flex";
                 var emailEl = document.getElementById("logged-user-email");
                 if (emailEl) emailEl.textContent = currentUserEmail || "";
+                // 로그인 시 관리자 네비게이션 링크 노출
+                var adminLinks = document.querySelectorAll(".admin-link");
+                for (var i = 0; i < adminLinks.length; i++) {
+                    adminLinks[i].style.display = accessToken ? "inline-block" : "none";
+                }
                 if (!skipWelcome) {
                     generateWelcomeMessage();
                 }
@@ -2844,7 +2916,7 @@ def chat_page():
                         accessToken = data.access_token;
                         currentUserEmail = data.email;
                         saveAuthToStorage();
-                        showApp();
+                        window.location.href = "/home";
                     } else {
                         msgEl.textContent = data.detail || "로그인에 실패했습니다.";
                     }
@@ -2885,7 +2957,7 @@ def chat_page():
                         accessToken = data.access_token;
                         currentUserEmail = data.email;
                         saveAuthToStorage();
-                        showApp();
+                        window.location.href = "/home";
                     } else {
                         msgEl.textContent = data.detail || "회원가입에 실패했습니다.";
                     }

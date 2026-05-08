@@ -1,5 +1,37 @@
 # BDI_EDU
 
+## 0) 실행 방법 (단독 실행)
+
+`BDI_edu/` 폴더만 독립적으로 실행 가능하다.
+
+```bash
+# Windows
+cd BDI_edu
+start_local.bat
+
+# Linux / macOS
+cd BDI_edu
+./start_local.sh
+```
+
+- 공식 진입점: [start_local.bat](start_local.bat) / [start_local.sh](start_local.sh)
+  → 내부적으로 `uvicorn interface.chat_ui:app` 실행
+- 접속 (로그인 후 `/home` 허브로 자동 이동):
+  - 허브: http://localhost:8000/home — 3가지 학습 카드 (튜터 채팅 / PDF 학습 / 학습 기록)
+  - 튜터 채팅: http://localhost:8000/chat
+  - PDF 업로드 학습: http://localhost:8000/pdf-study — 업로드한 PDF 내용을 중심으로 Q&A 및 퀴즈 생성
+  - 학습 기록: http://localhost:8000/history-view — 대화/퀴즈/단원 진행도
+  - 프롬프트 관리: http://localhost:8000/admin/prompts
+  - DB 상태: http://localhost:8000/admin/db
+- 설정: [.env.example](.env.example)을 `.env`로 복사 후 값 채우기
+  - `BDI_DEBUG` — 상세 로그 출력 (기본 false)
+  - `BDI_READONLY_PROTECT` — 프롬프트/DB 쓰기 차단 (기본 true, 발표 안전 모드)
+  - `OPENAI_API_KEY` — OpenAI API 키
+- 로그: `logs/bdi.log` (일자별 rotate), `logs/error.log` (에러만)
+- [run.py](run.py)는 웹서버가 아니라 CLI 테스트 스크립트이다.
+
+---
+
 ## 1) 개요
 본 프로젝트는 **BDI(Belief–Desire–Intention)** 아키텍처를 활용해 학생의 상태(Beliefs)를 추적하고, 명시적 학습목표(Desires)를 기반으로 학습전략(Intentions)을 **선택·생성·실행**하는 AI 튜터를 구축하는 것을 목적으로 한다.
 정확한 의사결정과 설명 가능성을 확보하기 위해 **Knowledge Base + RAG + LLM**을 병행하고, 계획 선택에는 **NLI(Natural Language Inference, 자연어 추론) 기반 검증**, 계획 생성에는 **LLM**을 사용한다.

@@ -51,11 +51,6 @@ class JsApi:
         if cb:
             self._gui.run_on_tk_thread(cb)
 
-    def on_open_debug(self):
-        cb = self._gui.callbacks.get("open_debug")
-        if cb:
-            self._gui.run_on_tk_thread(cb)
-
     def on_open_bdi_debug(self):
         cb = self._gui.callbacks.get("open_bdi_debug")
         if cb:
