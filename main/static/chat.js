@@ -382,10 +382,55 @@ window.handleBdi = function () {
     window.pywebview.api.on_open_bdi_debug();
 };
 
-window.handleBdiEdu = function () {
-    window.pywebview.api.on_open_bdi_edu();
-};
-
 window.handleSettings = function () {
     window.pywebview.api.on_open_settings();
 };
+
+// ─── 모드 토글 (Main Chat / EDU Chat) ───────────────────────────────────
+// 양쪽 모두 DOM/iframe 콘텐츠를 그대로 두고 CSS class 만 토글하므로
+// 전환 시 어느 쪽도 초기화되지 않는다 (유휴 상태로 유지).
+window._jarvisMode = 'main';
+const EDU_BASE = 'http://127.0.0.1:8000';
+
+window.setMode = function (mode) {
+    if (mode !== 'main' && mode !== 'edu') return;
+    if (mode === window._jarvisMode) return;
+
+    document.body.classList.remove('mode-main', 'mode-edu');
+    document.body.classList.add('mode-' + mode);
+
+    var btnMain = document.getElementById('btn-mode-main');
+    var btnEdu  = document.getElementById('btn-mode-edu');
+    if (btnMain) {
+        btnMain.classList.toggle('active', mode === 'main');
+        btnMain.setAttribute('aria-selected', mode === 'main' ? 'true' : 'false');
+    }
+    if (btnEdu) {
+        btnEdu.classList.toggle('active', mode === 'edu');
+        btnEdu.setAttribute('aria-selected', mode === 'edu' ? 'true' : 'false');
+    }
+
+    // EDU 첫 활성화 시 iframe.src 를 lazy 로드 (이후 전환 시에는 그대로 둔다)
+    if (mode === 'edu') {
+        var f = document.getElementById('edu-frame');
+        if (f && !f.dataset.loaded) {
+            f.src = EDU_BASE + '/chat';
+            f.dataset.loaded = '1';
+        }
+    }
+
+    window._jarvisMode = mode;
+};
+
+// ─── EDU 툴바 — iframe 내비게이션 ───────────────────────────────────────
+function eduGoTo(path) {
+    var f = document.getElementById('edu-frame');
+    if (!f) return;
+    f.src = EDU_BASE + path;
+    f.dataset.loaded = '1';
+}
+window.handleEduTutor   = function () { eduGoTo('/chat'); };
+window.handleEduPdf     = function () { eduGoTo('/pdf-study'); };
+window.handleEduHistory = function () { eduGoTo('/history-view'); };
+window.handleEduPrompt  = function () { eduGoTo('/admin/prompts'); };
+window.handleEduDb      = function () { eduGoTo('/admin/db'); };

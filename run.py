@@ -2,20 +2,22 @@
 JARVIS 메인 프로그램
 LLM 기반 대화형 음성 인터페이스
 
-run.py 는 두 개의 UI 를 동시에 기동한다:
-  1. JARVIS 메인 (pywebview) — 대화 / 음성
-  2. visualize_screen (PyQt5) — 보조 IoT 대시보드 (별도 서브프로세스)
+run.py 는 다음 컴포넌트를 동시에 기동한다:
+  1. JARVIS 메인 (pywebview) — Main Chat / EDU Chat 두 모드
+  2. visualize_screen (PyQt5) — 보조 IoT 대시보드 (multiprocessing 서브프로세스)
+  3. BDI_edu (uvicorn) — EDU Chat iframe 의 백엔드 (subprocess.Popen, port 8000)
 
-두 GUI 가 각자 자체 이벤트 루프를 가지므로 visualize_screen 은
-multiprocessing 으로 격리해서 띄운다. 이벤트 IPC(emotion / device 동기화)
-배선은 후속 작업이며 현재는 시작/종료만 연결한다.
+각 보조 컴포넌트는 자체 이벤트 루프를 가지므로 격리된 프로세스로 띄운다.
+이벤트 IPC(emotion / device 동기화) 배선은 후속 작업이며 현재는 시작/종료만 연결.
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import multiprocessing as mp
 import os
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -25,7 +27,90 @@ from main.app import JarvisApp
 
 log = logging.getLogger(__name__)
 
-VISUALIZE_DIR = Path(__file__).resolve().parent / "visualize_screen"
+ROOT          = Path(__file__).resolve().parent
+VISUALIZE_DIR = ROOT / "visualize_screen"
+BDI_EDU_DIR   = ROOT / "BDI_edu"
+CONFIG_PATH   = ROOT / "config.json"
+BDI_EDU_HOST  = "127.0.0.1"
+BDI_EDU_PORT  = 8000
+
+
+# ── Display assignment ──────────────────────────────────────────────────────
+# 메인 UI / 보조 UI 를 어느 모니터에 띄울지는 **설정 다이얼로그의 "UI 설정"**
+# 섹션에서 변경한다 (config.json 의 ui.main_display / ui.visualize_display).
+# 환경변수 JARVIS_MAIN_DISPLAY / JARVIS_VS_DISPLAY 가 있으면 그 값이 우선.
+
+def _load_display_indices() -> tuple[int, int]:
+    """config.json + 환경변수에서 (main, visualize) 디스플레이 인덱스 결정."""
+    main_idx, vs_idx = 0, 1   # 기본값: primary / secondary
+
+    try:
+        if CONFIG_PATH.exists():
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                cfg = json.load(f)
+            ui = cfg.get("ui", {}) if isinstance(cfg, dict) else {}
+            main_idx = int(ui.get("main_display", main_idx))
+            vs_idx   = int(ui.get("visualize_display", vs_idx))
+    except Exception as e:
+        log.debug("config.json 디스플레이 설정 읽기 실패 — 기본값 사용: %s", e)
+
+    # 환경변수 오버라이드 (개발자/테스트용)
+    env_main = os.environ.get("JARVIS_MAIN_DISPLAY")
+    env_vs   = os.environ.get("JARVIS_VS_DISPLAY")
+    if env_main is not None:
+        try: main_idx = int(env_main)
+        except ValueError: pass
+    if env_vs is not None:
+        try: vs_idx = int(env_vs)
+        except ValueError: pass
+
+    return main_idx, vs_idx
+
+
+MAIN_UI_DISPLAY, VISUALIZE_DISPLAY = _load_display_indices()
+
+# 자식 프로세스 (visualize_screen, BDI_edu) 가 동일 값을 읽도록 환경변수에 전파
+os.environ["JARVIS_MAIN_DISPLAY"] = str(MAIN_UI_DISPLAY)
+os.environ["JARVIS_VS_DISPLAY"]   = str(VISUALIZE_DISPLAY)
+log.info("Display 할당 — main=%d, visualize=%d", MAIN_UI_DISPLAY, VISUALIZE_DISPLAY)
+
+
+def _patch_qt_target_screen(target_idx: int) -> None:
+    """QMainWindow.showFullScreen 를 monkey-patch 해서 지정된 스크린에 띄운다.
+
+    visualize_screen/run.py 는 `window.showFullScreen()` 으로 fullscreen 을 호출하는데
+    Qt 는 기본적으로 primary 스크린을 사용한다. 호출 직전에 windowHandle()/move() 로
+    target screen 을 지정해주면 그 모니터에서 fullscreen 으로 표시된다.
+
+    target_idx 가 범위를 벗어나면 0 (primary) 로 폴백.
+    """
+    try:
+        from PyQt5.QtWidgets import QApplication, QMainWindow
+    except Exception:
+        return  # PyQt5 가 없으면 그냥 패스
+
+    _orig_show_fullscreen = QMainWindow.showFullScreen
+
+    def _show_on_target(self):
+        try:
+            screens = QApplication.screens()
+            if screens:
+                idx = max(0, min(target_idx, len(screens) - 1))
+                target = screens[idx]
+                # 윈도우 핸들에 스크린 바인딩 (가능할 경우)
+                handle = self.windowHandle()
+                if handle is not None:
+                    try:
+                        handle.setScreen(target)
+                    except Exception:
+                        pass
+                # 좌표 이동 후 fullscreen → 해당 모니터에서 풀스크린
+                self.move(target.geometry().topLeft())
+        except Exception as e:
+            print(f"[visualize_screen] 디스플레이 지정 실패 (primary 폴백): {e}")
+        return _orig_show_fullscreen(self)
+
+    QMainWindow.showFullScreen = _show_on_target
 
 
 def _run_visualize_screen(ipc_queue) -> None:
@@ -34,6 +119,15 @@ def _run_visualize_screen(ipc_queue) -> None:
     Windows multiprocessing 의 spawn 방식은 자식이 메인 모듈을
     재임포트하므로 이 함수는 모듈 최상위에 있어야 한다.
     """
+    # Windows 에서 PyQt5 가 로드되기 전에 mediapipe 의 native bindings 를
+    # 선점해야 _framework_bindings DLL 초기화 충돌이 안 난다.
+    # _patch_qt_target_screen() 이 PyQt5 를 import 하기 전에 실행되어야 함.
+    if sys.platform == "win32":
+        try:
+            import mediapipe as _mp_preload  # noqa: F401
+        except ImportError:
+            pass
+
     if not VISUALIZE_DIR.exists():
         print(f"[visualize_screen] 디렉토리를 찾을 수 없습니다: {VISUALIZE_DIR}")
         return
@@ -42,6 +136,10 @@ def _run_visualize_screen(ipc_queue) -> None:
     # 파일 경로 기반으로 명시적으로 로드한다.
     sys.path.insert(0, str(VISUALIZE_DIR))   # 내부 의존(theme, ui, app 등) 해석용
     os.chdir(VISUALIZE_DIR)                   # config.json / models/ 상대 경로
+
+    # 디스플레이 지정 — 환경변수에서 읽음 (부모가 설정해 둠)
+    target_display = int(os.environ.get("JARVIS_VS_DISPLAY", "0"))
+    _patch_qt_target_screen(target_display)
 
     vs_run_path = VISUALIZE_DIR / "run.py"
     try:
@@ -104,10 +202,66 @@ def _stop_visualize_screen(proc: "mp.Process | None") -> None:
         log.debug("visualize_screen 종료 중 오류: %s", e)
 
 
+# ── BDI_edu (uvicorn) ────────────────────────────────────────────────────────
+
+
+def _start_bdi_edu() -> "subprocess.Popen | None":
+    """BDI_edu uvicorn 서버를 별도 프로세스로 기동.
+
+    EDU Chat iframe (http://127.0.0.1:8000/chat) 의 백엔드.
+    실패해도 메인 JARVIS 는 계속 진행 (Main Chat 만 동작).
+    """
+    if not BDI_EDU_DIR.exists():
+        log.warning("BDI_edu 디렉토리 없음 — EDU Chat 비활성")
+        return None
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(BDI_EDU_DIR) + os.pathsep + env.get("PYTHONPATH", "")
+
+    creation_flags = 0
+    if os.name == "nt":
+        # Windows: 자식 프로세스를 별도 그룹으로 → 부모 콘솔 Ctrl+C 이벤트로부터 격리
+        creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-m", "uvicorn",
+                "interface.chat_ui:app",
+                "--host", BDI_EDU_HOST,
+                "--port", str(BDI_EDU_PORT),
+            ],
+            cwd=str(BDI_EDU_DIR),
+            env=env,
+            creationflags=creation_flags,
+        )
+        log.info("BDI_edu uvicorn 시작 (pid=%s, %s:%s)",
+                 proc.pid, BDI_EDU_HOST, BDI_EDU_PORT)
+        return proc
+    except Exception as e:
+        log.error("BDI_edu 기동 실패: %s", e)
+        return None
+
+
+def _stop_bdi_edu(proc: "subprocess.Popen | None") -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+    except Exception as e:
+        log.debug("BDI_edu 종료 중 오류: %s", e)
+
+
 def main() -> None:
     """메인 프로그램 진입점"""
     app: JarvisApp | None = None
     vs_proc, _vs_queue = _start_visualize_screen()
+    bdi_proc = _start_bdi_edu()
 
     try:
         app = JarvisApp()
@@ -129,6 +283,7 @@ def main() -> None:
             except Exception:
                 pass
         _stop_visualize_screen(vs_proc)
+        _stop_bdi_edu(bdi_proc)
 
 
 if __name__ == "__main__":

@@ -365,3 +365,10 @@ LLM 응답의 감정을 분석하여 Unity 3D 캐릭터가 반응하도록 연�
 | `jarvis.log` | 전체 실행 로그 (INFO 레벨) |
 | `jarvis_state.db` | 대화 상태 SQLite DB (발화 이력, 세션 정보) |
 | `🧠 BDI 디버그` 버튼 | BDI 프롬프트 래핑 상태 확인 |
+
+
+## 라즈베리파이 배포 시 - 자원절약
+```
+JARVIS_VISION_BACKEND=legacy python run.py
+```
+또는 RPi 의 ~/.bashrc / 서비스 unit 파일에 export JARVIS_VISION_BACKEND=legacy 한 줄 추가

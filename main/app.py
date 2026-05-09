@@ -269,7 +269,6 @@ class JarvisApp:
             self.gui.register_callback("reset_conversation", self._reset_conversation)
             self.gui.register_callback("open_settings", self._open_settings)
             self.gui.register_callback("open_bdi_debug", self._open_bdi_debug)
-            self.gui.register_callback("open_bdi_edu", self._open_bdi_edu)
             self.gui.register_callback("send_chat_message", self._on_chat_message)
             
             # 음성 인식 초기화
@@ -1023,113 +1022,6 @@ class JarvisApp:
             if self.gui:
                 self.gui.add_jarvis_message(f"BDI 디버그 창 열기 오류: {e}")
 
-    def _open_bdi_edu(self):
-        """BDI-EDU 로컬 서버 시작 후 브라우저 열기"""
-        import subprocess
-        import sys
-        import time
-        import socket
-        import webbrowser
-        from pathlib import Path
-
-        BDI_EDU_PORT = 8000
-        BDI_EDU_URL = f"http://localhost:{BDI_EDU_PORT}/chat"
-        bdi_edu_dir = Path(__file__).parent.parent / "BDI_edu"
-
-        def _port_responding(port: int) -> bool:
-            """포트가 실제로 HTTP 응답을 주는지 확인"""
-            try:
-                import urllib.request
-                with urllib.request.urlopen(
-                    f"http://localhost:{port}/health", timeout=2
-                ) as r:
-                    return r.status == 200
-            except Exception:
-                return False
-
-        def _port_in_use(port: int) -> bool:
-            try:
-                with socket.create_connection(("localhost", port), timeout=0.5):
-                    return True
-            except OSError:
-                return False
-
-        def _kill_port(port: int):
-            """포트를 사용 중인 프로세스를 강제 종료"""
-            try:
-                result = subprocess.run(
-                    ["netstat", "-ano"],
-                    capture_output=True, text=True
-                )
-                for line in result.stdout.splitlines():
-                    if f":{port}" in line and "LISTENING" in line:
-                        pid = line.strip().split()[-1]
-                        subprocess.run(["taskkill", "/F", "/PID", pid],
-                                       capture_output=True)
-                        self.logger.info(f"BDI-EDU: 포트 {port} 점유 프로세스(PID {pid}) 종료")
-            except Exception as e:
-                self.logger.warning(f"포트 정리 실패: {e}")
-
-        # 우리가 시작한 프로세스가 살아있고 정상 응답하면 그냥 열기
-        proc: subprocess.Popen = getattr(self, "_bdi_edu_process", None)
-        if proc is not None and proc.poll() is None and _port_responding(BDI_EDU_PORT):
-            if self.gui:
-                self.gui.add_jarvis_message(f"BDI-EDU 서버가 이미 실행 중입니다.\n{BDI_EDU_URL}")
-            webbrowser.open(BDI_EDU_URL)
-            return
-
-        # 포트가 사용 중이지만 응답 없는 경우 → 좀비 프로세스 정리
-        if _port_in_use(BDI_EDU_PORT):
-            self.logger.warning(f"포트 {BDI_EDU_PORT} 이미 사용 중 (응답 없음) — 정리 후 재시작")
-            if proc is not None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-            _kill_port(BDI_EDU_PORT)
-            time.sleep(1)
-
-        if not bdi_edu_dir.exists():
-            if self.gui:
-                self.gui.add_jarvis_message("BDI_edu 디렉토리를 찾을 수 없습니다.")
-            return
-
-        if self.gui:
-            self.gui.add_jarvis_message("BDI-EDU 서버를 시작하는 중입니다...")
-
-        try:
-            import os as _os
-            env = {**_os.environ, "PYTHONPATH": str(bdi_edu_dir)}
-            self._bdi_edu_process = subprocess.Popen(
-                [sys.executable, "-m", "uvicorn",
-                 "interface.chat_ui:app",
-                 "--host", "0.0.0.0",
-                 "--port", str(BDI_EDU_PORT)],
-                cwd=str(bdi_edu_dir),
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self.logger.info(f"BDI-EDU 서버 시작 (PID {self._bdi_edu_process.pid})")
-
-            # 서버가 응답할 때까지 최대 8초 대기
-            for _ in range(16):
-                time.sleep(0.5)
-                if _port_responding(BDI_EDU_PORT):
-                    break
-
-            webbrowser.open(BDI_EDU_URL)
-            if self.gui:
-                self.gui.add_jarvis_message(
-                    f"BDI-EDU 서버가 시작되었습니다.\n"
-                    f"브라우저: {BDI_EDU_URL}\n"
-                    f"API 문서: http://localhost:{BDI_EDU_PORT}/docs"
-                )
-        except Exception as e:
-            self.logger.error(f"BDI-EDU 서버 시작 실패: {e}")
-            if self.gui:
-                self.gui.add_jarvis_message(f"BDI-EDU 서버 시작 실패: {e}")
-
     def _on_settings_save(self, new_config: Dict[str, Any]):
         """설정 저장 콜백"""
         try:
@@ -1513,12 +1405,6 @@ class JarvisApp:
         
         if self.lipsync_handler:
             self.lipsync_handler.stop_capture()
-        
-        # BDI-EDU 서버 종료
-        bdi_edu_proc = getattr(self, "_bdi_edu_process", None)
-        if bdi_edu_proc and bdi_edu_proc.poll() is None:
-            bdi_edu_proc.terminate()
-            self.logger.info("BDI-EDU 서버 종료")
 
         if self.gui:
             self.gui.close()

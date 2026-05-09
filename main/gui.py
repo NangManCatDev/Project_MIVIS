@@ -1074,9 +1074,9 @@ class SettingsWindow:
         section = self._create_section_frame(parent, "UI 설정")
         inner = tk.Frame(section, bg=COLORS['bg_panel'])
         inner.pack(fill=tk.BOTH, expand=True, padx=15, pady=(0, 15))
-        
+
         ui_config = self.current_config.get("ui", {})
-        
+
         # 윈도우 너비
         width_label = tk.Label(
             inner,
@@ -1087,7 +1087,7 @@ class SettingsWindow:
             anchor='w'
         )
         width_label.grid(row=0, column=0, sticky='w', pady=(0, 5))
-        
+
         self.width_var = tk.StringVar(value=str(ui_config.get("window_width", 1000)))
         width_entry = tk.Entry(
             inner,
@@ -1101,7 +1101,7 @@ class SettingsWindow:
             width=15
         )
         width_entry.grid(row=0, column=1, sticky='w', pady=(0, 15))
-        
+
         # 윈도우 높이
         height_label = tk.Label(
             inner,
@@ -1112,7 +1112,7 @@ class SettingsWindow:
             anchor='w'
         )
         height_label.grid(row=1, column=0, sticky='w', pady=(0, 5))
-        
+
         self.height_var = tk.StringVar(value=str(ui_config.get("window_height", 700)))
         height_entry = tk.Entry(
             inner,
@@ -1126,7 +1126,89 @@ class SettingsWindow:
             width=15
         )
         height_entry.grid(row=1, column=1, sticky='w', pady=(0, 15))
-    
+
+        # ── 디스플레이 배치 ─────────────────────────────────────────
+        # 연결된 모니터 enumerate (webview.screens 사용 — pywebview 가 부모 process 에 이미 임포트됨)
+        try:
+            import webview as _webview
+            screens = list(_webview.screens)
+        except Exception:
+            screens = []
+
+        if screens:
+            display_values = [
+                f"디스플레이 {i+1} ({s.width}×{s.height})"
+                + (" — 주" if i == 0 else "")
+                for i, s in enumerate(screens)
+            ]
+        else:
+            display_values = ["디스플레이 1 (감지 실패 — 주)"]
+
+        def _clamp(idx: int) -> int:
+            if not display_values:
+                return 0
+            return max(0, min(idx, len(display_values) - 1))
+
+        # 메인 UI 디스플레이
+        main_disp_label = tk.Label(
+            inner,
+            text="메인 UI 디스플레이:",
+            bg=COLORS['bg_panel'],
+            fg=COLORS['text_primary'],
+            font=('Consolas', 10),
+            anchor='w'
+        )
+        main_disp_label.grid(row=2, column=0, sticky='w', pady=(0, 5))
+
+        self.main_display_var = tk.StringVar()
+        self.main_display_combo = ttk.Combobox(
+            inner,
+            textvariable=self.main_display_var,
+            values=display_values,
+            state="readonly",
+            width=32,
+            font=('Consolas', 10),
+            style='Jarvis.TCombobox'
+        )
+        self.main_display_combo.grid(row=2, column=1, sticky='w', pady=(0, 8))
+        self.main_display_combo.current(_clamp(int(ui_config.get("main_display", 0))))
+
+        # 보조 UI 디스플레이 (visualize_screen)
+        vs_disp_label = tk.Label(
+            inner,
+            text="보조 UI 디스플레이:",
+            bg=COLORS['bg_panel'],
+            fg=COLORS['text_primary'],
+            font=('Consolas', 10),
+            anchor='w'
+        )
+        vs_disp_label.grid(row=3, column=0, sticky='w', pady=(0, 5))
+
+        self.visualize_display_var = tk.StringVar()
+        self.visualize_display_combo = ttk.Combobox(
+            inner,
+            textvariable=self.visualize_display_var,
+            values=display_values,
+            state="readonly",
+            width=32,
+            font=('Consolas', 10),
+            style='Jarvis.TCombobox'
+        )
+        self.visualize_display_combo.grid(row=3, column=1, sticky='w', pady=(0, 5))
+        # 기본값: 모니터 2개 이상이면 두 번째, 아니면 첫 번째
+        default_vs = 1 if len(display_values) > 1 else 0
+        self.visualize_display_combo.current(_clamp(int(ui_config.get("visualize_display", default_vs))))
+
+        hint_label = tk.Label(
+            inner,
+            text="※ 디스플레이 변경은 다음 실행부터 적용됩니다.",
+            bg=COLORS['bg_panel'],
+            fg=COLORS['text_secondary'],
+            font=('Consolas', 8),
+            anchor='w'
+        )
+        hint_label.grid(row=4, column=0, columnspan=2, sticky='w', pady=(0, 10))
+
     def _create_calendar_section(self, parent):
         """캘린더 설정 섹션"""
         section = self._create_section_frame(parent, "구글 캘린더 설정")
@@ -2108,7 +2190,9 @@ class SettingsWindow:
                 "tts": tts_config,
                 "ui": {
                     "window_width": int(self.width_var.get()),
-                    "window_height": int(self.height_var.get())
+                    "window_height": int(self.height_var.get()),
+                    "main_display": int(self.main_display_combo.current()) if hasattr(self, 'main_display_combo') else 0,
+                    "visualize_display": int(self.visualize_display_combo.current()) if hasattr(self, 'visualize_display_combo') else 1,
                 }
             }
             

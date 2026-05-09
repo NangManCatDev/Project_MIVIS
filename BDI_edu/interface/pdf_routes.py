@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 from config.settings import settings
+from ._layout_shared import inject_topbar
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -667,17 +668,7 @@ _PDF_STUDY_HTML = r"""<!DOCTYPE html>
 <style>
 * { box-sizing: border-box; }
 body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#f5f7fb; color:#1f2937; height:100vh; display:flex; flex-direction:column; }
-.topbar { display:flex; align-items:center; gap:1.25rem; padding:0.85rem 1.5rem;
-          background:linear-gradient(135deg,#667eea 0%,#764ba2 100%); color:#fff; box-shadow:0 2px 8px rgba(0,0,0,0.12); flex-shrink:0; }
-.topbar .brand { font-weight:700; font-size:1.05rem; }
-.topbar nav { display:flex; gap:0.4rem; flex:1; }
-.topbar nav a { color:#fff; text-decoration:none; padding:0.4rem 0.9rem; border-radius:18px;
-                font-size:0.85rem; background:rgba(255,255,255,0.1); border:1px solid rgba(255,255,255,0.25); }
-.topbar nav a:hover { background:rgba(255,255,255,0.25); }
-.topbar nav a.active { background:rgba(255,255,255,0.3); font-weight:600; }
-.topbar .user { font-size:0.85rem; display:flex; gap:0.5rem; align-items:center; }
-.topbar .user button { background:rgba(255,255,255,0.2); border:1px solid rgba(255,255,255,0.4);
-                       color:#fff; padding:0.3rem 0.8rem; border-radius:16px; cursor:pointer; font-size:0.78rem; }
+/*__TOPBAR_CSS__*/
 
 /* 메인 3단 레이아웃 */
 .main { flex:1; display:flex; min-height:0; }
@@ -743,20 +734,11 @@ body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#
 .quiz-q .expl.show { display:block; }
 .modal .close { float:right; background:transparent; border:none; font-size:1.4rem; cursor:pointer; color:#94a3b8; }
 </style>
+<!-- visualize_screen 디자인 언어 적용 (override layer) -->
+<link rel="stylesheet" href="/static/jarvis-theme.css">
 </head>
 <body>
-<div class="topbar">
-  <div class="brand">🎓 BDI Tutor</div>
-  <nav>
-    <a href="/home">홈</a>
-    <a href="/chat">튜터 채팅</a>
-    <a href="/pdf-study" class="active">PDF 학습</a>
-    <a href="/history-view">학습 기록</a>
-    <a href="/admin/prompts">프롬프트 관리</a>
-    <a href="/admin/db">DB 상태</a>
-  </nav>
-  <div class="user" id="userBar"></div>
-</div>
+<!--__TOPBAR_HTML__-->
 
 <div class="main">
   <!-- 좌측: PDF 목록 -->
@@ -821,16 +803,8 @@ body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#
 
 <script>
 const TOKEN = localStorage.getItem('bdi_access_token') || '';
-const EMAIL = localStorage.getItem('bdi_user_email') || '';
 if (!TOKEN) { location.href = '/chat'; }
-
-document.getElementById('userBar').innerHTML =
-  (EMAIL ? '<span>' + EMAIL + '</span>' : '') +
-  '<button onclick="logout()">로그아웃</button>';
-function logout() {
-  fetch('/auth/logout', { method:'POST', headers:{'Authorization':'Bearer '+TOKEN} }).catch(()=>{});
-  localStorage.clear(); location.href = '/chat';
-}
+/*__TOPBAR_SCRIPT__*/
 function authHeaders(extra) {
   return Object.assign({'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'}, extra||{});
 }
@@ -1044,4 +1018,4 @@ loadPdfList();
 
 @router.get("/pdf-study", response_class=HTMLResponse)
 def pdf_study_page() -> str:
-    return _PDF_STUDY_HTML
+    return inject_topbar(_PDF_STUDY_HTML)

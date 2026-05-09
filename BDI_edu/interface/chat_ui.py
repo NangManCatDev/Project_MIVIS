@@ -23,6 +23,7 @@ from typing import Dict, Any, Optional, List
 # 내부 로직 import
 from .bdi_flow_components import BDIFlowOrchestrator
 from .nl_to_neo_query import NEOQueryRAG
+from ._layout_shared import inject_topbar
 from belief.neo_kb_loader import NEOKBLoader
 from belief.state_manager import StateManager
 
@@ -1907,7 +1908,7 @@ from fastapi.responses import HTMLResponse
 
 @app.get("/chat", response_class=HTMLResponse)
 def chat_page():
-    return r"""
+    return inject_topbar(r"""
     <!DOCTYPE html>
     <html>
     <head>
@@ -1916,21 +1917,22 @@ def chat_page():
         <meta charset="utf-8"/>
         <title>BDI Tutor Chat</title>
         <style>
-            body { 
-                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
-                margin: 0; 
-                padding: 20px; 
+            /*__TOPBAR_CSS__*/
+            body {
+                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+                margin: 0;
+                padding: 0;
                 background-color: #f5f5f5;
             }
             .container {
                 max-width: 1200px;
-                margin: 0 auto;
+                margin: 20px auto;
                 background: white;
                 border-radius: 10px;
                 box-shadow: 0 2px 10px rgba(0,0,0,0.1);
                 overflow: hidden;
                 display: flex;
-                height: calc(100vh - 40px);
+                height: calc(100vh - 40px - 56px);
             }
             .main-content {
                 flex: 1;
@@ -1943,20 +1945,6 @@ def chat_page():
                 border-left: 2px solid #dee2e6;
                 display: flex;
                 flex-direction: column;
-            }
-            .header {
-                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                color: white;
-                padding: 20px;
-                text-align: center;
-            }
-            .header h1 {
-                margin: 0;
-                font-size: 24px;
-            }
-            .header p {
-                margin: 5px 0 0 0;
-                opacity: 0.9;
             }
             #chat-box {
                 border: none;
@@ -2436,42 +2424,12 @@ def chat_page():
             .level-bar-fill { height:100%; border-radius:3px;
                 background:linear-gradient(90deg,#667eea,#764ba2); transition:width 0.5s; }
             /* ── 앱 상단 사용자 바 ─────────────────────────── */
-            .user-bar {
-                display: flex; align-items: center; justify-content: flex-end;
-                gap: 10px; padding: 8px 20px;
-                background: rgba(255,255,255,0.15);
-                border-bottom: 1px solid rgba(255,255,255,0.2);
-            }
-            .user-bar span { color: white; font-size: 13px; opacity: 0.9; }
-            .logout-btn {
-                padding: 4px 14px; border: 1px solid rgba(255,255,255,0.6);
-                background: transparent; color: white; border-radius: 12px;
-                cursor: pointer; font-size: 12px; transition: background 0.2s;
-            }
-            .logout-btn:hover { background: rgba(255,255,255,0.2); }
-            /* ── 상단 네비게이션 ─────────────────────────── */
-            .header-top {
-                display: flex; align-items: center; justify-content: space-between;
-                gap: 1rem; padding: 0 20px;
-            }
-            .header-title h1 { margin: 0; }
-            .header-title p { margin: 0.1rem 0 0.3rem; opacity: 0.9; font-size: 13px; }
-            .top-nav { display: flex; gap: 0.4rem; }
-            .top-nav a {
-                color: #fff; text-decoration: none; padding: 0.4rem 0.95rem;
-                border-radius: 20px; font-size: 13px; font-weight: 500;
-                background: rgba(255,255,255,0.1);
-                border: 1px solid rgba(255,255,255,0.25);
-                transition: all 0.15s;
-            }
-            .top-nav a:hover { background: rgba(255,255,255,0.25); }
-            .top-nav a.nav-active {
-                background: rgba(255,255,255,0.3); font-weight: 600;
-                border-color: rgba(255,255,255,0.55);
-            }
         </style>
+        <!-- visualize_screen 디자인 언어 적용 (override layer) -->
+        <link rel="stylesheet" href="/static/jarvis-theme.css">
     </head>
     <body>
+        <!--__TOPBAR_HTML__-->
         <!-- ── 로그인 페이지 ── -->
         <div id="login-page">
             <div class="login-card">
@@ -2566,28 +2524,6 @@ def chat_page():
             </div>
             
             <div class="main-content">
-                <div class="header">
-                    <div class="header-top">
-                        <div class="header-title">
-                            <h1>🎓 BDI Tutor Chat</h1>
-                            <p>한국사 AI 튜터와 대화해보세요</p>
-                        </div>
-                        <nav class="top-nav" id="top-nav">
-                            <a href="/home" class="admin-link" style="display:none">홈</a>
-                            <a href="/chat" class="nav-active">튜터 채팅</a>
-                            <a href="/pdf-study" class="admin-link" style="display:none">PDF 학습</a>
-                            <a href="/history-view" class="admin-link" style="display:none">학습 기록</a>
-                            <a href="/admin/prompts" class="admin-link" style="display:none">프롬프트 관리</a>
-                            <a href="/admin/db" class="admin-link" style="display:none">DB 상태</a>
-                        </nav>
-                    </div>
-                    <div class="user-bar">
-                        <span id="logged-user-email"></span>
-                        <span id="user-level-badge"></span>
-                        <button class="logout-btn" id="logout-btn">로그아웃</button>
-                    </div>
-                </div>
-
                 <div id="chat-box">
                     <div class="message bot">
                         안녕하세요! 한국사 AI 튜터입니다. 궁금한 한국사 질문을 해주세요.
@@ -2604,6 +2540,8 @@ def chat_page():
         </div>
 
         <script>
+            /*__TOPBAR_SCRIPT__*/
+
             // ── 전역 변수 ──────────────────────────────────────
             var debugLogs = [];
             var quizHistory = [];
@@ -3791,7 +3729,7 @@ def chat_page():
         </script>
     </body>
     </html>
-    """
+    """)
 
 if __name__ == "__main__":
     main()

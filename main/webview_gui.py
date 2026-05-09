@@ -21,6 +21,32 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 
 
+def _resolve_target_screen(idx):
+    """주어진 인덱스 idx 에 해당하는 webview.Screen 을 반환.
+
+    인덱스 범위 초과 / API 미지원 시 None 반환 (pywebview 가 primary 사용).
+    """
+    if idx is None:
+        return None
+    try:
+        idx = int(idx)
+    except (TypeError, ValueError):
+        return None
+    try:
+        screens = list(webview.screens)
+    except Exception as e:
+        logger.debug(f"webview.screens 조회 실패: {e}")
+        return None
+    if not screens:
+        return None
+    if idx < 0 or idx >= len(screens):
+        logger.warning(
+            f"main_display={idx} 가 범위(0~{len(screens)-1})를 벗어남 — primary 폴백"
+        )
+        return screens[0]
+    return screens[idx]
+
+
 class JsApi:
     """JavaScript → Python 브리지 클래스"""
 
@@ -55,11 +81,6 @@ class JsApi:
         cb = self._gui.callbacks.get("open_bdi_debug")
         if cb:
             self._gui.run_on_tk_thread(cb)
-
-    def on_open_bdi_edu(self):
-        cb = self._gui.callbacks.get("open_bdi_edu")
-        if cb:
-            threading.Thread(target=cb, daemon=True).start()
 
     def get_map_client_id(self) -> str:
         naver_cfg = self._gui.config.get("naver", {})
@@ -112,7 +133,9 @@ class JarvisWebGUI:
 
             js_api = JsApi(self)
             html_path = (STATIC_DIR / "index.html").as_uri()
-            self._webview_window = webview.create_window(
+
+            # 디스플레이 지정 — run.py 의 MAIN_UI_DISPLAY 가 환경변수로 전달됨
+            create_kwargs: Dict[str, Any] = dict(
                 title="JARVIS - Just A Rather Very Intelligent System",
                 url=html_path,
                 js_api=js_api,
@@ -122,6 +145,13 @@ class JarvisWebGUI:
                 background_color='#0a0a0a',
                 text_select=True,
             )
+            # 디스플레이 지정은 config.json 의 ui.main_display 에서 읽음 (설정 다이얼로그로 변경)
+            main_display_idx = self.config.get("ui", {}).get("main_display", 0)
+            target_screen = _resolve_target_screen(main_display_idx)
+            if target_screen is not None:
+                create_kwargs["screen"] = target_screen
+
+            self._webview_window = webview.create_window(**create_kwargs)
             self._webview_window.events.closing += self._on_window_closing
 
             return True

@@ -19,6 +19,12 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from config.settings import settings
+from ._layout_shared import (
+    NAV_LINKS_ADMIN,
+    TOPBAR_CSS,
+    TOPBAR_SCRIPT,
+    topbar_html,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -285,15 +291,7 @@ def _render_page(title: str, body: str) -> str:
 <style>
 * {{ box-sizing: border-box; }}
 body {{ margin:0; font-family:'Segoe UI',-apple-system,sans-serif; background:#f5f7fb; color:#1f2937; }}
-.topbar {{ display:flex; align-items:center; gap:1.5rem; padding:0.85rem 1.5rem; background:linear-gradient(135deg,#667eea 0%,#764ba2 100%); color:#fff; box-shadow:0 2px 6px rgba(0,0,0,0.15); }}
-.topbar .brand {{ font-weight:700; font-size:1.05rem; }}
-.topbar nav {{ display:flex; gap:0.5rem; flex:1; }}
-.topbar nav a {{ color:#fff; text-decoration:none; padding:0.35rem 0.85rem; border-radius:6px; font-size:0.9rem; opacity:0.85; transition:all 0.15s; }}
-.topbar nav a:hover {{ background:rgba(255,255,255,0.15); opacity:1; }}
-.topbar nav a.active {{ background:rgba(255,255,255,0.25); opacity:1; font-weight:600; }}
-.topbar .user {{ font-size:0.85rem; opacity:0.9; }}
-.topbar .user button {{ margin-left:0.75rem; background:rgba(255,255,255,0.18); border:none; color:#fff; padding:0.35rem 0.75rem; border-radius:5px; cursor:pointer; }}
-.topbar .user button:hover {{ background:rgba(255,255,255,0.3); }}
+{TOPBAR_CSS}
 .container {{ max-width:1400px; margin:1.5rem auto; padding:0 1.25rem; }}
 .card {{ background:#fff; border-radius:10px; padding:1.25rem; box-shadow:0 1px 3px rgba(0,0,0,0.08); }}
 .readonly-banner {{ background:#fef3c7; color:#92400e; padding:0.6rem 1rem; border-radius:8px; margin-bottom:1rem; font-size:0.9rem; }}
@@ -324,42 +322,20 @@ input[type=text] {{ width:100%; padding:0.55rem 0.75rem; border:1px solid #cbd5e
 .toast {{ position:fixed; bottom:1.5rem; right:1.5rem; background:#1f2937; color:#fff; padding:0.75rem 1.25rem; border-radius:8px; box-shadow:0 4px 12px rgba(0,0,0,0.2); opacity:0; transition:opacity 0.2s; }}
 .toast.show {{ opacity:1; }}
 </style>
+<!-- visualize_screen 디자인 언어 적용 (override layer) -->
+<link rel="stylesheet" href="/static/jarvis-theme.css">
 </head>
 <body>
-<div class="topbar">
-  <div class="brand">🎓 BDI Tutor</div>
-  <nav id="navBar">
-    <a href="/chat">튜터 채팅</a>
-    <a href="/admin/prompts">프롬프트 관리</a>
-    <a href="/admin/db">DB 상태</a>
-  </nav>
-  <div class="user" id="userBar"></div>
-</div>
+{topbar_html(NAV_LINKS_ADMIN)}
 <div class="container">{body}</div>
 <div class="toast" id="toast"></div>
 <script>
 const token = localStorage.getItem('bdi_access_token') || '';
-const email = localStorage.getItem('bdi_user_email') || '';
 if (!token) {{
   alert('로그인이 필요합니다. /chat 으로 이동합니다.');
   location.href = '/chat';
 }}
-document.getElementById('userBar').innerHTML =
-  (email ? `<span>${{email}}</span>` : '') +
-  `<button onclick="logout()">로그아웃</button>`;
-function logout() {{
-  localStorage.removeItem('bdi_access_token');
-  localStorage.removeItem('bdi_user_email');
-  location.href = '/chat';
-}}
-// 현재 페이지 강조
-document.querySelectorAll('#navBar a').forEach(a => {{
-  if (location.pathname.startsWith(a.getAttribute('href')) && a.getAttribute('href') !== '/chat') {{
-    a.classList.add('active');
-  }} else if (a.getAttribute('href') === '/chat' && location.pathname === '/chat') {{
-    a.classList.add('active');
-  }}
-}});
+{TOPBAR_SCRIPT}
 function authHeaders() {{ return {{ 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' }}; }}
 function toast(msg) {{
   const t = document.getElementById('toast');

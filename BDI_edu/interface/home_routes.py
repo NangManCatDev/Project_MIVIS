@@ -13,6 +13,7 @@ from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import HTMLResponse
 
 from config.settings import settings
+from ._layout_shared import TOPBAR_CSS, TOPBAR_SCRIPT, topbar_html
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -140,21 +141,7 @@ def _layout(title: str, body: str, extra_head: str = "") -> str:
 * {{ box-sizing: border-box; }}
 body {{ margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif;
        background:linear-gradient(135deg,#f5f7fb 0%,#eef2ff 100%); color:#1f2937; min-height:100vh; }}
-.topbar {{ display:flex; align-items:center; gap:1.25rem; padding:0.85rem 1.5rem;
-          background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);
-          color:#fff; box-shadow:0 2px 10px rgba(0,0,0,0.12); }}
-.topbar .brand {{ font-weight:700; font-size:1.1rem; }}
-.topbar nav {{ display:flex; gap:0.4rem; flex:1; }}
-.topbar nav a {{ color:#fff; text-decoration:none; padding:0.45rem 0.95rem;
-                border-radius:20px; font-size:0.88rem; font-weight:500;
-                background:rgba(255,255,255,0.1); border:1px solid rgba(255,255,255,0.25);
-                transition:all 0.15s; }}
-.topbar nav a:hover {{ background:rgba(255,255,255,0.25); }}
-.topbar nav a.active {{ background:rgba(255,255,255,0.3); font-weight:600; }}
-.topbar .user {{ font-size:0.85rem; opacity:0.9; display:flex; align-items:center; gap:0.75rem; }}
-.topbar .user button {{ background:rgba(255,255,255,0.18); border:1px solid rgba(255,255,255,0.4);
-                       color:#fff; padding:0.35rem 0.85rem; border-radius:18px; cursor:pointer; font-size:0.8rem; }}
-.topbar .user button:hover {{ background:rgba(255,255,255,0.3); }}
+{TOPBAR_CSS}
 .container {{ max-width:1280px; margin:2rem auto; padding:0 1.5rem; }}
 .card {{ background:#fff; border-radius:14px; padding:1.5rem; box-shadow:0 2px 8px rgba(0,0,0,0.06); }}
 h1 {{ margin-top:0; }}
@@ -163,38 +150,17 @@ h1 {{ margin-top:0; }}
          opacity:0; transition:opacity 0.2s; z-index:9999; }}
 .toast.show {{ opacity:1; }}
 </style>
+<!-- visualize_screen 디자인 언어 적용 (override layer) -->
+<link rel="stylesheet" href="/static/jarvis-theme.css">
 </head>
 <body>
-<div class="topbar">
-  <div class="brand">🎓 BDI Tutor</div>
-  <nav id="navBar">
-    <a href="/home">홈</a>
-    <a href="/chat">튜터 채팅</a>
-    <a href="/pdf-study">PDF 학습</a>
-    <a href="/history-view">학습 기록</a>
-    <a href="/admin/prompts">프롬프트 관리</a>
-    <a href="/admin/db">DB 상태</a>
-  </nav>
-  <div class="user" id="userBar"></div>
-</div>
+{topbar_html()}
 <div class="container">{body}</div>
 <div class="toast" id="toast"></div>
 <script>
 const TOKEN = localStorage.getItem('bdi_access_token') || '';
-const EMAIL = localStorage.getItem('bdi_user_email') || '';
 if (!TOKEN) {{ location.href = '/chat'; }}
-document.getElementById('userBar').innerHTML =
-  (EMAIL ? '<span>' + EMAIL + '</span>' : '') +
-  '<button onclick="logout()">로그아웃</button>';
-function logout() {{
-  fetch('/auth/logout', {{ method:'POST', headers:{{'Authorization':'Bearer '+TOKEN}} }}).catch(()=>{{}});
-  localStorage.removeItem('bdi_access_token');
-  localStorage.removeItem('bdi_user_email');
-  location.href = '/chat';
-}}
-document.querySelectorAll('#navBar a').forEach(a => {{
-  if (a.getAttribute('href') === location.pathname) a.classList.add('active');
-}});
+{TOPBAR_SCRIPT}
 function authHeaders(extra) {{
   return Object.assign({{'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'}}, extra||{{}});
 }}
