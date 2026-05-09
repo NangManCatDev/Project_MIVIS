@@ -260,11 +260,11 @@ def _stop_bdi_edu(proc: "subprocess.Popen | None") -> None:
 def main() -> None:
     """메인 프로그램 진입점"""
     app: JarvisApp | None = None
-    vs_proc, _vs_queue = _start_visualize_screen()
+    vs_proc, vs_queue = _start_visualize_screen()
     bdi_proc = _start_bdi_edu()
 
     try:
-        app = JarvisApp()
+        app = JarvisApp(ipc_queue=vs_queue)
         app.start()
     except KeyboardInterrupt:
         print("\nJARVIS가 사용자에 의해 중단되었습니다.")

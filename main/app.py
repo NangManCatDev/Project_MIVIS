@@ -59,7 +59,10 @@ except ImportError:
 class JarvisApp:
     """JARVIS 메인 애플리케이션"""
     
-    def __init__(self, config_path: str = "config.json"):
+    def __init__(self, config_path: str = "config.json", ipc_queue=None):
+        # ipc_queue: visualize_screen 서브프로세스로 LLM/TTS 이벤트를 전달하는
+        # multiprocessing.Queue. 없으면 push 호출이 no-op.
+        self._vs_queue = ipc_queue
         # 항상 절대 경로로 변환 (CWD 변경에 영향받지 않도록)
         p = Path(config_path)
         if not p.is_absolute():
@@ -814,12 +817,26 @@ class JarvisApp:
         thread = threading.Thread(target=self._llm_chat_thread, args=(message,), daemon=True)
         thread.start()
     
+    def _push_visualize(self, msg_type: str, data: dict | None = None) -> None:
+        """visualize_screen 서브프로세스로 이벤트 메시지를 전송.
+
+        큐가 None 이거나 put 실패 시 조용히 무시 — Main UI 동작 영향 없음.
+        """
+        q = self._vs_queue
+        if q is None:
+            return
+        try:
+            q.put_nowait({"type": msg_type, "data": dict(data or {})})
+        except Exception:
+            pass
+
     def _llm_chat_thread(self, message: str):
         """LLM 대화 스레드 (스트리밍 모드)"""
+        streaming_started = [False]
         try:
             # 스트리밍 콜백 함수
             full_response = [""]  # 클로저를 위한 리스트 사용
-            
+
             def on_chunk(chunk: str):
                 """스트리밍 청크 처리"""
                 full_response[0] += chunk
@@ -827,17 +844,21 @@ class JarvisApp:
                     # 첫 청크면 메시지 시작
                     if len(full_response[0]) == len(chunk):
                         self.gui.start_jarvis_message_streaming()
+                        # Second UI 의 VRM 아바타에게 응답 시작 알림 (한 번만)
+                        if not streaming_started[0]:
+                            self._push_visualize("llm_streaming", {"phase": "start"})
+                            streaming_started[0] = True
                     # 텍스트 추가
                     self.gui.append_to_last_message(chunk)
-            
+
             # 스트리밍 모드로 LLM 호출
             response = self.llm_client.chat_stream(message, on_chunk=on_chunk)
-            
+
             # 스트리밍 완료 후 처리
             if response and self.gui:
                 # 메시지 완료 (줄바꿈 추가)
                 self.gui.finish_last_message()
-                
+
                 # 생각 중 표시 해제 (텍스트가 이미 표시되었으므로)
                 self.gui.set_thinking(False)
                 
@@ -876,20 +897,29 @@ class JarvisApp:
             if self.gui:
                 self.gui.set_thinking(False)
                 self.gui.add_jarvis_message("응답 생성 중 오류가 발생했습니다.")
+        finally:
+            # start 를 발행했으면 반드시 end 를 균형있게 발행 (예외/실패 경로 포함).
+            if streaming_started[0]:
+                self._push_visualize("llm_streaming", {"phase": "end"})
     
     def _speak_with_lipsync(self, text: str):
         """TTS 및 립싱크 처리 (별도 스레드에서 실행)"""
         if not self.tts_enabled:
             return
+        if not self.voice_synthesis:
+            return
+        # 이 함수 자체가 daemon 스레드에서 호출되므로 speak 를 sync 모드로 돌려야
+        # TTS 재생이 끝난 정확한 시점에 "end" 이벤트를 발행할 수 있다.
+        self._push_visualize("tts_playback", {"phase": "start", "text": text})
         try:
-            if self.voice_synthesis:
-                self.voice_synthesis.speak(text)
-
-                # 립싱크 처리
-                if self.lipsync_handler:
-                    self._handle_lipsync(text)
+            self.voice_synthesis.speak(text, async_mode=False)
+            # 립싱크 처리
+            if self.lipsync_handler:
+                self._handle_lipsync(text)
         except Exception as e:
             self.logger.error(f"TTS/립싱크 처리 오류: {e}")
+        finally:
+            self._push_visualize("tts_playback", {"phase": "end"})
 
     def _on_chat_message(self, text: str):
         """채팅 입력창으로 전달된 메시지 처리"""
