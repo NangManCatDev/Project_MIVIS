@@ -273,6 +273,7 @@ class JarvisApp:
             self.gui.register_callback("open_settings", self._open_settings)
             self.gui.register_callback("open_bdi_debug", self._open_bdi_debug)
             self.gui.register_callback("send_chat_message", self._on_chat_message)
+            self.gui.register_callback("request_exit", self._request_exit)
             
             # 음성 인식 초기화
             if self.config.get("voice", {}).get("enabled", True):
@@ -294,10 +295,18 @@ class JarvisApp:
                     model_path=model_path,
                     api_url=api_url
                 )
-                if self.voice_synthesis.initialize():
-                    self.logger.info(f"음성 합성 초기화 완료 ({tts_type})")
-                else:
-                    self.logger.warning("음성 합성 초기화 실패")
+                # TTS(특히 GPT-SoVITS) 모델 로딩이 ~10-15초 소요 → 백그라운드로 이동.
+                # 첫 speak() 호출 시 VoiceSynthesis 내부 이벤트로 완료 대기.
+                def _bg_init_tts() -> None:
+                    try:
+                        if self.voice_synthesis.initialize():
+                            self.logger.info(f"음성 합성 초기화 완료 (백그라운드, {tts_type})")
+                        else:
+                            self.logger.warning("음성 합성 초기화 실패")
+                    except Exception as e:
+                        self.logger.error(f"음성 합성 백그라운드 초기화 예외: {e}")
+                threading.Thread(target=_bg_init_tts, name="tts-init", daemon=True).start()
+                self.logger.info(f"음성 합성 초기화 백그라운드 시작 ({tts_type})")
             
             # 캘린더 서비스 초기화
             if CALENDAR_AVAILABLE:
@@ -1408,6 +1417,19 @@ class JarvisApp:
         except Exception as e:
             self.logger.error(f"발화 요청 처리 오류: {e}", exc_info=True)
     
+    def _request_exit(self) -> None:
+        """EXIT 버튼 콜백 — webview 창을 닫아 run.py 의 finally 정리 흐름을 트리거.
+
+        gui.close() 호출 시 webview.start() 가 반환되고, run.py 가 visualize_screen
+        및 BDI_edu 서브프로세스 종료까지 책임진다.
+        """
+        self.logger.info("EXIT 버튼 클릭 — JARVIS 전체 종료 요청")
+        try:
+            if self.gui:
+                self.gui.close()
+        except Exception as e:
+            self.logger.error(f"EXIT 처리 중 오류: {e}", exc_info=True)
+
     def shutdown(self):
         """애플리케이션 종료"""
         self.logger.info("JARVIS 종료 중...")

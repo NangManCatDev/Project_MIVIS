@@ -82,6 +82,12 @@ class JsApi:
         if cb:
             self._gui.run_on_tk_thread(cb)
 
+    def on_exit(self):
+        """EXIT 버튼 — JARVIS 전체 종료 요청"""
+        cb = self._gui.callbacks.get("request_exit")
+        if cb:
+            threading.Thread(target=cb, daemon=True).start()
+
     def get_map_client_id(self) -> str:
         naver_cfg = self._gui.config.get("naver", {})
         return naver_cfg.get("client_id", "")
@@ -121,6 +127,10 @@ class JarvisWebGUI:
         # 스트리밍 상태
         self._streaming_id: Optional[str] = None
 
+        # 키오스크 모드(라즈베리파이) — EXIT 버튼 정상 흐름 이외의 창 닫기 차단용 플래그.
+        # close() 가 호출될 때만 True 로 바뀌어 closing 이벤트가 실제 종료를 허용.
+        self._exit_requested = False
+
     # ─── 생명주기 ─────────────────────────────────────────────────────────────
 
     def initialize(self) -> bool:
@@ -135,6 +145,8 @@ class JarvisWebGUI:
             html_path = (STATIC_DIR / "index.html").as_uri()
 
             # 디스플레이 지정 — run.py 의 MAIN_UI_DISPLAY 가 환경변수로 전달됨
+            # 키오스크 모드 — 시작 즉시 풀스크린 (Second UI 와 동일). 라즈베리파이 배포용.
+            # width/height/min_size 는 풀스크린에서는 무시되나, 비-풀스크린 폴백을 위해 유지.
             create_kwargs: Dict[str, Any] = dict(
                 title="JARVIS - Just A Rather Very Intelligent System",
                 url=html_path,
@@ -144,6 +156,7 @@ class JarvisWebGUI:
                 min_size=(600, 400),
                 background_color='#0a0a0a',
                 text_select=True,
+                fullscreen=True,
             )
             # 디스플레이 지정은 config.json 의 ui.main_display 에서 읽음 (설정 다이얼로그로 변경)
             main_display_idx = self.config.get("ui", {}).get("main_display", 0)
@@ -173,7 +186,11 @@ class JarvisWebGUI:
         webview.start(debug=False)
 
     def close(self):
-        """GUI 종료"""
+        """GUI 종료 — EXIT 버튼 / visualize_screen EXIT 신호 정상 흐름.
+
+        _exit_requested 를 True 로 설정해야 closing 이벤트 차단 로직이 통과한다.
+        """
+        self._exit_requested = True
         try:
             if self._webview_window:
                 self._webview_window.destroy()
@@ -228,12 +245,20 @@ class JarvisWebGUI:
         self._tk_queue.put(func)
 
     def _on_window_closing(self):
-        """pywebview 창 닫기 이벤트"""
+        """pywebview 창 닫기 이벤트.
+
+        키오스크 모드: EXIT 버튼이 close() 를 호출하지 않았다면 (= _exit_requested 가 False)
+        Alt+F4 / OS 종료 / 우발적 닫기 시도이므로 False 를 반환해 차단한다.
+        """
+        if not self._exit_requested:
+            logger.info("창 닫기 시도 차단 — EXIT 버튼으로만 종료 가능")
+            return False
         try:
             if self.root:
                 self.root.quit()
         except Exception:
             pass
+        return None
 
     # ─── pywebview 준비 완료 ──────────────────────────────────────────────────
 

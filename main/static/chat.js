@@ -386,6 +386,11 @@ window.handleSettings = function () {
     window.pywebview.api.on_open_settings();
 };
 
+window.handleExit = function () {
+    if (!confirm('JARVIS를 완전히 종료하시겠습니까?')) return;
+    window.pywebview.api.on_exit();
+};
+
 // ─── 모드 토글 (Main Chat / EDU Chat) ───────────────────────────────────
 // 양쪽 모두 DOM/iframe 콘텐츠를 그대로 두고 CSS class 만 토글하므로
 // 전환 시 어느 쪽도 초기화되지 않는다 (유휴 상태로 유지).

@@ -17,8 +17,11 @@ import json
 import logging
 import multiprocessing as mp
 import os
+import signal
 import subprocess
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -113,11 +116,14 @@ def _patch_qt_target_screen(target_idx: int) -> None:
     QMainWindow.showFullScreen = _show_on_target
 
 
-def _run_visualize_screen(ipc_queue) -> None:
+def _run_visualize_screen(ipc_queue, shutdown_event=None) -> None:
     """visualize_screen 서브프로세스 진입점.
 
     Windows multiprocessing 의 spawn 방식은 자식이 메인 모듈을
     재임포트하므로 이 함수는 모듈 최상위에 있어야 한다.
+
+    shutdown_event: 자식의 EXIT 버튼이 set() 하면 부모 watcher 가 webview 를
+    닫고 전체 종료를 트리거한다.
     """
     # Windows 에서 PyQt5 가 로드되기 전에 mediapipe 의 native bindings 를
     # 선점해야 _framework_bindings DLL 초기화 충돌이 안 난다.
@@ -157,16 +163,17 @@ def _run_visualize_screen(ipc_queue) -> None:
         return
 
     try:
-        vs_module.main(ipc_queue)
+        vs_module.main(ipc_queue, shutdown_event=shutdown_event)
     except Exception as e:
         print(f"[visualize_screen] 실행 중 오류: {e}")
         traceback.print_exc()
 
 
-def _start_visualize_screen() -> tuple[mp.Process | None, "mp.Queue | None"]:
+def _start_visualize_screen(shutdown_event=None) -> tuple[mp.Process | None, "mp.Queue | None"]:
     """visualize_screen 서브프로세스 + IPC 큐 생성.
 
     실패해도 메인 JARVIS 는 계속 진행되도록 예외를 흡수한다.
+    shutdown_event 는 자식의 EXIT 버튼이 부모를 깨우는 데 사용.
     """
     if not VISUALIZE_DIR.exists():
         log.warning("visualize_screen 디렉토리가 없어 보조 UI 를 건너뜁니다.")
@@ -176,7 +183,7 @@ def _start_visualize_screen() -> tuple[mp.Process | None, "mp.Queue | None"]:
         ipc_queue = mp.Queue()
         proc = mp.Process(
             target=_run_visualize_screen,
-            args=(ipc_queue,),
+            args=(ipc_queue, shutdown_event),
             name="visualize_screen",
             daemon=False,
         )
@@ -235,6 +242,18 @@ def _start_bdi_edu() -> "subprocess.Popen | None":
             env=env,
             creationflags=creation_flags,
         )
+        # 포트 충돌 / import 에러로 즉시 종료되는지 백그라운드에서 감시 — 메인 시작을 막지 않음
+        def _watchdog(p: "subprocess.Popen") -> None:
+            time.sleep(1.5)
+            if p.poll() is not None:
+                log.error("BDI_edu 즉시 종료됨 (exit=%s, %s:%s) — EDU Chat 비활성",
+                          p.returncode, BDI_EDU_HOST, BDI_EDU_PORT)
+        threading.Thread(
+            target=_watchdog,
+            args=(proc,),
+            name="bdi-edu-watchdog",
+            daemon=True,
+        ).start()
         log.info("BDI_edu uvicorn 시작 (pid=%s, %s:%s)",
                  proc.pid, BDI_EDU_HOST, BDI_EDU_PORT)
         return proc
@@ -247,24 +266,68 @@ def _stop_bdi_edu(proc: "subprocess.Popen | None") -> None:
     if proc is None or proc.poll() is not None:
         return
     try:
-        proc.terminate()
+        # Windows: CREATE_NEW_PROCESS_GROUP 으로 띄웠으므로 CTRL_BREAK_EVENT 로
+        # uvicorn lifespan shutdown 콜백을 정상 호출. 비-Windows 는 SIGTERM.
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            proc.terminate()
         try:
-            proc.wait(timeout=3)
+            proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2)
+            log.warning("BDI_edu graceful shutdown 타임아웃 — terminate")
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
     except Exception as e:
         log.debug("BDI_edu 종료 중 오류: %s", e)
 
 
 def main() -> None:
     """메인 프로그램 진입점"""
+    # 로깅을 최우선 초기화 — 이후 서브프로세스 기동 로그가 jarvis.log 에 기록되도록.
+    # JarvisApp 생성자에도 동일 가드가 있어 중복 호출은 안전.
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.FileHandler('jarvis.log', encoding='utf-8'),
+                logging.StreamHandler(),
+            ],
+        )
+    log.info("Display 할당 — main=%d, visualize=%d", MAIN_UI_DISPLAY, VISUALIZE_DISPLAY)
+
     app: JarvisApp | None = None
-    vs_proc, vs_queue = _start_visualize_screen()
+    # 자식(visualize_screen) 의 EXIT 버튼 → 부모(메인 webview) 종료 신호 전달용.
+    # 자식이 set() 하면 아래 watcher 스레드가 app.gui.close() 를 호출한다.
+    shutdown_event = mp.Event()
+    vs_proc, vs_queue = _start_visualize_screen(shutdown_event=shutdown_event)
     bdi_proc = _start_bdi_edu()
 
     try:
         app = JarvisApp(ipc_queue=vs_queue)
+
+        # visualize_screen 의 EXIT 버튼 감시 — 이벤트 발생 시 webview 를 닫아
+        # app.start() 의 webview.start() 블로킹에서 빠져나가게 한다. 그러면
+        # 이 함수의 finally 블록이 두 서브프로세스를 정리한다.
+        def _vs_exit_watcher() -> None:
+            shutdown_event.wait()
+            log.info("visualize_screen 에서 종료 요청 수신 — JARVIS 전체 종료")
+            try:
+                if app and app.gui:
+                    app.gui.close()
+            except Exception as e:
+                log.error("종료 watcher 처리 중 오류: %s", e)
+        threading.Thread(
+            target=_vs_exit_watcher,
+            name="vs-exit-watcher",
+            daemon=True,
+        ).start()
+
         app.start()
     except KeyboardInterrupt:
         print("\nJARVIS가 사용자에 의해 중단되었습니다.")

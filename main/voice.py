@@ -186,13 +186,24 @@ class VoiceSynthesis:
         self._prompt_text = None
         self._original_cwd = None
         self._pygame_initialized = False
-    
+        # lazy/백그라운드 initialize 지원: speak() 가 이 이벤트로 완료 대기
+        self._ready_event = threading.Event()
+        self._ready_result: Optional[bool] = None
+        self._init_started = False
+
     def initialize(self) -> bool:
         """음성 합성 초기화"""
-        if self._tts_type == "gpt-sovits":
-            return self._initialize_gpt_sovits()
-        else:
-            return self._initialize_pyttsx3()
+        self._init_started = True
+        try:
+            if self._tts_type == "gpt-sovits":
+                result = self._initialize_gpt_sovits()
+            else:
+                result = self._initialize_pyttsx3()
+            self._ready_result = result
+            return result
+        finally:
+            # 백그라운드에서 initialize 가 끝나길 기다리는 speak() 호출을 해제
+            self._ready_event.set()
     
     def _initialize_pyttsx3(self) -> bool:
         """pyttsx3 초기화"""
@@ -418,6 +429,11 @@ class VoiceSynthesis:
     
     def speak(self, text: str, async_mode: bool = True):
         """텍스트를 음성으로 변환하여 재생"""
+        # 백그라운드에서 initialize 가 진행 중이면 완료 대기 (lazy loading 호환)
+        if self._init_started and not self._ready_event.is_set():
+            logger.info("TTS 초기화 완료 대기 중...")
+            self._ready_event.wait()
+
         if not self._tts_engine:
             if not self.initialize():
                 return False
