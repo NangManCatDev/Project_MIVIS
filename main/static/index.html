@@ -8,6 +8,15 @@
     <link rel="stylesheet" href="leaflet.css">
 </head>
 <body class="mode-main">
+    <!-- ─── 로딩 화면 (Main UI + Second UI 가 모두 준비될 때까지 표시) ─── -->
+    <div id="loading-screen">
+        <div class="loading-inner">
+            <div class="loading-logo">♪&nbsp;&nbsp;J.A.R.V.I.S</div>
+            <div class="loading-spinner"></div>
+            <div class="loading-text">시스템을 준비하는 중…</div>
+        </div>
+    </div>
+
     <!-- 헤더 -->
     <div id="header">
         <div id="header-left">
@@ -31,6 +40,7 @@
                 <button class="toolbar-btn" id="btn-reset" onclick="handleReset()" title="대화 초기화">🔄</button>
                 <button class="toolbar-btn" id="btn-bdi" onclick="handleBdi()" title="BDI 디버그">🧠</button>
                 <button class="toolbar-btn" id="btn-settings" onclick="handleSettings()" title="설정">⚙️</button>
+                <button class="toolbar-btn single-only" onclick="handleToggleView()" title="대시보드 보기">🖥 대시보드</button>
                 <button class="toolbar-btn exit-btn" id="btn-exit" onclick="handleExit()" title="JARVIS 전체 종료">⏻ EXIT</button>
             </div>
             <!-- EDU 모드 툴바 -->
@@ -40,6 +50,7 @@
                 <button class="toolbar-btn" onclick="handleEduHistory()" title="학습 기록">📊 기록</button>
                 <button class="toolbar-btn" onclick="handleEduPrompt()"  title="프롬프트 관리">📝 프롬프트</button>
                 <button class="toolbar-btn" onclick="handleEduDb()"      title="DB 상태">🐞 DB</button>
+                <button class="toolbar-btn single-only" onclick="handleToggleView()" title="대시보드 보기">🖥 대시보드</button>
                 <button class="toolbar-btn exit-btn" onclick="handleExit()" title="JARVIS 전체 종료">⏻ EXIT</button>
             </div>
         </div>

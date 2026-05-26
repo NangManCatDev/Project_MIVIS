@@ -11,3 +11,4 @@ networkx
 numpy
 
 pypdf
+pymupdf  # 문장 단위 좌표(호버 강조) 전처리용 — get_text("words")

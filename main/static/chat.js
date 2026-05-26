@@ -28,16 +28,21 @@ const MAP_PATTERN = /\[\[MAP:([-\d.]+),([-\d.]+),(\d+),([^\]]*)\]\]/g;
 document.addEventListener('DOMContentLoaded', function () {
     // pywebview가 준비될 때까지 대기
     waitForPywebview(function () {
-        window.pywebview.api.get_map_client_id().then(function (clientId) {
-            state.naverClientId = clientId || '';
-            if (state.naverClientId) {
-                loadNaverMaps(state.naverClientId);
-            }
-            // Python에 JS가 준비됐음을 알림 (큐 플러시)
+        // 준비 신호를 가장 먼저 보낸다 — 지도 client_id 조회/로딩 실패가
+        // on_ready 를 가로막아 로딩 화면이 무한히 남는 것을 방지.
+        try {
             window.pywebview.api.on_ready();
-        }).catch(function () {
-            window.pywebview.api.on_ready();
-        });
+        } catch (e) { /* noop */ }
+
+        // 네이버 지도 client_id 조회 및 로딩 (실패해도 on_ready 에는 영향 없음)
+        try {
+            window.pywebview.api.get_map_client_id().then(function (clientId) {
+                state.naverClientId = clientId || '';
+                if (state.naverClientId) {
+                    loadNaverMaps(state.naverClientId);
+                }
+            }).catch(function () { /* noop */ });
+        } catch (e) { /* noop */ }
     });
 });
 
@@ -343,6 +348,30 @@ window.clearConversation = function () {
     state.streamingId = null;
     state.streamingBuffer = '';
     state.streamingBubble = null;
+};
+
+// 로딩 화면 종료 — Main UI / Second UI 가 모두 준비되면 Python(run.py 코디네이터)이 호출.
+// 페이드아웃 후 DOM 에서 제거해 채팅 화면을 드러낸다.
+window.hideLoadingScreen = function () {
+    var el = document.getElementById('loading-screen');
+    if (!el) return;
+    el.classList.add('loading-done');
+    setTimeout(function () {
+        if (el) el.style.display = 'none';
+    }, 600);
+};
+
+// 싱글모니터 모드 — Python(run.py)이 모니터 1개를 감지하면 호출.
+// 채팅 헤더에 "대시보드" 전환 버튼(.single-only)을 노출한다.
+window.setSingleMonitorMode = function (on) {
+    document.body.classList.toggle('single-on', !!on);
+};
+
+// "대시보드" 버튼 — 채팅을 숨기고 Second UI(대시보드)를 표시 (Python 이 창 전환 처리).
+window.handleToggleView = function () {
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.on_toggle_view) {
+        window.pywebview.api.on_toggle_view();
+    }
 };
 
 // ─── 입력 핸들러 ────────────────────────────────────────────────────────────

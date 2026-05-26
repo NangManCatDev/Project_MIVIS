@@ -88,6 +88,12 @@ class JsApi:
         if cb:
             threading.Thread(target=cb, daemon=True).start()
 
+    def on_toggle_view(self):
+        """싱글모니터: '대시보드' 버튼 — 채팅을 숨기고 대시보드를 표시"""
+        cb = self._gui.callbacks.get("toggle_view")
+        if cb:
+            threading.Thread(target=cb, daemon=True).start()
+
     def get_map_client_id(self) -> str:
         naver_cfg = self._gui.config.get("naver", {})
         return naver_cfg.get("client_id", "")
@@ -99,8 +105,17 @@ class JarvisWebGUI:
     JarvisMainGUI와 동일한 public interface를 제공합니다.
     """
 
-    def __init__(self, config: Optional[Dict[str, Any]] = None):
+    def __init__(self, config: Optional[Dict[str, Any]] = None,
+                 on_started: Optional[Callable] = None,
+                 single_mode: bool = False):
         self.config = config or {}
+
+        # webview 루프가 시작된 직후 (별도 스레드에서) 호출되는 콜백.
+        # 로딩 화면 코디네이터(run.py)가 두 UI 동시 표시를 처리한다.
+        self._on_started = on_started
+
+        # 싱글모니터(토글) 모드 — 채팅 헤더에 "대시보드" 전환 버튼을 노출한다.
+        self._single_mode = single_mode
 
         # 콜백 함수들 (app.py가 register_callback으로 등록)
         self.callbacks: Dict[str, Callable] = {}
@@ -154,7 +169,7 @@ class JarvisWebGUI:
                 width=width,
                 height=height,
                 min_size=(600, 400),
-                background_color='#0a0a0a',
+                background_color='#030C12',
                 text_select=True,
                 fullscreen=True,
             )
@@ -166,6 +181,9 @@ class JarvisWebGUI:
 
             self._webview_window = webview.create_window(**create_kwargs)
             self._webview_window.events.closing += self._on_window_closing
+            # 페이지 DOM 로드 완료 — JS 의 on_ready() 호출에 의존하지 않는 네이티브 신호.
+            # on_ready 가 (네이버 지도 로드 실패 등으로) 안 와도 준비 완료를 보장한다.
+            self._webview_window.events.loaded += self._on_page_loaded
 
             return True
         except Exception as e:
@@ -182,8 +200,38 @@ class JarvisWebGUI:
         # Tk root가 준비될 때까지 대기 (최대 5초)
         self._tk_root_ready.wait(timeout=5)
 
-        # pywebview는 반드시 메인 스레드에서 실행
-        webview.start(debug=False)
+        # pywebview는 반드시 메인 스레드에서 실행.
+        # func 인자는 GUI 루프 시작 직후 별도 스레드에서 호출됨 → 로딩 코디네이터 구동.
+        webview.start(self._on_webview_started, debug=False)
+
+    def _on_webview_started(self):
+        """webview GUI 루프 시작 직후 호출 (pywebview 가 별도 스레드에서 실행).
+
+        로딩 화면 코디네이터를 구동해 Main UI / Second UI 가 모두 준비되면
+        두 UI 를 동시에 표시한다. 코디네이터가 없거나 실패하면, 로딩 화면에
+        영원히 갇히지 않도록 webview 준비 후 단독으로 로딩을 해제한다.
+        """
+        if self._on_started is not None:
+            try:
+                self._on_started()
+                return
+            except Exception as e:
+                logger.error(f"로딩 코디네이터 실행 오류 — 단독 로딩 해제로 폴백: {e}")
+        # 폴백: webview JS 준비를 기다린 뒤 로딩 화면 해제
+        self._webview_ready.wait(timeout=30)
+        self.hide_loading()
+
+    def wait_ready(self, timeout: Optional[float] = None) -> bool:
+        """Main UI(webview JS) 가 on_ready 를 호출했는지 대기. 준비되면 True."""
+        return self._webview_ready.wait(timeout)
+
+    def hide_loading(self):
+        """로딩 오버레이를 숨겨 Main UI(채팅) 화면을 표시한다.
+
+        준비 신호(on_ready/loaded)가 안 와도 강제로 숨길 수 있어야 하므로 _call_js 의
+        큐잉 게이트를 거치지 않고 직접 평가한다 (페이지는 이미 로드된 시점).
+        """
+        self._eval_js("hideLoadingScreen()")
 
     def close(self):
         """GUI 종료 — EXIT 버튼 / visualize_screen EXIT 신호 정상 흐름.
@@ -201,6 +249,22 @@ class JarvisWebGUI:
                 self.root.quit()
         except Exception:
             pass
+
+    def hide_main(self):
+        """싱글모니터 토글: Main UI(webview) 창을 숨긴다 (대시보드 표시 시)."""
+        try:
+            if self._webview_window:
+                self._webview_window.hide()
+        except Exception as e:
+            logger.debug(f"webview hide 오류: {e}")
+
+    def show_main(self):
+        """싱글모니터 토글: Main UI(webview) 창을 다시 표시한다 (채팅 복귀)."""
+        try:
+            if self._webview_window:
+                self._webview_window.show()
+        except Exception as e:
+            logger.debug(f"webview show 오류: {e}")
 
     def _tk_mainloop(self):
         """Tk mainloop (daemon 스레드) - 다이얼로그 전용.
@@ -262,14 +326,30 @@ class JarvisWebGUI:
 
     # ─── pywebview 준비 완료 ──────────────────────────────────────────────────
 
+    def _on_page_loaded(self, *args):
+        """pywebview 의 네이티브 'loaded' 이벤트 - 페이지 DOM 로드 완료.
+
+        JS 의 on_ready() 호출과 무관하게 준비 완료를 보장하는 경로.
+        (둘 중 먼저 도달한 쪽이 _webview_ready 를 set; _on_webview_ready 는 멱등)
+        """
+        logger.info("webview 페이지 로드 완료 (native loaded 이벤트)")
+        self._on_webview_ready()
+
     def _on_webview_ready(self):
-        """JS의 on_ready() 호출 시 실행 - 큐에 쌓인 JS 플러시"""
+        """준비 완료 처리 - 큐에 쌓인 JS 플러시. JS on_ready() / native loaded 둘 다 호출 가능(멱등)."""
+        already = self._webview_ready.is_set()
         self._webview_ready.set()
         with self._js_queue_lock:
             queue = list(self._js_queue)
             self._js_queue.clear()
         for js in queue:
             self._eval_js(js)
+        if already:
+            return   # 이미 준비됨 — 아래 1회성 작업 중복 실행 방지
+        logger.info("Main UI 준비 완료 — 대기 큐 %d건 플러시", len(queue))
+        # 싱글모니터: 채팅 헤더에 "대시보드" 전환 버튼 노출
+        if self._single_mode:
+            self._eval_js("setSingleMonitorMode(true)")
 
     def _call_js(self, js: str):
         """스레드 안전한 JS 평가. 아직 준비 안 됐으면 큐에 저장."""

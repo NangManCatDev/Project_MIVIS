@@ -562,6 +562,79 @@ body.mode-edu  #chat-area,
 body.mode-edu  #input-area,
 body.mode-edu  #thinking-indicator { display: none !important; }
 
+/* ─── 싱글모니터 전용 컨트롤 ──────────────────────── */
+/* 기본 숨김. run.py 가 싱글모니터를 감지하면 setSingleMonitorMode(true) 로
+   body.single-on 이 붙어 "대시보드" 전환 버튼이 노출된다. */
+.single-only { display: none; }
+body.single-on .single-only { display: inline-block; }
+
+/* ─── 로딩 화면 ──────────────────────────────────── */
+/* Main UI / Second UI 가 모두 준비될 때까지 전체 화면을 덮는 오버레이.
+   준비 완료 시 JS(hideLoadingScreen)가 .loading-done 을 추가해 페이드아웃. */
+#loading-screen {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background:
+        radial-gradient(900px 600px at 50% 42%,
+            rgba(57, 197, 187, 0.10), transparent 62%),
+        linear-gradient(180deg,
+            var(--bg-deep) 0%,
+            var(--bg-base) 50%,
+            var(--bg-deep) 100%);
+    transition: opacity 0.5s ease;
+    /* 안전망: 코디네이터가 죽어 hideLoadingScreen 이 끝내 호출되지 않아도 자동으로 사라진다.
+       정상 경로(준비 완료 시 hide_loading)는 보통 ~15초, 늦어도 코디네이터 타임아웃(60초)
+       안에 끝나므로, 그보다 뒤(65초)에 발동해 정상 동작을 가로채지 않는다. */
+    animation: loading-failsafe 0.6s ease 65s forwards;
+}
+
+@keyframes loading-failsafe {
+    to { opacity: 0; visibility: hidden; pointer-events: none; }
+}
+
+#loading-screen.loading-done {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.loading-inner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1.6rem;
+}
+
+.loading-logo {
+    font-size: 2.2rem;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    color: var(--text-h1);
+    text-shadow: 0 0 18px rgba(57, 197, 187, 0.45);
+}
+
+.loading-spinner {
+    width: 3.2rem;
+    height: 3.2rem;
+    border-radius: 50%;
+    border: 0.28rem solid rgba(57, 197, 187, 0.18);
+    border-top-color: var(--teal);
+    animation: loading-spin 0.9s linear infinite;
+}
+
+@keyframes loading-spin {
+    to { transform: rotate(360deg); }
+}
+
+.loading-text {
+    font-size: 1rem;
+    color: var(--text-body);
+    letter-spacing: 0.04em;
+}
+
 /* ─── EDU iframe ──────────────────────────────────── */
 #edu-frame {
     flex: 1;

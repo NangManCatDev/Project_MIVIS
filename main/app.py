@@ -5,7 +5,7 @@ LLM 기반 대화형 음성 인터페이스
 import logging
 import sys
 import threading
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable
 from pathlib import Path
 import json
 import tkinter as tk
@@ -59,10 +59,15 @@ except ImportError:
 class JarvisApp:
     """JARVIS 메인 애플리케이션"""
     
-    def __init__(self, config_path: str = "config.json", ipc_queue=None):
+    def __init__(self, config_path: str = "config.json", ipc_queue=None,
+                 single_mode: bool = False, to_vs_queue=None):
         # ipc_queue: visualize_screen 서브프로세스로 LLM/TTS 이벤트를 전달하는
         # multiprocessing.Queue. 없으면 push 호출이 no-op.
         self._vs_queue = ipc_queue
+        # 싱글모니터(토글) 모드 — Main UI / Second UI 를 한 화면에서 번갈아 표시.
+        #   _to_vs_queue: 대시보드에 "show"/"hide" 명령 전달용 큐.
+        self._single_mode = single_mode
+        self._to_vs_queue = to_vs_queue
         # 항상 절대 경로로 변환 (CWD 변경에 영향받지 않도록)
         p = Path(config_path)
         if not p.is_absolute():
@@ -120,7 +125,18 @@ class JarvisApp:
         # TTS 활성화 상태 (config에서 초기값 로드)
         self.tts_enabled: bool = self.config.get("tts", {}).get("enabled", True)
 
+        # 로딩 화면 코디네이터 — webview 루프 시작 후 호출됨 (run.py 가 등록).
+        # Main UI / Second UI 가 모두 준비되면 두 UI 를 동시에 표시한다.
+        self._startup_coordinator: Optional[Callable] = None
+
+        # 무거운 서비스 초기화 완료 신호 — 로딩 코디네이터가 이걸 기다린 뒤 로딩을 종료.
+        self._services_ready = threading.Event()
+
         self.logger.info("JARVIS 애플리케이션 초기화 완료")
+
+    def set_startup_coordinator(self, coordinator: Callable) -> None:
+        """로딩 화면 코디네이터 등록. initialize() 전에 호출해야 한다."""
+        self._startup_coordinator = coordinator
     
     def _load_config(self) -> Dict[str, Any]:
         """설정 파일 로드"""
@@ -259,14 +275,21 @@ class JarvisApp:
             logging.error(f"설정 파일 로드 실패: {e}")
             return default_config
     
-    def initialize(self) -> bool:
-        """애플리케이션 초기화"""
-        # GUI 초기화
+    def initialize_gui(self) -> bool:
+        """GUI(webview 창) 생성 + 콜백 등록.
+
+        빠르게 끝나므로 이걸 먼저 한 뒤 webview 를 띄워 로딩 화면이 즉시 보이게 한다.
+        무거운 서비스 초기화는 initialize_services() 에서 백그라운드로 진행.
+        """
         try:
-            self.gui = JarvisMainGUI(self.config)
+            self.gui = JarvisMainGUI(
+                self.config,
+                on_started=self._startup_coordinator,
+                single_mode=self._single_mode,
+            )
             if not self.gui.initialize():
                 return False
-            
+
             # 콜백 등록
             self.gui.register_callback("toggle_listening", self._toggle_listening)
             self.gui.register_callback("reset_conversation", self._reset_conversation)
@@ -274,7 +297,20 @@ class JarvisApp:
             self.gui.register_callback("open_bdi_debug", self._open_bdi_debug)
             self.gui.register_callback("send_chat_message", self._on_chat_message)
             self.gui.register_callback("request_exit", self._request_exit)
-            
+            # 싱글모니터: 채팅 → 대시보드 전환
+            self.gui.register_callback("toggle_view", self._toggle_view)
+            return True
+        except Exception as e:
+            self.logger.error(f"GUI 초기화 실패: {e}")
+            return False
+
+    def initialize_services(self) -> None:
+        """무거운 서비스 초기화 (음성/캘린더/교통/LLM/능동대화/Unity).
+
+        로딩 화면을 먼저 띄운 뒤 백그라운드 스레드에서 호출한다. 완료/실패와 무관하게
+        _services_ready 를 set 하여 로딩 코디네이터가 무한 대기하지 않도록 한다.
+        """
+        try:
             # 음성 인식 초기화
             if self.config.get("voice", {}).get("enabled", True):
                 self.voice_recognition = VoiceRecognition()
@@ -283,13 +319,13 @@ class JarvisApp:
                     self.logger.info("음성 인식 초기화 완료")
                 else:
                     self.logger.warning("음성 인식 초기화 실패")
-                
+
                 # TTS 설정 로드
                 tts_config = self.config.get("tts", {})
                 tts_type = tts_config.get("type", "pyttsx3")
                 model_path = tts_config.get("model_path")
                 api_url = tts_config.get("api_url")
-                
+
                 self.voice_synthesis = VoiceSynthesis(
                     tts_type=tts_type,
                     model_path=model_path,
@@ -307,29 +343,34 @@ class JarvisApp:
                         self.logger.error(f"음성 합성 백그라운드 초기화 예외: {e}")
                 threading.Thread(target=_bg_init_tts, name="tts-init", daemon=True).start()
                 self.logger.info(f"음성 합성 초기화 백그라운드 시작 ({tts_type})")
-            
+
             # 캘린더 서비스 초기화
             if CALENDAR_AVAILABLE:
                 self._initialize_calendar()
-            
+
             # 교통 정보 서비스 초기화
             if TRANSPORT_AVAILABLE:
                 self._initialize_transport()
-            
+
             # LLM 클라이언트 초기화
             self._initialize_llm()
-            
+
             # 능동적 대화 컴포넌트 초기화
             self._initialize_proactive_conversation()
-            
+
             # Unity 통신 초기화
             if UNITY_AVAILABLE:
                 self._initialize_unity()
-            
-            return True
+
+            self.logger.info("서비스 초기화 완료")
         except Exception as e:
-            self.logger.error(f"애플리케이션 초기화 실패: {e}")
-            return False
+            self.logger.error(f"서비스 초기화 실패: {e}", exc_info=True)
+        finally:
+            self._services_ready.set()
+
+    def wait_services_ready(self, timeout: Optional[float] = None) -> bool:
+        """무거운 서비스 초기화 완료 대기. 완료(또는 실패)되면 True."""
+        return self._services_ready.wait(timeout)
     
     def _load_system_prompt(self, prompt_name: str) -> str:
         """시스템 프롬프트 로드"""
@@ -1179,13 +1220,26 @@ class JarvisApp:
                 self.gui.add_jarvis_message(f"설정 저장 중 오류가 발생했습니다: {e}")
     
     def start(self):
-        """애플리케이션 시작"""
-        if not self.initialize():
-            self.logger.error("애플리케이션 초기화 실패")
+        """애플리케이션 시작.
+
+        순서가 중요하다:
+          1) GUI(webview 창)만 빠르게 생성 → webview.start() 로 로딩 화면을 즉시 표시
+          2) 무거운 서비스 초기화는 백그라운드 스레드에서 진행 (로딩 화면이 보이는 동안)
+          3) 로딩 코디네이터(run.py)가 서비스 준비 완료를 기다린 뒤 로딩을 종료
+        """
+        if not self.initialize_gui():
+            self.logger.error("GUI 초기화 실패")
             return
-        
+
+        # 무거운 서비스 초기화는 로딩 화면을 띄운 뒤 백그라운드에서 진행한다.
+        threading.Thread(
+            target=self.initialize_services,
+            name="services-init",
+            daemon=True,
+        ).start()
+
         if self.gui:
-            self.gui.run()
+            self.gui.run()   # webview.start() — 메인 스레드 블로킹, 로딩 화면 즉시 표시
     
     def _initialize_unity(self):
         """Unity 통신 초기화"""
@@ -1429,6 +1483,21 @@ class JarvisApp:
                 self.gui.close()
         except Exception as e:
             self.logger.error(f"EXIT 처리 중 오류: {e}", exc_info=True)
+
+    def _toggle_view(self) -> None:
+        """싱글모니터: 채팅 → 대시보드 전환.
+
+        대시보드(visualize_screen)에 표시 명령을 보내고 Main UI(webview)는 숨긴다.
+        대시보드의 '채팅으로' 버튼이 반대 방향(대시보드 숨김 + webview 표시)을 처리한다.
+        """
+        self.logger.info("채팅 → 대시보드 전환 요청")
+        try:
+            if self._to_vs_queue is not None:
+                self._to_vs_queue.put_nowait("show")
+            if self.gui:
+                self.gui.hide_main()
+        except Exception as e:
+            self.logger.error(f"대시보드 전환 처리 오류: {e}")
 
     def shutdown(self):
         """애플리케이션 종료"""
