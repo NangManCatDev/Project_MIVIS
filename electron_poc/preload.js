@@ -1,18 +1,56 @@
-// [PoC step-2] window.pywebview.api 를 IPC 로 그대로 제공 → 기존 프론트(chat/fs/terminal/
-// apps)가 호출부 수정 없이 동작. (contextIsolation:false 라 page window 에 직접 주입)
+// [PoC phase 5] window.pywebview.api 브리지를 둘로 라우팅:
+//   · 채팅/음성/제어(on_*)  → Python WebSocket (스트리밍 등)
+//   · 파일/콘솔/앱(반환값)   → Electron IPC → Node(main.js)
+// Py→JS 푸시는 WS 메시지 {fn,args} → window[fn](...args). (contextIsolation:false)
 const { ipcRenderer } = require('electron');
 
-const METHODS = [
-  'on_ready', 'get_map_client_id', 'on_send_message', 'on_voice_toggle', 'on_reset',
-  'on_open_bdi_debug', 'on_open_settings', 'on_exit', 'on_toggle_view',
-  'fs_list', 'fs_read', 'fs_save', 'term_init', 'term_run', 'open_app', 'open_url_external',
-];
+const WS_PORT = 8137;
+const WS_METHODS = ['on_ready', 'on_send_message', 'on_voice_toggle', 'on_reset',
+  'on_open_bdi_debug', 'on_open_settings', 'on_exit', 'on_toggle_view'];
+const IPC_METHODS = ['get_map_client_id', 'fs_list', 'fs_read', 'fs_save',
+  'term_init', 'term_run', 'open_app', 'open_url_external'];
 
-const api = {};
-METHODS.forEach((m) => { api[m] = (...args) => ipcRenderer.invoke('api:' + m, ...args); });
+// ── Python WebSocket ──
+var ws = null, wsReady = false, sendQueue = [];
+function connectWS() {
+  try {
+    ws = new WebSocket('ws://127.0.0.1:' + WS_PORT + '/ws');
+    ws.onopen = function () {
+      wsReady = true;
+      sendQueue.forEach(function (m) { ws.send(m); });
+      sendQueue = [];
+    };
+    ws.onmessage = function (ev) {
+      try {
+        var d = JSON.parse(ev.data);
+        if (d && d.fn && typeof window[d.fn] === 'function') {
+          window[d.fn].apply(window, d.args || []);
+        }
+      } catch (e) { /* noop */ }
+    };
+    ws.onclose = function () { wsReady = false; setTimeout(connectWS, 1000); };  // 백엔드 기동 대기 재시도
+    ws.onerror = function () { try { ws.close(); } catch (e) {} };
+  } catch (e) {
+    setTimeout(connectWS, 1000);
+  }
+}
+function wsSend(method, args) {
+  var m = JSON.stringify({ method: method, args: args });
+  if (wsReady && ws) ws.send(m); else sendQueue.push(m);
+}
+
+// ── api 구성 ──
+var api = {};
+WS_METHODS.forEach(function (m) {
+  api[m] = function () { wsSend(m, Array.prototype.slice.call(arguments)); return Promise.resolve(); };
+});
+IPC_METHODS.forEach(function (m) {
+  api[m] = function () { return ipcRenderer.invoke('api:' + m, ...arguments); };
+});
 window.pywebview = { api: api };
 
-// 로딩 오버레이는 실제 앱에선 백엔드 코디네이터가 닫는다. PoC 에선 잠시 후 직접 닫음.
-window.addEventListener('DOMContentLoaded', () => {
-  setTimeout(() => { try { if (window.hideLoadingScreen) window.hideLoadingScreen(); } catch (e) {} }, 1800);
+window.addEventListener('DOMContentLoaded', function () {
+  connectWS();
+  // 로딩 오버레이 닫기 (실제 앱에선 백엔드 코디네이터가 처리)
+  setTimeout(function () { try { if (window.hideLoadingScreen) window.hideLoadingScreen(); } catch (e) {} }, 1800);
 });

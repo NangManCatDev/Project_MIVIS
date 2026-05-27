@@ -4,12 +4,28 @@ const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 
 const PROBE = process.argv.includes('--probe');
 const REPO = path.resolve(__dirname, '..');
 const STATIC = path.join(REPO, 'main', 'static');
 const PROJECT_ROOT = REPO;
+const WS_PORT = 8137;
+
+// ── Python 백엔드(WebSocket) 기동 — 채팅/음성/LLM 담당 ──
+let pyProc = null;
+function startBackend() {
+  try {
+    const env = Object.assign({}, process.env);
+    delete env.ELECTRON_RUN_AS_NODE;   // 자식 python 에 영향 없도록(안전)
+    pyProc = spawn('python', [path.join(__dirname, 'backend.py'), String(WS_PORT)],
+      { cwd: REPO, env });
+    pyProc.stdout.on('data', (d) => console.log('[py]', String(d).trim()));
+    pyProc.stderr.on('data', (d) => console.error('[py-err]', String(d).trim()));
+    pyProc.on('exit', (code) => console.log('[py] exited', code));
+  } catch (e) { console.error('backend spawn fail', e); }
+}
+function stopBackend() { if (pyProc) { try { pyProc.kill(); } catch (e) {} pyProc = null; } }
 
 app.on('render-process-gone', (e, wc, d) => console.error('[render-process-gone]', d));
 app.on('child-process-gone', (e, d) => console.error('[child-process-gone]', d));
@@ -27,25 +43,33 @@ function createWindow() {
   win.loadFile(path.join(STATIC, 'index.html'));
   if (PROBE) {
     win.webContents.once('did-finish-load', () => {
-      // 로드 후 인앱 브라우저 탭(유튜브)을 자동으로 열어 최종 목표를 한 화면에서 검증
+      // 채팅 메시지 전송 → Python WS → 스트리밍 에코가 채팅에 표시되는지 검증
       setTimeout(() => {
         win.webContents.executeJavaScript(
-          "window.openBrowserTab && window.openBrowserTab('https://www.youtube.com','YouTube')"
+          "window.pywebview.api.on_send_message('웹소켓 브리지 테스트')"
         ).catch(() => {});
-      }, 3000);
+      }, 4500);
       setTimeout(async () => {
         try {
-          fs.writeFileSync(path.join(__dirname, '_poc2.png'), (await win.webContents.capturePage()).toPNG());
+          const n = await win.webContents.executeJavaScript(
+            "document.querySelectorAll('#chat-area .message-row').length");
+          console.log('CHAT_ROWS=' + n);
+          fs.writeFileSync(path.join(__dirname, '_poc3.png'), (await win.webContents.capturePage()).toPNG());
           console.log('SHOT_SAVED');
         } catch (e) { console.error('capture fail', e); }
         app.quit();
-      }, 11000);
+      }, 9000);
     });
   }
 }
 
 // ─── window.pywebview.api 대체 IPC 핸들러 ───
-ipcMain.handle('api:get_map_client_id', () => '');
+ipcMain.handle('api:get_map_client_id', () => {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(REPO, 'config.json'), 'utf8'));
+    return (c.naver && c.naver.client_id) || '';
+  } catch (e) { return ''; }
+});
 ['on_ready', 'on_voice_toggle', 'on_reset', 'on_open_bdi_debug',
  'on_open_settings', 'on_exit', 'on_toggle_view'].forEach(m => ipcMain.handle('api:' + m, () => {}));
 ipcMain.handle('api:on_send_message', (e, text) => { console.log('send_chat_message:', text); });
@@ -110,5 +134,6 @@ ipcMain.handle('api:term_run', (e, command, cwd) => new Promise((resolve) => {
     });
 }));
 
-app.whenReady().then(createWindow);
-app.on('window-all-closed', () => app.quit());
+app.whenReady().then(() => { startBackend(); createWindow(); });
+app.on('window-all-closed', () => { stopBackend(); app.quit(); });
+app.on('before-quit', stopBackend);
