@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, Optional
 from PyQt5.QtCore import (
     Qt, QUrl, QFile, QIODevice, QObject, QTimer, pyqtSignal, pyqtSlot,
 )
+from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication, QMainWindow, QWidget
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWebEngineWidgets import (
@@ -234,10 +235,11 @@ class JarvisQtGUI:
         self._channel: Optional[QWebChannel] = None
         self._marshal: Optional[_Marshal] = None
 
-        # 인앱 브라우저 탭: tab_id -> QWebEngineView, 활성 탭, 슬롯 rect(CSS px)
+        # 인앱 브라우저 탭: tab_id -> QWebEngineView, 활성 탭, 슬롯 rect(CSS px), 로드완료 집합
         self._browser_views: Dict[str, QWebEngineView] = {}
         self._browser_active: Optional[str] = None
         self._browser_rect: Optional[tuple] = None
+        self._browser_loaded: set = set()
 
     # ─── 생명주기 ─────────────────────────────────────────────────────────────
     def initialize(self) -> bool:
@@ -261,6 +263,7 @@ class JarvisQtGUI:
             self._view = QWebEngineView(self._stage)
             self._page = QWebEnginePage(self._view)
             self._view.setPage(self._page)
+            self._page.setBackgroundColor(QColor("#030C12"))   # 초기 흰 플래시 방지(다크)
             self._view.setGeometry(0, 0, self._stage.width(), self._stage.height())
 
             self._page.loadFinished.connect(self._on_page_loaded)
@@ -434,7 +437,9 @@ class JarvisQtGUI:
             self._browser_navigate(tab_id, url)
             return
         v = QWebEngineView(self._stage)
+        v.setVisible(False)
         try:
+            v.page().setBackgroundColor(QColor("#04131B"))   # 로드 전 다크 — 흰 깜빡임 방지
             v.settings().setAttribute(QWebEngineSettings.PlaybackRequiresUserGesture, False)
         except Exception:
             pass
@@ -442,9 +447,28 @@ class JarvisQtGUI:
             lambda t, tid=tab_id: self._call_js(f"setBrowserTabTitle({_js_str(tid)}, {_js_str(t)})"))
         v.urlChanged.connect(
             lambda u, tid=tab_id: self._call_js(f"setBrowserTabUrl({_js_str(tid)}, {_js_str(u.toString())})"))
-        v.hide()
-        v.load(QUrl(url or "about:blank"))
+        # 첫 페인트 전 빈 흰 화면 깜빡임 방지 — 로드 완료 후에만 표시(그동안 다크 슬롯이 보임).
+        v.loadFinished.connect(lambda _ok, tid=tab_id: self._on_browser_loaded(tid))
         self._browser_views[tab_id] = v
+        v.load(QUrl(url or "about:blank"))
+
+    def _on_browser_loaded(self, tab_id: str):
+        self._browser_loaded.add(tab_id)
+        if self._browser_active == tab_id:
+            self._reveal(tab_id)
+
+    def _reveal(self, tab_id: str):
+        v = self._browser_views.get(tab_id)
+        if v is None:
+            return
+        self._place(v)
+        v.show()
+        v.raise_()
+
+    def _reveal_fallback(self, tab_id: str):
+        # 로드가 끝내 안 끝나도(스트리밍 등) 일정 시간 후엔 표시.
+        if self._browser_active == tab_id and tab_id in self._browser_views:
+            self._reveal(tab_id)
 
     def _browser_navigate(self, tab_id: str, url: str):
         v = self._browser_views.get(tab_id)
@@ -453,6 +477,7 @@ class JarvisQtGUI:
 
     def _browser_close(self, tab_id: str):
         v = self._browser_views.pop(tab_id, None)
+        self._browser_loaded.discard(tab_id)
         if v is not None:
             v.hide()
             v.deleteLater()
@@ -463,9 +488,11 @@ class JarvisQtGUI:
         self._browser_active = tab_id or None
         for tid, v in self._browser_views.items():
             if tid == self._browser_active:
-                self._place(v)
-                v.show()
-                v.raise_()
+                if tid in self._browser_loaded:
+                    self._reveal(tid)            # 이미 로드됨 → 즉시 표시
+                else:
+                    v.hide()                     # 로드 전 → 다크 슬롯 유지, 로드 후 표시
+                    QTimer.singleShot(1500, lambda t=tid: self._reveal_fallback(t))
             else:
                 v.hide()
 
