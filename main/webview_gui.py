@@ -4,6 +4,7 @@ pywebview 기반 HTML/CSS/JS 채팅 UI
 """
 import json
 import queue
+import subprocess
 import threading
 import uuid
 import logging
@@ -19,6 +20,26 @@ logger = logging.getLogger(__name__)
 
 # 정적 파일 경로
 STATIC_DIR = Path(__file__).parent / "static"
+
+# 하단 FILESYSTEM 패널(파일 탐색기 + 편집기) 제한값
+_FS_MAX_EDIT_BYTES = 2 * 1024 * 1024   # 2MB 초과 파일은 편집기에서 열지 않음
+_FS_MAX_ENTRIES    = 500               # 디렉터리당 표시 항목 상한
+
+# 하단 CONSOLE(터미널) 설정
+_TERM_TIMEOUT = 60                                  # 명령 1건 최대 실행 시간(초)
+_TERM_SENTINEL = "<<<JVCWD>>>"                       # 실행 후 현재 디렉터리 회수용 마커
+PROJECT_ROOT = Path(__file__).resolve().parent.parent   # 콘솔 시작 디렉터리(프로젝트 루트)
+
+# SYSTEM 패널 하단 APPS 런처에서 띄울 외부 앱 — id → 후보 실행 경로(있는 첫 경로 실행).
+# ▶ 앱 추가: 여기 한 줄 + static/apps.js 의 JARVIS_APPS 에 한 줄.
+# (현재는 외부 앱 실행. Qt 이식 후엔 인앱 브라우저 탭 열기로 전환 예정)
+_APPS = {
+    "chrome": [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ],
+    # 예) "code": [r"C:\Users\1\AppData\Local\Programs\Microsoft VS Code\Code.exe"],
+}
 
 
 def _resolve_target_screen(idx):
@@ -97,6 +118,175 @@ class JsApi:
     def get_map_client_id(self) -> str:
         naver_cfg = self._gui.config.get("naver", {})
         return naver_cfg.get("client_id", "")
+
+    # ─── 파일 탐색기 / 편집기 (하단 FILESYSTEM 패널) ──────────────────────────
+    # 로컬 데스크톱 앱(사용자 본인 PC)에서 본인 파일을 보고 편집/저장하는 기능.
+    # JS(fs_browser.js)가 호출하며 반환 dict 는 pywebview 가 Promise 로 전달한다.
+
+    def fs_list(self, path: str = "") -> dict:
+        """디렉터리 목록 조회. path 가 비면 홈 디렉터리부터."""
+        try:
+            base = (Path(path).expanduser() if path else Path.home()).resolve()
+            if base.is_file():
+                base = base.parent
+            if not base.is_dir():
+                return {"ok": False, "error": "디렉터리를 찾을 수 없습니다.", "path": str(base)}
+
+            try:
+                children = sorted(
+                    base.iterdir(),
+                    key=lambda c: (not _safe_is_dir(c), c.name.lower()),
+                )
+            except PermissionError:
+                return {"ok": False, "error": "접근 권한이 없습니다.", "path": str(base)}
+
+            entries = []
+            for child in children:
+                is_dir = _safe_is_dir(child)
+                try:
+                    size = 0 if is_dir else child.stat().st_size
+                except OSError:
+                    size = 0
+                entries.append({
+                    "name": child.name,
+                    "path": str(child),
+                    "is_dir": is_dir,
+                    "size": size,
+                })
+                if len(entries) >= _FS_MAX_ENTRIES:
+                    break
+
+            parent = base.parent
+            return {
+                "ok": True,
+                "path": str(base),
+                "parent": str(parent) if parent != base else None,
+                "home": str(Path.home()),
+                "entries": entries,
+                "truncated": len(children) > len(entries),
+            }
+        except Exception as e:
+            logger.debug(f"fs_list 오류: {e}")
+            return {"ok": False, "error": str(e), "path": path}
+
+    def fs_read(self, path: str) -> dict:
+        """텍스트(UTF-8) 파일 내용 읽기 — 편집기용."""
+        try:
+            p = Path(path).expanduser().resolve()
+            if not p.is_file():
+                return {"ok": False, "error": "파일이 아닙니다."}
+            size = p.stat().st_size
+            if size > _FS_MAX_EDIT_BYTES:
+                return {"ok": False,
+                        "error": f"파일이 너무 큽니다 ({size // 1024} KB). 2MB 이하만 편집할 수 있습니다."}
+            try:
+                content = p.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                return {"ok": False, "error": "UTF-8 텍스트 파일이 아니어서 편집할 수 없습니다."}
+            return {"ok": True, "path": str(p), "name": p.name, "content": content, "size": size}
+        except Exception as e:
+            logger.debug(f"fs_read 오류: {e}")
+            return {"ok": False, "error": str(e)}
+
+    def fs_save(self, path: str, content: str) -> dict:
+        """편집기 내용을 파일에 UTF-8 로 저장."""
+        try:
+            p = Path(path).expanduser().resolve()
+            if p.is_dir():
+                return {"ok": False, "error": "디렉터리에는 저장할 수 없습니다."}
+            # newline="" : 에디터(textarea)의 줄바꿈(\n)을 그대로 보존 (플랫폼 변환 방지)
+            p.write_text(content, encoding="utf-8", newline="")
+            return {"ok": True, "path": str(p), "size": p.stat().st_size}
+        except PermissionError:
+            return {"ok": False, "error": "쓰기 권한이 없습니다."}
+        except Exception as e:
+            logger.debug(f"fs_save 오류: {e}")
+            return {"ok": False, "error": str(e)}
+
+    # ─── 콘솔 / 터미널 (하단 CONSOLE 패널) ────────────────────────────────────
+    # 로컬 데스크톱 앱의 통합 터미널. JS(terminal.js)가 명령과 현재 디렉터리(cwd)를
+    # 보내면 PowerShell 로 실행하고 출력 + 새 cwd 를 돌려준다. cwd 는 프론트가 보관하고
+    # 매 호출 전달하므로(서버 무상태) cd / Set-Location 등이 유지된다.
+
+    def term_init(self) -> dict:
+        """콘솔 시작 디렉터리 반환."""
+        return {"ok": True, "cwd": str(PROJECT_ROOT)}
+
+    def term_run(self, command: str, cwd: str = "") -> dict:
+        """PowerShell 로 command 를 실행. {ok, cwd(실행 후), output, error} 반환."""
+        try:
+            base = Path(cwd) if cwd else PROJECT_ROOT
+            if not base.is_dir():
+                base = PROJECT_ROOT
+        except Exception:
+            base = PROJECT_ROOT
+
+        # UTF-8 출력 강제 → 위치 설정 → 사용자 명령 → 마지막에 현재 위치를 마커와 함께 출력
+        ps = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "$ErrorActionPreference='Continue'; "
+            f"Set-Location -LiteralPath {_ps_quote(str(base))}; "
+            f"{command}\n"
+            f"Write-Output ('{_TERM_SENTINEL}' + (Get-Location).Path)"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                timeout=_TERM_TIMEOUT,
+                creationflags=creationflags,
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "cwd": str(base),
+                    "error": f"명령 시간 초과 ({_TERM_TIMEOUT}s) — 중단됨"}
+        except FileNotFoundError:
+            return {"ok": False, "cwd": str(base), "error": "PowerShell 을 찾을 수 없습니다."}
+        except Exception as e:
+            logger.debug(f"term_run 오류: {e}")
+            return {"ok": False, "cwd": str(base), "error": str(e)}
+
+        out = proc.stdout.decode("utf-8", "replace") if proc.stdout else ""
+        err = proc.stderr.decode("utf-8", "replace") if proc.stderr else ""
+
+        # 마커 이후 문자열 = 실행 후 cwd. 마커 줄은 출력에서 제거.
+        new_cwd = str(base)
+        idx = out.rfind(_TERM_SENTINEL)
+        if idx != -1:
+            tail = out[idx + len(_TERM_SENTINEL):].strip()
+            if tail:
+                new_cwd = tail.splitlines()[0].strip()
+            out = out[:idx].rstrip("\r\n")
+
+        output = out
+        if err.strip():
+            output = (output + "\n" if output else "") + err.rstrip("\r\n")
+        return {"ok": True, "cwd": new_cwd, "output": output}
+
+    # ─── 앱 런처 (SYSTEM 패널 하단 APPS) ──────────────────────────────────────
+    def open_app(self, app_id: str) -> dict:
+        """런처 버튼 — 등록된 외부 앱 실행.
+
+        현재(pywebview) 단계에선 외부 창으로 띄운다. Qt 이식 후엔 같은 버튼을
+        인앱 브라우저 탭 열기로 바꾸면 된다(_APPS 와 static/apps.js 만 유지).
+        """
+        candidates = _APPS.get(str(app_id))
+        if not candidates:
+            return {"ok": False, "error": f"등록되지 않은 앱: {app_id}"}
+        for path in candidates:
+            try:
+                if Path(path).exists():
+                    subprocess.Popen([path])
+                    return {"ok": True, "launched": path}
+            except Exception as e:
+                logger.debug("open_app 후보 실패 (%s): %s", path, e)
+        # 경로를 못 찾으면 셸 start 폴백 (PATH 등록 시 동작)
+        try:
+            subprocess.Popen(f'start "" {app_id}', shell=True)
+            return {"ok": True, "launched": app_id}
+        except Exception as e:
+            logger.debug("open_app 폴백 실패: %s", e)
+            return {"ok": False, "error": str(e)}
 
 
 class JarvisWebGUI:
@@ -446,3 +636,16 @@ class JarvisWebGUI:
 def _js_str(value: str) -> str:
     """Python 문자열을 안전한 JS 문자열 리터럴로 변환 (json.dumps 활용)"""
     return json.dumps(str(value), ensure_ascii=False)
+
+
+def _safe_is_dir(p: Path) -> bool:
+    """is_dir() 호출이 권한/링크 문제로 예외를 던져도 False 로 흡수."""
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
+def _ps_quote(s: str) -> str:
+    """PowerShell 작은따옴표 리터럴로 안전하게 감싼다 ('' = 내부 ')."""
+    return "'" + s.replace("'", "''") + "'"

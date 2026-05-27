@@ -17,76 +17,251 @@
         </div>
     </div>
 
-    <!-- 헤더 -->
-    <div id="header">
-        <div id="header-left">
-            <div id="logo">♪   J.A.R.V.I.S</div>
-            <!-- 모드 세그먼트 (Main Chat / EDU Chat 토글) -->
-            <div class="mode-seg" role="tablist">
-                <button id="btn-mode-main" class="seg-btn active" onclick="setMode('main')" role="tab" aria-selected="true">Main Chat</button>
-                <button id="btn-mode-edu"  class="seg-btn"        onclick="setMode('edu')"  role="tab" aria-selected="false">EDU Chat</button>
+    <!-- ─── CRT 스캔라인 / 비네트 (eDEX 분위기용 장식, 클릭 통과) ─── -->
+    <div id="fx-scanlines" aria-hidden="true"></div>
+    <div id="fx-vignette" aria-hidden="true"></div>
+
+    <!-- ════════════════════════════════════════════════════════════════
+         eDEX-UI 스타일 3-컬럼 셸. 좌/우 패널은 "외형 전용" placeholder 이며
+         값/그래프는 추후 실데이터(시스템 모니터·네트워크)로 연결한다.
+         시계만 동작(맨 아래 스크립트). 채팅 기능은 중앙 .stage 에 그대로 보존.
+         ════════════════════════════════════════════════════════════════ -->
+    <div id="app">
+
+        <!-- ───────────── 좌측 패널: SYSTEM(상) + APPS(하) ───────────── -->
+        <aside class="panel panel-left">
+            <span class="bracket br-tl"></span><span class="bracket br-tr"></span>
+            <span class="bracket br-bl"></span><span class="bracket br-br"></span>
+
+            <!-- ── 상단 절반: SYSTEM ── -->
+            <div class="panel-half">
+                <div class="section-bar"><span>PANEL</span><i></i><span>SYSTEM</span></div>
+
+                <!-- 시계 (live) -->
+                <div class="sys-clock" id="edex-clock">00:00:00</div>
+                <div class="sys-date"  id="edex-date">----.--.--</div>
+
+                <!-- 시스템 정보 (placeholder) -->
+                <div class="kv-grid">
+                    <div class="kv-cell"><span class="k">TYPE</span><span class="v">WINDOWS</span></div>
+                    <div class="kv-cell"><span class="k">NODE</span><span class="v">JARVIS</span></div>
+                    <div class="kv-cell"><span class="k">UPTIME</span><span class="v">--:--:--</span></div>
+                    <div class="kv-cell"><span class="k">POWER</span><span class="v">AC</span></div>
+                </div>
+
+                <div class="panel-scroll">
+                    <div class="panel-block">
+                        <div class="block-title">CPU USAGE</div>
+                        <svg class="sparkline" viewBox="0 0 100 40" preserveAspectRatio="none">
+                            <polyline points="0,30 10,22 20,26 30,12 40,20 50,9 60,18 70,14 80,24 90,11 100,17"/>
+                        </svg>
+                    </div>
+                    <div class="panel-block">
+                        <div class="block-title">MEMORY</div>
+                        <div class="gauge"><span style="width:71%"></span></div>
+                        <div class="gauge-row"><span>USED</span><span>5.4 / 7.7 GiB</span></div>
+                    </div>
+                    <div class="panel-block">
+                        <div class="block-title">TOP PROCESSES</div>
+                        <div class="proc-list">
+                            <div class="proc-row proc-head"><span>NAME</span><span>CPU</span><span>MEM</span></div>
+                            <div class="proc-row"><span class="pname">python</span><span>10.3%</span><span>2.0%</span></div>
+                            <div class="proc-row"><span class="pname">jarvis</span><span>5.4%</span><span>4.1%</span></div>
+                            <div class="proc-row"><span class="pname">uvicorn</span><span>4.1%</span><span>1.4%</span></div>
+                            <div class="proc-row"><span class="pname">webview</span><span>2.8%</span><span>1.4%</span></div>
+                        </div>
+                    </div>
+                </div>
             </div>
-            <div id="status-area">
-                <span id="status-dot" class="dot-online">●</span>
-                <span id="status-text">ONLINE</span>
+
+            <!-- ── 하단 절반: APPS 런처 (앱 추가는 static/apps.js 의 JARVIS_APPS) ── -->
+            <div class="panel-half">
+                <div class="section-bar"><span>PANEL</span><i></i><span>APPS</span></div>
+                <div class="app-grid" id="app-launcher"></div>
             </div>
-        </div>
-        <div id="header-right">
-            <!-- Main 모드 툴바 -->
-            <div id="toolbar-main" class="mode-toolbar">
-                <button class="toolbar-btn" id="btn-voice" onclick="handleVoice()" title="음성 인식">
-                    🎤 <span id="voice-label">음성 인식 시작</span>
+        </aside>
+
+        <!-- ───────────── 중앙: MAIN SHELL (채팅 — 기존 기능 보존) ───────────── -->
+        <section class="stage">
+            <!-- 헤더 -->
+            <div id="header">
+                <div id="header-left">
+                    <div id="logo">♪   J.A.R.V.I.S</div>
+                    <!-- 모드 세그먼트 (Main Chat / EDU Chat 토글) -->
+                    <div class="mode-seg" role="tablist">
+                        <button id="btn-mode-main" class="seg-btn active" onclick="setMode('main')" role="tab" aria-selected="true">Main Chat</button>
+                        <button id="btn-mode-edu"  class="seg-btn"        onclick="setMode('edu')"  role="tab" aria-selected="false">EDU Chat</button>
+                    </div>
+                    <div id="status-area">
+                        <span id="status-dot" class="dot-online">●</span>
+                        <span id="status-text">ONLINE</span>
+                    </div>
+                </div>
+                <div id="header-right">
+                    <!-- Main 모드 툴바 -->
+                    <div id="toolbar-main" class="mode-toolbar">
+                        <button class="toolbar-btn" id="btn-voice" onclick="handleVoice()" title="음성 인식">
+                            🎤 <span id="voice-label">음성 인식 시작</span>
+                        </button>
+                        <button class="toolbar-btn" id="btn-reset" onclick="handleReset()" title="대화 초기화">🔄</button>
+                        <button class="toolbar-btn" id="btn-bdi" onclick="handleBdi()" title="BDI 디버그">🧠</button>
+                        <button class="toolbar-btn" id="btn-settings" onclick="handleSettings()" title="설정">⚙️</button>
+                        <button class="toolbar-btn single-only" onclick="handleToggleView()" title="대시보드 보기">🖥 대시보드</button>
+                        <button class="toolbar-btn exit-btn" id="btn-exit" onclick="handleExit()" title="JARVIS 전체 종료">⏻ EXIT</button>
+                    </div>
+                    <!-- EDU 모드 툴바 -->
+                    <div id="toolbar-edu" class="mode-toolbar">
+                        <button class="toolbar-btn" onclick="handleEduTutor()"   title="튜터 채팅">💬 튜터</button>
+                        <button class="toolbar-btn" onclick="handleEduPdf()"     title="PDF 학습">📄 PDF</button>
+                        <button class="toolbar-btn" onclick="handleEduHistory()" title="학습 기록">📊 기록</button>
+                        <button class="toolbar-btn" onclick="handleEduPrompt()"  title="프롬프트 관리">📝 프롬프트</button>
+                        <button class="toolbar-btn" onclick="handleEduDb()"      title="DB 상태">🐞 DB</button>
+                        <button class="toolbar-btn single-only" onclick="handleToggleView()" title="대시보드 보기">🖥 대시보드</button>
+                        <button class="toolbar-btn exit-btn" onclick="handleExit()" title="JARVIS 전체 종료">⏻ EXIT</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 터미널 탭 바 (MAIN SHELL + 열린 파일 탭, fs_browser.js 가 파일 탭 추가) -->
+            <div id="shell-tabs" role="tablist">
+                <button class="shell-tab active" data-pane="pane-shell" role="tab">
+                    <span class="tab-label">MAIN SHELL</span>
                 </button>
-                <button class="toolbar-btn" id="btn-reset" onclick="handleReset()" title="대화 초기화">🔄</button>
-                <button class="toolbar-btn" id="btn-bdi" onclick="handleBdi()" title="BDI 디버그">🧠</button>
-                <button class="toolbar-btn" id="btn-settings" onclick="handleSettings()" title="설정">⚙️</button>
-                <button class="toolbar-btn single-only" onclick="handleToggleView()" title="대시보드 보기">🖥 대시보드</button>
-                <button class="toolbar-btn exit-btn" id="btn-exit" onclick="handleExit()" title="JARVIS 전체 종료">⏻ EXIT</button>
             </div>
-            <!-- EDU 모드 툴바 -->
-            <div id="toolbar-edu" class="mode-toolbar">
-                <button class="toolbar-btn" onclick="handleEduTutor()"   title="튜터 채팅">💬 튜터</button>
-                <button class="toolbar-btn" onclick="handleEduPdf()"     title="PDF 학습">📄 PDF</button>
-                <button class="toolbar-btn" onclick="handleEduHistory()" title="학습 기록">📊 기록</button>
-                <button class="toolbar-btn" onclick="handleEduPrompt()"  title="프롬프트 관리">📝 프롬프트</button>
-                <button class="toolbar-btn" onclick="handleEduDb()"      title="DB 상태">🐞 DB</button>
-                <button class="toolbar-btn single-only" onclick="handleToggleView()" title="대시보드 보기">🖥 대시보드</button>
-                <button class="toolbar-btn exit-btn" onclick="handleExit()" title="JARVIS 전체 종료">⏻ EXIT</button>
+
+            <!-- 탭 콘텐츠 영역 -->
+            <div id="panes">
+                <!-- MAIN SHELL = 채팅 (DOM 보존, 모드 전환 시 CSS 로 hide) -->
+                <div id="pane-shell" class="pane active">
+                    <div id="chat-area" role="log" aria-live="polite"></div>
+
+                    <!-- 생각 중 인디케이터 -->
+                    <div id="thinking-indicator" class="hidden">
+                        <div class="thinking-bubble">
+                            <span class="thinking-dot"></span>
+                            <span class="thinking-dot"></span>
+                            <span class="thinking-dot"></span>
+                        </div>
+                    </div>
+
+                    <!-- 입력 영역 -->
+                    <div id="input-area">
+                        <textarea
+                            id="chat-input"
+                            placeholder="메시지를 입력하세요... (Enter: 전송, Shift+Enter: 줄바꿈)"
+                            rows="1"
+                            onkeydown="handleInputKeydown(event)"
+                            oninput="autoResize(this)"
+                        ></textarea>
+                        <button id="send-btn" onclick="handleSend()" title="전송">전송</button>
+                    </div>
+                </div>
+                <!-- 파일 편집기 페인은 fs_browser.js 가 동적으로 추가 -->
+            </div>
+
+            <!-- ─── EDU Chat 영역 (BDI_edu uvicorn 임베드, 첫 활성화 시 src 설정) ─── -->
+            <iframe id="edu-frame" src="about:blank" allow="clipboard-write; microphone" title="EDU Chat"></iframe>
+        </section>
+
+        <!-- ───────────── 우측 패널: NETWORK ───────────── -->
+        <aside class="panel panel-right">
+            <span class="bracket br-tl"></span><span class="bracket br-tr"></span>
+            <span class="bracket br-bl"></span><span class="bracket br-br"></span>
+
+            <div class="section-bar"><span>PANEL</span><i></i><span>NETWORK</span></div>
+
+            <!-- 네트워크 상태 (placeholder) -->
+            <div class="panel-block">
+                <div class="block-title">NETWORK STATUS</div>
+                <div class="kv-grid">
+                    <div class="kv-cell"><span class="k">STATE</span><span class="v online">ONLINE</span></div>
+                    <div class="kv-cell"><span class="k">PING</span><span class="v">-- ms</span></div>
+                    <div class="kv-cell"><span class="k">IPv4</span><span class="v">127.0.0.1</span></div>
+                    <div class="kv-cell"><span class="k">IFACE</span><span class="v">local</span></div>
+                </div>
+            </div>
+
+            <!-- 월드뷰 (장식 글로브) -->
+            <div class="panel-block">
+                <div class="block-title">WORLD VIEW</div>
+                <div class="globe-wrap">
+                    <svg class="globe" viewBox="0 0 100 100">
+                        <circle class="rim" cx="50" cy="50" r="40"/>
+                        <g class="spin">
+                            <ellipse cx="50" cy="50" rx="40" ry="40"/>
+                            <ellipse cx="50" cy="50" rx="26" ry="40"/>
+                            <ellipse cx="50" cy="50" rx="12" ry="40"/>
+                        </g>
+                        <line x1="10" y1="50" x2="90" y2="50"/>
+                        <ellipse cx="50" cy="50" rx="40" ry="14"/>
+                        <ellipse cx="50" cy="50" rx="40" ry="27"/>
+                        <circle class="dot" cx="63" cy="37" r="1.8"/>
+                        <circle class="dot" cx="41" cy="61" r="1.8"/>
+                    </svg>
+                </div>
+            </div>
+
+            <!-- 네트워크 트래픽 (placeholder) -->
+            <div class="panel-block">
+                <div class="block-title">NETWORK TRAFFIC</div>
+                <svg class="sparkline" viewBox="0 0 100 40" preserveAspectRatio="none">
+                    <polyline points="0,20 10,32 20,16 30,28 40,10 50,24 60,14 70,30 80,18 90,26 100,12"/>
+                </svg>
+                <div class="gauge-row"><span>▲ UP --</span><span>▼ DOWN --</span></div>
+            </div>
+        </aside>
+
+    </div>
+
+    <!-- ─── 하단 도크: FILESYSTEM(좌) + CONSOLE(우) ─── -->
+    <section id="bottom-dock">
+        <!-- 좌: 파일 탐색기 (클릭 시 중앙 셸에 탭으로 열림) -->
+        <div class="dock-pane" id="fs-pane">
+            <span class="bracket br-tl"></span><span class="bracket br-tr"></span>
+            <span class="bracket br-bl"></span><span class="bracket br-br"></span>
+            <div class="section-bar"><span>FILESYSTEM</span><i></i><span id="fs-path">~</span></div>
+            <div class="fs-grid" id="fs-grid"></div>
+        </div>
+
+        <!-- 우: 실제 명령을 실행하는 콘솔(터미널) -->
+        <div class="dock-pane" id="term-pane">
+            <span class="bracket br-tl"></span><span class="bracket br-tr"></span>
+            <span class="bracket br-bl"></span><span class="bracket br-br"></span>
+            <div class="section-bar"><span>CONSOLE</span><i></i><span id="term-cwd"></span></div>
+            <div class="term-output" id="term-output"></div>
+            <div class="term-inputline">
+                <span class="term-prompt" id="term-prompt">PS&gt;</span>
+                <input id="term-input" class="term-input" type="text" autocomplete="off"
+                       spellcheck="false" placeholder="명령을 입력하고 Enter (clear: 화면 정리)">
             </div>
         </div>
-    </div>
-
-    <!-- ─── Main Chat 영역 (DOM 보존, 모드 전환 시 CSS 로 hide) ─── -->
-    <div id="chat-area" role="log" aria-live="polite"></div>
-
-    <!-- 생각 중 인디케이터 -->
-    <div id="thinking-indicator" class="hidden">
-        <div class="thinking-bubble">
-            <span class="thinking-dot"></span>
-            <span class="thinking-dot"></span>
-            <span class="thinking-dot"></span>
-        </div>
-    </div>
-
-    <!-- 입력 영역 -->
-    <div id="input-area">
-        <textarea
-            id="chat-input"
-            placeholder="메시지를 입력하세요... (Enter: 전송, Shift+Enter: 줄바꿈)"
-            rows="1"
-            onkeydown="handleInputKeydown(event)"
-            oninput="autoResize(this)"
-        ></textarea>
-        <button id="send-btn" onclick="handleSend()" title="전송">전송</button>
-    </div>
-
-    <!-- ─── EDU Chat 영역 (BDI_edu uvicorn 임베드, 첫 활성화 시 src 설정) ─── -->
-    <iframe id="edu-frame" src="about:blank" allow="clipboard-write; microphone" title="EDU Chat"></iframe>
+    </section>
 
     <!-- JS 라이브러리 -->
     <script src="marked.min.js"></script>
     <script src="dompurify.min.js"></script>
     <script src="leaflet.js"></script>
     <script src="chat.js"></script>
+    <script src="fs_browser.js"></script>
+    <script src="terminal.js"></script>
+    <script src="apps.js"></script>
+
+    <!-- ── eDEX 패널 장식: 라이브 시계 (나머지 값은 추후 실데이터 연결) ── -->
+    <script>
+    (function () {
+        var W = ['일', '월', '화', '수', '목', '금', '토'];
+        function pad(n) { return String(n).padStart(2, '0'); }
+        function tick() {
+            var d = new Date();
+            var c = document.getElementById('edex-clock');
+            var t = document.getElementById('edex-date');
+            if (c) c.textContent = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+            if (t) t.textContent = d.getFullYear() + '.' + pad(d.getMonth() + 1) + '.' + pad(d.getDate())
+                                 + ' (' + W[d.getDay()] + ')';
+        }
+        tick();
+        setInterval(tick, 1000);
+    })();
+    </script>
 </body>
 </html>
