@@ -46,9 +46,9 @@ function createWindow() {
       // 채팅 메시지 전송 → Python WS → 스트리밍 에코가 채팅에 표시되는지 검증
       setTimeout(() => {
         win.webContents.executeJavaScript(
-          "window.pywebview.api.on_send_message('웹소켓 브리지 테스트')"
+          "window.pywebview.api.on_send_message('안녕, 한 문장으로 자기소개 해줘')"
         ).catch(() => {});
-      }, 4500);
+      }, 13000);   // 실제 백엔드 import+서비스 초기화 대기
       setTimeout(async () => {
         try {
           const n = await win.webContents.executeJavaScript(
@@ -58,7 +58,7 @@ function createWindow() {
           console.log('SHOT_SAVED');
         } catch (e) { console.error('capture fail', e); }
         app.quit();
-      }, 9000);
+      }, 24000);
     });
   }
 }

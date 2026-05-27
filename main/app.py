@@ -387,6 +387,9 @@ class JarvisApp:
             if backend == "qt":
                 from .qt_gui import JarvisQtGUI as GUICls
                 self.logger.info("GUI 백엔드: qt (PyQt5/QtWebEngine) — 인앱 브라우저 탭 지원")
+            elif backend == "ws":
+                from .ws_gui import JarvisWsGUI as GUICls
+                self.logger.info("GUI 백엔드: ws (Electron/WebSocket)")
             else:
                 from .webview_gui import JarvisWebGUI as GUICls
                 self.logger.info("GUI 백엔드: webview (pywebview)")
