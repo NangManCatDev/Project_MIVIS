@@ -79,7 +79,24 @@ ipcMain.handle('api:get_map_client_id', () => {
  'on_open_settings', 'on_exit', 'on_toggle_view'].forEach(m => ipcMain.handle('api:' + m, () => {}));
 ipcMain.handle('api:on_send_message', (e, text) => { console.log('send_chat_message:', text); });
 ipcMain.handle('api:open_app', () => ({ ok: true }));
-ipcMain.handle('api:open_url_external', () => ({ ok: true }));
+ipcMain.handle('api:open_url_external', (e, url) => {
+  const u = String(url || '').trim();
+  if (!u) return { ok: false, error: 'empty url' };
+  const candidates = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        spawn(p, [u], { detached: true, stdio: 'ignore' }).unref();
+        return { ok: true };
+      }
+    } catch (_) {}
+  }
+  try { spawn('cmd', ['/c', 'start', '', u], { detached: true, stdio: 'ignore' }).unref(); return { ok: true }; }
+  catch (e2) { return { ok: false, error: String(e2) }; }
+});
 
 // 파일탐색 — Node fs 로 직접 (Python 불필요)
 ipcMain.handle('api:fs_list', (e, p) => {
@@ -144,6 +161,15 @@ ipcMain.on('jarvis-exit', () => { stopBackend(); app.quit(); });
 ipcMain.on('jarvis-hide', () => { if (mainWin) mainWin.minimize(); });
 ipcMain.on('jarvis-show', () => { if (mainWin) { mainWin.restore(); mainWin.show(); } });
 
-app.whenReady().then(() => { startBackend(); createWindow(); });
+app.whenReady().then(() => {
+  // 임베드 표시(Electron/앱 토큰)를 UA 에서 제거 → 구글 로그인 등 호환성↑ (순수 Chrome UA 처럼)
+  try {
+    app.userAgentFallback = app.userAgentFallback
+      .replace(/ Electron\/[\d.]+/, '')
+      .replace(/ jarvis-electron-poc\/[\d.]+/i, '');
+  } catch (e) { /* noop */ }
+  startBackend();
+  createWindow();
+});
 app.on('window-all-closed', () => { stopBackend(); app.quit(); });
 app.on('before-quit', stopBackend);

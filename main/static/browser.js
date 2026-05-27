@@ -52,12 +52,15 @@
         addr.type = 'text';
         addr.spellcheck = false;
         addr.value = url;
-        bar.appendChild(back); bar.appendChild(fwd); bar.appendChild(rel); bar.appendChild(addr);
+        var ext = mkbtn('⤴');
+        ext.title = '외부 Chrome 에서 열기 (구글 로그인 · 크롬 설정 등)';
+        bar.appendChild(back); bar.appendChild(fwd); bar.appendChild(rel); bar.appendChild(addr); bar.appendChild(ext);
 
         var wv = document.createElement('webview');
         wv.className = 'browser-webview';
         wv.setAttribute('src', url);
         wv.setAttribute('allowpopups', '');
+        wv.setAttribute('partition', 'persist:jarvis-browser');   // 로그인/세션 영구 유지(재시작 후에도)
 
         pane.appendChild(bar);
         pane.appendChild(wv);
@@ -88,6 +91,12 @@
         back.addEventListener('click', function () { try { if (wv.canGoBack()) wv.goBack(); } catch (e) {} });
         fwd.addEventListener('click', function () { try { if (wv.canGoForward()) wv.goForward(); } catch (e) {} });
         rel.addEventListener('click', function () { try { wv.reload(); } catch (e) {} });
+        ext.addEventListener('click', function () {
+            var u = url;
+            try { u = wv.getURL() || url; } catch (e) {}
+            var a = (window.pywebview && window.pywebview.api) || null;
+            if (a && a.open_url_external) a.open_url_external(u);   // 현재 페이지를 진짜 Chrome 으로
+        });
         addr.addEventListener('keydown', function (ev) {
             if (ev.key !== 'Enter') return;
             var u = normalize(addr.value);
