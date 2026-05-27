@@ -22,17 +22,34 @@
         wav: 'audio', mp3: 'audio', ogg: 'audio', flac: 'audio', m4a: 'audio', aac: 'audio',
         mp4: 'video', webm: 'video', mov: 'video', mkv: 'video', avi: 'video', m4v: 'video',
     };
-    var MEDIA_ICON = { image: '🖼', audio: '🎵', video: '🎬' };
+    // 확장자 → 그리드 아이콘 (표시용 — 기능 유무와 별개)
+    var FILE_ICONS = {
+        // 미디어
+        png: '🖼', jpg: '🖼', jpeg: '🖼', gif: '🖼', webp: '🖼', bmp: '🖼', svg: '🖼', ico: '🖼',
+        wav: '🎵', mp3: '🎵', ogg: '🎵', flac: '🎵', m4a: '🎵', aac: '🎵',
+        mp4: '🎬', webm: '🎬', mov: '🎬', mkv: '🎬', avi: '🎬', m4v: '🎬',
+        // 문서
+        pdf: '📕', md: '📝', markdown: '📝', txt: '📄', log: '📄',
+        // 압축 (아이콘만 — 전용 기능 없음)
+        zip: '🗜', rar: '🗜', '7z': '🗜', tar: '🗜', gz: '🗜', tgz: '🗜', bz2: '🗜', xz: '🗜',
+        // 코드
+        py: '🐍', pyw: '🐍',
+        js: '📜', mjs: '📜', cjs: '📜', ts: '📜', jsx: '📜', tsx: '📜', vue: '📜',
+        c: '📜', h: '📜', cpp: '📜', hpp: '📜', cc: '📜', cs: '📜', java: '📜', go: '📜',
+        rs: '📜', rb: '📜', php: '📜', lua: '📜', kt: '📜', swift: '📜', dart: '📜', sql: '📜', r: '📜',
+        sh: '📜', bash: '📜', zsh: '📜', ps1: '📜', bat: '📜', cmd: '📜',
+        html: '🌐', htm: '🌐',
+        css: '🎨', scss: '🎨', sass: '🎨', less: '🎨',
+        json: '⚙', yaml: '⚙', yml: '⚙', toml: '⚙', ini: '⚙', cfg: '⚙', conf: '⚙', xml: '⚙', env: '⚙',
+    };
 
     function extOf(name) {
         var m = /\.([^.\\/]+)$/.exec(String(name || ''));
         return m ? m[1].toLowerCase() : '';
     }
     function mediaKind(name) { return MEDIA_EXT[extOf(name)] || ''; }
-    function iconForFile(name) {
-        var k = mediaKind(name);
-        return k ? MEDIA_ICON[k] : '📄';
-    }
+    function isPdf(name) { return extOf(name) === 'pdf'; }
+    function iconForFile(name) { return FILE_ICONS[extOf(name)] || '📄'; }
     // 로컬 경로 → file:// URL (Electron 렌더러는 file:// 페이지라 file:// 미디어를 직접 로드)
     function fileUrl(p) {
         var s = String(p).replace(/\\/g, '/');
@@ -200,6 +217,7 @@
         var name = path.split(/[\\/]/).pop();
         var kind = mediaKind(name);
         if (kind) { openMediaTab(path, name, kind); return; }   // 미디어 → 전용 뷰어/플레이어 탭
+        if (isPdf(name)) { openPdfTab(path, name); return; }    // PDF → Chromium 뷰어 탭
         if (tabs[path]) { activatePane(tabs[path].id); return; }   // 이미 열림 → 활성화
         var a = api();
         if (!a || !a.fs_read) return;
@@ -285,6 +303,65 @@
             ev.stopPropagation();
             var wasActive = tab.classList.contains('active');
             try { if (media.pause) media.pause(); media.removeAttribute('src'); if (media.load) media.load(); } catch (e) {}
+            tab.remove();
+            pane.remove();
+            delete mediaTabs[path];
+            if (wasActive) activatePane('pane-shell');
+        });
+
+        activatePane(pid);
+    }
+
+    // PDF — Chromium 내장 뷰어(<webview plugins>)로 표시 (다운로드 X, 줌/페이지 이동 지원).
+    function openPdfTab(path, name) {
+        if (mediaTabs[path]) { activatePane(mediaTabs[path].id); return; }
+        paneSeq += 1;
+        var pid = 'pane-pdf-' + paneSeq;
+
+        var pane = document.createElement('div');
+        pane.className = 'pane pdf-pane';
+        pane.id = pid;
+
+        var bar = document.createElement('div');
+        bar.className = 'editor-bar';
+        var pathEl = document.createElement('span');
+        pathEl.className = 'ed-path';
+        pathEl.textContent = path;
+        pathEl.title = path;
+        bar.appendChild(pathEl);
+
+        var wv = document.createElement('webview');
+        wv.className = 'pdf-webview';
+        wv.setAttribute('plugins', '');                 // Chromium PDF 뷰어 활성화
+        wv.setAttribute('src', fileUrl(path));
+
+        pane.appendChild(bar);
+        pane.appendChild(wv);
+        $('panes').appendChild(pane);
+
+        var tab = document.createElement('button');
+        tab.className = 'shell-tab';
+        tab.dataset.pane = pid;
+        tab.title = path;
+        var label = document.createElement('span');
+        label.className = 'tab-label';
+        label.textContent = name;
+        var close = document.createElement('span');
+        close.className = 'tab-close';
+        close.textContent = '×';
+        tab.appendChild(label);
+        tab.appendChild(close);
+        $('shell-tabs').appendChild(tab);
+
+        mediaTabs[path] = { id: pid, tab: tab, pane: pane };
+
+        tab.addEventListener('click', function (ev) {
+            if (ev.target === close) return;
+            activatePane(pid);
+        });
+        close.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            var wasActive = tab.classList.contains('active');
             tab.remove();
             pane.remove();
             delete mediaTabs[path];
