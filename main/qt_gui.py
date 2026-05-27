@@ -34,7 +34,7 @@ import uuid
 from typing import Any, Callable, Dict, Optional
 
 from PyQt5.QtCore import (
-    Qt, QUrl, QFile, QIODevice, QObject, QTimer, pyqtSignal, pyqtSlot,
+    Qt, QUrl, QFile, QIODevice, QObject, pyqtSignal, pyqtSlot,
 )
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication, QMainWindow, QWidget
@@ -239,7 +239,7 @@ class JarvisQtGUI:
         self._browser_views: Dict[str, QWebEngineView] = {}
         self._browser_active: Optional[str] = None
         self._browser_rect: Optional[tuple] = None
-        self._browser_loaded: set = set()
+        self._browser_shown: set = set()   # 화면 안에서 1회 이상 show() 된 탭(이후엔 이동만)
 
     # ─── 생명주기 ─────────────────────────────────────────────────────────────
     def initialize(self) -> bool:
@@ -432,14 +432,21 @@ class JarvisQtGUI:
             x, y, w, h = self._browser_rect
             view.setGeometry(int(x), int(y), max(1, int(w)), max(1, int(h)))
 
+    def _park(self, view: QWebEngineView):
+        # 이미 화면 안에서 show() 된 뷰만 화면 밖(아래)으로 "이동"시킨다(숨기지 않음).
+        # 계속 렌더 상태라 전환 시 즉시 보이고, show/hide 로 인한 합성 churn=깜빡임이 없다.
+        # ※ show() 를 화면 밖(클리핑)에서 호출하면 QtWebEngine 이 크래시하므로, show 는
+        #    반드시 _browser_set_active 에서 슬롯(화면 안) 위치로 한 뒤 호출한다.
+        view.setGeometry(0, 5000, 1024, 720)
+
     def _browser_open(self, tab_id: str, url: str):
         if tab_id in self._browser_views:
             self._browser_navigate(tab_id, url)
             return
         v = QWebEngineView(self._stage)
-        v.setVisible(False)
+        v.setVisible(False)               # show 는 첫 활성화 시 화면 안에서(크래시 방지)
         try:
-            v.page().setBackgroundColor(QColor("#04131B"))   # 로드 전 다크 — 흰 깜빡임 방지
+            v.page().setBackgroundColor(QColor("#04131B"))   # 로드 전 다크(흰 플래시 방지)
             v.settings().setAttribute(QWebEngineSettings.PlaybackRequiresUserGesture, False)
         except Exception:
             pass
@@ -447,28 +454,8 @@ class JarvisQtGUI:
             lambda t, tid=tab_id: self._call_js(f"setBrowserTabTitle({_js_str(tid)}, {_js_str(t)})"))
         v.urlChanged.connect(
             lambda u, tid=tab_id: self._call_js(f"setBrowserTabUrl({_js_str(tid)}, {_js_str(u.toString())})"))
-        # 첫 페인트 전 빈 흰 화면 깜빡임 방지 — 로드 완료 후에만 표시(그동안 다크 슬롯이 보임).
-        v.loadFinished.connect(lambda _ok, tid=tab_id: self._on_browser_loaded(tid))
         self._browser_views[tab_id] = v
         v.load(QUrl(url or "about:blank"))
-
-    def _on_browser_loaded(self, tab_id: str):
-        self._browser_loaded.add(tab_id)
-        if self._browser_active == tab_id:
-            self._reveal(tab_id)
-
-    def _reveal(self, tab_id: str):
-        v = self._browser_views.get(tab_id)
-        if v is None:
-            return
-        self._place(v)
-        v.show()
-        v.raise_()
-
-    def _reveal_fallback(self, tab_id: str):
-        # 로드가 끝내 안 끝나도(스트리밍 등) 일정 시간 후엔 표시.
-        if self._browser_active == tab_id and tab_id in self._browser_views:
-            self._reveal(tab_id)
 
     def _browser_navigate(self, tab_id: str, url: str):
         v = self._browser_views.get(tab_id)
@@ -477,9 +464,8 @@ class JarvisQtGUI:
 
     def _browser_close(self, tab_id: str):
         v = self._browser_views.pop(tab_id, None)
-        self._browser_loaded.discard(tab_id)
+        self._browser_shown.discard(tab_id)
         if v is not None:
-            v.hide()
             v.deleteLater()
         if self._browser_active == tab_id:
             self._browser_active = None
@@ -488,13 +474,13 @@ class JarvisQtGUI:
         self._browser_active = tab_id or None
         for tid, v in self._browser_views.items():
             if tid == self._browser_active:
-                if tid in self._browser_loaded:
-                    self._reveal(tid)            # 이미 로드됨 → 즉시 표시
-                else:
-                    v.hide()                     # 로드 전 → 다크 슬롯 유지, 로드 후 표시
-                    QTimer.singleShot(1500, lambda t=tid: self._reveal_fallback(t))
-            else:
-                v.hide()
+                self._place(v)                         # 먼저 슬롯(화면 안)으로 배치
+                if tid not in self._browser_shown:
+                    v.show()                           # 최초 1회만 show (화면 안 → 크래시 X)
+                    self._browser_shown.add(tid)
+                v.raise_()
+            elif tid in self._browser_shown:
+                self._park(v)                          # 표시됐던 뷰만 화면 밖으로 이동(숨김 X)
 
     def _browser_set_rect(self, x: float, y: float, w: float, h: float):
         self._browser_rect = (x, y, w, h)
