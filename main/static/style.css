@@ -1,6 +1,6 @@
-/* JARVIS 디자인 토큰 — 이 :root 가 두 UI 공통 팔레트의 *정본(source of truth)*.
-   미러: visualize_screen/theme.py (BG_*/ACCENT_*/TEXT_*/S_*). 색을 바꾸면 여기서 바꾸고
-   theme.py 를 동기화한다. 전체 토큰 표·동기화 규칙: PALETTE.md (레포 루트) */
+/* JARVIS 디자인 토큰 — 이 :root 가 두 UI 공통 팔레트의 정본(source of truth).
+   미러: visualize_screen/theme.py (BG_, ACCENT_, TEXT_, S_ 계열). 색을 바꾸면 여기서
+   바꾸고 theme.py 를 동기화한다. 전체 토큰 표·동기화 규칙: PALETTE.md (레포 루트). */
 
 :root {
     /* ── 색 팔레트 (정본) — theme.py 와 1:1 미러 ── */
