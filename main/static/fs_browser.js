@@ -96,7 +96,8 @@
     function makeTile(opts) {
         var t = document.createElement('button');
         t.className = 'fs-tile' + (opts.cls ? ' ' + opts.cls : '');
-        t.title = opts.title || opts.label;
+        if (opts.tip) { attachTip(t, opts.tip); }       // 호버 → 전체 이름 (커스텀 툴팁)
+        else { t.title = opts.title || opts.label; }
 
         var ico = document.createElement('div');
         ico.className = 'fs-ico';
@@ -119,6 +120,7 @@
         if (!grid) return;
         if (pathEl) pathEl.textContent = fs.path;
         grid.innerHTML = '';
+        hideTip();   // 재렌더로 타일이 사라지면 떠 있던 툴팁 정리
 
         // 네비게이션 타일(홈/상위)은 검색 중에도 항상 표시
         grid.appendChild(makeTile({
@@ -143,7 +145,7 @@
                 icon: e.is_dir ? '📁' : iconForFile(e.name),
                 label: e.name,
                 cls: e.is_dir ? 'dir' : 'file',
-                title: e.path,
+                tip: e.name,                 // 호버 시 잘리지 않은 전체 이름 표시
                 onClick: e.is_dir
                     ? function () { fsLoad(e.path); }
                     : function () { fsOpenFile(e.path); }
@@ -608,10 +610,53 @@
     }
 
     // ─── 초기화 ─────────────────────────────────────────────────────────────────
+    // ─── 커스텀 툴팁 (파일/폴더 호버 시 잘리지 않은 전체 이름) ──────────────────
+    var tipEl = null, tipTimer = null, tipX = 0, tipY = 0;
+    function ensureTip() {
+        if (!tipEl) {
+            tipEl = document.createElement('div');
+            tipEl.className = 'fs-tip';
+            document.body.appendChild(tipEl);
+        }
+        return tipEl;
+    }
+    function moveTip(x, y) {
+        if (!tipEl || tipEl.style.display !== 'block') return;
+        var pad = 14, r = tipEl.getBoundingClientRect();
+        var px = x + pad, py = y + pad;
+        if (px + r.width > window.innerWidth - 6) px = x - r.width - pad;
+        if (py + r.height > window.innerHeight - 6) py = y - r.height - pad;
+        tipEl.style.left = Math.max(4, px) + 'px';
+        tipEl.style.top = Math.max(4, py) + 'px';
+    }
+    function showTip(text, x, y) {
+        var el = ensureTip();
+        el.textContent = text;
+        el.style.display = 'block';
+        moveTip(x, y);
+    }
+    function hideTip() { clearTimeout(tipTimer); if (tipEl) tipEl.style.display = 'none'; }
+    function attachTip(el, text) {
+        el.addEventListener('mouseenter', function (ev) {
+            tipX = ev.clientX; tipY = ev.clientY;
+            clearTimeout(tipTimer);
+            tipTimer = setTimeout(function () { showTip(text, tipX, tipY); }, 200);
+        });
+        el.addEventListener('mousemove', function (ev) {
+            tipX = ev.clientX; tipY = ev.clientY;
+            moveTip(tipX, tipY);
+        });
+        el.addEventListener('mouseleave', hideTip);
+    }
+
     document.addEventListener('DOMContentLoaded', function () {
         // MAIN SHELL 탭 클릭 → 채팅 페인으로 전환
         var shellTab = document.querySelector('.shell-tab[data-pane="pane-shell"]');
         if (shellTab) shellTab.addEventListener('click', function () { activatePane('pane-shell'); });
+
+        // 그리드 스크롤 시 떠 있는 툴팁 숨김
+        var fsGrid = $('fs-grid');
+        if (fsGrid) fsGrid.addEventListener('scroll', hideTip);
 
         // 즐겨찾기 사이드바 초기 렌더 (localStorage 에서 로드)
         favorites = loadFavorites();

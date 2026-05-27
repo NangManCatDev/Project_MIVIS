@@ -1174,6 +1174,27 @@ body.mode-edu #bottom-dock { display: none; }
 }
 .fs-ctxmenu-item:hover { background: rgba(57, 197, 187, 0.14); color: var(--mint); }
 
+/* 파일/폴더 호버 시 전체 이름 툴팁 */
+.fs-tip {
+    position: fixed;
+    z-index: 1200;
+    display: none;
+    max-width: 28rem;
+    background: var(--glass-bg);
+    border: 1px solid var(--glass-bdr2);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(6px);
+    color: var(--text-h1);
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    line-height: 1.45;
+    padding: 0.3rem 0.55rem;
+    pointer-events: none;
+    white-space: normal;
+    word-break: break-all;
+}
+
 /* 파일 타일: 너비에 맞춰 채우고 아래로 쌓이는 그리드 (세로 스크롤) */
 .fs-grid {
     flex: 1;
