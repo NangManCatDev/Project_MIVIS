@@ -1,14 +1,21 @@
 """
-JARVIS 메인 프로그램
-LLM 기반 대화형 음성 인터페이스
+JARVIS 메인 런처 (Electron).
 
 run.py 는 다음 컴포넌트를 동시에 기동한다:
-  1. JARVIS 메인 (pywebview) — Main Chat / EDU Chat 두 모드
-  2. visualize_screen (PyQt5) — 보조 IoT 대시보드 (multiprocessing 서브프로세스)
-  3. BDI_edu (uvicorn) — EDU Chat iframe 의 백엔드 (subprocess.Popen, port 8000)
+  1. Electron 메인 UI (electron_poc) — 풀스크린 키오스크. Electron(main.js)이 자체적으로
+     JARVIS WS 백엔드(JarvisApp + ws_gui, :8137)를 spawn 한다 → 채팅/LLM/음성 +
+     인앱 브라우저(<webview>) + 파일탐색 + 콘솔.
+  2. visualize_screen (PyQt5) — 보조 IoT 대시보드, 지정 모니터 풀스크린 (multiprocessing
+     서브프로세스, best-effort).
+  3. BDI_edu (uvicorn) — EDU Chat iframe 의 백엔드 (subprocess.Popen, port 8000, best-effort).
 
 각 보조 컴포넌트는 자체 이벤트 루프를 가지므로 격리된 프로세스로 띄운다.
-이벤트 IPC(emotion / device 동기화) 배선은 후속 작업이며 현재는 시작/종료만 연결.
+Electron 창이 닫히면(또는 EXIT) 보조 컴포넌트까지 정리한다.
+
+(과거 pywebview 를 이 프로세스에서 직접 기동하던 경로는 Electron 이식 후 제거됨 — git 이력 참조.
+ 별도였던 run_electron.py 가 이 파일로 통합되었다.)
+
+실행:  python run.py
 """
 from __future__ import annotations
 
@@ -25,14 +32,13 @@ import time
 import traceback
 from pathlib import Path
 
-from main.app import JarvisApp
-
 
 log = logging.getLogger(__name__)
 
 ROOT          = Path(__file__).resolve().parent
 VISUALIZE_DIR = ROOT / "visualize_screen"
 BDI_EDU_DIR   = ROOT / "BDI_edu"
+ELECTRON_DIR  = ROOT / "electron_poc"
 CONFIG_PATH   = ROOT / "config.json"
 BDI_EDU_HOST  = "127.0.0.1"
 BDI_EDU_PORT  = 8000
@@ -480,69 +486,15 @@ def _stop_bdi_edu(proc: "subprocess.Popen | None") -> None:
         log.debug("BDI_edu 종료 중 오류: %s", e)
 
 
-def _coordinate_reveal(app, vs_proc, vs_ready_event, reveal_event,
-                       timeout: float = 60.0) -> None:
-    """로딩 화면 코디네이터 — webview 루프가 시작된 뒤 별도 스레드에서 호출.
-
-    Main UI(webview JS) 와 Second UI(visualize_screen) 가 *모두* 준비되면
-    두 UI 를 동시에 표시한다:
-      1) reveal_event.set()  → Second UI 가 showFullScreen 으로 즉시 표시
-      2) app.gui.hide_loading() → Main UI 의 로딩 오버레이 제거 → 채팅 화면 표시
-
-    어느 한쪽이 timeout 안에 준비되지 않거나 Second UI 프로세스가 죽으면,
-    로딩에 영원히 갇히지 않도록 그대로 표시를 진행한다.
-    """
-    deadline = time.monotonic() + timeout
-
-    # 1) Main UI (webview 페이지 로드) 준비 대기
-    try:
-        gui = getattr(app, "gui", None)
-        if gui is not None:
-            remaining = max(0.0, deadline - time.monotonic())
-            if not gui.wait_ready(timeout=remaining):
-                log.warning("Main UI 준비 신호 타임아웃 — 로딩 종료를 강행")
-    except Exception as e:
-        log.error("Main UI 준비 대기 중 오류: %s", e)
-
-    # 1.5) 무거운 서비스 초기화(음성/캘린더/LLM 등) 완료 대기 — 로딩 화면이 보이는 동안 진행.
-    try:
-        if hasattr(app, "wait_services_ready"):
-            remaining = max(0.0, deadline - time.monotonic())
-            if not app.wait_services_ready(timeout=remaining):
-                log.warning("서비스 초기화 타임아웃 — 로딩 종료를 강행")
-    except Exception as e:
-        log.error("서비스 초기화 대기 중 오류: %s", e)
-
-    # 2) Second UI 준비 대기 (프로세스 생존 확인하며 폴링)
-    if vs_proc is not None and vs_ready_event is not None:
-        while time.monotonic() < deadline:
-            if vs_ready_event.wait(timeout=0.2):
-                break
-            if not vs_proc.is_alive():
-                log.warning("Second UI 프로세스가 준비 전에 종료됨 — 로딩 종료")
-                break
-        else:
-            log.warning("Second UI 준비 신호 타임아웃 — 로딩 종료를 강행")
-
-    # 3) 두 UI 동시 표시
-    if reveal_event is not None:
-        try:
-            reveal_event.set()          # Second UI showFullScreen 진행
-        except Exception:
-            pass
-    try:
-        if getattr(app, "gui", None) is not None:
-            app.gui.hide_loading()      # Main UI 로딩 오버레이 제거
-    except Exception as e:
-        log.error("로딩 화면 종료 중 오류: %s", e)
-
-    log.info("로딩 완료 — Main UI / Second UI 동시 표시")
+def _find_electron() -> str:
+    """electron 실행 파일 경로 (electron_poc 로컬 node_modules)."""
+    name = "electron.cmd" if os.name == "nt" else "electron"
+    return str(ELECTRON_DIR / "node_modules" / ".bin" / name)
 
 
 def main() -> None:
-    """메인 프로그램 진입점"""
+    """메인 진입점 — Electron 메인 UI + 보조 컴포넌트(visualize_screen, BDI_edu) 기동."""
     # 로깅을 최우선 초기화 — 이후 서브프로세스 기동 로그가 jarvis.log 에 기록되도록.
-    # JarvisApp 생성자에도 동일 가드가 있어 중복 호출은 안전.
     if not logging.getLogger().handlers:
         logging.basicConfig(
             level=logging.INFO,
@@ -554,104 +506,46 @@ def main() -> None:
         )
     log.info("Display 할당 — main=%d, visualize=%d", MAIN_UI_DISPLAY, VISUALIZE_DISPLAY)
 
-    app: JarvisApp | None = None
-    # 자식(visualize_screen) 의 EXIT 버튼 → 부모(메인 webview) 종료 신호 전달용.
-    # 자식이 set() 하면 아래 watcher 스레드가 app.gui.close() 를 호출한다.
-    shutdown_event = mp.Event()
-    # 로딩 화면 동기화용 이벤트:
-    #   vs_ready_event : Second UI 가 표시 직전(준비 완료)에 set
-    #   reveal_event   : 부모가 "두 UI 동시 표시" 시점에 set → Second UI 가 실제로 표시
-    vs_ready_event = mp.Event()
-    reveal_event = mp.Event()
+    electron_bin = _find_electron()
+    if not Path(electron_bin).exists():
+        log.error("Electron 미설치 — electron_poc 에서 `npm install` 필요: %s", electron_bin)
+        print("Electron 이 설치되지 않았습니다. electron_poc 에서 `npm install` 후 다시 실행하세요.")
+        return
 
-    # 싱글모니터(토글) 모드 — 두 UI 를 한 화면에서 번갈아 표시.
-    #   to_vs_queue   : 부모 → 대시보드 ("show"/"hide")
-    #   from_vs_queue : 대시보드 → 부모 ("show_chat" = 채팅으로 복귀)
-    single_mode = (DISPLAY_MODE == "single")
-    to_vs_queue = mp.Queue() if single_mode else None
-    from_vs_queue = mp.Queue() if single_mode else None
-
-    vs_proc, vs_queue = _start_visualize_screen(
-        shutdown_event=shutdown_event,
-        ready_event=vs_ready_event,
-        reveal_event=reveal_event,
-        single_mode=single_mode,
-        to_vs_queue=to_vs_queue,
-        from_vs_queue=from_vs_queue,
-    )
-    if vs_proc is None:
-        # Second UI 비활성 — 코디네이터가 기다리지 않도록 즉시 준비/표시로 간주.
-        vs_ready_event.set()
-        reveal_event.set()
-    bdi_proc = _start_bdi_edu()
-
+    # ── 보조 컴포넌트 (best-effort) ──
+    bdi_proc = None
+    vs_proc = None
     try:
-        app = JarvisApp(
-            ipc_queue=vs_queue,
-            single_mode=single_mode,
-            to_vs_queue=to_vs_queue,
-        )
+        bdi_proc = _start_bdi_edu()
+    except Exception as e:
+        log.warning("BDI_edu 기동 실패: %s", e)
+    try:
+        # Electron 모드: 로딩 reveal 코디네이션/싱글모드 토글 없이 지정 모니터에 즉시 표시.
+        vs_proc, _vs_queue = _start_visualize_screen()
+    except Exception as e:
+        log.warning("visualize_screen 기동 실패: %s", e)
 
-        # webview 루프 시작 후 두 UI 가 모두 준비되면 (싱글이면 채팅만) 표시하는 코디네이터.
-        app.set_startup_coordinator(
-            lambda: _coordinate_reveal(app, vs_proc, vs_ready_event, reveal_event)
-        )
+    # ── Electron 메인 UI (JARVIS WS 백엔드는 electron_poc/main.js 가 spawn) ──
+    env = os.environ.copy()
+    env.pop("ELECTRON_RUN_AS_NODE", None)   # Electron 이 Node 로 실행되지 않도록 필수
+    log.info("Electron 기동: %s (cwd=%s)", electron_bin, ELECTRON_DIR)
 
-        # 싱글모니터: 대시보드의 "채팅으로" 버튼 신호 감시 → Main UI(webview) 다시 표시.
-        if single_mode and from_vs_queue is not None:
-            def _from_vs_watcher() -> None:
-                while True:
-                    try:
-                        msg = from_vs_queue.get()
-                    except Exception:
-                        break
-                    if msg == "show_chat":
-                        log.info("대시보드 → 채팅 전환 요청")
-                        try:
-                            if app and app.gui:
-                                app.gui.show_main()
-                        except Exception as e:
-                            log.error("채팅 전환 처리 오류: %s", e)
-            threading.Thread(
-                target=_from_vs_watcher,
-                name="from-vs-watcher",
-                daemon=True,
-            ).start()
-
-        # visualize_screen 의 EXIT 버튼 감시 — 이벤트 발생 시 webview 를 닫아
-        # app.start() 의 webview.start() 블로킹에서 빠져나가게 한다. 그러면
-        # 이 함수의 finally 블록이 두 서브프로세스를 정리한다.
-        def _vs_exit_watcher() -> None:
-            shutdown_event.wait()
-            log.info("visualize_screen 에서 종료 요청 수신 — JARVIS 전체 종료")
-            try:
-                if app and app.gui:
-                    app.gui.close()
-            except Exception as e:
-                log.error("종료 watcher 처리 중 오류: %s", e)
-        threading.Thread(
-            target=_vs_exit_watcher,
-            name="vs-exit-watcher",
-            daemon=True,
-        ).start()
-
-        app.start()
+    electron = None
+    try:
+        electron = subprocess.Popen([electron_bin, "."], cwd=str(ELECTRON_DIR), env=env)
+        electron.wait()   # 창이 닫힐 때까지(또는 EXIT) 블로킹
     except KeyboardInterrupt:
-        print("\nJARVIS가 사용자에 의해 중단되었습니다.")
+        print("\nJARVIS(Electron) 중단됨.")
     except Exception as e:
         print(f"\n오류 발생: {e}")
         print("자세한 내용은 jarvis.log 파일을 확인하세요.")
         traceback.print_exc()
-        try:
-            input("\n계속하려면 Enter를 누르세요...")
-        except (KeyboardInterrupt, EOFError):
-            pass
     finally:
-        if app:
-            try:
-                app.shutdown()
-            except Exception:
-                pass
+        try:
+            if electron is not None and electron.poll() is None:
+                electron.terminate()
+        except Exception:
+            pass
         _stop_visualize_screen(vs_proc)
         _stop_bdi_edu(bdi_proc)
 
