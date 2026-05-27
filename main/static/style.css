@@ -653,28 +653,6 @@ body.single-on .single-only { display: inline-block; }
    placeholder 이며, 채팅 기능(중앙 .stage)은 위 스타일 그대로 보존된다.
    ════════════════════════════════════════════════════════════════════════ */
 
-/* ─── CRT 스캔라인 / 비네트 오버레이 (클릭 통과, 로딩화면보다 아래) ─── */
-#fx-scanlines,
-#fx-vignette {
-    position: fixed;
-    inset: 0;
-    pointer-events: none;
-    z-index: 500;
-}
-#fx-scanlines {
-    background: repeating-linear-gradient(
-        to bottom,
-        rgba(0, 0, 0, 0)    0px,
-        rgba(0, 0, 0, 0)    2px,
-        rgba(0, 0, 0, 0.16) 3px,
-        rgba(0, 0, 0, 0)    4px);
-    opacity: 0.6;
-}
-#fx-vignette {
-    background: radial-gradient(125% 125% at 50% 50%,
-        transparent 58%, rgba(0, 0, 0, 0.55) 100%);
-}
-
 /* ─── 3-컬럼 레이아웃 (좌 패널 | 중앙 셸 | 우 패널) ─── */
 #app {
     flex: 1;
