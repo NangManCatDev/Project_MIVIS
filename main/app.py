@@ -13,12 +13,10 @@ from datetime import timedelta
 
 import os
 
-# 메인 GUI 백엔드 선택: 기본은 pywebview(WebView2), JARVIS_GUI=qt 면 PyQt5/QtWebEngine.
-# Qt 백엔드는 중앙 셸에 인앱 브라우저 탭(구글/유튜브 등)을 띄우기 위한 이식 경로.
-if os.environ.get("JARVIS_GUI", "").strip().lower() == "qt":
-    from .qt_gui import JarvisQtGUI as JarvisMainGUI
-else:
-    from .webview_gui import JarvisWebGUI as JarvisMainGUI
+# 메인 GUI 백엔드(webview/qt)는 initialize_gui 에서 lazy 선택한다(아래).
+# 선택 우선순위: 환경변수 JARVIS_GUI > config.json 의 ui.gui_backend > 기본 'webview'.
+# qt 백엔드(PyQt5/QtWebEngine)는 중앙 셸에 인앱 브라우저 탭을 띄우기 위한 경로다.
+# (lazy import 라 webview 모드에선 QtWebEngine 을 import 하지 않는다)
 from .voice import VoiceRecognition, VoiceSynthesis
 from .llm_client import create_llm_client, LLMClient
 from .prompt_manager import PromptManager
@@ -383,7 +381,16 @@ class JarvisApp:
         무거운 서비스 초기화는 initialize_services() 에서 백그라운드로 진행.
         """
         try:
-            self.gui = JarvisMainGUI(
+            backend = (os.environ.get("JARVIS_GUI", "").strip().lower()
+                       or str(self.config.get("ui", {}).get("gui_backend", "")).strip().lower()
+                       or "webview")
+            if backend == "qt":
+                from .qt_gui import JarvisQtGUI as GUICls
+                self.logger.info("GUI 백엔드: qt (PyQt5/QtWebEngine) — 인앱 브라우저 탭 지원")
+            else:
+                from .webview_gui import JarvisWebGUI as GUICls
+                self.logger.info("GUI 백엔드: webview (pywebview)")
+            self.gui = GUICls(
                 self.config,
                 on_started=self._startup_coordinator,
                 single_mode=self._single_mode,
