@@ -1365,3 +1365,59 @@ body.mode-edu #bottom-dock { display: none; }
 }
 .editor-textarea:focus { border-color: var(--teal); }
 .editor-textarea::placeholder { color: var(--text-dim); }
+
+/* .md 읽기 모드 렌더 영역 */
+.editor-preview {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    background: rgba(3, 12, 18, 0.85);
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    padding: 1rem 1.3rem;
+    color: var(--text-h1);
+    font-family: 'Segoe UI', 'Malgun Gothic', var(--font-mono);
+    font-size: 0.86rem;
+    line-height: 1.65;
+    word-break: break-word;
+}
+.editor-preview::-webkit-scrollbar { width: 6px; }
+.editor-preview::-webkit-scrollbar-thumb { background: var(--teal-dim); border-radius: 3px; }
+.editor-preview > :first-child { margin-top: 0; }
+.editor-preview h1, .editor-preview h2, .editor-preview h3,
+.editor-preview h4 { color: var(--mint); margin: 0.9em 0 0.45em; line-height: 1.3; }
+.editor-preview h1 { font-size: 1.5em; border-bottom: 1px solid var(--glass-bdr); padding-bottom: 0.2em; }
+.editor-preview h2 { font-size: 1.3em; border-bottom: 1px solid var(--glass-bdr); padding-bottom: 0.15em; }
+.editor-preview h3 { font-size: 1.12em; }
+.editor-preview p { margin: 0.5em 0; }
+.editor-preview a { color: var(--teal); text-decoration: underline; }
+.editor-preview a:hover { color: var(--mint); }
+.editor-preview code {
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+    background: rgba(57, 197, 187, 0.12);
+    color: var(--mint);
+    padding: 0.1em 0.35em;
+    border-radius: 4px;
+}
+.editor-preview pre {
+    background: rgba(3, 12, 18, 0.9);
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    padding: 0.8em 1em;
+    overflow-x: auto;
+}
+.editor-preview pre code { background: none; color: var(--text-h1); padding: 0; }
+.editor-preview blockquote {
+    margin: 0.6em 0;
+    padding: 0.2em 0.9em;
+    color: var(--text-body);
+    border-left: 3px solid var(--teal-dim);
+}
+.editor-preview ul, .editor-preview ol { margin: 0.5em 0; padding-left: 1.5em; }
+.editor-preview li { margin: 0.2em 0; }
+.editor-preview hr { border: none; border-top: 1px solid var(--glass-bdr); margin: 1em 0; }
+.editor-preview table { border-collapse: collapse; margin: 0.6em 0; }
+.editor-preview th, .editor-preview td { border: 1px solid var(--glass-bdr); padding: 0.3em 0.6em; }
+.editor-preview th { background: rgba(57, 197, 187, 0.08); color: var(--mint); }
+.editor-preview img { max-width: 100%; }

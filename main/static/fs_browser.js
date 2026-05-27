@@ -297,6 +297,7 @@
     function createFileTab(res) {
         paneSeq += 1;
         var pid = 'pane-file-' + paneSeq;
+        var isMd = /\.(md|markdown)$/i.test(res.name || res.path || '');
 
         // ── 페인 ──
         var pane = document.createElement('div');
@@ -317,9 +318,15 @@
         saveBtn.className = 'toolbar-btn';
         saveBtn.textContent = '💾 저장';
         saveBtn.title = '저장 (Ctrl+S)';
+        var viewBtn = null;        // .md 전용 편집/읽기 토글 (라벨은 setMdMode 에서)
+        if (isMd) {
+            viewBtn = document.createElement('button');
+            viewBtn.className = 'toolbar-btn';
+        }
         bar.appendChild(pathEl);
         bar.appendChild(spacer);
         bar.appendChild(status);
+        if (viewBtn) bar.appendChild(viewBtn);
         bar.appendChild(saveBtn);
 
         var ta = document.createElement('textarea');
@@ -328,8 +335,16 @@
         ta.setAttribute('wrap', 'off');
         ta.value = res.content;
 
+        var preview = null;        // .md 읽기 모드 렌더 영역
+        if (isMd) {
+            preview = document.createElement('div');
+            preview.className = 'editor-preview';
+            preview.style.display = 'none';
+        }
+
         pane.appendChild(bar);
         pane.appendChild(ta);
+        if (preview) pane.appendChild(preview);
         $('panes').appendChild(pane);
 
         // ── 탭 ──
@@ -366,6 +381,36 @@
             activatePane(pid);
         });
         close.addEventListener('click', function (ev) { ev.stopPropagation(); closeEntry(entry); });
+
+        // ── .md 편집/읽기 모드 토글 ──
+        if (isMd) {
+            var mdMode = 'edit';
+            var renderMd = function () {
+                var html = '';
+                try { if (window.marked) html = marked.parse(ta.value || ''); } catch (e) { html = ''; }
+                preview.innerHTML = window.DOMPurify ? DOMPurify.sanitize(html) : html;
+            };
+            var setMdMode = function (m) {
+                mdMode = m;
+                if (m === 'read') {
+                    renderMd();
+                    ta.style.display = 'none';
+                    preview.style.display = 'block';
+                    preview.scrollTop = 0;
+                    viewBtn.textContent = '✏ 편집';
+                    viewBtn.title = '편집 모드 (소스 보기)';
+                } else {
+                    preview.style.display = 'none';
+                    ta.style.display = '';
+                    viewBtn.textContent = '👁 읽기';
+                    viewBtn.title = '읽기 모드 (마크다운 미리보기)';
+                }
+            };
+            viewBtn.addEventListener('click', function () {
+                setMdMode(mdMode === 'edit' ? 'read' : 'edit');
+            });
+            setMdMode('read');   // .md 는 기본 읽기 모드로 연다
+        }
 
         activatePane(pid);
     }
