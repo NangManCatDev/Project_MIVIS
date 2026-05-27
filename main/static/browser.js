@@ -18,6 +18,26 @@
     var tabs = {};   // tabId -> { tab, pane, slot, addr, label }
     var seq = 0;
 
+    // 인앱 QtWebEngine 이 크래시하는 무거운 사이트 → 외부 실제 Chrome 으로 연다.
+    // (도메인 추가 시 여기에 한 줄)
+    var EXTERNAL_DOMAINS = ['youtube.com', 'youtu.be'];
+    function isExternal(url) {
+        var h;
+        try { h = new URL(url).hostname.toLowerCase(); }
+        catch (e) { h = String(url || '').toLowerCase(); }
+        return EXTERNAL_DOMAINS.some(function (d) {
+            return h === d || h.indexOf('.' + d) !== -1 || h.indexOf(d) === 0 || h.indexOf('/' + d) !== -1;
+        });
+    }
+    // 외부로 처리했으면 true. (api.open_url_external 우선, 없으면 open_app('chrome') 폴백)
+    function openedExternally(url) {
+        if (!isExternal(url)) return false;
+        var a = api();
+        if (a && a.open_url_external) { a.open_url_external(url); return true; }
+        if (a && a.open_app) { a.open_app('chrome'); return true; }
+        return false;
+    }
+
     function btn(txt) {
         var b = document.createElement('button');
         b.className = 'browser-btn';
@@ -36,6 +56,7 @@
     window.openBrowserTab = function (url, label) {
         var a = api();
         if (!a || !a.browser_open) return;   // Qt 백엔드 아니면 무시(apps.js 가 폴백)
+        if (openedExternally(url)) return;   // 유튜브 등 무거운 사이트 → 외부 Chrome (크래시 회피)
 
         seq += 1;
         var tabId = 'br-' + seq;
@@ -94,7 +115,9 @@
             var u = addr.value.trim();
             if (u && !/^https?:\/\//i.test(u)) u = 'https://' + u;
             addr.value = u;
-            if (u && a.browser_navigate) a.browser_navigate(tabId, u);
+            if (!u) return;
+            if (openedExternally(u)) { addr.blur(); return; }   // 유튜브 등 → 외부 Chrome
+            if (a.browser_navigate) a.browser_navigate(tabId, u);
         });
 
         a.browser_open(tabId, url || 'about:blank');

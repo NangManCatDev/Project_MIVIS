@@ -288,6 +288,29 @@ class JsApi:
             logger.debug("open_app 폴백 실패: %s", e)
             return {"ok": False, "error": str(e)}
 
+    def open_url_external(self, url: str) -> dict:
+        """URL 을 외부 실제 Chrome 으로 연다.
+
+        인앱 QtWebEngine 이 크래시하는 무거운 사이트(예: 유튜브)를 안정적으로 보기 위함.
+        Chrome 경로를 못 찾으면 OS 기본 브라우저로 폴백.
+        """
+        u = str(url or "").strip()
+        if not u:
+            return {"ok": False, "error": "빈 URL"}
+        for path in _APPS.get("chrome", []):
+            try:
+                if Path(path).exists():
+                    subprocess.Popen([path, u])
+                    return {"ok": True, "launched": path}
+            except Exception as e:
+                logger.debug("open_url_external 후보 실패 (%s): %s", path, e)
+        try:
+            subprocess.Popen(f'start "" "{u}"', shell=True)   # OS 기본 브라우저
+            return {"ok": True}
+        except Exception as e:
+            logger.debug("open_url_external 폴백 실패: %s", e)
+            return {"ok": False, "error": str(e)}
+
 
 class JarvisWebGUI:
     """

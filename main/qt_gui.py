@@ -59,7 +59,7 @@ logger = logging.getLogger(__name__)
 _API_METHODS = [
     "on_ready", "get_map_client_id", "on_send_message", "on_voice_toggle",
     "on_reset", "on_open_bdi_debug", "on_open_settings", "on_exit", "on_toggle_view",
-    "fs_list", "fs_read", "fs_save", "term_init", "term_run", "open_app",
+    "fs_list", "fs_read", "fs_save", "term_init", "term_run", "open_app", "open_url_external",
     # 인앱 브라우저 탭 (Qt 백엔드 전용 — pywebview 에선 미노출 → apps.js 가 외부 실행 폴백)
     "browser_open", "browser_navigate", "browser_close", "browser_set_active",
     "browser_set_rect", "browser_back", "browser_forward", "browser_reload",
@@ -145,6 +145,8 @@ class _QtBridge(QObject):
     def term_run(self, command, cwd): return self._a.term_run(command, cwd)
     @pyqtSlot(str, result='QVariant')
     def open_app(self, app_id): return self._a.open_app(app_id)
+    @pyqtSlot(str, result='QVariant')
+    def open_url_external(self, url): return self._a.open_url_external(url)
 
     # ── 인앱 브라우저 탭 (GUI 스레드에서 위젯 직접 조작) ──
     @pyqtSlot(str, str)
