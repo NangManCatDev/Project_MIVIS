@@ -27,11 +27,17 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import threading
 import tkinter as tk
 import uuid
 from typing import Any, Callable, Dict, Optional
+
+# 유튜브 등 영상 사이트 렌더 시 QtWebEngine 이 이 PC GPU 에서 크래시 → 하드웨어 영상
+# 디코딩만 끈다(GPU 합성은 유지 → 화면은 정상, 영상은 소프트웨어 디코딩). QtWebEngine
+# 초기화(첫 QApplication/QWebEngineView) 전에 설정해야 적용된다.
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-accelerated-video-decode")
 
 from PyQt5.QtCore import (
     Qt, QUrl, QFile, QIODevice, QObject, QTimer, pyqtSignal, pyqtSlot,
