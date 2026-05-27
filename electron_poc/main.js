@@ -5,6 +5,17 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execFile, spawn } = require('child_process');
+const si = require('systeminformation');
+
+function primaryIPv4() {
+  const ifs = os.networkInterfaces();
+  for (const name of Object.keys(ifs)) {
+    for (const a of (ifs[name] || [])) {
+      if (a.family === 'IPv4' && !a.internal) return { ip: a.address, iface: name };
+    }
+  }
+  return { ip: '127.0.0.1', iface: 'local' };
+}
 
 const PROBE = process.argv.includes('--probe');
 const WINDOWED = PROBE || process.argv.includes('--windowed');   // 그 외엔 풀스크린(키오스크)
@@ -131,6 +142,47 @@ ipcMain.handle('api:fs_read', (e, p) => {
 ipcMain.handle('api:fs_save', (e, p, content) => {
   try { fs.writeFileSync(p, content, 'utf8'); return { ok: true, path: p, size: Buffer.byteLength(content) }; }
   catch (err) { return { ok: false, error: String(err) }; }
+});
+
+// 시스템 모니터 — PANEL(CPU/메모리/프로세스/네트워크) 실시간 값
+ipcMain.handle('api:sys_stats', async () => {
+  try {
+    const [load, mem, net, procs, ping] = await Promise.all([
+      si.currentLoad(),
+      si.mem(),
+      si.networkStats(),
+      si.processes(),
+      si.inetLatency().catch(() => null),
+    ]);
+    const nif = (Array.isArray(net) && net[0]) || {};
+    const ipinfo = primaryIPv4();
+    const top = (procs && procs.list ? procs.list.slice() : [])
+      .filter((p) => !/^(System Idle Process|Idle)$/i.test(String(p.name || '').trim()))
+      .sort((a, b) => (b.cpu || 0) - (a.cpu || 0))
+      .slice(0, 5)
+      .map((p) => ({
+        name: String(p.name || '').replace(/\.exe$/i, ''),
+        cpu: Math.round((p.cpu || 0) * 10) / 10,
+        mem: Math.round((p.mem || 0) * 10) / 10,
+      }));
+    return {
+      ok: true,
+      cpu: Math.round((load.currentLoad || 0) * 10) / 10,
+      memUsed: (mem.total || 0) - (mem.available || 0),
+      memTotal: mem.total || 0,
+      netUp: nif.tx_sec || 0,
+      netDown: nif.rx_sec || 0,
+      ping: (ping != null && ping > 0) ? Math.round(ping) : null,
+      ipv4: ipinfo.ip,
+      iface: ipinfo.iface,
+      uptime: os.uptime(),
+      node: os.hostname(),
+      platform: process.platform,
+      procs: top,
+    };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
 });
 
 // 콘솔 — Node child_process(PowerShell) 로 직접

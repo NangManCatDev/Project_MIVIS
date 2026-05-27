@@ -8,5 +8,8 @@
   },
   "devDependencies": {
     "electron": "latest"
+  },
+  "dependencies": {
+    "systeminformation": "^5.31.6"
   }
 }

@@ -39,32 +39,28 @@
 
                 <!-- 시스템 정보 (placeholder) -->
                 <div class="kv-grid">
-                    <div class="kv-cell"><span class="k">TYPE</span><span class="v">WINDOWS</span></div>
-                    <div class="kv-cell"><span class="k">NODE</span><span class="v">JARVIS</span></div>
-                    <div class="kv-cell"><span class="k">UPTIME</span><span class="v">--:--:--</span></div>
+                    <div class="kv-cell"><span class="k">TYPE</span><span class="v" id="sys-type">--</span></div>
+                    <div class="kv-cell"><span class="k">NODE</span><span class="v" id="sys-node">--</span></div>
+                    <div class="kv-cell"><span class="k">UPTIME</span><span class="v" id="sys-uptime">--:--:--</span></div>
                     <div class="kv-cell"><span class="k">POWER</span><span class="v">AC</span></div>
                 </div>
 
                 <div class="panel-scroll">
                     <div class="panel-block">
-                        <div class="block-title">CPU USAGE</div>
+                        <div class="block-title">CPU USAGE <span class="block-val" id="cpu-val"></span></div>
                         <svg class="sparkline" viewBox="0 0 100 40" preserveAspectRatio="none">
-                            <polyline points="0,30 10,22 20,26 30,12 40,20 50,9 60,18 70,14 80,24 90,11 100,17"/>
+                            <polyline id="cpu-spark" points="0,40 100,40"/>
                         </svg>
                     </div>
                     <div class="panel-block">
                         <div class="block-title">MEMORY</div>
-                        <div class="gauge"><span style="width:71%"></span></div>
-                        <div class="gauge-row"><span>USED</span><span>5.4 / 7.7 GiB</span></div>
+                        <div class="gauge"><span id="mem-bar" style="width:0%"></span></div>
+                        <div class="gauge-row"><span>USED</span><span id="mem-text">-- / -- GiB</span></div>
                     </div>
                     <div class="panel-block">
                         <div class="block-title">TOP PROCESSES</div>
-                        <div class="proc-list">
+                        <div class="proc-list" id="proc-list">
                             <div class="proc-row proc-head"><span>NAME</span><span>CPU</span><span>MEM</span></div>
-                            <div class="proc-row"><span class="pname">python</span><span>10.3%</span><span>2.0%</span></div>
-                            <div class="proc-row"><span class="pname">jarvis</span><span>5.4%</span><span>4.1%</span></div>
-                            <div class="proc-row"><span class="pname">uvicorn</span><span>4.1%</span><span>1.4%</span></div>
-                            <div class="proc-row"><span class="pname">webview</span><span>2.8%</span><span>1.4%</span></div>
                         </div>
                     </div>
                 </div>
@@ -170,10 +166,10 @@
             <div class="panel-block">
                 <div class="block-title">NETWORK STATUS</div>
                 <div class="kv-grid">
-                    <div class="kv-cell"><span class="k">STATE</span><span class="v online">ONLINE</span></div>
-                    <div class="kv-cell"><span class="k">PING</span><span class="v">-- ms</span></div>
-                    <div class="kv-cell"><span class="k">IPv4</span><span class="v">127.0.0.1</span></div>
-                    <div class="kv-cell"><span class="k">IFACE</span><span class="v">local</span></div>
+                    <div class="kv-cell"><span class="k">STATE</span><span class="v online" id="net-state">--</span></div>
+                    <div class="kv-cell"><span class="k">PING</span><span class="v" id="net-ping">-- ms</span></div>
+                    <div class="kv-cell"><span class="k">IPv4</span><span class="v" id="net-ipv4">--</span></div>
+                    <div class="kv-cell"><span class="k">IFACE</span><span class="v" id="net-iface">--</span></div>
                 </div>
             </div>
 
@@ -201,9 +197,9 @@
             <div class="panel-block">
                 <div class="block-title">NETWORK TRAFFIC</div>
                 <svg class="sparkline" viewBox="0 0 100 40" preserveAspectRatio="none">
-                    <polyline points="0,20 10,32 20,16 30,28 40,10 50,24 60,14 70,30 80,18 90,26 100,12"/>
+                    <polyline id="net-spark" points="0,40 100,40"/>
                 </svg>
-                <div class="gauge-row"><span>▲ UP --</span><span>▼ DOWN --</span></div>
+                <div class="gauge-row"><span id="net-up">▲ UP --</span><span id="net-down">▼ DOWN --</span></div>
             </div>
         </aside>
 
@@ -242,6 +238,7 @@
     <script src="browser.js"></script>
     <script src="terminal.js"></script>
     <script src="apps.js"></script>
+    <script src="sysmon.js"></script>
 
     <!-- ── eDEX 패널 장식: 라이브 시계 (나머지 값은 추후 실데이터 연결) ── -->
     <script>

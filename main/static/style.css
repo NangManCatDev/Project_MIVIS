@@ -864,6 +864,12 @@ body.mode-edu #panes { display: none !important; }
     color: var(--text-body);
     margin-bottom: 0.4rem;
 }
+.block-val {
+    float: right;
+    color: var(--mint);
+    letter-spacing: normal;
+    text-shadow: 0 0 8px rgba(57, 197, 187, 0.4);
+}
 
 /* ─── SYSTEM 패널 2분할 (상: SYSTEM / 하: APPS) ─── */
 .panel-half {

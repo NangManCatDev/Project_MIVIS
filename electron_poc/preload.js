@@ -8,7 +8,7 @@ const WS_PORT = 8137;
 const WS_METHODS = ['on_ready', 'on_send_message', 'on_voice_toggle', 'on_reset',
   'on_open_bdi_debug', 'on_open_settings', 'on_exit', 'on_toggle_view'];
 const IPC_METHODS = ['get_map_client_id', 'fs_list', 'fs_read', 'fs_save',
-  'term_init', 'term_run', 'open_app', 'open_url_external'];
+  'term_init', 'term_run', 'open_app', 'open_url_external', 'sys_stats'];
 
 // ── Python WebSocket ──
 var ws = null, wsReady = false, sendQueue = [];
