@@ -112,7 +112,11 @@
         // 파일 탭이면 편집창에 포커스
         var entry = entryByPane(pid);
         if (entry) { entry.ta.focus(); }
+
+        // 탭 변경 훅 — browser.js 가 브라우저 탭 활성/비활성 시 Qt 뷰를 보이/숨김.
+        if (window.__onPaneChange) { try { window.__onPaneChange(pid); } catch (e) { /* noop */ } }
     }
+    window.activatePane = activatePane;   // browser.js 등에서 탭 전환에 재사용
 
     function entryByPane(pid) {
         for (var k in tabs) { if (tabs[k].id === pid) return tabs[k]; }

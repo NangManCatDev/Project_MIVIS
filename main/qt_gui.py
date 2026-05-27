@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, Optional
 from PyQt5.QtCore import (
     Qt, QUrl, QFile, QIODevice, QObject, QTimer, pyqtSignal, pyqtSlot,
 )
-from PyQt5.QtWidgets import QApplication, QMainWindow
+from PyQt5.QtWidgets import QApplication, QMainWindow, QWidget
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWebEngineWidgets import (
     QWebEnginePage, QWebEngineScript, QWebEngineSettings, QWebEngineView,
@@ -53,6 +53,9 @@ _API_METHODS = [
     "on_ready", "get_map_client_id", "on_send_message", "on_voice_toggle",
     "on_reset", "on_open_bdi_debug", "on_open_settings", "on_exit", "on_toggle_view",
     "fs_list", "fs_read", "fs_save", "term_init", "term_run", "open_app",
+    # 인앱 브라우저 탭 (Qt 백엔드 전용 — pywebview 에선 미노출 → apps.js 가 외부 실행 폴백)
+    "browser_open", "browser_navigate", "browser_close", "browser_set_active",
+    "browser_set_rect", "browser_back", "browser_forward", "browser_reload",
 ]
 
 
@@ -100,9 +103,10 @@ _SHIM_JS = """
 class _QtBridge(QObject):
     """QWebChannel 로 노출되는 브리지 — 기존 JsApi 인스턴스에 위임."""
 
-    def __init__(self, api: JsApi):
+    def __init__(self, api: JsApi, gui: "JarvisQtGUI"):
         super().__init__()
         self._a = api
+        self._gui = gui
 
     @pyqtSlot()
     def on_ready(self): self._a.on_ready()
@@ -135,6 +139,24 @@ class _QtBridge(QObject):
     @pyqtSlot(str, result='QVariant')
     def open_app(self, app_id): return self._a.open_app(app_id)
 
+    # ── 인앱 브라우저 탭 (GUI 스레드에서 위젯 직접 조작) ──
+    @pyqtSlot(str, str)
+    def browser_open(self, tab_id, url): self._gui._browser_open(tab_id, url)
+    @pyqtSlot(str, str)
+    def browser_navigate(self, tab_id, url): self._gui._browser_navigate(tab_id, url)
+    @pyqtSlot(str)
+    def browser_close(self, tab_id): self._gui._browser_close(tab_id)
+    @pyqtSlot(str)
+    def browser_set_active(self, tab_id): self._gui._browser_set_active(tab_id)
+    @pyqtSlot(float, float, float, float)
+    def browser_set_rect(self, x, y, w, h): self._gui._browser_set_rect(x, y, w, h)
+    @pyqtSlot(str)
+    def browser_back(self, tab_id): self._gui._browser_nav(tab_id, "back")
+    @pyqtSlot(str)
+    def browser_forward(self, tab_id): self._gui._browser_nav(tab_id, "forward")
+    @pyqtSlot(str)
+    def browser_reload(self, tab_id): self._gui._browser_nav(tab_id, "reload")
+
 
 class _Marshal(QObject):
     """워커 스레드 → GUI 스레드 마샬링용 시그널 (QueuedConnection)."""
@@ -157,6 +179,23 @@ class _KioskWindow(QMainWindow):
         else:
             logger.info("창 닫기 시도 차단 — EXIT 버튼으로만 종료 가능")
             ev.ignore()
+
+
+class _Stage(QWidget):
+    """중앙 컨테이너 — 메인 webview 와 브라우저 webview 들을 형제로 겹쳐 둔다.
+    리사이즈 시 메인 view 를 가득 채우고 활성 브라우저 view 위치를 갱신한다.
+    """
+
+    def __init__(self, gui: "JarvisQtGUI"):
+        super().__init__()
+        self._gui = gui
+
+    def resizeEvent(self, ev):  # type: ignore[override]
+        try:
+            self._gui._on_stage_resize()
+        except Exception:
+            pass
+        super().resizeEvent(ev)
 
 
 class JarvisQtGUI:
@@ -188,11 +227,17 @@ class JarvisQtGUI:
         # Qt 객체
         self._app: Optional[QApplication] = None
         self._win: Optional[_KioskWindow] = None
+        self._stage: Optional[_Stage] = None
         self._view: Optional[QWebEngineView] = None
         self._page: Optional[QWebEnginePage] = None
         self._bridge: Optional[_QtBridge] = None
         self._channel: Optional[QWebChannel] = None
         self._marshal: Optional[_Marshal] = None
+
+        # 인앱 브라우저 탭: tab_id -> QWebEngineView, 활성 탭, 슬롯 rect(CSS px)
+        self._browser_views: Dict[str, QWebEngineView] = {}
+        self._browser_active: Optional[str] = None
+        self._browser_rect: Optional[tuple] = None
 
     # ─── 생명주기 ─────────────────────────────────────────────────────────────
     def initialize(self) -> bool:
@@ -210,10 +255,13 @@ class JarvisQtGUI:
             self._win = _KioskWindow(self)
             self._win.setWindowTitle("JARVIS - Just A Rather Very Intelligent System")
 
-            self._view = QWebEngineView(self._win)
+            # 중앙 컨테이너에 메인 view + (후속) 브라우저 view 들을 형제로 겹친다.
+            self._stage = _Stage(self)
+            self._win.setCentralWidget(self._stage)
+            self._view = QWebEngineView(self._stage)
             self._page = QWebEnginePage(self._view)
             self._view.setPage(self._page)
-            self._win.setCentralWidget(self._view)
+            self._view.setGeometry(0, 0, self._stage.width(), self._stage.height())
 
             self._page.loadFinished.connect(self._on_page_loaded)
 
@@ -223,7 +271,7 @@ class JarvisQtGUI:
 
             # ── QWebChannel + shim ──
             api = JsApi(self)               # fs/term/open_app/on_* 로직 그대로 재사용
-            self._bridge = _QtBridge(api)
+            self._bridge = _QtBridge(api, self)
             self._channel = QWebChannel(self._page)
             self._channel.registerObject("bridge", self._bridge)
             self._page.setWebChannel(self._channel)
@@ -368,6 +416,74 @@ class JarvisQtGUI:
                 self._win.activateWindow()
         except Exception as e:
             logger.debug(f"show 오류: {e}")
+
+    # ─── 인앱 브라우저 탭 (모두 GUI 스레드: 브리지 슬롯/resizeEvent) ────────────
+    def _on_stage_resize(self):
+        if self._view is not None and self._stage is not None:
+            self._view.setGeometry(0, 0, self._stage.width(), self._stage.height())
+        if self._browser_active and self._browser_active in self._browser_views:
+            self._place(self._browser_views[self._browser_active])
+
+    def _place(self, view: QWebEngineView):
+        if self._browser_rect:
+            x, y, w, h = self._browser_rect
+            view.setGeometry(int(x), int(y), max(1, int(w)), max(1, int(h)))
+
+    def _browser_open(self, tab_id: str, url: str):
+        if tab_id in self._browser_views:
+            self._browser_navigate(tab_id, url)
+            return
+        v = QWebEngineView(self._stage)
+        try:
+            v.settings().setAttribute(QWebEngineSettings.PlaybackRequiresUserGesture, False)
+        except Exception:
+            pass
+        v.titleChanged.connect(
+            lambda t, tid=tab_id: self._call_js(f"setBrowserTabTitle({_js_str(tid)}, {_js_str(t)})"))
+        v.urlChanged.connect(
+            lambda u, tid=tab_id: self._call_js(f"setBrowserTabUrl({_js_str(tid)}, {_js_str(u.toString())})"))
+        v.hide()
+        v.load(QUrl(url or "about:blank"))
+        self._browser_views[tab_id] = v
+
+    def _browser_navigate(self, tab_id: str, url: str):
+        v = self._browser_views.get(tab_id)
+        if v is not None and url:
+            v.load(QUrl(url))
+
+    def _browser_close(self, tab_id: str):
+        v = self._browser_views.pop(tab_id, None)
+        if v is not None:
+            v.hide()
+            v.deleteLater()
+        if self._browser_active == tab_id:
+            self._browser_active = None
+
+    def _browser_set_active(self, tab_id: str):
+        self._browser_active = tab_id or None
+        for tid, v in self._browser_views.items():
+            if tid == self._browser_active:
+                self._place(v)
+                v.show()
+                v.raise_()
+            else:
+                v.hide()
+
+    def _browser_set_rect(self, x: float, y: float, w: float, h: float):
+        self._browser_rect = (x, y, w, h)
+        if self._browser_active and self._browser_active in self._browser_views:
+            self._place(self._browser_views[self._browser_active])
+
+    def _browser_nav(self, tab_id: str, action: str):
+        v = self._browser_views.get(tab_id)
+        if v is None:
+            return
+        if action == "back":
+            v.back()
+        elif action == "forward":
+            v.forward()
+        elif action == "reload":
+            v.reload()
 
     # ─── Tk 다이얼로그 스레드 (JarvisWebGUI 와 동일) ──────────────────────────
     def _tk_mainloop(self):

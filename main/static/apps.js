@@ -8,9 +8,11 @@
  */
 'use strict';
 
+// type:'browser' → 인앱 브라우저 탭(Qt 백엔드). 그 외 → 외부 앱 실행(open_app).
 window.JARVIS_APPS = [
-    { id: 'chrome', label: 'Chrome', icon: '🌐' },
-    // 예) { id: 'code', label: 'VS Code', icon: '🧩' },
+    { id: 'chrome', label: 'Chrome', icon: '🌐', type: 'browser', url: 'https://www.google.com' },
+    // 예) { id: 'code', label: 'VS Code', icon: '🧩' },               // 외부 실행
+    // 예) { id: 'yt', label: 'YouTube', icon: '▶', type: 'browser', url: 'https://www.youtube.com' },
 ];
 
 (function () {
@@ -40,8 +42,24 @@ window.JARVIS_APPS = [
         });
     }
 
+    function appById(id) {
+        var list = window.JARVIS_APPS || [];
+        for (var i = 0; i < list.length; i++) { if (list[i].id === id) return list[i]; }
+        return null;
+    }
+
     window.launchApp = function (id, el) {
         var a = api();
+        var app = appById(id);
+
+        // 브라우저 앱 + Qt 백엔드 → 중앙 셸에 인앱 브라우저 탭
+        if (app && app.type === 'browser' && a && typeof a.browser_open === 'function'
+            && typeof window.openBrowserTab === 'function') {
+            window.openBrowserTab(app.url || 'https://www.google.com', app.label || 'Browser');
+            return;
+        }
+
+        // 그 외(또는 pywebview 백엔드: browser_* 없음) → 외부 앱 실행 폴백
         if (!a || !a.open_app) return;
         if (el) el.classList.add('launching');
         a.open_app(id).then(function (res) {
