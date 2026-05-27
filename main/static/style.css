@@ -851,13 +851,16 @@ body.single-on .single-only { display: inline-block; }
     outline: none;
 }
 .browser-addr:focus { border-color: var(--teal); }
-.browser-slot {
+.browser-slot,
+.browser-webview {
     flex: 1;
     min-height: 0;
+    width: 100%;
     background: rgba(3, 12, 18, 0.45);
     border: 1px solid var(--glass-bdr);
     border-radius: var(--radius-sm);
 }
+.browser-webview { display: inline-flex; }   /* <webview> 가 영역을 가득 채우도록 */
 
 /* EDU 모드: 탭/페인 숨기고 iframe 풀폭 */
 body.mode-edu #shell-tabs,

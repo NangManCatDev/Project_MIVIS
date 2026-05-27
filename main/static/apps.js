@@ -52,9 +52,8 @@ window.JARVIS_APPS = [
         var a = api();
         var app = appById(id);
 
-        // 브라우저 앱 + Qt 백엔드 → 중앙 셸에 인앱 브라우저 탭
-        if (app && app.type === 'browser' && a && typeof a.browser_open === 'function'
-            && typeof window.openBrowserTab === 'function') {
+        // 브라우저 앱 → 중앙 셸에 인앱 브라우저 탭 (Electron <webview>)
+        if (app && app.type === 'browser' && typeof window.openBrowserTab === 'function') {
             window.openBrowserTab(app.url || 'https://www.google.com', app.label || 'Browser');
             return;
         }

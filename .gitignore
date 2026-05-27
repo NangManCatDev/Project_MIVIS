@@ -125,3 +125,6 @@ Thumbs.db
 
 bdi-key.pem
 private/
+# Electron PoC/app deps
+electron_poc/node_modules/
+electron/node_modules/

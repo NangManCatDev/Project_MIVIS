@@ -1,0 +1,12 @@
+{
+  "name": "jarvis-electron-poc",
+  "version": "0.0.1",
+  "description": "PoC: Electron <webview> in-tab browser (YouTube) on this hardware",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "latest"
+  }
+}
