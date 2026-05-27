@@ -19,21 +19,29 @@
     var seq = 0;
 
     // 인앱 QtWebEngine 이 크래시하는 무거운 사이트 → 외부 실제 Chrome 으로 연다.
-    // (도메인 추가 시 여기에 한 줄)
-    var EXTERNAL_DOMAINS = ['youtube.com', 'youtu.be'];
+    // 키워드 "부분일치" 라 'youtube' 만 쳐도 잡힌다. (추가 시 키워드 한 줄)
+    var EXTERNAL_KEYWORDS = ['youtube', 'youtu.be'];
     function isExternal(url) {
-        var h;
-        try { h = new URL(url).hostname.toLowerCase(); }
-        catch (e) { h = String(url || '').toLowerCase(); }
-        return EXTERNAL_DOMAINS.some(function (d) {
-            return h === d || h.indexOf('.' + d) !== -1 || h.indexOf(d) === 0 || h.indexOf('/' + d) !== -1;
+        var s = String(url || '').toLowerCase();
+        var h = s;
+        try { h = new URL(s).hostname.toLowerCase(); } catch (e) { /* full URL 아님 */ }
+        return EXTERNAL_KEYWORDS.some(function (k) {
+            return h.indexOf(k) !== -1 || s.indexOf(k) !== -1;
         });
+    }
+    // 외부로 열 때 URL 정규화: 정상 유튜브 URL 은 그대로(영상 id 보존), 'youtube' 만 친 경우 홈으로.
+    function externalUrlFor(url) {
+        var s = String(url || '');
+        if (/youtube\.com|youtu\.be/i.test(s)) return s;
+        if (/youtube/i.test(s)) return 'https://www.youtube.com';
+        return s;
     }
     // 외부로 처리했으면 true. (api.open_url_external 우선, 없으면 open_app('chrome') 폴백)
     function openedExternally(url) {
         if (!isExternal(url)) return false;
         var a = api();
-        if (a && a.open_url_external) { a.open_url_external(url); return true; }
+        var target = externalUrlFor(url);
+        if (a && a.open_url_external) { a.open_url_external(target); return true; }
         if (a && a.open_app) { a.open_app('chrome'); return true; }
         return false;
     }

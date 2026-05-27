@@ -207,6 +207,30 @@ class _Stage(QWidget):
         super().resizeEvent(ev)
 
 
+# 인앱 QtWebEngine 이 크래시하는 무거운 사이트(부분일치 키워드) → 외부 실제 Chrome.
+_EXTERNAL_KEYWORDS = ("youtube", "youtu.be")
+
+
+class _BrowserPage(QWebEnginePage):
+    """브라우저 탭 페이지 — 주소창/링크/리다이렉트 어느 경로로든 유튜브 등에 진입하려 하면
+    인앱 네비게이션을 막고(크래시 방지) 외부 Chrome 으로 연다. (진짜 크래시 방어선)"""
+
+    def __init__(self, gui: "JarvisQtGUI", parent=None):
+        super().__init__(parent)
+        self._gui = gui
+
+    def acceptNavigationRequest(self, url, nav_type, is_main_frame):  # type: ignore[override]
+        try:
+            u = url.toString()
+            if is_main_frame and any(k in u.lower() for k in _EXTERNAL_KEYWORDS):
+                if self._gui._api is not None:
+                    self._gui._api.open_url_external(u)
+                return False   # 인앱 진입 차단
+        except Exception:
+            pass
+        return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+
+
 class JarvisQtGUI:
     """JarvisWebGUI 와 동일 인터페이스의 Qt/QtWebEngine 구현."""
 
@@ -242,6 +266,7 @@ class JarvisQtGUI:
         self._bridge: Optional[_QtBridge] = None
         self._channel: Optional[QWebChannel] = None
         self._marshal: Optional[_Marshal] = None
+        self._api: Optional[JsApi] = None   # 브라우저 페이지의 외부 라우팅에서 재사용
 
         # 인앱 브라우저 탭: tab_id -> QWebEngineView, 활성 탭, 슬롯 rect(CSS px), 로드완료 집합
         self._browser_views: Dict[str, QWebEngineView] = {}
@@ -282,6 +307,7 @@ class JarvisQtGUI:
 
             # ── QWebChannel + shim ──
             api = JsApi(self)               # fs/term/open_app/on_* 로직 그대로 재사용
+            self._api = api
             self._bridge = _QtBridge(api, self)
             self._channel = QWebChannel(self._page)
             self._channel.registerObject("bridge", self._bridge)
@@ -445,6 +471,7 @@ class JarvisQtGUI:
             self._browser_navigate(tab_id, url)
             return
         v = QWebEngineView(self._stage)
+        v.setPage(_BrowserPage(self, v))      # 유튜브 등 외부 라우팅 + 인앱 진입 차단(크래시 방지)
         v.setVisible(False)
         try:
             v.page().setBackgroundColor(QColor("#04131B"))   # 로드 전 다크 — 흰 깜빡임 방지
