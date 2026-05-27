@@ -23,6 +23,7 @@ const REPO = path.resolve(__dirname, '..');
 const STATIC = path.join(REPO, 'main', 'static');
 const PROJECT_ROOT = REPO;
 const WS_PORT = 8137;
+const FS_MAX_EDIT_BYTES = 10 * 1024 * 1024;   // 편집기로 열 수 있는 최대 파일 크기(10MB)
 
 let mainWin = null;
 
@@ -135,7 +136,10 @@ ipcMain.handle('api:fs_read', (e, p) => {
   try {
     const st = fs.statSync(p);
     if (!st.isFile()) return { ok: false, error: '파일이 아닙니다.' };
-    if (st.size > 2 * 1024 * 1024) return { ok: false, error: '2MB 초과' };
+    if (st.size > FS_MAX_EDIT_BYTES) {
+      return { ok: false, error: '편집기 한도 초과 (' + (st.size / 1048576).toFixed(1)
+        + 'MB / 최대 ' + (FS_MAX_EDIT_BYTES / 1048576) + 'MB)' };
+    }
     return { ok: true, path: p, name: path.basename(p), content: fs.readFileSync(p, 'utf8'), size: st.size };
   } catch (err) { return { ok: false, error: String(err) }; }
 });

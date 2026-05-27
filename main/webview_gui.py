@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 
 # 하단 FILESYSTEM 패널(파일 탐색기 + 편집기) 제한값
-_FS_MAX_EDIT_BYTES = 2 * 1024 * 1024   # 2MB 초과 파일은 편집기에서 열지 않음
+_FS_MAX_EDIT_BYTES = 10 * 1024 * 1024  # 10MB 초과 파일은 편집기에서 열지 않음
 _FS_MAX_ENTRIES    = 500               # 디렉터리당 표시 항목 상한
 
 # 하단 CONSOLE(터미널) 설정
@@ -177,8 +177,9 @@ class JsApi:
                 return {"ok": False, "error": "파일이 아닙니다."}
             size = p.stat().st_size
             if size > _FS_MAX_EDIT_BYTES:
+                mb = _FS_MAX_EDIT_BYTES // (1024 * 1024)
                 return {"ok": False,
-                        "error": f"파일이 너무 큽니다 ({size // 1024} KB). 2MB 이하만 편집할 수 있습니다."}
+                        "error": f"편집기 한도 초과 ({size / 1048576:.1f}MB / 최대 {mb}MB)"}
             try:
                 content = p.read_bytes().decode("utf-8")
             except UnicodeDecodeError:
