@@ -1075,6 +1075,24 @@ body.mode-edu #bottom-dock { display: none; }
     color: var(--text-body);
 }
 
+/* FILESYSTEM 검색(현재 폴더 이름 필터) */
+.fs-search {
+    flex-shrink: 0;
+    width: 100%;
+    box-sizing: border-box;
+    background: rgba(3, 12, 18, 0.7);
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    color: var(--text-h1);
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    letter-spacing: 0.02em;
+    padding: 0.25rem 0.5rem;
+    outline: none;
+}
+.fs-search:focus { border-color: var(--teal); }
+.fs-search::placeholder { color: var(--text-dim); }
+
 /* 파일 타일: 너비에 맞춰 채우고 아래로 쌓이는 그리드 (세로 스크롤) */
 .fs-grid {
     flex: 1;

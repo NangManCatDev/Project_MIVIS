@@ -8,7 +8,8 @@
 'use strict';
 
 (function () {
-    var fs = { path: '', parent: null, home: '' };
+    var fs = { path: '', parent: null, home: '', entries: [], truncated: false };
+    var filterText = '';   // FILESYSTEM 검색어 (현재 폴더 내 이름 필터)
     var tabs = {};       // path → { id, tab, pane, ta, status, dirty }
     var paneSeq = 0;
 
@@ -36,7 +37,11 @@
             fs.path = res.path;
             fs.parent = res.parent;
             fs.home = res.home;
-            renderGrid(res);
+            fs.entries = res.entries || [];
+            fs.truncated = !!res.truncated;
+            filterText = '';                       // 새 폴더로 이동하면 검색어 초기화
+            var sEl = $('fs-search'); if (sEl) sEl.value = '';
+            renderGrid();
         }).catch(function (e) {
             var el = $('fs-path');
             if (el) el.textContent = '오류: ' + e;
@@ -63,24 +68,32 @@
         return t;
     }
 
-    function renderGrid(res) {
+    function renderGrid() {
         var grid = $('fs-grid');
         var pathEl = $('fs-path');
         if (!grid) return;
-        if (pathEl) pathEl.textContent = res.path;
+        if (pathEl) pathEl.textContent = fs.path;
         grid.innerHTML = '';
 
+        // 네비게이션 타일(홈/상위)은 검색 중에도 항상 표시
         grid.appendChild(makeTile({
-            icon: '⌂', label: '홈', cls: 'nav', title: res.home,
-            onClick: function () { fsLoad(res.home); }
+            icon: '⌂', label: '홈', cls: 'nav', title: fs.home,
+            onClick: function () { fsLoad(fs.home); }
         }));
-        if (res.parent) {
+        if (fs.parent) {
             grid.appendChild(makeTile({
-                icon: '⬆', label: '상위', cls: 'nav', title: res.parent,
-                onClick: function () { fsLoad(res.parent); }
+                icon: '⬆', label: '상위', cls: 'nav', title: fs.parent,
+                onClick: function () { fsLoad(fs.parent); }
             }));
         }
-        res.entries.forEach(function (e) {
+
+        // 현재 폴더 엔트리에 이름 필터 적용 (대소문자 무시 부분일치)
+        var q = filterText.trim().toLowerCase();
+        var entries = q
+            ? fs.entries.filter(function (e) { return e.name.toLowerCase().indexOf(q) !== -1; })
+            : fs.entries;
+
+        entries.forEach(function (e) {
             grid.appendChild(makeTile({
                 icon: e.is_dir ? '📁' : '📄',
                 label: e.name,
@@ -91,10 +104,20 @@
                     : function () { fsOpenFile(e.path); }
             }));
         });
-        if (res.truncated) {
+
+        // 하단 힌트: 검색 중이면 결과 수/없음, 아니면 truncated 안내
+        var hint = '';
+        if (q) {
+            hint = entries.length
+                ? (entries.length + '개 일치')
+                : ('“' + filterText.trim() + '” 일치 없음');
+        } else if (fs.truncated) {
+            hint = '… 일부만 표시됨 (' + fs.entries.length + '개)';
+        }
+        if (hint) {
             var more = document.createElement('div');
             more.className = 'fs-more';
-            more.textContent = '… 일부만 표시됨 (' + res.entries.length + '개)';
+            more.textContent = hint;
             grid.appendChild(more);
         }
     }
@@ -253,6 +276,23 @@
         // MAIN SHELL 탭 클릭 → 채팅 페인으로 전환
         var shellTab = document.querySelector('.shell-tab[data-pane="pane-shell"]');
         if (shellTab) shellTab.addEventListener('click', function () { activatePane('pane-shell'); });
+
+        // FILESYSTEM 검색 — 현재 폴더 내 이름 필터 (즉시, 백엔드 호출 없음)
+        var searchEl = $('fs-search');
+        if (searchEl) {
+            searchEl.addEventListener('input', function () {
+                filterText = searchEl.value;
+                renderGrid();
+            });
+            searchEl.addEventListener('keydown', function (ev) {
+                if (ev.key === 'Escape') {
+                    searchEl.value = '';
+                    filterText = '';
+                    renderGrid();
+                    searchEl.blur();
+                }
+            });
+        }
 
         // pywebview 준비되면 홈 디렉터리 로드
         waitApi(function () { fsLoad(''); });
