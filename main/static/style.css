@@ -1189,6 +1189,9 @@ body.mode-edu #bottom-dock { display: none; }
 .term-input:disabled { opacity: 0.5; }
 .term-input::placeholder { color: var(--text-dim); }
 
+/* ─── 터미널 페인 (중앙 탭 콘텐츠, APPS → Terminal) ─── */
+.terminal-pane { gap: 0.55rem; padding-top: 0.55rem; }
+
 /* ─── 파일 편집기 페인 (중앙 탭 콘텐츠) ─── */
 .editor-pane { gap: 0.55rem; padding-top: 0.55rem; }
 

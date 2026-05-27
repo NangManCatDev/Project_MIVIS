@@ -8,9 +8,11 @@
  */
 'use strict';
 
-// type:'browser' → 인앱 브라우저 탭(Qt 백엔드). 그 외 → 외부 앱 실행(open_app).
+// type:'browser' → 인앱 브라우저 탭(<webview>). type:'terminal' → 인앱 터미널 탭.
+// 그 외 → 외부 앱 실행(open_app).
 window.JARVIS_APPS = [
     { id: 'chrome', label: 'Chrome', icon: '🌐', type: 'browser', url: 'https://www.google.com' },
+    { id: 'terminal', label: 'Terminal', icon: '🖥', type: 'terminal' },
     // 예) { id: 'code', label: 'VS Code', icon: '🧩' },               // 외부 실행
     // 예) { id: 'yt', label: 'YouTube', icon: '▶', type: 'browser', url: 'https://www.youtube.com' },
 ];
@@ -55,6 +57,12 @@ window.JARVIS_APPS = [
         // 브라우저 앱 → 중앙 셸에 인앱 브라우저 탭 (Electron <webview>)
         if (app && app.type === 'browser' && typeof window.openBrowserTab === 'function') {
             window.openBrowserTab(app.url || 'https://www.google.com', app.label || 'Browser');
+            return;
+        }
+
+        // 터미널 앱 → 중앙 셸에 인앱 터미널 탭 (PowerShell, 독립 세션)
+        if (app && app.type === 'terminal' && typeof window.openTerminalTab === 'function') {
+            window.openTerminalTab(app.label || 'Terminal');
             return;
         }
 
