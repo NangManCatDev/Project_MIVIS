@@ -11,7 +11,14 @@ import json
 import tkinter as tk
 from datetime import timedelta
 
-from .webview_gui import JarvisWebGUI as JarvisMainGUI
+import os
+
+# 메인 GUI 백엔드 선택: 기본은 pywebview(WebView2), JARVIS_GUI=qt 면 PyQt5/QtWebEngine.
+# Qt 백엔드는 중앙 셸에 인앱 브라우저 탭(구글/유튜브 등)을 띄우기 위한 이식 경로.
+if os.environ.get("JARVIS_GUI", "").strip().lower() == "qt":
+    from .qt_gui import JarvisQtGUI as JarvisMainGUI
+else:
+    from .webview_gui import JarvisWebGUI as JarvisMainGUI
 from .voice import VoiceRecognition, VoiceSynthesis
 from .llm_client import create_llm_client, LLMClient
 from .prompt_manager import PromptManager
