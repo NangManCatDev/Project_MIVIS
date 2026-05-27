@@ -208,6 +208,32 @@ ipcMain.handle('api:term_run', (e, command, cwd) => new Promise((resolve) => {
     });
 }));
 
+// 콘솔 Tab 자동완성 — PowerShell CommandCompletion (경로/cmdlet/파라미터)
+ipcMain.handle('api:term_complete', (e, line, cwd) => new Promise((resolve) => {
+  const base = (cwd && fs.existsSync(cwd)) ? cwd : PROJECT_ROOT;
+  const q = base.replace(/'/g, "''");
+  const lineLit = String(line == null ? '' : line).replace(/'/g, "''");
+  const ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+    + "Set-Location -LiteralPath '" + q + "'; "
+    + "$l='" + lineLit + "'; "
+    + "$r=[System.Management.Automation.CommandCompletion]::CompleteInput($l,$l.Length,$null); "
+    + "$m=@($r.CompletionMatches | ForEach-Object { $_.CompletionText }); "
+    + "(@{ ri=$r.ReplacementIndex; rl=$r.ReplacementLength; matches=$m } | ConvertTo-Json -Compress)";
+  execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
+    { timeout: 8000, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+    (err, stdout) => {
+      try {
+        const data = JSON.parse((stdout || '').trim());
+        let m = data.matches;
+        if (m == null || m === '') m = [];
+        else if (!Array.isArray(m)) m = [m];
+        resolve({ ok: true, ri: data.ri || 0, rl: data.rl || 0, matches: m });
+      } catch (_) {
+        resolve({ ok: false, matches: [] });
+      }
+    });
+}));
+
 // 렌더러(WS의 jarvisExit/Hide/Show) → 창 제어
 ipcMain.on('jarvis-exit', () => { stopBackend(); app.quit(); });
 ipcMain.on('jarvis-hide', () => { if (mainWin) mainWin.minimize(); });

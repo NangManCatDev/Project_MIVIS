@@ -98,6 +98,14 @@
             }
         });
 
+        // Tab 자동완성 (포커스 이동 차단 + PowerShell 완성)
+        if (window.jarvisAttachComplete) {
+            window.jarvisAttachComplete(inp, {
+                getCwd: function () { return cwd; },
+                writeOut: function (t, c) { write(t, c); },
+            });
+        }
+
         // 콘솔 영역 아무 곳이나 클릭하면 입력에 포커스
         var pane = $('term-pane');
         if (pane) pane.addEventListener('click', function () { inp.focus(); });
