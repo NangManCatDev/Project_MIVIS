@@ -30,9 +30,21 @@ class LLMClient:
         """LLM과 대화"""
         raise NotImplementedError("하위 클래스에서 구현해야 합니다.")
     
-    def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None) -> Optional[str]:
-        """스트리밍 모드로 LLM과 대화"""
+    def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
+                    system_suffix: Optional[str] = None) -> Optional[str]:
+        """스트리밍 모드로 LLM과 대화
+
+        system_suffix: 이번 호출에 한해 시스템 프롬프트 뒤에 덧붙일 지시문
+            (예: '일본어 발음' 모드의 한국어/일본어 동시 출력 형식). 저장된
+            self.system_prompt 는 바꾸지 않는다.
+        """
         raise NotImplementedError("하위 클래스에서 구현해야 합니다.")
+
+    def _effective_system_prompt(self, system_suffix: Optional[str] = None) -> str:
+        """이번 호출용 시스템 프롬프트 (기본 + 선택적 suffix)."""
+        if system_suffix:
+            return f"{self.system_prompt}{system_suffix}"
+        return self.system_prompt
     
     def reset_conversation(self):
         """대화 기록 초기화"""
@@ -160,14 +172,15 @@ class OpenAILLMClient(LLMClient):
             logger.error(f"LLM 통신 오류: {e}")
             return None
     
-    def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None) -> Optional[str]:
+    def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
+                    system_suffix: Optional[str] = None) -> Optional[str]:
         """스트리밍 모드로 OpenAI와 대화"""
         try:
             # 대화 기록에 사용자 메시지 추가
             self.conversation_history.append({"role": "user", "content": message})
-            
+
             # API 호출
-            messages = [{"role": "system", "content": self.system_prompt}]
+            messages = [{"role": "system", "content": self._effective_system_prompt(system_suffix)}]
             messages.extend(self.conversation_history[-10:])  # 최근 10개만 사용
             
             # Function Calling 지원
@@ -368,9 +381,11 @@ class AnthropicLLMClient(LLMClient):
             logger.error(f"LLM 통신 오류: {e}")
             return None
     
-    def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None) -> Optional[str]:
+    def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
+                    system_suffix: Optional[str] = None) -> Optional[str]:
         """스트리밍 모드로 Anthropic과 대화"""
         try:
+            effective_system = self._effective_system_prompt(system_suffix)
             # 대화 기록에 사용자 메시지 추가
             self.conversation_history.append({"role": "user", "content": message})
             
@@ -397,7 +412,7 @@ class AnthropicLLMClient(LLMClient):
             with self.client.messages.stream(
                 model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
                 max_tokens=500,
-                system=self.system_prompt,
+                system=effective_system,
                 messages=messages,
                 tools=tools
             ) as stream:
@@ -450,7 +465,7 @@ class AnthropicLLMClient(LLMClient):
                     with self.client.messages.stream(
                         model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
                         max_tokens=500,
-                        system=self.system_prompt,
+                        system=effective_system,
                         messages=messages,
                         tools=tools
                     ) as stream2:

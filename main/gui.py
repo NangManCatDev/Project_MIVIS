@@ -993,14 +993,37 @@ class SettingsWindow:
             style='Jarvis.TCombobox'
         )
         self.tts_model_combo.pack(anchor='w', pady=(0, 15))
-        
-        # TTS 타입 변경 시 모델 선택 활성화/비활성화
+
+        # 일본어로 발음 (GPT-SoVITS 전용)
+        # 답변 텍스트는 한국어로 표시하되 음성만 일본어로 출력. LLM 이 한국어/일본어를
+        # 함께 생성하므로(번역기 미사용) 캐릭터 말투가 유지된다.
+        self.tts_speak_japanese_var = tk.BooleanVar(
+            value=tts_config.get("speak_in_japanese", False)
+        )
+        self.tts_speak_japanese_check = tk.Checkbutton(
+            inner,
+            text="일본어로 발음 (한국어로 답변, 음성만 일본어)",
+            variable=self.tts_speak_japanese_var,
+            bg=COLORS['bg_panel'],
+            fg=COLORS['neon_blue'],
+            selectcolor=COLORS['bg_accent'],
+            activebackground=COLORS['bg_panel'],
+            activeforeground=COLORS['neon_blue'],
+            font=('Consolas', 10),
+            anchor='w'
+        )
+        self.tts_speak_japanese_check.pack(anchor='w', pady=(0, 15))
+
+        # TTS 타입 변경 시 모델 선택 / 일본어 발음 활성화·비활성화
         def on_tts_type_change(event=None):
-            if self.tts_type_var.get() == "gpt-sovits":
+            is_sovits = self.tts_type_var.get() == "gpt-sovits"
+            if is_sovits:
                 self.tts_model_combo.config(state="readonly" if model_names else "disabled")
             else:
                 self.tts_model_combo.config(state="disabled")
-        
+            # 일본어 발음은 GPT-SoVITS 일 때만 의미가 있다 (pyttsx3 는 언어 전환 불가).
+            self.tts_speak_japanese_check.config(state="normal" if is_sovits else "disabled")
+
         tts_type_combo.bind('<<ComboboxSelected>>', on_tts_type_change)
         
         # 모델 경로 저장용
@@ -2161,9 +2184,15 @@ class SettingsWindow:
             tts_type = self.tts_type_var.get()
             tts_config = {
                 "type": tts_type,
-                "enabled": self.tts_output_enabled_var.get()
+                "enabled": self.tts_output_enabled_var.get(),
+                # 일본어 발음은 GPT-SoVITS 일 때만 적용 (app 측에서도 type 으로 게이트).
+                "speak_in_japanese": (
+                    self.tts_speak_japanese_var.get()
+                    if hasattr(self, 'tts_speak_japanese_var') and tts_type == "gpt-sovits"
+                    else False
+                )
             }
-            
+
             if tts_type == "gpt-sovits":
                 model_name = self.tts_model_var.get()
                 if model_name and model_name in self._tts_model_paths:

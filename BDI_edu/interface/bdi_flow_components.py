@@ -283,17 +283,31 @@ class QAAgent:
             logger.error(f"QA Agent 지식베이스 초기화 실패: {str(e)}")
             self.kb_engine = None
     
-    def _llm_direct_answer(self, question: str, context: Optional[str] = None) -> Dict[str, Any]:
-        """NEO RAG / KQML 모두 실패 시 LLM으로 직접 한국사 답변 생성"""
+    def _llm_direct_answer(self, question: str, context: Optional[str] = None,
+                           pdf_context: Optional[str] = None) -> Dict[str, Any]:
+        """NEO RAG / KQML 모두 실패 시(또는 참조 PDF가 있을 때) LLM으로 직접 답변 생성"""
         try:
             from .kqml2nl import get_connector
             connector = get_connector()
 
+            has_pdf = bool(pdf_context and pdf_context.strip())
             context_section = ""
+            if has_pdf:
+                context_section += f"\n\n# 참고 PDF 자료 (1차 근거 — 이 내용을 우선 사용)\n{pdf_context}"
             if context and context.strip():
-                context_section = f"\n\n# 이전 대화 맥락\n{context}"
+                context_section += f"\n\n# 이전 대화 맥락\n{context}"
 
-            system_prompt = """당신은 한국사 교육 전문가이자 대화형 튜터입니다.
+            if has_pdf:
+                system_prompt = """당신은 학습자가 올린 PDF 자료를 근거로 답하는 대화형 튜터입니다.
+
+답변 원칙:
+1. 제공된 '참고 PDF 자료'를 1차 근거로 삼아 정확하게 설명하세요.
+2. PDF 자료에 근거한 문장은 끝에 (p.숫자) 형식으로 출처 페이지를 표기하세요.
+3. PDF에 없는 내용으로 보충할 때는 일반 지식임을 자연스럽게 구분해 설명하세요.
+4. 고등학생도 이해하기 쉬운 한국어로, 원인-사건-결과 흐름으로 설명하세요.
+5. 이전 대화 맥락이 있으면 연결하여 설명하세요."""
+            else:
+                system_prompt = """당신은 한국사 교육 전문가이자 대화형 튜터입니다.
 학생의 질문에 대해 역사적으로 정확하고 교육적인 답변을 한국어로 제공하세요.
 
 답변 원칙:
@@ -303,12 +317,12 @@ class QAAgent:
 4. 이전 대화 맥락이 있으면 연결하여 설명
 5. 모호한 질문도 가장 합리적인 의도로 해석하여 답변"""
 
-            user_prompt = f"""다음 한국사 질문에 답변해주세요:{context_section}
+            user_prompt = f"""다음 질문에 답변해주세요:{context_section}
 
 # 질문
 {question}
 
-역사적 사실에 기반하여 교육적인 답변을 작성해주세요."""
+위 자료에 기반하여 교육적인 답변을 작성해주세요."""
 
             answer = connector.ask_with_fallback(
                 prompt=user_prompt,
@@ -329,9 +343,18 @@ class QAAgent:
             logger.error(f"LLM 직접 답변 실패: {str(e)}")
             return {"type": "error", "message": f"질문 처리 중 오류가 발생했습니다: {str(e)}"}
 
-    def process(self, question: str, context: Optional[str] = None) -> Dict[str, Any]:
-        """질문을 처리합니다"""
+    def process(self, question: str, context: Optional[str] = None,
+                pdf_context: Optional[str] = None) -> Dict[str, Any]:
+        """질문을 처리합니다.
+
+        pdf_context: 사용자가 튜터에서 참조 선택한 PDF의 검색 결과. 있으면 NEO/KQML 경로
+        (답변 생성에 context를 거의 쓰지 않음) 대신 해당 PDF를 1차 근거로 직접 답변한다.
+        """
         logger.info(f"QA Agent 처리: {question}")
+
+        if pdf_context and pdf_context.strip():
+            logger.info("QA Agent: 참조 PDF를 1차 근거로 직접 답변 (NEO/KQML 우회)")
+            return self._llm_direct_answer(question, context, pdf_context=pdf_context)
 
         if not self.kb_engine:
             # KB가 없어도 LLM 직접 답변 시도
@@ -1009,9 +1032,14 @@ class BDIFlowOrchestrator:
         self.quiz_generator = QuizGenerator(self.qa_agent)
         self.map_generator = MapGenerator()
     
-    def process(self, user_input: str, user_id: str = "default") -> Dict[str, Any]:
-        """BDI 플로우 전체 처리"""
-        logger.info(f"  [Orchestrator] BDI 플로우 시작: {user_input[:60]}")
+    def process(self, user_input: str, user_id: str = "default",
+                pdf_context: Optional[str] = None) -> Dict[str, Any]:
+        """BDI 플로우 전체 처리.
+
+        pdf_context: 튜터 사이드바에서 선택한 참조 PDF의 검색 결과. QA/퀴즈 생성의 근거로 주입한다.
+        """
+        logger.info(f"  [Orchestrator] BDI 플로우 시작: {user_input[:60]}"
+                    + (" [PDF참조]" if pdf_context else ""))
 
         try:
             # 1. Input_Refiner: 입력 메시지 정제
@@ -1073,7 +1101,8 @@ class BDIFlowOrchestrator:
                 result = {"type": "incorrect", "message": "입력이 불명확합니다. 구체적으로 질문이나 요청을 다시 적어주세요."}
             elif intention == "question" or intention in ["who", "when", "why", "how", "compare", "summarize"]:
                 logger.info(f"  [4/6 Router] → QAAgent 호출")
-                result = self.qa_agent.process(resolved_input, context=enriched_context or None)
+                result = self.qa_agent.process(resolved_input, context=enriched_context or None,
+                                               pdf_context=pdf_context)
             elif intention == "desire":
                 logger.info(f"  [4/6 Router] → DesireClassifier 호출")
                 result = self.desire_classifier.process(resolved_input)
@@ -1082,7 +1111,8 @@ class BDIFlowOrchestrator:
                 result = self.task_manager.process(resolved_input)
             elif intention == "quiz":
                 logger.info(f"  [4/6 Router] → QuizGenerator 호출")
-                result = self.quiz_generator.process(resolved_input, context=enriched_context or None)
+                quiz_ctx = ((pdf_context + "\n\n") if pdf_context else "") + (enriched_context or "")
+                result = self.quiz_generator.process(resolved_input, context=quiz_ctx or None)
             elif intention == "where":
                 logger.info(f"  [4/6 Router] → MapGenerator 호출")
                 result = self.map_generator.process(resolved_input, context=enriched_context or None)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -46,8 +47,10 @@ def home_summary(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
         conn.row_factory = sqlite3.Row
         try:
             try:
+                # 튜터 채팅만 집계 (PDF 학습 대화 intention='pdf_study' 제외)
                 stats["conversations"] = conn.execute(
-                    "SELECT COUNT(*) AS c FROM conversations"
+                    "SELECT COUNT(*) AS c FROM conversations "
+                    "WHERE intention IS NULL OR intention <> 'pdf_study'"
                 ).fetchone()["c"]
             except sqlite3.Error:
                 pass
@@ -66,6 +69,7 @@ def home_summary(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
             try:
                 row = conn.execute(
                     "SELECT topic FROM conversations WHERE topic IS NOT NULL "
+                    "AND (intention IS NULL OR intention <> 'pdf_study') "
                     "ORDER BY id DESC LIMIT 1"
                 ).fetchone()
                 if row:
@@ -75,6 +79,92 @@ def home_summary(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
         finally:
             conn.close()
     return {"email": email, "stats": stats}
+
+
+@router.get("/api/home/insights")
+def home_insights(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """홈 인포그래픽용 집계: 단원별 숙련도, 학습 활동 히트맵, 정답률 추이, 종합."""
+    email = _require_email(authorization)
+    db = _student_db(email)
+    out: Dict[str, Any] = {
+        "units": [], "heatmap": {}, "trend": [],
+        "overall": {"total_quiz": 0, "total_correct": 0, "accuracy": 0, "units_studied": 0},
+    }
+    if not db.exists():
+        return out
+    conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        # ① 단원별 숙련도 / ④ 취약 단원 (같은 데이터 사용)
+        try:
+            for r in conn.execute(
+                "SELECT unit_name, study_count, quiz_count, correct_count, mastery_level "
+                "FROM unit_progress ORDER BY last_updated DESC LIMIT 30"
+            ).fetchall():
+                qc = r["quiz_count"] or 0
+                cc = r["correct_count"] or 0
+                out["units"].append({
+                    "unit": r["unit_name"],
+                    "study_count": r["study_count"] or 0,
+                    "quiz_count": qc,
+                    "correct": cc,
+                    "accuracy": round(cc / qc * 100) if qc else None,
+                    "mastery": r["mastery_level"] or "unknown",
+                })
+        except sqlite3.Error:
+            pass
+
+        # ② 학습 활동 히트맵 (튜터 채팅 대화 + 퀴즈, 일별 합계, 최근 ~17주)
+        # PDF 학습 대화(intention='pdf_study')는 제외 — 튜터 채팅 기반
+        since = (datetime.now(timezone.utc) - timedelta(days=118)).date().isoformat()
+        heat: Dict[str, int] = {}
+        queries = [
+            ("SELECT date(timestamp) d, COUNT(*) c FROM conversations "
+             "WHERE timestamp >= ? AND (intention IS NULL OR intention <> 'pdf_study') GROUP BY d"),
+            ("SELECT date(timestamp) d, COUNT(*) c FROM quiz_history "
+             "WHERE timestamp >= ? GROUP BY d"),
+        ]
+        for q in queries:
+            try:
+                for r in conn.execute(q, (since,)).fetchall():
+                    if r["d"]:
+                        heat[r["d"]] = heat.get(r["d"], 0) + r["c"]
+            except sqlite3.Error:
+                pass
+        out["heatmap"] = heat
+
+        # ③ 정답률 추이 (일별, 데이터 있는 최근 14일)
+        try:
+            rows = conn.execute(
+                "SELECT date(timestamp) d, COUNT(*) total, SUM(COALESCE(is_correct,0)) correct "
+                "FROM quiz_history WHERE timestamp IS NOT NULL GROUP BY d ORDER BY d"
+            ).fetchall()
+            pts = [
+                {"date": r["d"], "total": r["total"],
+                 "accuracy": round((r["correct"] or 0) / r["total"] * 100) if r["total"] else 0}
+                for r in rows if r["d"]
+            ]
+            out["trend"] = pts[-14:]
+        except sqlite3.Error:
+            pass
+
+        # ⑤ 종합 (정답률 링 + 학습 단원 수)
+        try:
+            r = conn.execute(
+                "SELECT COUNT(*) t, SUM(COALESCE(is_correct,0)) c FROM quiz_history"
+            ).fetchone()
+            t = r["t"] or 0
+            c = r["c"] or 0
+            us = conn.execute("SELECT COUNT(*) u FROM unit_progress").fetchone()["u"] or 0
+            out["overall"] = {
+                "total_quiz": t, "total_correct": c,
+                "accuracy": round(c / t * 100) if t else 0, "units_studied": us,
+            }
+        except sqlite3.Error:
+            pass
+    finally:
+        conn.close()
+    return out
 
 
 @router.get("/api/history/recent")
@@ -92,7 +182,9 @@ def recent_history(limit: int = 30, authorization: Optional[str] = Header(None))
                     dict(r)
                     for r in conn.execute(
                         "SELECT id, question, answer, intention, topic, timestamp "
-                        "FROM conversations ORDER BY id DESC LIMIT ?",
+                        "FROM conversations "
+                        "WHERE intention IS NULL OR intention <> 'pdf_study' "
+                        "ORDER BY id DESC LIMIT ?",
                         (limit,),
                     ).fetchall()
                 ]
@@ -152,6 +244,8 @@ h1 {{ margin-top:0; }}
 </style>
 <!-- visualize_screen 디자인 언어 적용 (override layer) -->
 <link rel="stylesheet" href="/static/jarvis-theme.css">
+<!-- 헤더 제외 본문은 라이트(회색-흰색) 톤으로 (PDF 학습/튜터 채팅과 동일) -->
+<link rel="stylesheet" href="/static/light-theme.css">
 </head>
 <body>
 {topbar_html()}
@@ -169,6 +263,12 @@ async function api(url, opts) {{
   const headers = opts.headers || authHeaders();
   const r = await fetch(url, Object.assign({{}}, opts, {{headers}}));
   if (!r.ok) {{
+    if (r.status === 401) {{  // 토큰 만료/무효 → 재로그인
+      localStorage.removeItem('bdi_access_token');
+      localStorage.removeItem('bdi_user_email');
+      location.href = '/chat';
+      return new Promise(()=>{{}});  // 리다이렉트 중 — 이후 then/catch 미실행
+    }}
     const err = await r.json().catch(()=>({{detail:r.statusText}}));
     throw new Error(err.detail || r.statusText);
   }}
@@ -190,13 +290,22 @@ function escapeHtml(s) {{
 _HOME_BODY = r"""
 <div style="text-align:center; margin-bottom:2rem;">
   <h1 style="font-size:2rem; margin-bottom:0.5rem;">🎓 BDI 학습 허브</h1>
-  <p style="color:#64748b;">학습할 방법을 선택하세요.</p>
+  <p style="color:#64748b;">여기서 한 눈에 볼 수 있어요.</p>
 </div>
 
-<div class="stats-row" id="statsRow" style="display:flex; gap:1rem; margin-bottom:2rem; justify-content:center; flex-wrap:wrap;">
+<div class="stats-row" id="statsRow" style="display:flex; gap:1rem; margin-bottom:1.5rem; justify-content:center; flex-wrap:wrap;">
   <div class="stat"><div class="num" id="stConv">-</div><div class="lbl">누적 대화</div></div>
   <div class="stat"><div class="num" id="stQuiz">-</div><div class="lbl">퀴즈 기록</div></div>
   <div class="stat"><div class="num" id="stUnit">-</div><div class="lbl">학습 단원</div></div>
+</div>
+
+<!-- 인포그래픽 (학습 인사이트) -->
+<div class="insights">
+  <div class="ig-card"><h3>📊 종합 정답률</h3><div class="ig-body" id="igRing"><div class="ig-empty">불러오는 중…</div></div></div>
+  <div class="ig-card"><h3>📚 단원별 숙련도</h3><div class="ig-body" id="igBars"><div class="ig-empty">불러오는 중…</div></div></div>
+  <div class="ig-card"><h3>📈 정답률 추이</h3><div class="ig-body" id="igTrend"><div class="ig-empty">불러오는 중…</div></div></div>
+  <div class="ig-card"><h3>🎯 취약 단원 · 복습 추천</h3><div class="ig-body" id="igWeak"><div class="ig-empty">불러오는 중…</div></div></div>
+  <div class="ig-card ig-full"><h3>🟩 학습 활동 (최근 17주)</h3><div class="ig-body" id="igHeat"><div class="ig-empty">불러오는 중…</div></div></div>
 </div>
 
 <div class="card-grid">
@@ -237,13 +346,154 @@ _HOME_BODY = r"""
 .feature-card h2 { margin:0 0 0.5rem; font-size:1.15rem; }
 .feature-card p { margin:0 0 1rem; color:#64748b; font-size:0.9rem; line-height:1.5; }
 .feature-card .go { color:#667eea; font-weight:600; font-size:0.88rem; }
+
+/* ── 인포그래픽 ── */
+.insights { display:grid; grid-template-columns:repeat(2,1fr); gap:1rem; margin-bottom:2rem; }
+.ig-card { background:#fff !important; border:1px solid #e5e7eb !important; border-radius:14px;
+           padding:1.1rem 1.25rem; box-shadow:0 1px 6px rgba(0,0,0,0.05); }
+.ig-card.ig-full { grid-column:1 / -1; }
+.ig-card h3 { margin:0 0 0.85rem; font-size:0.95rem; color:#1f2937 !important; }
+.ig-body { min-height:60px; }
+.ig-empty { color:#94a3b8; font-size:0.85rem; text-align:center; padding:1.5rem 0; }
+/* 종합 정답률 링 */
+#igRing { display:flex; flex-direction:column; align-items:center; gap:0.4rem; }
+.ring-sub { font-size:0.8rem; color:#64748b; }
+/* 단원별 막대 */
+.bar-row { display:flex; align-items:center; gap:0.6rem; margin:0.4rem 0; font-size:0.82rem; }
+.bar-name { width:120px; flex-shrink:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#1f2937; }
+.bar-track { flex:1; height:14px; background:#eef2f7; border-radius:7px; overflow:hidden; }
+.bar-fill { height:100%; border-radius:7px; transition:width 0.5s; }
+.bar-val { width:64px; flex-shrink:0; text-align:right; color:#475569; font-variant-numeric:tabular-nums; }
+/* 취약 단원 */
+.weak-row { display:flex; align-items:center; justify-content:space-between; gap:0.5rem;
+            padding:0.55rem 0.7rem; border:1px solid #fde0e0; background:#fff7f7; border-radius:10px; margin-bottom:0.5rem; }
+.weak-name { font-weight:600; font-size:0.88rem; color:#1f2937; }
+.weak-acc { font-size:0.76rem; color:#b91c1c; margin-top:0.15rem; }
+.weak-go { flex-shrink:0; font-size:0.8rem; font-weight:600; color:#667eea; text-decoration:none; }
+.weak-go:hover { text-decoration:underline; }
+/* 정답률 추이 라인 */
+#igTrend svg { width:100%; height:auto; display:block; }
+/* 학습 활동 히트맵 */
+.heat-grid { display:grid; grid-template-rows:repeat(7,13px); grid-auto-flow:column; grid-auto-columns:13px; gap:3px; }
+.heat-cell { width:13px; height:13px; border-radius:3px; }
+.heat-legend { display:flex; align-items:center; gap:4px; font-size:0.72rem; color:#94a3b8; margin-top:0.7rem; justify-content:flex-end; }
+.heat-legend span { width:12px; height:12px; border-radius:3px; display:inline-block; }
 </style>
 <script>
-api('/api/home/summary').then(d => {
-  document.getElementById('stConv').textContent = d.stats.conversations || 0;
-  document.getElementById('stQuiz').textContent = d.stats.quizzes || 0;
-  document.getElementById('stUnit').textContent = d.stats.units_studied || 0;
-}).catch(e => toast('요약 로드 실패: ' + e.message));
+// ── 인포그래픽 ──
+const MASTERY = {
+  excellent:{c:'#10b981', t:'우수'}, good:{c:'#3b82f6', t:'양호'},
+  fair:{c:'#f59e0b', t:'보통'}, weak:{c:'#ef4444', t:'취약'}, unknown:{c:'#cbd5e1', t:'미평가'}
+};
+function igEmpty(el, msg) { document.getElementById(el).innerHTML = '<div class="ig-empty">' + msg + '</div>'; }
+
+// ⑤ 종합 정답률 링
+function renderRing(o) {
+  const acc = o.accuracy || 0, R = 52, C = 2 * Math.PI * R, off = C * (1 - acc / 100);
+  document.getElementById('igRing').innerHTML =
+    '<svg viewBox="0 0 130 130" width="130" height="130">' +
+      '<circle cx="65" cy="65" r="' + R + '" fill="none" stroke="#eef2f7" stroke-width="12"/>' +
+      '<circle cx="65" cy="65" r="' + R + '" fill="none" stroke="#667eea" stroke-width="12" stroke-linecap="round"' +
+        ' stroke-dasharray="' + C.toFixed(1) + '" stroke-dashoffset="' + off.toFixed(1) + '" transform="rotate(-90 65 65)"/>' +
+      '<text x="65" y="63" text-anchor="middle" font-size="26" font-weight="700" fill="#1f2937">' + acc + '%</text>' +
+      '<text x="65" y="83" text-anchor="middle" font-size="11" fill="#64748b">정답률</text>' +
+    '</svg>' +
+    '<div class="ring-sub">총 ' + (o.total_quiz || 0) + '문제 · 학습 단원 ' + (o.units_studied || 0) + '개</div>';
+}
+
+// ① 단원별 숙련도 (가로 막대)
+function renderBars(units) {
+  const list = (units || []).filter(u => u.quiz_count > 0 || u.study_count > 0).slice(0, 8);
+  if (!list.length) { igEmpty('igBars', '아직 학습한 단원이 없습니다.'); return; }
+  document.getElementById('igBars').innerHTML = list.map(u => {
+    const m = MASTERY[u.mastery] || MASTERY.unknown;
+    const pct = u.accuracy == null ? 0 : u.accuracy;
+    const val = u.accuracy == null ? ('학습 ' + u.study_count + '회') : (u.accuracy + '%');
+    return '<div class="bar-row">' +
+      '<div class="bar-name" title="' + escapeHtml(u.unit) + '">' + escapeHtml(u.unit) + '</div>' +
+      '<div class="bar-track"><div class="bar-fill" style="width:' + Math.max(pct, 3) + '%; background:' + m.c + '"></div></div>' +
+      '<div class="bar-val">' + val + '</div>' +
+    '</div>';
+  }).join('');
+}
+
+// ③ 정답률 추이 (SVG 라인)
+function renderTrend(pts) {
+  pts = pts || [];
+  if (!pts.length) { igEmpty('igTrend', '퀴즈를 풀면 정답률 추이가 표시됩니다.'); return; }
+  const W = 360, H = 150, pad = 26, n = pts.length;
+  const xs = i => n <= 1 ? W / 2 : pad + i * (W - 2 * pad) / (n - 1);
+  const ys = v => (H - pad) - (v / 100) * (H - 2 * pad);
+  const grid = [0, 50, 100].map(v =>
+    '<line x1="' + pad + '" y1="' + ys(v).toFixed(1) + '" x2="' + (W - pad) + '" y2="' + ys(v).toFixed(1) + '" stroke="#eef2f7"/>' +
+    '<text x="' + (pad - 6) + '" y="' + (ys(v) + 3).toFixed(1) + '" text-anchor="end" font-size="9" fill="#94a3b8">' + v + '</text>'
+  ).join('');
+  const path = pts.map((p, i) => (i ? 'L' : 'M') + xs(i).toFixed(1) + ' ' + ys(p.accuracy).toFixed(1)).join(' ');
+  const dots = pts.map((p, i) =>
+    '<circle cx="' + xs(i).toFixed(1) + '" cy="' + ys(p.accuracy).toFixed(1) + '" r="3.5" fill="#667eea">' +
+    '<title>' + p.date + ' · ' + p.accuracy + '% (' + p.total + '문제)</title></circle>'
+  ).join('');
+  document.getElementById('igTrend').innerHTML =
+    '<svg viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="xMidYMid meet">' +
+    grid + '<path d="' + path + '" fill="none" stroke="#667eea" stroke-width="2.5"/>' + dots + '</svg>';
+}
+
+// ④ 취약 단원 Top 3
+function renderWeak(units) {
+  const weak = (units || []).filter(u => u.accuracy != null)
+    .sort((a, b) => a.accuracy - b.accuracy).slice(0, 3);
+  if (!weak.length) { igEmpty('igWeak', '퀴즈를 풀면 취약 단원이 표시됩니다.'); return; }
+  document.getElementById('igWeak').innerHTML = weak.map(u =>
+    '<div class="weak-row"><div>' +
+      '<div class="weak-name">' + escapeHtml(u.unit) + '</div>' +
+      '<div class="weak-acc">정답률 ' + u.accuracy + '% (' + u.correct + '/' + u.quiz_count + ')</div>' +
+    '</div><a class="weak-go" href="/chat">복습 →</a></div>'
+  ).join('');
+}
+
+// ② 학습 활동 히트맵 (최근 17주)
+function renderHeat(map) {
+  map = map || {};
+  const WEEKS = 17, days = WEEKS * 7, now = new Date();
+  // 백엔드 date(timestamp)가 UTC 기준이므로 키도 UTC로 맞춤
+  const base = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const cells = []; let max = 1;
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(base - i * 86400000);
+    const key = d.toISOString().slice(0, 10);
+    const c = map[key] || 0; if (c > max) max = c;
+    cells.push({ key: key, c: c, dow: d.getUTCDay() });
+  }
+  const color = c => c === 0 ? '#eef1f5'
+    : c <= Math.ceil(max * 0.25) ? '#c7d2fe'
+    : c <= Math.ceil(max * 0.5) ? '#a5b4fc'
+    : c <= Math.ceil(max * 0.75) ? '#818cf8' : '#667eea';
+  let html = '<div class="heat-grid">';
+  for (let p = 0; p < cells[0].dow; p++) html += '<span class="heat-cell" style="background:transparent"></span>';
+  cells.forEach(c => html += '<span class="heat-cell" style="background:' + color(c.c) + '" title="' + c.key + ' · ' + c.c + '건"></span>');
+  html += '</div><div class="heat-legend">적음 <span style="background:#eef1f5"></span><span style="background:#c7d2fe"></span><span style="background:#a5b4fc"></span><span style="background:#818cf8"></span><span style="background:#667eea"></span> 많음</div>';
+  document.getElementById('igHeat').innerHTML = html;
+}
+
+// 도우미(api/toast/escapeHtml)는 _layout 의 뒤쪽 <script>에서 정의되므로,
+// DOMContentLoaded 이후(=모든 인라인 스크립트 실행 후)에 호출해야 한다.
+document.addEventListener('DOMContentLoaded', function () {
+  api('/api/home/summary').then(d => {
+    document.getElementById('stConv').textContent = d.stats.conversations || 0;
+    document.getElementById('stQuiz').textContent = d.stats.quizzes || 0;
+    document.getElementById('stUnit').textContent = d.stats.units_studied || 0;
+  }).catch(e => toast('요약 로드 실패: ' + e.message));
+
+  api('/api/home/insights').then(o => {
+    renderRing(o.overall || {});
+    renderBars(o.units);
+    renderTrend(o.trend);
+    renderWeak(o.units);
+    renderHeat(o.heatmap);
+  }).catch(e => {
+    ['igRing','igBars','igTrend','igWeak','igHeat'].forEach(id => igEmpty(id, '데이터를 불러오지 못했습니다.'));
+  });
+});
 </script>
 """
 
@@ -317,11 +567,14 @@ function renderUnit(rows) {
       '<td>'+escapeHtml(r.last_updated||'')+'</td>' +
     '</tr>').join('') + '</tbody></table>';
 }
-api('/api/history/recent?limit=100').then(d => {
-  document.getElementById('tab-conv').innerHTML = renderConv(d.conversations || []);
-  document.getElementById('tab-quiz').innerHTML = renderQuiz(d.quizzes || []);
-  document.getElementById('tab-unit').innerHTML = renderUnit(d.units || []);
-}).catch(e => toast('로드 실패: '+ e.message));
+// api/escapeHtml/toast 는 _layout 뒤쪽 <script>에서 정의되므로 DOMContentLoaded 이후 호출
+document.addEventListener('DOMContentLoaded', function () {
+  api('/api/history/recent?limit=100').then(d => {
+    document.getElementById('tab-conv').innerHTML = renderConv(d.conversations || []);
+    document.getElementById('tab-quiz').innerHTML = renderQuiz(d.quizzes || []);
+    document.getElementById('tab-unit').innerHTML = renderUnit(d.units || []);
+  }).catch(e => toast('로드 실패: '+ e.message));
+});
 </script>
 """
 

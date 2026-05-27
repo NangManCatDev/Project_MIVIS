@@ -356,7 +356,9 @@ def get_conversation_context(user_id: str, max_history: int = 3) -> str:
             conn = get_student_db_connection(user_id)
             try:
                 cur = conn.execute(
-                    "SELECT question, answer FROM conversations ORDER BY id DESC LIMIT ?",
+                    "SELECT question, answer FROM conversations "
+                    "WHERE intention IS NULL OR intention <> 'pdf_study' "
+                    "ORDER BY id DESC LIMIT ?",
                     (max_history,)
                 )
                 rows = cur.fetchall()
@@ -702,7 +704,9 @@ def load_student_conversation_history(email: str, limit: int = 50):
         conn = get_student_db_connection(email)
         try:
             cur = conn.execute(
-                "SELECT question, answer, timestamp FROM conversations ORDER BY id DESC LIMIT ?",
+                "SELECT question, answer, timestamp FROM conversations "
+                "WHERE intention IS NULL OR intention <> 'pdf_study' "
+                "ORDER BY id DESC LIMIT ?",
                 (limit,)
             )
             rows = cur.fetchall()
@@ -1154,8 +1158,13 @@ def initialize_neo_rag():
 # NEO RAG 시스템 초기화
 initialize_neo_rag()
 
-def run_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
-    """BDI 플로우차트 기반 파이프라인 실행 (NEO Query RAG 통합)"""
+def run_bdi_pipeline(question: str, user_id: str = "default",
+                     selected_pdf_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """BDI 플로우차트 기반 파이프라인 실행 (NEO Query RAG 통합).
+
+    selected_pdf_ids: 튜터 사이드바에서 체크한 PDF id 목록. 있으면 해당 PDF를
+    근거로 검색해 답변 컨텍스트에 주입하고, '한국사 무관 질문 차단' 게이트를 우회한다.
+    """
     try:
         logger.info(f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         logger.info(f"[BDI 파이프라인 시작] user={user_id} | 입력: {question[:80]}")
@@ -1206,7 +1215,22 @@ def run_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
                         
             except Exception as e:
                 logger.warning(f"NEO Query 변환 실패: {str(e)}")
-        
+
+        # 튜터가 참조할 PDF (사이드바 체크박스) — 체크된 PDF가 있으면 근거 검색 + 한국사 게이트 우회
+        pdf_context = ""
+        pdf_citations: List[Dict[str, Any]] = []
+        has_pdf_refs = bool(selected_pdf_ids) and "@" in user_id and user_id != "default"
+        if has_pdf_refs:
+            logger.info(f"[BDI] 튜터 PDF 참조 활성 ({len(selected_pdf_ids)}개): {selected_pdf_ids}")
+            try:
+                from .pdf_routes import build_multi_pdf_context
+                pdf_context, pdf_citations = build_multi_pdf_context(
+                    user_id, selected_pdf_ids, question
+                )
+            except Exception as e:
+                logger.warning(f"[BDI] PDF 참조 컨텍스트 생성 실패: {e}")
+                pdf_context, pdf_citations = "", []
+
         # 학습 방향/시작 안내 질문은 항상 통과 (한국사 키워드 없어도 OK)
         logger.info("[BDI STEP 2] 학습 가이드 질문 여부 확인")
         if is_study_guidance_question(question):
@@ -1237,8 +1261,11 @@ def run_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
         is_korean_history_question = is_korean_history_related(question)
         logger.info(f"[BDI STEP 3] 한국사 관련 여부: {is_korean_history_question}")
 
-        if not is_korean_history_question:
-            # 한국사와 관련이 없는 질문인 경우
+        if not is_korean_history_question and has_pdf_refs:
+            # 참조 PDF를 명시적으로 선택한 경우 — 한국사 게이트 우회
+            logger.info("[BDI STEP 3] → 한국사 무관이나 참조 PDF가 선택됨 — 게이트 우회")
+        elif not is_korean_history_question:
+            # 한국사와 관련이 없고, 참조 PDF도 없는 경우만 차단
             logger.info("[BDI STEP 3] → 한국사 무관 질문으로 차단")
             _inc_progress = get_unit_progress_summary(user_id)
             return {
@@ -1261,7 +1288,7 @@ def run_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
 
         # BDI 플로우 실행
         logger.info("[BDI STEP 4] BDI 오케스트레이터 실행 시작")
-        result = bdi_orchestrator.process(question, user_id)
+        result = bdi_orchestrator.process(question, user_id, pdf_context=pdf_context or None)
         logger.info(f"[BDI STEP 4] BDI 오케스트레이터 완료 | intention={result.get('intention')} | success={result.get('success')}")
         
         # NEO Query 정보 추가
@@ -1277,7 +1304,8 @@ def run_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
                 logger.info(f"NEO Query 실행 결과 추가: {neo_query_execution_result}")
                 
                 # NEO RAG에서 관련 정보를 찾았으면 LLM으로 자연어 답변 생성
-                if neo_query_execution_result.get("success"):
+                # (단, 참조 PDF가 선택된 경우 PDF 근거 답변을 덮어쓰지 않도록 건너뜀)
+                if neo_query_execution_result.get("success") and not pdf_context:
                     try:
                         from .kqml2nl import get_connector
                         connector = get_connector()
@@ -1397,6 +1425,21 @@ def run_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
         progress_summary = get_unit_progress_summary(user_id)
         logger.info(f"[BDI STEP 5] 학습 진도: 취약단원={progress_summary.get('weak_units', [])} | 다음추천={progress_summary.get('next_recommended')}")
 
+        # 참고 PDF 출처 푸터 부착 (QA 답변에만 — 퀴즈/지도 렌더링은 제외)
+        if pdf_citations and result.get("final_answer"):
+            rtype = (result.get("result") or {}).get("type")
+            if intention != "quiz" and rtype not in ("quiz", "map"):
+                by_pdf: Dict[str, list] = {}
+                for c in pdf_citations:
+                    by_pdf.setdefault(c["title"], []).append(c["page"])
+                parts = []
+                for title, pages in by_pdf.items():
+                    uniq = sorted({p for p in pages if p is not None})
+                    pg = ", ".join(f"p.{p}" for p in uniq)
+                    parts.append(f"{title} ({pg})" if pg else title)
+                result["final_answer"] += "\n\n---\n*📄 참고 자료: " + " · ".join(parts) + "*"
+            result["pdf_citations"] = pdf_citations
+
         if result["success"]:
             # 대화 이력에 추가 (DB에 저장)
             topic = None
@@ -1455,7 +1498,8 @@ def run_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
 class QueryInput(BaseModel):
     text: str
     user_id: Optional[str] = "default"
-    
+    selected_pdf_ids: Optional[List[str]] = None  # 튜터가 참조할 PDF (사이드바 체크박스)
+
     @field_validator('text')
     @classmethod
     def validate_text(cls, v):
@@ -1613,7 +1657,7 @@ def ask_question(data: QueryInput, authorization: Optional[str] = Header(None)):
             email = get_email_from_token(token)
             if email:
                 user_id = email
-        result = run_bdi_pipeline(data.text, user_id)
+        result = run_bdi_pipeline(data.text, user_id, selected_pdf_ids=data.selected_pdf_ids)
         
         if "error" in result and not result.get("success"):
             return QueryResponse(
@@ -1837,7 +1881,9 @@ def get_history(authorization: Optional[str] = Header(None)):
         try:
             cur = conn.execute(
                 "SELECT question, answer, intention, timestamp "
-                "FROM conversations ORDER BY id DESC LIMIT 30"
+                "FROM conversations "
+                "WHERE intention IS NULL OR intention <> 'pdf_study' "
+                "ORDER BY id DESC LIMIT 30"
             )
             rows = cur.fetchall()
             messages = list(reversed([dict(r) for r in rows]))
@@ -1946,6 +1992,38 @@ def chat_page():
                 display: flex;
                 flex-direction: column;
             }
+            /* 📚 참고 자료(PDF) 패널 */
+            .pdf-ref-header {
+                background:#eef2ff; color:#3730a3; font-weight:700;
+                padding:10px 12px; font-size:13px; border-bottom:1px solid #e5e7eb;
+            }
+            .pdf-ref-hint { font-size:11px; color:#64748b; padding:6px 12px 4px; }
+            .pdf-ref-list { flex:1; min-height:60px; overflow-y:auto; padding:4px 8px 10px; }
+            .pdf-ref-empty { font-size:12px; color:#94a3b8; padding:8px; text-align:center; }
+            .pdf-ref-item {
+                display:flex; align-items:flex-start; gap:8px;
+                padding:7px 9px; border-radius:8px; cursor:pointer; margin-bottom:4px;
+                border:1px solid #e5e7eb; background:#fff; transition:background .15s;
+            }
+            .pdf-ref-item:hover { background:#f1f5f9; }
+            .pdf-ref-item.checked { background:#eef2ff; border-color:#c7d2fe; }
+            .pdf-ref-item input { margin-top:3px; cursor:pointer; flex-shrink:0; }
+            .pdf-ref-item .pdf-ref-title {
+                font-size:12.5px; color:#1f2937; font-weight:600; line-height:1.3; word-break:break-all;
+            }
+            .pdf-ref-item .pdf-ref-meta { font-size:10.5px; color:#94a3b8; margin-top:2px; }
+            /* 🔧 개발자 보기 (접이식) */
+            .dev-panel { border-top:1px solid #e5e7eb; flex-shrink:0; }
+            .dev-panel-header {
+                cursor:pointer; user-select:none; padding:9px 12px;
+                font-size:12px; font-weight:700; color:#64748b; background:#f8fafc;
+                display:flex; justify-content:space-between; align-items:center;
+            }
+            .dev-panel-header:hover { background:#f1f5f9; }
+            .dev-caret { transition:transform .15s; }
+            .dev-panel:not(.collapsed) .dev-caret { transform:rotate(90deg); }
+            .dev-panel.collapsed .dev-panel-body { display:none; }
+            .dev-panel-body { max-height:340px; overflow-y:auto; }
             #chat-box {
                 border: none;
                 padding: 20px;
@@ -2427,6 +2505,62 @@ def chat_page():
         </style>
         <!-- visualize_screen 디자인 언어 적용 (override layer) -->
         <link rel="stylesheet" href="/static/jarvis-theme.css">
+        <!-- 튜터 채팅: 헤더(topbar) 제외하고 PDF 학습처럼 회색-흰색 톤으로 (jarvis 다크 테마 override) -->
+        <style>
+        html, body { background:#eef1f5 !important; }   /* 본문 주변 여백 = 연한 회색 */
+        /* 메인 앱 컨테이너 = 흰 카드 */
+        #app-container.container { background:#fff !important; color:#1f2937 !important; border:1px solid #e2e8f0 !important;
+                                   border-radius:14px !important; box-shadow:0 1px 10px rgba(0,0,0,0.06) !important; }
+        /* 좌측 디버그/학습분석 사이드바 — 흰색 + 우측 실선 */
+        .debug-sidebar { background:#fafbfc !important; color:#1f2937 !important;
+                         border-left:none !important; border-right:1px solid #e2e8f0 !important; }
+        .debug-sidebar-header { background:#eef2ff !important; color:#3730a3 !important; border-bottom:1px solid #e5e7eb !important; }
+        .debug-info, .debug-item { background:#fff !important; color:#1f2937 !important; border-left:2px solid #667eea !important; }
+        .debug-item strong, .debug-item label, .assessment-item strong { color:#475569 !important; }
+        .debug-item span, .debug-info span, .assessment-item span { color:#1f2937 !important; }
+        .debug-log { background:#f1f5f9 !important; color:#334155 !important; border:1px solid #e5e7eb !important; }
+        .assessment-section { background:#fff !important; border:1px solid #e5e7eb !important; }
+        .assessment-section-title { background:#eef2ff !important; color:#3730a3 !important; border-bottom:1px solid #e5e7eb !important; }
+        .assessment-item { background:transparent !important; color:#1f2937 !important; border-bottom:1px solid #f0f2f5 !important; }
+        .assessment-tag { background:#eef2ff !important; color:#3730a3 !important; border:1px solid #c7d2fe !important; }
+        .assessment-tag.weak { background:#fee2e2 !important; color:#991b1b !important; border-color:#fca5a5 !important; }
+        .assessment-tag.ok { background:#d1fae5 !important; color:#065f46 !important; border-color:#6ee7b7 !important; }
+        /* 중앙 채팅 영역 */
+        .main-content { background:#fff !important; border:none !important; border-radius:0 !important; box-shadow:none !important; }
+        #chat-box, .chat-box { background:#fff !important; }
+        .message.bot, .bot, .assistant, [class*="bot-bubble"], [class*="assistant"] {
+            background:#f1f5f9 !important; color:#1f2937 !important; border:1px solid #e5e7eb !important; border-left:2px solid #667eea !important; }
+        .message.bot *, .bot *, .assistant * { color:#1f2937 !important; }
+        .message.user, .user, .user-message, [class*="user-bubble"] {
+            background:#667eea !important; color:#fff !important; border:none !important; }
+        .message.user *, .user * { color:#fff !important; }
+        .message.bot a { color:#2563eb !important; }
+        .message.bot code, .message.bot pre { background:#eef2f7 !important; }
+        .message.error, .error { background:#fee2e2 !important; color:#991b1b !important; border:1px solid #fca5a5 !important; }
+        .loading { color:#94a3b8 !important; }
+        /* 입력 영역 */
+        .input-area { background:#fff !important; border-top:1px solid #e5e7eb !important; }
+        #user-input { background:#fff !important; color:#1f2937 !important; border:1px solid #cbd5e1 !important; }
+        #user-input::placeholder { color:#94a3b8 !important; }
+        .send-btn { background:#667eea !important; color:#fff !important; border:1px solid #667eea !important; }
+        .send-btn:hover { background:#5568d3 !important; }
+        /* 로그인 카드 — 본문이 밝아졌으니 함께 라이트로 */
+        .login-card { background:#fff !important; color:#1f2937 !important; border:1px solid #e2e8f0 !important;
+                      box-shadow:0 4px 24px rgba(0,0,0,0.08) !important; }
+        .login-card h2, .login-card .logo { color:#1f2937 !important; }
+        .login-card .subtitle, .subtitle { color:#64748b !important; }
+        .login-tabs, .login-form-group { background:transparent !important; border:none !important; box-shadow:none !important; }
+        .login-form-group label { color:#475569 !important; }
+        .login-tab-btn { background:#f1f5f9 !important; color:#64748b !important; border:1px solid #e2e8f0 !important; }
+        .login-tab-btn.active { background:#667eea !important; color:#fff !important; border-color:#667eea !important; }
+        .login-card input, .login-input { background:#fff !important; color:#1f2937 !important; border:1px solid #cbd5e1 !important; }
+        .login-card input::placeholder, .login-input::placeholder { color:#94a3b8 !important; }
+        .login-submit-btn { background:#667eea !important; color:#fff !important; border:1px solid #667eea !important; }
+        .login-error { color:#dc2626 !important; }
+        /* 드래그 선택 가독성 */
+        ::selection { background:rgba(125,211,252,0.6) !important; color:#1f2937 !important; }
+        ::-moz-selection { background:rgba(125,211,252,0.6) !important; color:#1f2937 !important; }
+        </style>
     </head>
     <body>
         <!--__TOPBAR_HTML__-->
@@ -2474,53 +2608,64 @@ def chat_page():
 
         <!-- ── 메인 앱 (로그인 후 표시) ── -->
         <div id="app-container" class="container" style="display:none">
-            <!-- 좌측 디버깅 사이드바 -->
+            <!-- 좌측 사이드바: 참고 자료(PDF) + 개발자 보기 -->
             <div class="debug-sidebar">
-                <div class="debug-sidebar-header">
-                    🔍 BDI 디버그 로그
+                <!-- 📚 참고 자료(PDF) — 체크하면 튜터가 해당 PDF를 근거로 답변 -->
+                <div class="pdf-ref-header">📚 참고 자료 (PDF)</div>
+                <div class="pdf-ref-hint">체크한 PDF를 근거로 답변합니다. (PDF 학습에 올린 자료)</div>
+                <div class="pdf-ref-list" id="pdf-ref-list">
+                    <div class="pdf-ref-empty">불러오는 중…</div>
                 </div>
-                
-                <div class="debug-info" id="debug-info">
-                    <div class="debug-item">
-                        <strong>시스템 상태:</strong> <span id="system-status">대기 중</span>
+
+                <!-- 🔧 개발자 보기 (BDI 디버그) — 기본 접힘 -->
+                <div class="dev-panel collapsed" id="dev-panel">
+                    <div class="dev-panel-header" id="dev-panel-toggle">
+                        <span>🔧 개발자 보기 (BDI 디버그)</span><span class="dev-caret">▸</span>
                     </div>
-                    <div class="debug-item">
-                        <strong>처리 시간:</strong> <span id="processing-time">-</span>
-                    </div>
-                    <div class="debug-item">
-                        <strong>의도 분류:</strong> <span id="intention-type">-</span>
-                    </div>
-                    <div class="debug-item">
-                        <strong>KB 상태:</strong> <span id="kb-status">-</span>
-                    </div>
-                </div>
-                <!-- 학습 분석 패널 -->
-                <div class="assessment-section">
-                    <div class="assessment-section-title">🧠 LLM 사용자 판단 · 학습 분석</div>
-                    <div class="assessment-item">
-                        <strong>학습 수준:</strong> <span id="assess-level">-</span>
-                        <div class="level-bar-wrap">
-                            <div class="level-bar-bg"><div class="level-bar-fill" id="assess-level-bar" style="width:0%"></div></div>
-                            <span id="assess-level-score" style="font-size:11px;color:#888">0점</span>
+                    <div class="dev-panel-body">
+                        <div class="debug-info" id="debug-info">
+                            <div class="debug-item">
+                                <strong>시스템 상태:</strong> <span id="system-status">대기 중</span>
+                            </div>
+                            <div class="debug-item">
+                                <strong>처리 시간:</strong> <span id="processing-time">-</span>
+                            </div>
+                            <div class="debug-item">
+                                <strong>의도 분류:</strong> <span id="intention-type">-</span>
+                            </div>
+                            <div class="debug-item">
+                                <strong>KB 상태:</strong> <span id="kb-status">-</span>
+                            </div>
                         </div>
-                    </div>
-                    <div class="assessment-item">
-                        <strong>의도 분류:</strong> <span id="assess-intention">-</span>
-                    </div>
-                    <div class="assessment-item">
-                        <strong>감지된 단원:</strong> <span id="assess-unit">-</span>
-                    </div>
-                    <div class="assessment-item">
-                        <strong>DB 저장 여부:</strong> <span id="assess-saved">-</span>
-                    </div>
-                    <div class="assessment-item">
-                        <strong>취약 단원:</strong> <span id="assess-weak">-</span>
-                    </div>
-                    <div class="assessment-item">
-                        <strong>추천 단원:</strong> <span id="assess-next">-</span>
+                        <!-- 학습 분석 패널 -->
+                        <div class="assessment-section">
+                            <div class="assessment-section-title">🧠 LLM 사용자 판단 · 학습 분석</div>
+                            <div class="assessment-item">
+                                <strong>학습 수준:</strong> <span id="assess-level">-</span>
+                                <div class="level-bar-wrap">
+                                    <div class="level-bar-bg"><div class="level-bar-fill" id="assess-level-bar" style="width:0%"></div></div>
+                                    <span id="assess-level-score" style="font-size:11px;color:#888">0점</span>
+                                </div>
+                            </div>
+                            <div class="assessment-item">
+                                <strong>의도 분류:</strong> <span id="assess-intention">-</span>
+                            </div>
+                            <div class="assessment-item">
+                                <strong>감지된 단원:</strong> <span id="assess-unit">-</span>
+                            </div>
+                            <div class="assessment-item">
+                                <strong>DB 저장 여부:</strong> <span id="assess-saved">-</span>
+                            </div>
+                            <div class="assessment-item">
+                                <strong>취약 단원:</strong> <span id="assess-weak">-</span>
+                            </div>
+                            <div class="assessment-item">
+                                <strong>추천 단원:</strong> <span id="assess-next">-</span>
+                            </div>
+                        </div>
+                        <div class="debug-log" id="debug-log">디버그 로그가 여기에 표시됩니다...</div>
                     </div>
                 </div>
-                <div class="debug-log" id="debug-log">디버그 로그가 여기에 표시됩니다...</div>
             </div>
             
             <div class="main-content">
@@ -2548,6 +2693,12 @@ def chat_page():
             var currentQuizTopic = '';
             var accessToken = null;
             var currentUserEmail = null;
+            // 튜터가 참조할 PDF id 목록 (사이드바 체크박스, localStorage 유지)
+            var selectedPdfIds = [];
+            try {
+                var _savedPdfIds = localStorage.getItem("bdi_selected_pdf_ids");
+                if (_savedPdfIds) selectedPdfIds = JSON.parse(_savedPdfIds) || [];
+            } catch (e) { selectedPdfIds = []; }
 
             // ── 페이지 전환 ────────────────────────────────────
             function showApp(skipWelcome) {
@@ -2560,9 +2711,66 @@ def chat_page():
                 for (var i = 0; i < adminLinks.length; i++) {
                     adminLinks[i].style.display = accessToken ? "inline-block" : "none";
                 }
+                loadPdfList();
                 if (!skipWelcome) {
                     generateWelcomeMessage();
                 }
+            }
+
+            // ── 참고 자료(PDF) 사이드바 ─────────────────────────
+            function loadPdfList() {
+                var listEl = document.getElementById("pdf-ref-list");
+                if (!listEl || !accessToken) return;
+                fetch("/api/pdf/list", {
+                    headers: { "Authorization": "Bearer " + accessToken }
+                })
+                .then(function(res) { return res.json(); })
+                .then(function(data) {
+                    var items = (data && data.items) || [];
+                    if (items.length === 0) {
+                        listEl.innerHTML = '<div class="pdf-ref-empty">올린 PDF가 없습니다.<br>PDF 학습에서 먼저 업로드하세요.</div>';
+                        return;
+                    }
+                    // 삭제된 PDF는 선택 목록에서 제거
+                    var validIds = items.map(function(it) { return it.pdf_id; });
+                    selectedPdfIds = selectedPdfIds.filter(function(id) { return validIds.indexOf(id) !== -1; });
+                    savePdfSelection();
+
+                    listEl.innerHTML = "";
+                    items.forEach(function(it) {
+                        var checked = selectedPdfIds.indexOf(it.pdf_id) !== -1;
+                        var row = document.createElement("label");
+                        row.className = "pdf-ref-item" + (checked ? " checked" : "");
+                        var title = it.title || it.filename || "(제목 없음)";
+                        var pages = it.pages ? (it.pages + "p") : "";
+                        row.innerHTML =
+                            '<input type="checkbox" ' + (checked ? "checked" : "") + ' value="' + it.pdf_id + '">' +
+                            '<span><span class="pdf-ref-title"></span>' +
+                            (pages ? '<span class="pdf-ref-meta">' + pages + '</span>' : '') + '</span>';
+                        // 제목은 textContent로 안전하게 주입 (XSS 방지)
+                        row.querySelector(".pdf-ref-title").textContent = title;
+                        var cb = row.querySelector("input");
+                        cb.addEventListener("change", function() {
+                            togglePdfRef(it.pdf_id, cb.checked, row);
+                        });
+                        listEl.appendChild(row);
+                    });
+                })
+                .catch(function() {
+                    listEl.innerHTML = '<div class="pdf-ref-empty">PDF 목록을 불러오지 못했습니다.</div>';
+                });
+            }
+
+            function togglePdfRef(pdfId, checked, rowEl) {
+                var idx = selectedPdfIds.indexOf(pdfId);
+                if (checked && idx === -1) selectedPdfIds.push(pdfId);
+                if (!checked && idx !== -1) selectedPdfIds.splice(idx, 1);
+                if (rowEl) rowEl.classList.toggle("checked", checked);
+                savePdfSelection();
+            }
+
+            function savePdfSelection() {
+                try { localStorage.setItem("bdi_selected_pdf_ids", JSON.stringify(selectedPdfIds)); } catch (e) {}
             }
 
             function generateWelcomeMessage() {
@@ -2708,8 +2916,8 @@ def chat_page():
                         { text: "✏️ 내 실력 먼저 확인",   action: "현재 실력 테스트 해줘" }
                     ];
                     return {
-                        text: currentUserEmail + "님, 환영합니다! 🎓\\n\\n"
-                            + "한국사능력검정시험은 총 7개 단원으로 구성되어 있습니다.\\n"
+                        text: currentUserEmail + "님, 환영합니다! 🎓\n\n"
+                            + "한국사능력검정시험은 총 7개 단원으로 구성되어 있습니다.\n"
                             + "어디서부터 시작할까요?",
                         suggestions: newSugg
                     };
@@ -2733,12 +2941,12 @@ def chat_page():
                     lines.push("  " + u.unit_id + "단원 " + u.unit_name + ": " + label + quizInfo);
                 });
                 if (weakUnits.length > 0) {
-                    lines.push("\\n⚠️ 취약 단원: " + weakUnits.map(function(uid) {
+                    lines.push("\n⚠️ 취약 단원: " + weakUnits.map(function(uid) {
                         return uid + "단원 " + (unitNames[uid] || uid);
                     }).join(", "));
                 }
                 if (nextId) {
-                    lines.push("\\n💡 오늘의 추천: " + nextId + "단원 [" + (unitNames[nextId] || nextId) + "]");
+                    lines.push("\n💡 오늘의 추천: " + nextId + "단원 [" + (unitNames[nextId] || nextId) + "]");
                 }
 
                 // ── 수준별 복귀 제안 칩 ────────────────────────
@@ -2765,7 +2973,7 @@ def chat_page():
                     suggestions.push({ text: "📋 전체 단원 목차", action: "단원 목차 보여줘" });
                 }
 
-                return { text: lines.join("\\n"), suggestions: suggestions.slice(0, 4) };
+                return { text: lines.join("\n"), suggestions: suggestions.slice(0, 4) };
             }
 
             function escapeHtml(text) {
@@ -2912,7 +3120,7 @@ def chat_page():
                 debugLogs = [];
                 var debugLog = document.getElementById("debug-log");
                 if (debugLog) {
-                    debugLog.textContent = "디버깅 시작...\\n";
+                    debugLog.textContent = "디버깅 시작...\n";
                 }
             }
             
@@ -2923,7 +3131,7 @@ def chat_page():
                 var timestamp = new Date().toLocaleTimeString();
                 var logEntry = "[" + timestamp + "] " + message;
                 debugLogs.push(logEntry);
-                debugLog.textContent = debugLogs.join("\\n");
+                debugLog.textContent = debugLogs.join("\n");
                 debugLog.scrollTop = debugLog.scrollHeight;
             }
             
@@ -3371,9 +3579,10 @@ def chat_page():
                 fetch("/ask", {
                     method: "POST",
                     headers: headers,
-                    body: JSON.stringify({ 
+                    body: JSON.stringify({
                         text: nextQuizRequest,
-                        user_id: currentUserEmail || "web_user"
+                        user_id: currentUserEmail || "web_user",
+                        selected_pdf_ids: selectedPdfIds
                     })
                 })
                 .then(function(response) {
@@ -3417,8 +3626,29 @@ def chat_page():
             }
 
             // 전송 함수
+            // 전송 중 UI 잠금/해제 (로딩 표시 + 중복 전송 방지)
+            function setSending(sending) {
+                var loading = document.getElementById("loading");
+                var sendBtn = document.getElementById("send-btn");
+                var input = document.getElementById("user-input");
+                if (loading) loading.style.display = sending ? "block" : "none";
+                if (sendBtn) sendBtn.disabled = sending;
+                if (input) {
+                    input.disabled = sending;
+                    input.placeholder = sending ? "답변을 생성하는 중입니다…" : "한국사 질문을 입력하세요...";
+                }
+                if (!sending && input) input.focus();
+            }
+
             function sendMessage() {
                 console.log("sendMessage 함수 호출됨");
+
+                // 전송 중이면 중복 전송 방지
+                var sendBtnEl = document.getElementById("send-btn");
+                if (sendBtnEl && sendBtnEl.disabled) {
+                    console.log("이미 전송 중 - 중복 요청 무시");
+                    return;
+                }
 
                 // 이전 제안 칩 제거
                 clearSuggestions();
@@ -3453,7 +3683,8 @@ def chat_page():
                 // 서버 요청
                 addDebugLog("서버 요청 전송 중...");
                 var t0 = Date.now();
-                
+                setSending(true);
+
                 var headers = { "Content-Type": "application/json" };
                 if (accessToken) {
                     headers["Authorization"] = "Bearer " + accessToken;
@@ -3461,9 +3692,10 @@ def chat_page():
                 fetch("/ask", {
                     method: "POST",
                     headers: headers,
-                    body: JSON.stringify({ 
+                    body: JSON.stringify({
                         text: message,
-                        user_id: currentUserEmail || "web_user"
+                        user_id: currentUserEmail || "web_user",
+                        selected_pdf_ids: selectedPdfIds
                     })
                 })
                 .then(function(response) {
@@ -3651,9 +3883,12 @@ def chat_page():
                     addMessage("네트워크 오류가 발생했습니다.", "error");
                     var errorMsg = error && error.message ? error.message : error;
                     addDebugLog("네트워크 오류: " + errorMsg);
+                })
+                .finally(function() {
+                    setSending(false);  // 성공·실패 모두 잠금 해제
                 });
             }
-            
+
             // DOM 로드 완료 후 초기화
             document.addEventListener("DOMContentLoaded", function() {
                 console.log("DOM 로드 완료");
@@ -3676,6 +3911,15 @@ def chat_page():
                         console.log("전송 버튼 클릭");
                         e.preventDefault();
                         sendMessage();
+                    });
+                }
+
+                // 개발자 보기(디버그) 패널 접기/펼치기
+                var devToggle = document.getElementById("dev-panel-toggle");
+                if (devToggle) {
+                    devToggle.addEventListener("click", function() {
+                        var panel = document.getElementById("dev-panel");
+                        if (panel) panel.classList.toggle("collapsed");
                     });
                 }
 
@@ -3721,7 +3965,7 @@ def chat_page():
                 // 디버그 로그 초기화
                 var debugLog = document.getElementById("debug-log");
                 if (debugLog) {
-                    debugLog.textContent = "디버그 로그가 여기에 표시됩니다...\\n";
+                    debugLog.textContent = "디버그 로그가 여기에 표시됩니다...\n";
                 }
 
                 console.log("초기화 완료");

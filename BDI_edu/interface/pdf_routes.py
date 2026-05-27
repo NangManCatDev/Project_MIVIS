@@ -39,6 +39,9 @@ CHUNK_OVERLAP = 150
 EMBED_MODEL = "text-embedding-3-small"
 RAG_TOP_K = 5
 RAG_CONTEXT_CHAR_LIMIT = 6000
+# 임베딩 코사인 최소 유사도 — 이 미만이면 질문과 무관한 것으로 보고 근거로 쓰지 않음.
+# (text-embedding-3-small 측정: 무관 질문 ≤0.20, 관련 질문 ≥0.42 → 0.30이 경계)
+RAG_MIN_SCORE = 0.30
 QUIZ_PROMPT_FILE = "pdf_quiz_prompt.txt"
 QA_PROMPT_FILE = "pdf_qa_prompt.txt"
 TRANSLATE_PROMPT_FILE = "pdf_translate_prompt.txt"
@@ -311,6 +314,31 @@ def _locate_chunk_sentences(chunk_text: str, page_sentences: List[str], min_len:
     return matched
 
 
+def _locate_quote(pdf_path: Path, pages: List[int], quote: str) -> Optional[Dict[str, Any]]:
+    """본문 인용구를 후보 페이지들에서 찾아 {page, snippet, sents} 반환(실패 시 None).
+
+    인용구가 여러 문장을 포함하거나(문장⊂인용), 한 문장의 일부일 때(인용⊂문장) 모두 처리.
+    """
+    if not quote or not quote.strip():
+        return None
+    sent_map = _sentences_for_pages(pdf_path, {p for p in pages if p})
+    qn = _norm_for_match(quote)
+    if not qn:
+        return None
+    best: Optional[Tuple[int, List[int]]] = None
+    for page, sents in sent_map.items():
+        idxs = _locate_chunk_sentences(quote, sents)            # 문장 ⊂ 인용
+        if not idxs:                                            # 인용 ⊂ 문장
+            idxs = [i for i, st in enumerate(sents)
+                    if _norm_for_match(st) and qn in _norm_for_match(st)]
+        if idxs and (best is None or len(idxs) > len(best[1])):
+            best = (page, idxs)
+    if not best:
+        return None
+    page, idxs = best
+    return {"page": page, "snippet": sent_map[page][idxs[0]].strip()[:90], "sents": idxs}
+
+
 def _ensure_layout(paths: Dict[str, Path]) -> Dict[str, Any]:
     """레이아웃 JSON을 반환. 없으면 PDF로부터 생성·캐시(구버전 업로드 대응)."""
     lp = paths["layout"]
@@ -521,6 +549,78 @@ def _format_rag_context(hits: List[Dict[str, Any]], char_limit: int = RAG_CONTEX
     return "\n\n---\n\n".join(buf)
 
 
+def build_multi_pdf_context(
+    email: str,
+    pdf_ids: List[str],
+    query: str,
+    per_pdf_top_k: int = RAG_TOP_K,
+    char_limit: int = RAG_CONTEXT_CHAR_LIMIT,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """튜터 채팅에서 체크된 여러 PDF를 한 번에 검색해 LLM용 컨텍스트와 인용 메타를 반환.
+
+    PDF 학습 화면의 단일-PDF RAG(`_rag_search`)를 그대로 재사용하되, 여러 PDF의 결과를
+    통합 점수순으로 병합하고 글자수 예산 내로 자른다.
+
+    반환:
+      context_text: 프롬프트에 넣을 "[참고 PDF 자료]" 블록 (관련 청크 없으면 "")
+      citations:    [{"pdf_id","title","page","score"}...] — 참고 푸터/뱃지용 (PDF·페이지 중복 제거)
+    """
+    if not pdf_ids or not (query or "").strip():
+        return "", []
+
+    all_hits: List[Dict[str, Any]] = []
+    for pdf_id in pdf_ids:
+        try:
+            paths = _pdf_paths(email, pdf_id)
+        except HTTPException:
+            logger.warning(f"[RAG] 튜터 참조: 잘못된 pdf_id 무시 ({pdf_id})")
+            continue
+        if not paths["txt"].exists():
+            continue
+        store = _load_vector_store(email, pdf_id)
+        if not store:
+            store = _build_vector_store(email, pdf_id, paths["txt"].read_text(encoding="utf-8"))
+        if not store.get("chunks"):
+            continue
+        title = _load_meta(paths["meta"]).get("title", "(제목 없음)")
+        emb = bool(store.get("has_embeddings"))
+        for h in _rag_search(email, pdf_id, query, top_k=per_pdf_top_k):
+            # ask 엔드포인트와 동일한 유사도 게이트 적용
+            if (emb and h["score"] >= RAG_MIN_SCORE) or (not emb and h["score"] > 0):
+                all_hits.append({**h, "pdf_id": pdf_id, "title": title})
+
+    if not all_hits:
+        logger.info(f"[RAG] 튜터 다중 PDF 검색: pdfs={len(pdf_ids)} → 관련 청크 없음")
+        return "", []
+
+    # 전체 PDF 통합 점수순 정렬 후 글자수 예산 내로 컷
+    all_hits.sort(key=lambda x: x["score"], reverse=True)
+    buf: List[str] = []
+    citations: List[Dict[str, Any]] = []
+    seen = set()
+    total = 0
+    for h in all_hits:
+        block = f"[{h['title']} · p.{h['page']}]\n{h['text'].strip()}"
+        if total + len(block) > char_limit:
+            break
+        buf.append(block)
+        total += len(block)
+        key = (h["pdf_id"], h["page"])
+        if key not in seen:
+            seen.add(key)
+            citations.append({
+                "pdf_id": h["pdf_id"], "title": h["title"],
+                "page": h["page"], "score": h["score"],
+            })
+
+    context_text = "[참고 PDF 자료]\n" + "\n\n---\n\n".join(buf)
+    logger.info(
+        f"[RAG] 튜터 다중 PDF 검색: pdfs={len(pdf_ids)}, hits={len(all_hits)}, "
+        f"used_blocks={len(buf)}, chars={total}"
+    )
+    return context_text, citations
+
+
 def _load_quiz_prompt_template() -> str:
     p = settings.system_prompt_dir / QUIZ_PROMPT_FILE
     if p.exists():
@@ -531,8 +631,11 @@ def _load_quiz_prompt_template() -> str:
     return (
         "PDF 청크를 근거로 한국어 퀴즈 <<N>>개를 만들어주세요. 난이도: <<DIFFICULTY>>.\n"
         "제목: <<TITLE>>\n\n청크:\n<<CONTEXT>>\n\n"
+        "각 문항에 정답 근거 설명(explanation, 페이지 (p.X) 포함), "
+        "근거가 된 본문 문장을 그대로 복사한 source_quote, "
+        "정답을 직접 드러내지 않는 한 줄 hint 를 넣으세요.\n"
         '반드시 JSON {"questions":[{"question":..., "choices":[...], '
-        '"answer_index":0, "explanation":...}]} 로 응답하세요.'
+        '"answer_index":0, "explanation":..., "source_quote":"본문 원문 문장", "hint":"한 줄 힌트"}]} 로 응답하세요.'
     )
 
 
@@ -765,9 +868,12 @@ def _save_conversation(email: str, question: str, answer: str, topic: str) -> No
 
 PDF_QA_SYSTEM_DEFAULT = (
     "당신은 BDI(Belief-Desire-Intention) 기반 한국어 학습 튜터입니다. "
-    "반드시 아래 [검색된 PDF 청크]를 최우선 근거로 답변해야 합니다. "
-    "청크에 없는 내용이면 먼저 '해당 내용은 업로드하신 PDF에서 찾지 못했습니다'라고 알린 뒤 "
-    "KB/일반 지식으로 보충 답변하세요. 한국어로 답변하세요."
+    "아래 [검색된 PDF 청크]를 1차 근거로 삼아 한국어로 답하세요. "
+    "청크에 답이 있으면 근거와 함께 (p.숫자)로 표기해 설명하세요. "
+    "청크가 질문 주제와 관련은 있으나 세부가 부족하면, 청크를 바탕으로 자연스럽게 설명하고 부족한 부분만 일반 지식으로 보완하되 "
+    "'PDF에서 찾지 못했습니다' 같은 문구로 시작하지 마세요. "
+    "청크가 '(질문과 직접 관련된 내용을 PDF에서 찾지 못했습니다.)'로 표시된 경우에만 PDF에 없음을 한 문장으로 알린 뒤 일반 지식으로 답하세요. "
+    "답변 마지막 줄에 실제 근거로 쓴 페이지를 [[USED: p.1, p.3]] 형식으로, 청크를 근거로 쓰지 않았으면 [[USED: none]] 으로 표기하세요(시스템 처리용, 사용자 비표시)."
 )
 
 
@@ -809,19 +915,25 @@ def ask_pdf(pdf_id: str, body: AskRequest, authorization: Optional[str] = Header
 
     logger.debug(f"[RAG] ask query={question!r}")
     hits = _rag_search(email, pdf_id, question, top_k=RAG_TOP_K)
-    rag_context = _format_rag_context(hits)
-    used_pages = [h["page"] for h in hits]
-    logger.info(f"[RAG] ask retrieval: hits={len(hits)}, pages={used_pages}")
+    # 유사도 게이트: 임베딩이면 RAG_MIN_SCORE 이상, 키워드면 점수>0 인 것만 '관련 근거'로 채택
+    emb = bool(store.get("has_embeddings"))
+    relevant = [h for h in hits if h["score"] >= RAG_MIN_SCORE] if emb else [h for h in hits if h["score"] > 0]
+    rag_context = _format_rag_context(relevant)
+    used_pages = [h["page"] for h in relevant]
+    logger.info(
+        f"[RAG] ask retrieval: hits={len(hits)}, relevant={len(relevant)} "
+        f"(gate={'>=%.2f' % RAG_MIN_SCORE if emb else '>0'}), pages={used_pages}, "
+        f"top_score={max((h['score'] for h in hits), default=0):.3f}"
+    )
 
     user_ctx = _user_context_snippet(email)
     kb_ctx = _kb_context_snippet(question)
 
     if rag_context:
-        pdf_block = f"[검색된 PDF 청크 (top {len(hits)})]\n{rag_context}"
+        pdf_block = f"[검색된 PDF 청크 (top {len(relevant)})]\n{rag_context}"
     else:
-        # 폴백: 벡터/키워드로 아무것도 못 찾으면 본문 요약을 넘겨 최소한 답은 하도록
-        logger.warning("[RAG] 검색 결과 0 — 본문 트렁케이트 폴백")
-        pdf_block = f"[PDF 본문 일부]\n{_truncate_for_context(paths['txt'].read_text(encoding='utf-8'), limit=RAG_CONTEXT_CHAR_LIMIT)}"
+        # 질문과 관련된 본문이 없음 — 일반 지식으로 얼버무리지 않도록 명시(근거도 달지 않음)
+        pdf_block = "[검색된 PDF 청크]\n(질문과 직접 관련된 내용을 PDF에서 찾지 못했습니다.)"
 
     prompt = (
         f"[PDF 제목]\n{meta.get('title','(제목 없음)')}\n"
@@ -830,18 +942,29 @@ def ask_pdf(pdf_id: str, body: AskRequest, authorization: Optional[str] = Header
         f"{('[학습자 맥락]\n' + user_ctx + chr(10) + chr(10)) if user_ctx else ''}"
         f"{(kb_ctx + chr(10) + chr(10)) if kb_ctx else ''}"
         f"[사용자 질문]\n{question}\n\n"
-        "위 규칙에 따라 검색된 청크를 우선 근거로 한국어로 답변하세요."
+        "위 규칙에 따라 답하고, 마지막 줄에 [[USED: ...]] 표기를 반드시 넣으세요."
     )
     logger.debug(f"[RAG] ask prompt chars={len(prompt)}")
 
     llm = _get_llm()
     answer = llm.ask_with_fallback(prompt, system=_load_qa_system_prompt())
+
+    # LLM이 실제 근거로 사용한 페이지([[USED: ...]])를 파싱 → 의미상 무관한(단어만 겹친) 청크는 근거에서 제외
+    used_pages_llm = None  # None = 표기 없음(폴백: 임베딩 게이트 결과 유지)
+    m = re.search(r"\[\[?\s*USED\s*:\s*([^\]]*)\]\]?", answer, re.IGNORECASE)
+    if m:
+        inside = m.group(1)
+        answer = re.sub(r"\s*\[\[?\s*USED\s*:[^\]]*\]\]?\s*$", "", answer, flags=re.IGNORECASE).strip()
+        if re.search(r"none|없음|없음\.?", inside, re.IGNORECASE) or not re.search(r"\d", inside):
+            used_pages_llm = set()
+        else:
+            used_pages_llm = {int(x) for x in re.findall(r"\d+", inside)}
     _save_conversation(email, question, answer, topic=meta.get("title", "PDF 학습"))
 
-    # 근거를 페이지+문단(문장 인덱스)으로 구체화 — 클릭 시 뷰어에서 해당 문단으로 이동·강조
-    sent_map = _sentences_for_pages(paths["pdf"], {h["page"] for h in hits if h.get("page")})
+    # 근거를 페이지+문단(문장 인덱스)으로 구체화 — 관련 청크(relevant)만, 클릭 시 해당 문단으로 이동·강조
+    sent_map = _sentences_for_pages(paths["pdf"], {h["page"] for h in relevant if h.get("page")})
     sources = []
-    for h in hits:
+    for h in relevant:
         page = h.get("page")
         page_sents = sent_map.get(page, [])
         sents = _locate_chunk_sentences(h.get("text", ""), page_sents)
@@ -856,12 +979,19 @@ def ask_pdf(pdf_id: str, body: AskRequest, authorization: Optional[str] = Header
             "snippet": snippet[:90],
             "sents": sents,
         })
+
+    # LLM이 근거로 사용했다고 표기한 페이지만 남김 (표기 없으면 임베딩 게이트 결과 그대로)
+    if used_pages_llm is not None:
+        sources = [s for s in sources if s["page"] in used_pages_llm]
+    grounded = bool(sources)
+    logger.info(f"[RAG] ask grounding: used_pages_llm={used_pages_llm}, final_sources={len(sources)}")
+
     return {
         "question": question,
         "answer": answer,
         "pdf_title": meta.get("title"),
         "sources": sources,
-        "grounded": bool(rag_context),
+        "grounded": grounded,
     }
 
 
@@ -899,7 +1029,7 @@ def make_quiz(pdf_id: str, body: QuizRequest, authorization: Optional[str] = Hea
     if not paths["txt"].exists():
         raise HTTPException(status_code=404, detail="PDF 텍스트가 없습니다.")
 
-    n = max(1, min(body.num_questions, 10))
+    n = max(1, min(body.num_questions, 15))
     difficulty = body.difficulty if body.difficulty in {"easy", "medium", "hard"} else "medium"
     meta = _load_meta(paths["meta"])
 
@@ -936,6 +1066,13 @@ def make_quiz(pdf_id: str, body: QuizRequest, authorization: Optional[str] = Hea
     except Exception as e:
         logger.warning(f"퀴즈 파싱 실패: {e}; raw={raw[:200]}")
         questions = []
+
+    # 문항별 출처: LLM이 제시한 본문 인용구(source_quote)를 실제 페이지·문장 위치로 매핑
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        loc = _locate_quote(paths["pdf"], pages, str(q.get("source_quote") or ""))
+        q["source"] = loc  # {page, snippet, sents} 또는 None
 
     return {
         "pdf_title": meta.get("title"),
@@ -1187,10 +1324,15 @@ body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#
 
 /* 채팅 패널 */
 .chat { width:420px; display:flex; flex-direction:column; background:#fff; border-left:1px solid #e5e7eb; flex-shrink:0; }
-.chat .head { padding:0.85rem 1rem; border-bottom:1px solid #e5e7eb; font-weight:600; font-size:0.92rem;
-              display:flex; justify-content:space-between; align-items:center; background:#fafbff; }
-.chat .head button { background:#fbbf24; border:none; color:#78350f; padding:0.35rem 0.8rem;
-                     border-radius:14px; font-size:0.78rem; cursor:pointer; font-weight:600; }
+/* 카테고리 탭 + 패널 (대화/퀴즈/…) — 카테고리 추가 시 .chat-tab + .chat-pane 1쌍만 늘리면 됨 */
+.chat-tabs { display:flex; border-bottom:1px solid #e5e7eb; background:#fafbff; flex-shrink:0; }
+.chat-tab { flex:1; padding:0.8rem 0.4rem; background:transparent; border:none; border-bottom:2px solid transparent;
+            cursor:pointer; font-size:0.88rem; font-weight:600; color:#64748b; }
+.chat-tab:hover { background:#f1f5f9; }
+.chat-tab.active { color:#667eea; border-bottom-color:#667eea; }
+.chat-pane { flex:1; display:none; flex-direction:column; min-height:0; }
+.chat-pane.active { display:flex; }
+.quiz-pane-body { flex:1; overflow-y:auto; padding:1rem; }
 .chat .messages { flex:1; overflow-y:auto; padding:1rem; display:flex; flex-direction:column; gap:0.75rem; }
 .msg { padding:0.7rem 0.95rem; border-radius:12px; font-size:0.88rem; line-height:1.5; max-width:90%; white-space:pre-wrap; word-break:break-word; }
 .msg.user { background:#667eea; color:#fff; align-self:flex-end; border-bottom-right-radius:4px; }
@@ -1216,11 +1358,7 @@ body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#
            color:#1f2937; white-space:pre-wrap; word-break:break-word; }
 .tr-body .tr-status { color:#94a3b8; text-align:center; padding:2rem 0; font-size:0.88rem; }
 
-/* 퀴즈 모달 */
-.modal-back { position:fixed; inset:0; background:rgba(0,0,0,0.5); display:none; align-items:center; justify-content:center; z-index:999; }
-.modal-back.show { display:flex; }
-.modal { background:#fff; border-radius:14px; padding:1.75rem; max-width:640px; width:90%; max-height:85vh; overflow-y:auto; }
-.modal h2 { margin-top:0; }
+/* 퀴즈 (대화 패널의 퀴즈 카테고리에 렌더) */
 .quiz-q { border:1px solid #e5e7eb; border-radius:10px; padding:1rem; margin-bottom:1rem; }
 .quiz-q .qtext { font-weight:600; margin-bottom:0.75rem; }
 .quiz-q .choice { display:block; padding:0.55rem 0.8rem; border:1px solid #cbd5e1; border-radius:8px;
@@ -1230,7 +1368,6 @@ body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#
 .quiz-q .choice.wrong { background:#fee2e2; border-color:#ef4444; }
 .quiz-q .expl { margin-top:0.6rem; font-size:0.82rem; color:#64748b; padding:0.55rem; background:#f8fafc; border-radius:6px; display:none; }
 .quiz-q .expl.show { display:block; }
-.modal .close { float:right; background:transparent; border:none; font-size:1.4rem; cursor:pointer; color:#94a3b8; }
 </style>
 <!-- visualize_screen 디자인 언어 적용 (override layer) -->
 <link rel="stylesheet" href="/static/jarvis-theme.css">
@@ -1270,8 +1407,13 @@ body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#
 
 /* 우측 채팅 창 — 흰색 + 좌측 실선 */
 .chat { background:#fff !important; color:#1f2937 !important; border-left:1px solid #cbd5e1 !important; }
-.chat .head { background:#fff !important; border-bottom:1px solid #e5e7eb !important; }
-.chat .head > span { color:#1f2937 !important; }
+.chat-tabs { background:#fafbff !important; border-bottom:1px solid #e5e7eb !important; }
+.chat-tab { background:transparent !important; color:#64748b !important; border:none !important;
+            border-bottom:2px solid transparent !important; border-radius:0 !important; font-weight:600 !important;
+            letter-spacing:0 !important; }
+.chat-tab:hover { background:#f1f5f9 !important; color:#475569 !important; }
+.chat-tab.active { color:#667eea !important; border-bottom:2px solid #667eea !important; }
+.quiz-pane-body { background:#fff !important; border:none !important; border-radius:0 !important; color:#1f2937 !important; }
 .chat .messages { background:#fff !important; }
 .msg.bot { background:#f1f5f9 !important; color:#1f2937 !important; border:none !important; }
 .msg.user { background:#667eea !important; color:#fff !important; border:none !important; }
@@ -1306,6 +1448,47 @@ body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#
 .msg.sources .src-item:hover { background:#e0f2fe !important; }
 .msg.sources .src-page { color:#0369a1 !important; font-weight:700; flex-shrink:0; }
 .msg.sources .src-snip { color:#475569 !important; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* === 퀴즈 (대화 패널 카테고리) 라이트 톤 + 설정 패널 + 결과/출처 === */
+/* .quiz-* 클래스는 다크 테마 [class*="quiz"] 가 어두운 글래스 배경을 입히므로 라이트로 되돌림 */
+.quiz-setup { background:transparent !important; border:none !important; box-shadow:none !important; color:#1f2937 !important; }
+.quiz-q { background:#fff !important; border:1px solid #e5e7eb !important; color:#1f2937 !important; }
+.quiz-q .qtext { color:#1f2937 !important; }
+.quiz-q .choice { background:#fff !important; border:1px solid #cbd5e1 !important; color:#1f2937 !important; }
+.quiz-q .choice:hover { background:#eef2ff !important; }
+.quiz-q .choice.correct { background:#d1fae5 !important; border-color:#10b981 !important; color:#065f46 !important; }
+.quiz-q .choice.wrong { background:#fee2e2 !important; border-color:#ef4444 !important; color:#991b1b !important; }
+.quiz-q .expl { background:#f8fafc !important; color:#475569 !important; }
+/* 힌트: 작은 토글 버튼 + 접이식 영역 */
+.quiz-q .hint-btn { display:inline-block; margin-top:0.5rem; background:#fff7ed !important; color:#9a3412 !important;
+                    border:1px solid #fed7aa !important; border-radius:14px !important; padding:0.22rem 0.7rem !important;
+                    font-size:0.74rem !important; font-weight:600 !important; cursor:pointer; letter-spacing:0 !important; }
+.quiz-q .hint-btn:hover { background:#ffedd5 !important; }
+.quiz-q .hint-box { display:none; margin-top:0.5rem; font-size:0.82rem; color:#7c2d12 !important;
+                    background:#fff7ed !important; border:1px solid #fed7aa; border-radius:8px; padding:0.55rem 0.7rem; }
+.quiz-q .hint-box.show { display:block; }
+.quiz-setup .qs-label { font-weight:700; font-size:0.85rem; color:#475569 !important; margin:1rem 0 0.5rem; }
+.quiz-setup .qs-pills { display:flex; gap:0.5rem; flex-wrap:wrap; }
+.quiz-setup .qs-pill { background:#ececef !important; color:#1f2937 !important; border:none !important;
+                       border-radius:18px !important; padding:0.5rem 1.15rem !important; cursor:pointer;
+                       font-size:0.9rem !important; font-weight:600 !important; letter-spacing:0 !important; }
+.quiz-setup .qs-pill.active { background:#1f2430 !important; color:#fff !important; }
+.quiz-setup .qs-generate { display:block; width:100%; margin-top:1.6rem !important; background:#5b5680 !important;
+                           color:#fff !important; border:none !important; border-radius:10px !important; padding:0.85rem !important;
+                           font-size:0.95rem !important; font-weight:700 !important; cursor:pointer; letter-spacing:0 !important; }
+.quiz-setup .qs-generate:hover { background:#4a4569 !important; }
+.quiz-setup .qs-prompt-link { display:block; text-align:center; margin-top:0.9rem; font-size:0.78rem;
+                              color:#667eea !important; text-decoration:none; }
+.quiz-setup .qs-prompt-link:hover { text-decoration:underline; }
+.qs-newquiz { display:block; width:100%; margin:0.2rem 0 1rem; background:#eef2ff !important; color:#3730a3 !important;
+              border:1px solid #c7d2fe !important; border-radius:10px !important; padding:0.6rem !important;
+              font-weight:700 !important; cursor:pointer; letter-spacing:0 !important; }
+.qs-newquiz:hover { background:#e0e7ff !important; }
+.quiz-score { background:#eef2ff !important; color:#3730a3 !important; border:none !important; border-radius:10px;
+              padding:0.7rem 0.9rem; font-weight:700; margin-bottom:1rem; text-align:center; }
+.quiz-q .qsrc { margin-top:0.5rem; font-size:0.8rem; display:none; color:#475569 !important; }
+.quiz-q .qsrc.show { display:block; }
+.quiz-q .qsrc .src-link { color:#0369a1 !important; cursor:pointer; text-decoration:underline; }
+.quiz-q .qsrc .src-link:hover { color:#075985 !important; }
 /* 드래그 선택 — 다크 테마가 글자색을 흰색으로 바꿔 안 보이던 것을 검은 글씨로 되돌림 */
 ::selection { background:rgba(125,211,252,0.6) !important; color:#1f2937 !important; }
 ::-moz-selection { background:rgba(125,211,252,0.6) !important; color:#1f2937 !important; }
@@ -1362,35 +1545,30 @@ body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#
     </div>
   </aside>
 
-  <!-- 우측: 채팅 -->
+  <!-- 우측: PDF 학습 패널 (탭으로 카테고리 전환) -->
   <aside class="chat">
-    <div class="head">
-      <span>PDF 학습 대화</span>
-      <div style="display:flex; gap:0.35rem;">
-        <button onclick="startQuiz()" id="quizBtn" disabled>📝 퀴즈 생성</button>
-        <a href="/admin/prompts?file=pdf_quiz_prompt.txt"
-           style="background:#e0e7ff; color:#3730a3; padding:0.35rem 0.7rem; border-radius:14px;
-                  font-size:0.75rem; text-decoration:none; font-weight:600; align-self:center;"
-           title="퀴즈 생성 프롬프트 편집/버전 관리">⚙ 프롬프트</a>
+    <!-- 카테고리 탭 — 이후 새 카테고리는 여기에 .chat-tab 1개 + 아래 .chat-pane 1개만 추가하면 됨 -->
+    <div class="chat-tabs" id="chatTabs">
+      <button class="chat-tab active" data-tab="chat" onclick="switchTab('chat')">💬 대화</button>
+      <button class="chat-tab" data-tab="quiz" onclick="switchTab('quiz')">📝 퀴즈</button>
+    </div>
+
+    <!-- 대화 카테고리 -->
+    <div class="chat-pane active" data-pane="chat">
+      <div class="messages" id="messages">
+        <div class="msg system">PDF를 선택한 뒤 질문을 입력하세요.</div>
+      </div>
+      <div class="input">
+        <input type="text" id="chatInput" placeholder="PDF 내용에 대해 질문하세요..." onkeydown="if(event.key==='Enter')sendChat()"/>
+        <button id="sendBtn" onclick="sendChat()" disabled>전송</button>
       </div>
     </div>
-    <div class="messages" id="messages">
-      <div class="msg system">PDF를 선택한 뒤 질문을 입력하세요.</div>
-    </div>
-    <div class="input">
-      <input type="text" id="chatInput" placeholder="PDF 내용에 대해 질문하세요..." onkeydown="if(event.key==='Enter')sendChat()"/>
-      <button id="sendBtn" onclick="sendChat()" disabled>전송</button>
+
+    <!-- 퀴즈 카테고리 (모달 대신 같은 패널 재활용) -->
+    <div class="chat-pane" data-pane="quiz">
+      <div class="quiz-pane-body" id="quizBody"></div>
     </div>
   </aside>
-</div>
-
-<!-- 퀴즈 모달 -->
-<div class="modal-back" id="quizModal">
-  <div class="modal">
-    <button class="close" onclick="closeQuiz()">×</button>
-    <h2>📝 PDF 기반 퀴즈</h2>
-    <div id="quizBody"><p style="text-align:center; color:#94a3b8">생성 중...</p></div>
-  </div>
 </div>
 
 <script>
@@ -1472,9 +1650,9 @@ async function selectPdf(pdfId) {
   document.querySelectorAll('.pdf-item').forEach(el =>
     el.classList.toggle('active', el.dataset.id === pdfId));
   document.getElementById('sendBtn').disabled = false;
-  document.getElementById('quizBtn').disabled = false;
   document.getElementById('messages').innerHTML =
     '<div class="msg system">PDF가 로드됐습니다. 내용에 대해 질문하세요.</div>';
+  showQuizSetup();  // 퀴즈 패널을 새 PDF 기준 설정 화면으로 초기화
 
   // 메타 로드
   try {
@@ -1669,7 +1847,8 @@ async function deleteCurrent() {
     document.getElementById('emptyState').style.display = 'flex';
     document.getElementById('viewerToolbar').style.display = 'none';
     document.getElementById('sendBtn').disabled = true;
-    document.getElementById('quizBtn').disabled = true;
+    quizState = null;
+    showQuizSetup();  // 퀴즈 패널 초기화('먼저 PDF 선택' 안내)
     // 번역 패널 닫기
     translateOn = false;
     document.getElementById('translatePanel').style.display = 'none';
@@ -1793,47 +1972,139 @@ async function runOcr() {
   }
 }
 
+// === 카테고리 탭 (대화 / 퀴즈 / …) ===
+// 새 카테고리 추가: HTML에 .chat-tab + .chat-pane 1쌍 추가하고, 진입 시 초기화가 필요하면 TAB_HOOKS에 등록.
+const TAB_HOOKS = { quiz: onQuizTabShow };
+function switchTab(tab) {
+  document.querySelectorAll('.chat-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
+  document.querySelectorAll('.chat-pane').forEach(p => p.classList.toggle('active', p.dataset.pane === tab));
+  if (TAB_HOOKS[tab]) TAB_HOOKS[tab]();
+}
+function onQuizTabShow() {
+  // 진행 중인 퀴즈가 없으면 설정 화면 표시
+  if (!quizState) showQuizSetup();
+}
+
 // === 퀴즈 ===
-async function startQuiz() {
-  if (!currentPdfId) return;
-  document.getElementById('quizModal').classList.add('show');
-  document.getElementById('quizBody').innerHTML = '<p style="text-align:center; color:#94a3b8">생성 중... (10~20초)</p>';
+let quizState = null;  // {questions, answered, correct}
+
+// 퀴즈 설정 화면(문제 수/난이도/생성)을 퀴즈 패널에 렌더
+function showQuizSetup() {
+  quizState = null;
+  const body = document.getElementById('quizBody');
+  if (!currentPdfId) {
+    body.innerHTML = '<p style="text-align:center; color:#94a3b8; padding:2rem 0;">먼저 좌측에서 PDF를 선택하세요.</p>';
+    return;
+  }
+  body.innerHTML =
+    '<div class="quiz-setup">' +
+      '<div class="qs-label">문제 수</div>' +
+      '<div class="qs-pills" id="qsCount">' +
+        '<button class="qs-pill active" data-v="5" onclick="selectQsPill(this)">5</button>' +
+        '<button class="qs-pill" data-v="10" onclick="selectQsPill(this)">10</button>' +
+        '<button class="qs-pill" data-v="15" onclick="selectQsPill(this)">15</button>' +
+      '</div>' +
+      '<div class="qs-label">난이도</div>' +
+      '<div class="qs-pills" id="qsDiff">' +
+        '<button class="qs-pill active" data-v="easy" onclick="selectQsPill(this)">쉬움</button>' +
+        '<button class="qs-pill" data-v="hard" onclick="selectQsPill(this)">어려움</button>' +
+      '</div>' +
+      '<button class="qs-generate" onclick="generateQuiz()">퀴즈 생성</button>' +
+      '<a href="/admin/prompts?file=pdf_quiz_prompt.txt" class="qs-prompt-link" title="퀴즈 생성 프롬프트 편집">⚙ 프롬프트 편집</a>' +
+    '</div>';
+}
+
+function selectQsPill(btn) {
+  btn.parentNode.querySelectorAll('.qs-pill').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+}
+function qsValue(groupId) {
+  const a = document.querySelector('#' + groupId + ' .qs-pill.active');
+  return a ? a.dataset.v : null;
+}
+
+async function generateQuiz() {
+  const num = parseInt(qsValue('qsCount') || '5', 10);
+  const diff = qsValue('qsDiff') || 'easy';
+  document.getElementById('quizBody').innerHTML = '<p style="text-align:center; color:#94a3b8">생성 중… (10~20초)</p>';
   try {
     const d = await api('/api/pdf/' + currentPdfId + '/quiz', {
-      method:'POST', body: JSON.stringify({num_questions:3, difficulty:'medium'})
+      method:'POST', body: JSON.stringify({ num_questions: num, difficulty: diff })
     });
-    renderQuiz(d.questions);
+    renderQuiz(d.questions || []);
   } catch (e) {
     document.getElementById('quizBody').innerHTML = '<p style="color:#dc2626">생성 실패: ' + escapeHtml(e.message) + '</p>';
   }
 }
+
 function renderQuiz(questions) {
   if (!questions.length) {
     document.getElementById('quizBody').innerHTML = '<p style="color:#94a3b8">퀴즈를 생성하지 못했습니다. 다시 시도해 주세요.</p>';
     return;
   }
+  quizState = { questions: questions, answered: 0, correct: 0 };
   const html = questions.map((q, i) => {
     const choices = (q.choices || []).map((c, j) =>
       '<div class="choice" data-q="' + i + '" data-c="' + j + '" onclick="pickChoice(' + i + ',' + j + ',' + q.answer_index + ')">' + (j+1) + '. ' + escapeHtml(c) + '</div>'
     ).join('');
+    let srcHtml = '';
+    if (q.source && q.source.page) {
+      const sents = JSON.stringify(q.source.sents || []);
+      srcHtml = '<div class="qsrc" id="qsrc-' + i + '">📄 출처: ' +
+        '<span class="src-link" data-page="' + q.source.page + '" data-sents="' + sents + '" onclick="quizSourceClick(this)">' +
+        'p.' + q.source.page + ' · ' + escapeHtml(q.source.snippet || '') + '…</span></div>';
+    }
+    let hintHtml = '';
+    if (q.hint) {
+      hintHtml = '<button class="hint-btn" onclick="toggleHint(' + i + ')">💡 힌트</button>' +
+                 '<div class="hint-box" id="hint-' + i + '">' + escapeHtml(q.hint) + '</div>';
+    }
     return '<div class="quiz-q">' +
       '<div class="qtext">Q' + (i+1) + '. ' + escapeHtml(q.question) + '</div>' +
       choices +
+      hintHtml +
       '<div class="expl" id="expl-' + i + '">💡 ' + escapeHtml(q.explanation || '') + '</div>' +
+      srcHtml +
     '</div>';
   }).join('');
-  document.getElementById('quizBody').innerHTML = html;
+  document.getElementById('quizBody').innerHTML = '<div id="quizScore"></div>' + html;
 }
+
+// 힌트 토글 (다시 누르면 접힘)
+function toggleHint(i) {
+  const box = document.getElementById('hint-' + i);
+  if (box) box.classList.toggle('show');
+}
+
 function pickChoice(qi, ci, correct) {
+  if (!quizState || quizState.questions[qi]._done) return;
+  quizState.questions[qi]._done = true;
   document.querySelectorAll('[data-q="'+qi+'"]').forEach(el => {
     const c = parseInt(el.dataset.c);
     if (c === correct) el.classList.add('correct');
     if (c === ci && ci !== correct) el.classList.add('wrong');
     el.style.pointerEvents = 'none';
   });
-  document.getElementById('expl-' + qi).classList.add('show');
+  quizState.answered++;
+  if (ci === correct) quizState.correct++;
+  // 모든 문제를 다 풀면 설명·출처 공개 + 점수
+  if (quizState.answered === quizState.questions.length) revealAll();
 }
-function closeQuiz() { document.getElementById('quizModal').classList.remove('show'); }
+
+function revealAll() {
+  quizState.questions.forEach((q, i) => {
+    const ex = document.getElementById('expl-' + i); if (ex) ex.classList.add('show');
+    const sr = document.getElementById('qsrc-' + i); if (sr) sr.classList.add('show');
+  });
+  const total = quizState.questions.length;
+  const sc = document.getElementById('quizScore');
+  if (sc) sc.innerHTML =
+    '<div class="quiz-score">결과: ' + total + '문제 중 ' + quizState.correct + '개 정답</div>' +
+    '<button class="qs-newquiz" onclick="showQuizSetup()">↻ 새 퀴즈 만들기</button>';
+}
+
+// 퀴즈 출처 클릭 → (모달 아님) 가운데 PDF 뷰어에서 해당 문단으로 이동·강조 (gotoSourceEl 재사용)
+function quizSourceClick(elm) { gotoSourceEl(elm); }
 
 loadPdfList();
 </script>
