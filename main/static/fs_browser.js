@@ -10,8 +10,35 @@
 (function () {
     var fs = { path: '', parent: null, home: '', entries: [], truncated: false };
     var filterText = '';   // FILESYSTEM 검색어 (현재 폴더 내 이름 필터)
+    var favorites = [];    // 즐겨찾는 폴더 [{ path, name }] — localStorage 영속
+    var FAV_KEY = 'jarvis.fs.favorites';
     var tabs = {};       // path → { id, tab, pane, ta, status, dirty }
+    var mediaTabs = {};  // 미디어(이미지/오디오/비디오) 탭: path → { id, tab, pane }
     var paneSeq = 0;
+
+    // 확장자 → 미디어 종류 / 아이콘
+    var MEDIA_EXT = {
+        png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', bmp: 'image', svg: 'image', ico: 'image',
+        wav: 'audio', mp3: 'audio', ogg: 'audio', flac: 'audio', m4a: 'audio', aac: 'audio',
+        mp4: 'video', webm: 'video', mov: 'video', mkv: 'video', avi: 'video', m4v: 'video',
+    };
+    var MEDIA_ICON = { image: '🖼', audio: '🎵', video: '🎬' };
+
+    function extOf(name) {
+        var m = /\.([^.\\/]+)$/.exec(String(name || ''));
+        return m ? m[1].toLowerCase() : '';
+    }
+    function mediaKind(name) { return MEDIA_EXT[extOf(name)] || ''; }
+    function iconForFile(name) {
+        var k = mediaKind(name);
+        return k ? MEDIA_ICON[k] : '📄';
+    }
+    // 로컬 경로 → file:// URL (Electron 렌더러는 file:// 페이지라 file:// 미디어를 직접 로드)
+    function fileUrl(p) {
+        var s = String(p).replace(/\\/g, '/');
+        if (s[0] !== '/') s = '/' + s;                       // C:/... → /C:/...
+        return 'file://' + encodeURI(s).replace(/#/g, '%23').replace(/\?/g, '%3F');
+    }
 
     function api() { return (window.pywebview && window.pywebview.api) || null; }
     // 풀스크린 등 느린 초기화에서 api 객체는 떴지만 메서드가 아직 안 붙는 순간이 있다.
@@ -65,6 +92,7 @@
         t.appendChild(ico);
         t.appendChild(label);
         t.addEventListener('click', opts.onClick);
+        if (opts.onContext) t.addEventListener('contextmenu', opts.onContext);
         return t;
     }
 
@@ -94,15 +122,25 @@
             : fs.entries;
 
         entries.forEach(function (e) {
-            grid.appendChild(makeTile({
-                icon: e.is_dir ? '📁' : '📄',
+            var tileOpts = {
+                icon: e.is_dir ? '📁' : iconForFile(e.name),
                 label: e.name,
                 cls: e.is_dir ? 'dir' : 'file',
                 title: e.path,
                 onClick: e.is_dir
                     ? function () { fsLoad(e.path); }
                     : function () { fsOpenFile(e.path); }
-            }));
+            };
+            // 폴더만 우클릭 → '즐겨찾기에 추가' (다른 항목은 추가하지 않음)
+            if (e.is_dir) {
+                tileOpts.onContext = function (ev) {
+                    ev.preventDefault();
+                    showContextMenu(ev.clientX, ev.clientY, [
+                        { label: '즐겨찾기에 추가', onClick: function () { addFavorite(e.path, e.name); } }
+                    ]);
+                };
+            }
+            grid.appendChild(makeTile(tileOpts));
         });
 
         // 하단 힌트: 검색 중이면 결과 수/없음, 아니면 truncated 안내
@@ -159,6 +197,9 @@
 
     // ─── 파일 열기 (탭 추가) ─────────────────────────────────────────────────
     function fsOpenFile(path) {
+        var name = path.split(/[\\/]/).pop();
+        var kind = mediaKind(name);
+        if (kind) { openMediaTab(path, name, kind); return; }   // 미디어 → 전용 뷰어/플레이어 탭
         if (tabs[path]) { activatePane(tabs[path].id); return; }   // 이미 열림 → 활성화
         var a = api();
         if (!a || !a.fs_read) return;
@@ -166,6 +207,91 @@
             if (!res || !res.ok) { alert((res && res.error) || '파일을 열 수 없습니다.'); return; }
             createFileTab(res);
         }).catch(function () { /* noop */ });
+    }
+
+    // 미디어(이미지/오디오/비디오) — 텍스트로 읽지 않고 file:// 로 직접 표시/재생.
+    function openMediaTab(path, name, kind) {
+        if (mediaTabs[path]) { activatePane(mediaTabs[path].id); return; }   // 이미 열림 → 활성화
+        paneSeq += 1;
+        var pid = 'pane-media-' + paneSeq;
+
+        // ── 페인: 경로 헤더 + 미디어 스테이지 ──
+        var pane = document.createElement('div');
+        pane.className = 'pane media-pane';
+        pane.id = pid;
+
+        var bar = document.createElement('div');
+        bar.className = 'editor-bar';
+        var pathEl = document.createElement('span');
+        pathEl.className = 'ed-path';
+        pathEl.textContent = path;
+        pathEl.title = path;
+        bar.appendChild(pathEl);
+
+        var stage = document.createElement('div');
+        stage.className = 'media-stage';
+
+        var url = fileUrl(path);
+        var media;
+        if (kind === 'image') {
+            media = document.createElement('img');
+            media.className = 'media-img';
+            media.alt = name;
+        } else if (kind === 'audio') {
+            media = document.createElement('audio');
+            media.className = 'media-audio';
+            media.controls = true;
+        } else {
+            media = document.createElement('video');
+            media.className = 'media-video';
+            media.controls = true;
+        }
+        media.addEventListener('error', function () {
+            stage.innerHTML = '';
+            var err = document.createElement('div');
+            err.className = 'media-err';
+            err.textContent = '미디어를 불러올 수 없습니다:\n' + path;
+            stage.appendChild(err);
+        });
+        media.src = url;
+        stage.appendChild(media);
+
+        pane.appendChild(bar);
+        pane.appendChild(stage);
+        $('panes').appendChild(pane);
+
+        // ── 탭 ──
+        var tab = document.createElement('button');
+        tab.className = 'shell-tab';
+        tab.dataset.pane = pid;
+        tab.title = path;
+        var label = document.createElement('span');
+        label.className = 'tab-label';
+        label.textContent = name;
+        var close = document.createElement('span');
+        close.className = 'tab-close';
+        close.textContent = '×';
+        tab.appendChild(label);
+        tab.appendChild(close);
+        $('shell-tabs').appendChild(tab);
+
+        mediaTabs[path] = { id: pid, tab: tab, pane: pane };
+
+        tab.addEventListener('click', function (ev) {
+            if (ev.target === close) return;
+            activatePane(pid);
+        });
+        close.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            var wasActive = tab.classList.contains('active');
+            try { if (media.pause) media.pause(); media.removeAttribute('src'); if (media.load) media.load(); } catch (e) {}
+            tab.remove();
+            pane.remove();
+            delete mediaTabs[path];
+            if (wasActive) activatePane('pane-shell');
+        });
+
+        activatePane(pid);
     }
 
     function createFileTab(res) {
@@ -271,11 +397,103 @@
     // 외부에서 패널 새로고침이 필요할 때 (선택)
     window.fsRefresh = function () { fsLoad(fs.path || ''); };
 
+    // ─── 즐겨찾기 (좌측 사이드바) ───────────────────────────────────────────────
+    function loadFavorites() {
+        try {
+            var v = JSON.parse(localStorage.getItem(FAV_KEY) || '[]');
+            return Array.isArray(v) ? v : [];
+        } catch (e) { return []; }
+    }
+    function saveFavorites() {
+        try { localStorage.setItem(FAV_KEY, JSON.stringify(favorites)); } catch (e) { /* noop */ }
+    }
+    function addFavorite(path, name) {
+        if (!path) return;
+        for (var i = 0; i < favorites.length; i++) {
+            if (favorites[i].path === path) return;   // 중복 방지
+        }
+        favorites.push({ path: path, name: name || path });
+        saveFavorites();
+        renderFavorites();
+    }
+    function renderFavorites() {
+        var el = $('fs-fav');
+        if (!el) return;
+        el.innerHTML = '';
+        var head = document.createElement('div');
+        head.className = 'fs-fav-head';
+        head.textContent = '★ 즐겨찾기';
+        el.appendChild(head);
+        if (!favorites.length) {
+            var empty = document.createElement('div');
+            empty.className = 'fs-fav-empty';
+            empty.textContent = '폴더 우클릭 → 추가';
+            el.appendChild(empty);
+            return;
+        }
+        favorites.forEach(function (f) {
+            var b = document.createElement('button');
+            b.className = 'fs-fav-item';
+            b.title = f.path;
+            var ico = document.createElement('span');
+            ico.className = 'fav-ico';
+            ico.textContent = '📁';
+            var lbl = document.createElement('span');
+            lbl.className = 'fav-label';
+            lbl.textContent = f.name || f.path;
+            b.appendChild(ico);
+            b.appendChild(lbl);
+            b.addEventListener('click', function () { fsLoad(f.path); });
+            el.appendChild(b);
+        });
+    }
+
+    // ─── 컨텍스트 메뉴 (현재는 '즐겨찾기에 추가' 항목만) ──────────────────────────
+    var ctxMenuEl = null;
+    function closeContextMenu() {
+        if (ctxMenuEl) { ctxMenuEl.remove(); ctxMenuEl = null; }
+        document.removeEventListener('mousedown', onCtxDocDown, true);
+        document.removeEventListener('keydown', onCtxDocKey, true);
+        window.removeEventListener('blur', closeContextMenu);
+    }
+    function onCtxDocDown(ev) { if (ctxMenuEl && !ctxMenuEl.contains(ev.target)) closeContextMenu(); }
+    function onCtxDocKey(ev) { if (ev.key === 'Escape') closeContextMenu(); }
+    function showContextMenu(x, y, items) {
+        closeContextMenu();
+        var m = document.createElement('div');
+        m.className = 'fs-ctxmenu';
+        items.forEach(function (it) {
+            var b = document.createElement('button');
+            b.className = 'fs-ctxmenu-item';
+            b.textContent = it.label;
+            b.addEventListener('click', function () { closeContextMenu(); it.onClick(); });
+            m.appendChild(b);
+        });
+        document.body.appendChild(m);
+        // 화면 밖으로 나가지 않게 위치 보정
+        var r = m.getBoundingClientRect();
+        var px = Math.min(x, window.innerWidth - r.width - 6);
+        var py = Math.min(y, window.innerHeight - r.height - 6);
+        m.style.left = Math.max(6, px) + 'px';
+        m.style.top = Math.max(6, py) + 'px';
+        ctxMenuEl = m;
+        // 메뉴를 연 그 클릭/우클릭이 곧바로 닫지 않도록 다음 틱에 닫기 리스너 등록
+        setTimeout(function () {
+            document.addEventListener('mousedown', onCtxDocDown, true);
+            document.addEventListener('keydown', onCtxDocKey, true);
+            window.addEventListener('blur', closeContextMenu);
+        }, 0);
+    }
+
     // ─── 초기화 ─────────────────────────────────────────────────────────────────
     document.addEventListener('DOMContentLoaded', function () {
         // MAIN SHELL 탭 클릭 → 채팅 페인으로 전환
         var shellTab = document.querySelector('.shell-tab[data-pane="pane-shell"]');
         if (shellTab) shellTab.addEventListener('click', function () { activatePane('pane-shell'); });
+
+        // 즐겨찾기 사이드바 초기 렌더 (localStorage 에서 로드)
+        favorites = loadFavorites();
+        renderFavorites();
 
         // FILESYSTEM 검색 — 현재 폴더 내 이름 필터 (즉시, 백엔드 호출 없음)
         var searchEl = $('fs-search');

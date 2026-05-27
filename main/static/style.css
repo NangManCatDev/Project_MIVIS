@@ -1093,6 +1093,87 @@ body.mode-edu #bottom-dock { display: none; }
 .fs-search:focus { border-color: var(--teal); }
 .fs-search::placeholder { color: var(--text-dim); }
 
+/* FILESYSTEM 즐겨찾기 사이드바 + 파일 그리드 가로 분할 */
+.fs-body { flex: 1; min-height: 0; display: flex; gap: 0.5rem; }
+.fs-grid { min-width: 0; }   /* flex 행에서 그리드가 줄어들 수 있도록 */
+
+.fs-fav {
+    flex: 0 0 7.5rem;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.18rem;
+    overflow-y: auto;
+    overflow-x: hidden;
+    border-right: 1px solid var(--glass-bdr);
+    padding-right: 0.35rem;
+}
+.fs-fav::-webkit-scrollbar { width: 6px; }
+.fs-fav::-webkit-scrollbar-thumb { background: var(--teal-dim); border-radius: 3px; }
+.fs-fav-head {
+    flex-shrink: 0;
+    font-size: 0.58rem;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--teal);
+    text-shadow: 0 0 8px rgba(57, 197, 187, 0.4);
+    padding: 0.1rem 0.2rem 0.25rem;
+    white-space: nowrap;
+}
+.fs-fav-empty {
+    color: var(--text-dim);
+    font-size: 0.58rem;
+    padding: 0.2rem 0.3rem;
+    line-height: 1.4;
+}
+.fs-fav-item {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    color: var(--text-body);
+    font-family: inherit;
+    font-size: 0.66rem;
+    cursor: pointer;
+    padding: 0.22rem 0.35rem;
+    text-align: left;
+    width: 100%;
+}
+.fs-fav-item:hover { background: rgba(57, 197, 187, 0.10); border-color: var(--glass-bdr2); color: var(--mint); }
+.fs-fav-item .fav-ico { flex-shrink: 0; color: var(--s-init); }
+.fs-fav-item .fav-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 컨텍스트 메뉴 (현재는 '즐겨찾기에 추가' 단일 항목) */
+.fs-ctxmenu {
+    position: fixed;
+    z-index: 1000;
+    background: var(--glass-bg);
+    border: 1px solid var(--glass-bdr2);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(6px);
+    padding: 0.25rem;
+    min-width: 9rem;
+}
+.fs-ctxmenu-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    color: var(--text-body);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    padding: 0.4rem 0.6rem;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.fs-ctxmenu-item:hover { background: rgba(57, 197, 187, 0.14); color: var(--mint); }
+
 /* 파일 타일: 너비에 맞춰 채우고 아래로 쌓이는 그리드 (세로 스크롤) */
 .fs-grid {
     flex: 1;
@@ -1209,6 +1290,31 @@ body.mode-edu #bottom-dock { display: none; }
 
 /* ─── 터미널 페인 (중앙 탭 콘텐츠, APPS → Terminal) ─── */
 .terminal-pane { gap: 0.55rem; padding-top: 0.55rem; }
+
+/* ─── 미디어 페인 (이미지/오디오/비디오, 중앙 탭) ─── */
+.media-pane { gap: 0.55rem; padding-top: 0.55rem; }
+.media-stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: auto;
+    background: rgba(3, 12, 18, 0.6);
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    padding: 0.6rem;
+}
+.media-img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.media-video { max-width: 100%; max-height: 100%; }
+.media-audio { width: 80%; max-width: 36rem; }
+.media-err {
+    color: var(--s-err);
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    text-align: center;
+    white-space: pre-wrap;
+}
 
 /* ─── 파일 편집기 페인 (중앙 탭 콘텐츠) ─── */
 .editor-pane { gap: 0.55rem; padding-top: 0.55rem; }
