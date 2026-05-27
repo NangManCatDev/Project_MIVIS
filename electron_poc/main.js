@@ -7,10 +7,13 @@ const os = require('os');
 const { execFile, spawn } = require('child_process');
 
 const PROBE = process.argv.includes('--probe');
+const WINDOWED = PROBE || process.argv.includes('--windowed');   // 그 외엔 풀스크린(키오스크)
 const REPO = path.resolve(__dirname, '..');
 const STATIC = path.join(REPO, 'main', 'static');
 const PROJECT_ROOT = REPO;
 const WS_PORT = 8137;
+
+let mainWin = null;
 
 // ── Python 백엔드(WebSocket) 기동 — 채팅/음성/LLM 담당 ──
 let pyProc = null;
@@ -33,6 +36,7 @@ app.on('child-process-gone', (e, d) => console.error('[child-process-gone]', d))
 function createWindow() {
   const win = new BrowserWindow({
     width: 1500, height: 900, backgroundColor: '#030C12',
+    fullscreen: !WINDOWED,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: false,   // PoC 단순화: preload 가 page window 에 직접 shim 주입
@@ -40,6 +44,7 @@ function createWindow() {
       webviewTag: true,
     },
   });
+  mainWin = win;
   win.loadFile(path.join(STATIC, 'index.html'));
   if (PROBE) {
     win.webContents.once('did-finish-load', () => {
@@ -133,6 +138,11 @@ ipcMain.handle('api:term_run', (e, command, cwd) => new Promise((resolve) => {
       resolve({ ok: true, cwd: newCwd, output: out });
     });
 }));
+
+// 렌더러(WS의 jarvisExit/Hide/Show) → 창 제어
+ipcMain.on('jarvis-exit', () => { stopBackend(); app.quit(); });
+ipcMain.on('jarvis-hide', () => { if (mainWin) mainWin.minimize(); });
+ipcMain.on('jarvis-show', () => { if (mainWin) { mainWin.restore(); mainWin.show(); } });
 
 app.whenReady().then(() => { startBackend(); createWindow(); });
 app.on('window-all-closed', () => { stopBackend(); app.quit(); });

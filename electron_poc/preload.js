@@ -23,9 +23,13 @@ function connectWS() {
     ws.onmessage = function (ev) {
       try {
         var d = JSON.parse(ev.data);
-        if (d && d.fn && typeof window[d.fn] === 'function') {
-          window[d.fn].apply(window, d.args || []);
-        }
+        if (!d || !d.fn) return;
+        // 창 제어 신호는 메인 프로세스로
+        if (d.fn === 'jarvisExit') { ipcRenderer.send('jarvis-exit'); return; }
+        if (d.fn === 'jarvisHide') { ipcRenderer.send('jarvis-hide'); return; }
+        if (d.fn === 'jarvisShow') { ipcRenderer.send('jarvis-show'); return; }
+        // 그 외는 렌더러 함수 호출 (addJarvisMessage 등)
+        if (typeof window[d.fn] === 'function') window[d.fn].apply(window, d.args || []);
       } catch (e) { /* noop */ }
     };
     ws.onclose = function () { wsReady = false; setTimeout(connectWS, 1000); };  // 백엔드 기동 대기 재시도
