@@ -1043,6 +1043,13 @@ class JarvisApp:
             except Exception:
                 pass
 
+        # Agent Workspace 활동 패널 초기화(이전 턴 기록 지움). 탭이 없으면 렌더러에서 no-op.
+        if self.gui is not None and hasattr(self.gui, "_send"):
+            try:
+                self.gui._send("agentReset")
+            except Exception:
+                pass
+
         streaming_started = [False]
 
         tts_cfg = self.config.get("tts", {})
@@ -1085,6 +1092,11 @@ class JarvisApp:
                     ko_text[0] += text
                     if self.gui:
                         self.gui.append_to_last_message(text)
+                        if hasattr(self.gui, "_send"):
+                            try:
+                                self.gui._send("agentWrite", text)  # 활동 패널 실시간 작성
+                            except Exception:
+                                pass
 
                 def _on_japanese(sentence: str):
                     if sentence in spoken_ja:    # 같은 문장 재발화 방지 (조기 flush + 완료 flush 중복 등)
@@ -1116,6 +1128,11 @@ class JarvisApp:
                                 streaming_started[0] = True
                         # 텍스트 추가
                         self.gui.append_to_last_message(chunk)
+                        if hasattr(self.gui, "_send"):
+                            try:
+                                self.gui._send("agentWrite", chunk)  # 활동 패널 실시간 작성
+                            except Exception:
+                                pass
 
             # 스트리밍 모드로 LLM 호출
             response = self.llm_client.chat_stream(
