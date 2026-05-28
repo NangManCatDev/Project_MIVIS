@@ -27,6 +27,10 @@ AGENT_FS_ROOT = (_PROJECT_ROOT / "agent_workspace").resolve()
 
 _MAX_READ_BYTES = 1 * 1024 * 1024   # 단일 파일 읽기 상한 (1MB)
 _MAX_LIST = 500                     # 디렉터리당 표시 항목 상한
+# read_web_page 가 LLM 에게 돌려줄 최대 글자 수. 페이지 전문이 토큰 한도(특히 16k 모델)를
+# 넘겨 400(context_length_exceeded)이 나는 것을 막는다. 화면 스캔/강조는 전체 페이지에서
+# 그대로 일어나고, LLM '텍스트 view'만 앞부분으로 제한된다. (큰 컨텍스트 모델이면 늘려도 됨)
+_MAX_READ_WEB_CHARS = 6000
 
 
 def _safe_resolve(path: str) -> Optional[Path]:
@@ -164,6 +168,11 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         text = gui.request("readAgentWebPage", timeout=15.0)
         if not text:
             return "페이지 텍스트를 읽지 못했습니다(아직 안 열렸거나 로딩 중일 수 있음)."
+        text = str(text)
+        if len(text) > _MAX_READ_WEB_CHARS:
+            text = (text[:_MAX_READ_WEB_CHARS]
+                    + "\n\n…(이하 생략: 페이지가 길어 앞부분만 읽었습니다. "
+                      "핵심 근거는 highlight_evidence 로 표시하세요.)")
         return text
 
     def highlight_evidence(items=None) -> str:
