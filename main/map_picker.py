@@ -18,7 +18,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   <meta charset="UTF-8">
   <title>{title}</title>
   <script type="text/javascript"
-    src="https://openapi.map.naver.com/openapi/v3/maps.js?ncpClientId={ncp_client_id}&submodules=geocoder">
+    src="https://oapi.map.naver.com/openapi/v3/maps.js?ncpKeyId={ncp_client_id}&submodules=geocoder">
   </script>
   <style>
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}

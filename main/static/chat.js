@@ -58,7 +58,7 @@ function waitForPywebview(callback) {
 function loadNaverMaps(clientId) {
     var script = document.createElement('script');
     script.type = 'text/javascript';
-    script.src = 'https://openapi.map.naver.com/openapi/v3/maps.js?ncpClientId=' + clientId + '&submodules=geocoder';
+    script.src = 'https://oapi.map.naver.com/openapi/v3/maps.js?ncpKeyId=' + clientId + '&submodules=geocoder';
     script.onload = function () {
         state.naverMapsReady = true;
         // 대기 중인 지도 초기화
