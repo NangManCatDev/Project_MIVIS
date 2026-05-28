@@ -10,6 +10,18 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+def _detect_lang(s: str) -> str:
+    """TTS 언어 감지 — 한글 음절 있으면 ko(한자 섞여도), 없고 가나면 ja, 그 외 CJK 한자면 zh.
+    (한국어+한자 텍스트가 zh 로 새어 Chinese g2pw(G2PWModel)를 받다 죽는 것을 막는다)"""
+    if any(0xAC00 <= ord(c) <= 0xD7A3 for c in s):       # 한글 음절
+        return "ko"
+    if any((0x3040 <= ord(c) <= 0x309F) or (0x30A0 <= ord(c) <= 0x30FF) for c in s):
+        return "ja"
+    if any(0x4E00 <= ord(c) <= 0x9FFF for c in s):       # CJK 한자(가나·한글 없음)
+        return "zh"
+    return "ko"
+
+
 def scan_tts_models(base_path: Optional[Path] = None) -> List[Dict[str, str]]:
     """
     TTS_Models 폴더에서 사용 가능한 모델 목록 스캔
@@ -407,6 +419,10 @@ class VoiceSynthesis:
 
                 # 성공 시 CWD 복원 (변경하지 않으면 이후 상대경로 파일 접근이 전부 GPT-SoVITS 폴더 기준이 됨)
                 os.chdir(original_cwd)
+
+                # 더미 1회 합성으로 CUDA 커널/cuDNN/g2p 를 미리 데움 → 첫 실제 요청 콜드스타트 제거.
+                # (백그라운드 init 스레드에서 부팅 중 실행되므로 사용자에겐 대부분 가려짐)
+                self._warmup()
                 return True
                 
             except ImportError as e:
@@ -431,6 +447,34 @@ class VoiceSynthesis:
             logger.warning("pyttsx3로 폴백합니다.")
             return self._initialize_pyttsx3()
     
+    def _warmup(self):
+        """더미 1회 합성으로 CUDA 커널 컴파일·cuDNN autotune·g2p 로딩을 미리 끝낸다.
+        백그라운드 init 스레드에서 부팅 중 실행돼 첫 실제 발화의 콜드스타트를 없앤다.
+        실패해도 init 은 성공으로 둔다(best-effort)."""
+        if not self._tts_pipeline:
+            return
+        try:
+            import time as _t
+            t0 = _t.time()
+            req = {
+                "text": "안녕하세요.",
+                "text_lang": "ko",
+                "ref_audio_path": self._ref_audio_path,
+                "prompt_text": self._prompt_text,
+                "prompt_lang": _detect_lang(self._prompt_text) if self._prompt_text else "ko",
+                "text_split_method": "cut5",
+                "batch_size": 1,
+                "parallel_infer": True,
+                "return_fragment": True,
+                "fragment_interval": 0.2,
+                "streaming_mode": False,
+            }
+            for _ in self._tts_pipeline.run(req):
+                pass   # 오디오는 폐기 (재생 안 함)
+            logger.info(f"TTS 워밍업 완료 ({_t.time() - t0:.1f}s)")
+        except Exception as e:
+            logger.debug(f"TTS 워밍업 스킵: {e}")
+
     def speak(self, text: str, async_mode: bool = True):
         """텍스트를 음성으로 변환하여 재생"""
         # 백그라운드에서 initialize 가 진행 중이면 완료 대기 (lazy loading 호환)
@@ -496,18 +540,7 @@ class VoiceSynthesis:
                     pygame_available = False
                     logger.warning("pygame이 설치되지 않았습니다. Windows 기본 오디오를 사용합니다.")
 
-                # 텍스트 언어 자동 감지 — 한글이 있으면 ko(한자 섞여도). 한글 없고 가나면 ja,
-                # 그 외 CJK 한자면 zh. 한국어+한자 텍스트가 zh 로 새어 Chinese g2pw(G2PWModel)를
-                # 받으려다 FileNotFoundError 로 죽던 문제를 막는다.
-                def _detect_lang(s):
-                    if any(0xAC00 <= ord(c) <= 0xD7A3 for c in s):      # 한글 음절
-                        return "ko"
-                    if any((0x3040 <= ord(c) <= 0x309F) or (0x30A0 <= ord(c) <= 0x30FF) for c in s):
-                        return "ja"
-                    if any(0x4E00 <= ord(c) <= 0x9FFF for c in s):      # CJK 한자(가나·한글 없음)
-                        return "zh"
-                    return "ko"
-
+                # 텍스트/프롬프트 언어 감지 (모듈 함수 _detect_lang 공유 — 워밍업과 동일 로직)
                 text_lang = _detect_lang(text)
                 prompt_lang = _detect_lang(self._prompt_text) if self._prompt_text else "ko"
                 
