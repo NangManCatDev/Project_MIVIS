@@ -16,26 +16,10 @@ register_agent_tools(llm_client, app) 가 허용된 도구만 등록하고 그 �
 from __future__ import annotations
 
 import logging
-import re
 from pathlib import Path
 from typing import List, Optional
 
 logger = logging.getLogger(__name__)
-
-# 사용자 대화체 질문에서 RAG 검색에 방해되는 메타 지시어(출처·요청 동사 등)를 떼어내는 패턴.
-# 예: "이순신의 생애에 관해 요약해봐. 나무위키를 근거로 해볼래?" → "이순신의 생애에 관해"
-_QUERY_META_RE = re.compile(
-    r"(나무위키|위키백과|위키|구글|네이버|검색|출처|근거(로|를)?|참고(해|해줘|해봐)?|참조|"
-    r"요약(해|해봐|해줘|해줄래|정리)?|정리(해|해줘)?|설명(해|해봐|해줘|해줄래)?|"
-    r"알려(줘|줄래|주라)?|찾아(줘|봐|줄래)?|해(줘|봐|볼래|줄래)|줘)"
-)
-
-
-def _clean_query(text: str) -> str:
-    """대화체 질문에서 메타 지시어를 제거해 핵심 주제어만 남긴다(RAG 검색 정확도↑)."""
-    s = _QUERY_META_RE.sub(" ", str(text or ""))
-    s = re.sub(r"[\s.,!?~·\-]+", " ", s).strip()
-    return s or str(text or "").strip()
 
 # 에이전트가 읽을 수 있는 단 하나의 허용 루트(화이트리스트). 이 폴더 '하위'만 읽기 가능.
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -192,12 +176,12 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             return "페이지 텍스트를 읽지 못했습니다(아직 안 열렸거나 로딩 중일 수 있음)."
         text = str(text)
         q = (query or "").strip()
-        # LLM 이 query 를 빼먹어도, 사용자의 현재 질문을 기본 질의로 써서 RAG 가 동작하게 한다
-        # (그래야 인트로만 보지 않고 문서 전체에서 관련 부분을 찾는다). 단, '나무위키를 근거로
-        # 요약해줘' 같은 메타 지시어는 빼고 핵심 주제어만 남겨야 검색이 본문 사건을 잘 잡는다.
+        # LLM 이 query 를 빼먹은 경우의 폴백: 사용자 질문을 그대로 임베딩 질의로 쓴다.
+        # ('나무위키/요약' 같은 흔한 보조어는 임베딩에서 주제어보다 가중치가 낮아 굳이 키워드
+        #  목록으로 떼어내지 않는다 — 그런 방식은 언어·표현마다 깨져 일반화가 안 된다.
+        #  핵심 주제만 검색하려면 LLM 이 read_web_page(query=...) 로 직접 주는 게 정석이다.)
         if not q and app is not None:
-            raw = str(getattr(app, "_current_user_message", "") or "")
-            q = _clean_query(raw)
+            q = str(getattr(app, "_current_user_message", "") or "").strip()
         # 질문이 있고 문서가 길면 → 임베딩 RAG 로 '관련 부분만' 추려 반환(토큰 절약·정확도↑).
         if q and len(text) >= _MIN_RAG_CHARS:
             client = getattr(getattr(app, "llm_client", None), "client", None) if app else None
