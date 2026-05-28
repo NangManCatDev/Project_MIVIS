@@ -1173,6 +1173,78 @@ def initialize_neo_rag():
 # NEO RAG 시스템 초기화
 initialize_neo_rag()
 
+# ==== 프롬프트 기반 BDI (bdi-tutor 브랜치) — PROMPT_BDI 플래그로 활성화 ====
+# 각 BDI 노드를 prompts/*.txt 로, 지식을 knowledge/unit_*.md 로 주입하는 실험 경로.
+def _prompt_bdi_enabled() -> bool:
+    return os.getenv("PROMPT_BDI", "").lower() in ("1", "true", "yes", "on")
+
+_prompt_orch = None                    # PromptBDIOrchestrator (지연 초기화)
+_prompt_beliefs: Dict[str, Any] = {}   # user_id -> BeliefState (세션 단위)
+
+_DESIRE_TO_INTENTION = {
+    "study_unit": "qa", "take_quiz": "quiz",
+    "check_progress": "guidance", "irrelevant": "incorrect",
+}
+
+
+def _get_prompt_orchestrator():
+    global _prompt_orch
+    if _prompt_orch is None:
+        from prompt_bdi import PromptBDIOrchestrator
+        _prompt_orch = PromptBDIOrchestrator()
+        logger.info("PromptBDIOrchestrator 초기화 완료 (PROMPT_BDI)")
+    return _prompt_orch
+
+
+def run_prompt_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
+    """프롬프트 기반 BDI 경로. 기존 /ask 응답 키와 호환되도록 결과를 매핑한다.
+    (참조 PDF 주입은 이 경로 v1에서 미지원 — 단원 지식 파일이 1차 근거다.)"""
+    from prompt_bdi.state import BeliefState
+    orch = _get_prompt_orchestrator()
+    belief = _prompt_beliefs.get(user_id)
+    if belief is None:
+        belief = BeliefState()
+        _prompt_beliefs[user_id] = belief
+    try:
+        summary = get_unit_progress_summary(user_id)
+        belief.weak_units = [int(u) for u in summary.get("weak_units", []) if str(u).isdigit()]
+    except Exception:
+        pass
+
+    history = get_conversation_context(user_id)
+    res = orch.process(question, history=history, belief=belief)
+
+    answer = res.get("final_answer", "")
+    desire = res.get("desire")
+    unit_id = res.get("current_unit")
+    intention = _DESIRE_TO_INTENTION.get(desire, "qa")
+    unit_key = str(unit_id) if unit_id else None
+    unit_name = UNIT_KEYWORDS.get(unit_key, {}).get("name", "") if unit_key else ""
+
+    add_to_conversation_history(user_id, question, answer, intention=intention, topic=unit_key)
+    if unit_key and "@" in user_id and user_id != "default":
+        save_unit_progress(user_id, unit_key, unit_name or "미분류",
+                           is_quiz=(desire == "take_quiz"))
+
+    return {
+        "success": True,
+        "final_answer": answer,
+        "intention": intention,
+        "refined_input": res.get("debug", {}).get("refined", question),
+        "result": {"type": "quiz" if desire == "take_quiz" else "answer"},
+        "suggestions": [],
+        "quiz_data": res.get("quiz_data"),
+        "bdi_assessment": {
+            "prompt_bdi": True,
+            "desire": desire,
+            "intention": intention,
+            "detected_unit": ({"unit_id": unit_key, "unit_name": unit_name} if unit_key else None),
+            "need_prev": res.get("need_prev") or res.get("debug", {}).get("need_prev"),
+            "topic_matched": unit_name or None,
+        },
+    }
+
+
 def run_bdi_pipeline(question: str, user_id: str = "default",
                      selected_pdf_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     """BDI 플로우차트 기반 파이프라인 실행 (NEO Query RAG 통합).
@@ -1193,7 +1265,15 @@ def run_bdi_pipeline(question: str, user_id: str = "default",
         if len(question) > 1000:
             logger.warning("[BDI] 입력 검증 실패: 질문 너무 김")
             return {"error": "질문이 너무 깁니다. 1000글자 이하로 입력해주세요."}
-        
+
+        # 프롬프트 기반 BDI 경로 (실험적). 실패 시 기존 경로로 안전 폴백.
+        if _prompt_bdi_enabled():
+            logger.info("[BDI] PROMPT_BDI 활성 — 프롬프트 기반 오케스트레이터로 처리")
+            try:
+                return run_prompt_bdi_pipeline(question, user_id)
+            except Exception as e:
+                logger.error(f"[BDI] PROMPT_BDI 처리 실패, 기존 경로로 폴백: {e}", exc_info=True)
+
         # NEO Query RAG 시스템이 사용 가능한 경우
         neo_query_result = None
         neo_query_execution_result = None
