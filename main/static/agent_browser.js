@@ -232,7 +232,9 @@
                         '(document.title||"") + "\\n\\n" + ((document.body && document.body.innerText) || "")',
                         false
                     ).then(function (txt) {
-                        var s = String(txt || '').slice(0, 20000);
+                        // RAG(서버측 청킹·임베딩)를 위해 넉넉히 넘긴다. LLM 에 들어가는 양은
+                        // 서버(read_web_page)가 query 검색/절단으로 줄이므로 여기선 전문을 보낸다.
+                        var s = String(txt || '').slice(0, 60000);
                         var title = (s.split('\n')[0] || '').slice(0, 60);
                         addStep('📖', '읽기 완료 — ' + title + ' (' + s.length + '자)');
                         if (ws) {     // 추출 텍스트 일부를 보여줌(읽는 과정 가시화)

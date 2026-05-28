@@ -8,6 +8,10 @@ import json
 
 logger = logging.getLogger(__name__)
 
+# 대화 기록(conversation_history) 보관 상한. API 전송은 이미 [-10:]로 제한되지만, 리스트
+# 자체는 트림이 없어 긴 세션에서 무한 적재(메모리 누수)됐다. 오래된 것부터 버려 RAM 을 막는다.
+_MAX_HISTORY_MESSAGES = 40
+
 
 class LLMClient:
     """LLM 클라이언트 기본 클래스"""
@@ -49,6 +53,13 @@ class LLMClient:
     def reset_conversation(self):
         """대화 기록 초기화"""
         self.conversation_history = []
+
+    def _remember(self, role: str, content):
+        """대화 기록에 추가하고 상한(_MAX_HISTORY_MESSAGES)을 넘으면 오래된 것부터 버린다."""
+        self.conversation_history.append({"role": role, "content": content})
+        overflow = len(self.conversation_history) - _MAX_HISTORY_MESSAGES
+        if overflow > 0:
+            del self.conversation_history[:overflow]
     
     def add_system_message(self, message: str):
         """시스템 메시지 추가"""
@@ -115,7 +126,7 @@ class OpenAILLMClient(LLMClient):
         """OpenAI와 대화"""
         try:
             # 대화 기록에 사용자 메시지 추가
-            self.conversation_history.append({"role": "user", "content": message})
+            self._remember("user", message)
             
             # API 호출
             messages = [{"role": "system", "content": self.system_prompt}]
@@ -163,7 +174,7 @@ class OpenAILLMClient(LLMClient):
                 )
                 assistant_message = response.choices[0].message.content
             
-            self.conversation_history.append({"role": "assistant", "content": assistant_message})
+            self._remember("assistant", assistant_message)
             
             logger.info(f"LLM 응답: {assistant_message}")
             return assistant_message
@@ -177,7 +188,7 @@ class OpenAILLMClient(LLMClient):
         """스트리밍 모드로 OpenAI와 대화"""
         try:
             # 대화 기록에 사용자 메시지 추가
-            self.conversation_history.append({"role": "user", "content": message})
+            self._remember("user", message)
 
             # API 호출
             messages = [{"role": "system", "content": self._effective_system_prompt(system_suffix)}]
@@ -252,7 +263,7 @@ class OpenAILLMClient(LLMClient):
                 final_text = text_this or final_text
 
             # 대화 기록에 추가
-            self.conversation_history.append({"role": "assistant", "content": final_text})
+            self._remember("assistant", final_text)
 
             logger.info(f"LLM 스트리밍 응답 완료: {final_text[:50]}...")
             return final_text
@@ -288,7 +299,7 @@ class AnthropicLLMClient(LLMClient):
         """Anthropic과 대화"""
         try:
             # 대화 기록에 사용자 메시지 추가
-            self.conversation_history.append({"role": "user", "content": message})
+            self._remember("user", message)
             
             # 메시지 포맷 변환
             messages = []
@@ -350,7 +361,7 @@ class AnthropicLLMClient(LLMClient):
                 )
             
             assistant_message = response.content[0].text if response.content else ""
-            self.conversation_history.append({"role": "assistant", "content": assistant_message})
+            self._remember("assistant", assistant_message)
             
             logger.info(f"LLM 응답: {assistant_message}")
             return assistant_message
@@ -365,7 +376,7 @@ class AnthropicLLMClient(LLMClient):
         try:
             effective_system = self._effective_system_prompt(system_suffix)
             # 대화 기록에 사용자 메시지 추가
-            self.conversation_history.append({"role": "user", "content": message})
+            self._remember("user", message)
             
             # 메시지 포맷 변환
             messages = []
@@ -454,7 +465,7 @@ class AnthropicLLMClient(LLMClient):
                                 on_chunk(text)
             
             # 대화 기록에 추가
-            self.conversation_history.append({"role": "assistant", "content": full_response})
+            self._remember("assistant", full_response)
             
             logger.info(f"LLM 스트리밍 응답 완료: {full_response[:50]}...")
             return full_response

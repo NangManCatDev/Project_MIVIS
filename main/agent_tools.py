@@ -27,10 +27,12 @@ AGENT_FS_ROOT = (_PROJECT_ROOT / "agent_workspace").resolve()
 
 _MAX_READ_BYTES = 1 * 1024 * 1024   # 단일 파일 읽기 상한 (1MB)
 _MAX_LIST = 500                     # 디렉터리당 표시 항목 상한
-# read_web_page 가 LLM 에게 돌려줄 최대 글자 수. 페이지 전문이 토큰 한도(특히 16k 모델)를
-# 넘겨 400(context_length_exceeded)이 나는 것을 막는다. 화면 스캔/강조는 전체 페이지에서
-# 그대로 일어나고, LLM '텍스트 view'만 앞부분으로 제한된다. (큰 컨텍스트 모델이면 늘려도 됨)
+# read_web_page 가 LLM 에게 돌려줄 최대 글자 수(폴백 절단용). 페이지 전문이 토큰 한도(특히
+# 16k 모델)를 넘겨 400(context_length_exceeded)이 나는 것을 막는다. 화면 스캔/강조는 전체
+# 페이지에서 그대로 일어나고, LLM '텍스트 view'만 앞부분으로 제한된다.
 _MAX_READ_WEB_CHARS = 6000
+# 이 길이 이상이고 query 가 주어지면 임베딩 RAG(관련 부분만 검색)를 쓴다. 짧으면 그냥 전문.
+_MIN_RAG_CHARS = 3000
 
 
 def _safe_resolve(path: str) -> Optional[Path]:
@@ -147,10 +149,13 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
     def _gui():
         return getattr(app, "gui", None) if app is not None else None
 
+    _state = {"url": ""}      # 마지막으로 연 URL — RAG 캐시 키로 사용
+
     def open_web_page(url: str) -> str:
         gui = _gui()
         if gui is None or not hasattr(gui, "_send"):
             return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
+        _state["url"] = str(url)
         gui._send("openAgentWebPage", str(url))
         return f"격리 프로필 브라우저 탭에서 열었습니다: {url}  (read_web_page 로 내용을 읽을 수 있음)"
 
@@ -158,10 +163,11 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         gui = _gui()
         if gui is None or not hasattr(gui, "_send"):
             return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
+        _state["url"] = str(url)
         gui._send("navigateAgentWebPage", str(url))
         return f"에이전트 브라우저를 이동했습니다: {url}"
 
-    def read_web_page() -> str:
+    def read_web_page(query: str = "") -> str:
         gui = _gui()
         if gui is None or not hasattr(gui, "request"):
             return "페이지 읽기를 사용할 수 없습니다(렌더러 미연결)."
@@ -169,10 +175,24 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         if not text:
             return "페이지 텍스트를 읽지 못했습니다(아직 안 열렸거나 로딩 중일 수 있음)."
         text = str(text)
+        q = (query or "").strip()
+        # 질문이 있고 문서가 길면 → 임베딩 RAG 로 '관련 부분만' 추려 반환(토큰 절약·정확도↑).
+        if q and len(text) >= _MIN_RAG_CHARS:
+            client = getattr(getattr(app, "llm_client", None), "client", None) if app else None
+            try:
+                from .agent_rag import retrieve
+            except Exception:
+                retrieve = None
+            if retrieve is not None and client is not None:
+                picked = retrieve(client, _state.get("url", ""), text, q)
+                if picked:
+                    return (f"[질문 '{q}' 와 관련된 부분만 페이지 전문에서 검색해 발췌함. "
+                            f"인용은 아래 발췌 원문 그대로 사용하세요.]\n\n{picked}")
+        # 폴백: 앞부분 절단(질문 없음/짧음/임베딩 불가/실패)
         if len(text) > _MAX_READ_WEB_CHARS:
             text = (text[:_MAX_READ_WEB_CHARS]
                     + "\n\n…(이하 생략: 페이지가 길어 앞부분만 읽었습니다. "
-                      "핵심 근거는 highlight_evidence 로 표시하세요.)")
+                      "query 를 주면 관련 부분만 추려 더 정확히 읽을 수 있습니다.)")
         return text
 
     def highlight_evidence(items=None) -> str:
@@ -221,8 +241,20 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
     )
     llm_client.register_function(
         name="read_web_page",
-        description="에이전트 브라우저 탭에 현재 열린 페이지의 보이는 텍스트를 읽어 반환한다.",
-        parameters={"type": "object", "properties": {}, "required": []},
+        description=(
+            "에이전트 브라우저 탭에 현재 열린 페이지의 텍스트를 읽는다. "
+            "query(이 페이지에서 알아내려는 핵심 질문/주제)를 주면, 페이지 전문을 임베딩 검색해 "
+            "질문과 관련된 부분만 추려 반환한다(긴 문서에 권장 — 토큰 절약·정확도↑). "
+            "query 가 없으면 앞부분만 반환한다. 인용·강조는 반드시 반환된 발췌 원문 그대로 한다."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string",
+                          "description": "이 페이지에서 알아내려는 핵심 질문/주제(선택). 주면 관련 부분만 추려 읽는다."}
+            },
+            "required": [],
+        },
         func=read_web_page,
     )
     llm_client.register_function(
