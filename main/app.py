@@ -24,6 +24,7 @@ from .conversation_state_tracker import ConversationStateTracker
 from .user_mode import UserModeManager
 from .utterance_decision_engine import UtteranceDecisionEngine, UtteranceRequest
 from .followup_analyzer import FollowupAnalyzer
+from .voice_agent import VoiceAgent, DEFAULT_TTS_SYSTEM_PROMPT
 from .event_based_trigger import EventBasedTrigger
 
 # 캘린더 서비스 모듈
@@ -61,36 +62,6 @@ except ImportError:
     MessageType = None
 
 
-# ── 일본어 발음(speak_in_japanese) 모드 ───────────────────────────────────────
-# 화면에는 한국어로 표시하고 음성만 일본어로 읽는 기능. LLM 이 문장마다
-# 【한】한국어 / 【日】일본어 를 짝지어 출력하게 하고(아래 지시문), 스트리밍 도중
-# 한국어는 화면에, 일본어는 TTS 큐로 분리한다. MT 를 쓰지 않고 페르소나를 쥔
-# LLM 이 직접 일본어를 생성하므로 캐릭터 말투가 보존된다.
-
-_JA_BILINGUAL_INSTRUCTION = """
-
-【응답 형식 — 반드시 지킬 것】
-이번 답변은 화면에는 한국어로 표시하고, 음성은 일본어로 출력한다.
-답변을 문장 단위로 나누어, 각 문장마다 한국어 줄과 일본어 줄을 짝지어 아래 형식으로만 출력하라:
-【한】(한국어 문장)
-【日】(같은 뜻의 일본어 문장)
-규칙:
-- 머리말·설명·마크다운 등 다른 텍스트는 절대 출력하지 말 것.
-- 한 문장이 끝날 때마다 【한】·【日】 한 쌍을 출력하고 다음 문장으로 넘어갈 것.
-- 마커는 정확히 【한】 과 【日】 만 사용할 것.
-- ★ 절대 규칙: 【日】 줄은 처음부터 끝까지 100% 일본어(히라가나·가타카나·한자)로만 쓴다.
-  한글을 단 한 글자도 섞지 말 것. 문장이 길어져도 절대 한국어로 새지 말 것. 한국어 단어·어미가
-  떠오르면 반드시 그에 해당하는 일본어로 바꿔 쓴다.
-  (잘못된 예: '推論하며 問題を解결할 수 있는' → 올바른 예: '推論し、問題を解決できる')
-- 일본어는 단순 직역이 아니라, 너의 캐릭터 성격·인칭·어미가 드러나는 자연스러운 일본어로 옮길 것.
-
-올바른 출력 예:
-【한】나는 항상 네 곁에 있어.
-【日】私はいつもあなたのそばにいるよ。
-【한】무엇이든 편하게 물어봐.
-【日】何でも気軽に聞いてね。"""
-
-
 # 에이전트가 웹 문서를 다룰 때의 '읽기 과정 가시화' 지침. _register_agent_tools 가
 # 에이전트 도구 등록에 성공하면 시스템 프롬프트 뒤에 덧붙인다(도구가 있어야 의미가 있으므로).
 _AGENT_READING_INSTRUCTION = """
@@ -120,79 +91,6 @@ _AGENT_READING_INSTRUCTION = """
 검색과 재생을 한 번에 처리하므로 read_web_page·highlight_evidence 는 쓰지 않는다. 도구 결과(재생한
 영상 제목/URL)를 그대로 사용자에게 짧게 알려주면 끝이다. "직접 틀 수 없으니 검색해보라"는 식의
 회피 답변을 하지 말 것 — play_youtube 가 실제로 재생한다."""
-
-
-class _BilingualStreamParser:
-    """스트리밍 청크를 받아 한국어(표시용)/일본어(TTS용)로 분리하는 파서.
-
-    LLM 이 `【한】...` / `【日】...` 를 문장 단위로 교차 출력한다고 가정한다.
-    마커가 청크 경계에 걸칠 수 있으므로 버퍼링하며 파싱한다.
-
-    - 첫 마커 이전의 텍스트는 한국어로 간주(형식 미준수 시의 폴백: 본문이
-      통째로 한국어로 표시되고, 일본어 문장이 0개가 되어 호출측에서 한국어를
-      그대로 읽는 폴백으로 이어진다).
-    - 일본어 세그먼트는 다음 마커를 만나거나 close() 될 때 한 '문장'으로 마감되어
-      on_japanese_sentence 로 전달된다.
-    """
-
-    _MARKS = ("【한】", "【日】")
-
-    def __init__(self, on_korean: Callable[[str], None],
-                 on_japanese_sentence: Callable[[str], None]):
-        self._buf = ""
-        self._mode = "ko"          # "ko" | "ja"  — 첫 마커 전 기본은 한국어
-        self._ja = ""              # 현재 일본어 세그먼트 누적
-        self._on_ko = on_korean
-        self._on_ja = on_japanese_sentence
-
-    def feed(self, chunk: str) -> None:
-        self._buf += chunk
-        while True:
-            idx_ko = self._buf.find("【한】")
-            idx_ja = self._buf.find("【日】")
-            cands = [i for i in (idx_ko, idx_ja) if i != -1]
-            if not cands:
-                # 마커 없음 — 끝부분이 마커 접두사일 수 있으니 그만큼만 보류.
-                safe = self._safe_len(self._buf)
-                self._emit(self._buf[:safe])
-                self._buf = self._buf[safe:]
-                return
-            nxt = min(cands)
-            self._emit(self._buf[:nxt])                 # 마커 앞 텍스트는 현재 모드
-            mode = "ko" if nxt == idx_ko else "ja"
-            self._switch(mode)
-            self._buf = self._buf[nxt + 3:]             # 마커(3글자) 소비
-
-    def _safe_len(self, s: str) -> int:
-        """s 끝이 마커 접두사(`【`, `【한`, `【日`)면 그만큼 보류할 위치를 반환."""
-        for k in range(min(2, len(s)), 0, -1):
-            tail = s[-k:]
-            if any(m.startswith(tail) for m in self._MARKS):
-                return len(s) - k
-        return len(s)
-
-    def _emit(self, text: str) -> None:
-        if not text:
-            return
-        if self._mode == "ko":
-            self._on_ko(text)
-        else:
-            self._ja += text
-
-    def _switch(self, mode: str) -> None:
-        # 일본어 세그먼트를 떠날 때(또는 새 일본어 세그먼트 직전) 누적분을 한 문장으로 마감.
-        if self._ja.strip():
-            self._on_ja(self._ja.strip())
-        self._ja = ""
-        self._mode = mode
-
-    def close(self) -> None:
-        """스트림 종료 — 남은 버퍼/일본어 세그먼트를 마저 방출."""
-        self._emit(self._buf)
-        self._buf = ""
-        if self._ja.strip():
-            self._on_ja(self._ja.strip())
-        self._ja = ""
 
 
 class JarvisApp:
@@ -265,6 +163,13 @@ class JarvisApp:
         self.followup_analyzer: Optional[FollowupAnalyzer] = None
         self.event_trigger: Optional[EventBasedTrigger] = None
 
+        # 음성(TTS) 전용 에이전트 — 화면=한국어 답변, 음성=캐릭터 일본어 대사(별도 생성).
+        # getter 로 현재 LLM 클라이언트/프롬프트를 보므로 재설정으로 교체돼도 항상 최신을 쓴다.
+        self.voice_agent = VoiceAgent(
+            get_client=lambda: self.llm_client,
+            get_prompt=self._tts_system_prompt,
+        )
+
         # TTS 활성화 상태 (config에서 초기값 로드)
         self.tts_enabled: bool = self.config.get("tts", {}).get("enabled", True)
 
@@ -300,7 +205,8 @@ class JarvisApp:
                 "model_path": "TTS_Models/frieren",
                 "api_url": "http://localhost:9880/tts",
                 "enabled": True,
-                "speak_in_japanese": False
+                "voice_agent": False,
+                "system_prompt": ""
             },
             "ui": {
                 "window_width": 1000,
@@ -1064,12 +970,13 @@ class JarvisApp:
     def _llm_chat_thread(self, message: str):
         """LLM 대화 스레드 (스트리밍 모드)
 
-        tts.speak_in_japanese 가 켜진 GPT-SoVITS 환경에서는 '일본어 발음' 모드로
-        동작한다: 화면에는 한국어만 표시하고, LLM 이 함께 생성한 일본어 문장을
-        스트리밍 도중 TTS 큐로 흘려보내 조기 발화한다. 그 외에는 기존 단일언어 경로.
+        화면에는 메인 LLM 의 한국어 답변을 그대로 스트리밍 표시한다. 음성은 tts.voice_agent
+        가 켜진 GPT-SoVITS 환경에서 '음성 에이전트'가 그 답변을 바탕으로 캐릭터 일본어 대사를
+        따로 생성해 발화한다(한국어는 발화하지 않음). 음성 에이전트가 꺼져 있으면 답변 텍스트를
+        그대로 낭독한다(레거시).
 
         barge-in: 새 메시지가 오면 세대 번호를 올리고 진행 중 음성을 즉시 중단한다.
-        이전 응답의 소비자/립싱크 스레드는 자기 세대가 더 이상 활성이 아님을 보고 멈춘다
+        이전 응답의 발화 스레드는 자기 세대가 더 이상 활성이 아님을 보고 멈춘다
         (그래서 두 응답의 합성이 겹쳐 음성이 섞이지 않는다).
         """
         # 에이전트 RAG 가 query 없이 read_web_page 를 호출할 때 쓸 기본 질의(사용자 질문).
@@ -1094,124 +1001,48 @@ class JarvisApp:
         streaming_started = [False]
 
         tts_cfg = self.config.get("tts", {})
-        speak_ja = bool(
+        # 음성 에이전트: 화면엔 한국어 답변을 그대로 표시하고, 음성은 별도 에이전트가
+        # 캐릭터 말투의 일본어 대사로 따로 생성해 발화한다(한국어는 발화하지 않음).
+        # 구 speak_in_japanese 설정은 voice_agent 로 흡수(하위호환).
+        voice_agent_on = bool(
             self.tts_enabled
             and self.voice_synthesis is not None
-            and tts_cfg.get("speak_in_japanese", False)
+            and tts_cfg.get("voice_agent", tts_cfg.get("speak_in_japanese", False))
             and tts_cfg.get("type") == "gpt-sovits"
         )
 
-        jp_queue = None            # 일본어 문장 → TTS 소비자 스레드
-        ja_count = [0]
-        spoken_ja = set()          # 이미 큐에 넣은 일본어 문장 (같은 문장 중복 발화 방지)
-        ko_text = [""]             # 화면에 표시된 한국어 누적(상태추적/폴백용)
-        system_suffix = None
-
-        def _ensure_stream_started():
-            if not streaming_started[0]:
-                if self.gui:
-                    self.gui.start_jarvis_message_streaming()
-                self._push_visualize("llm_streaming", {"phase": "start"})
-                streaming_started[0] = True
-
         try:
-            # 스트리밍 콜백 함수
-            full_response = [""]  # 클로저를 위한 리스트 사용
+            full_response = [""]  # 클로저용 누적 버퍼
 
-            if speak_ja:
-                import queue as _queue
-                jp_queue = _queue.Queue()
-                threading.Thread(
-                    target=self._japanese_tts_consumer,
-                    args=(jp_queue, my_gen),
-                    name="ja-tts-consumer",
-                    daemon=True,
-                ).start()
+            def on_chunk(chunk: str):
+                """스트리밍 청크 처리 — 화면에 한국어 답변을 그대로 표시."""
+                full_response[0] += chunk
+                if self.gui:
+                    if len(full_response[0]) == len(chunk):   # 첫 청크
+                        self.gui.start_jarvis_message_streaming()
+                        if not streaming_started[0]:
+                            self._push_visualize("llm_streaming", {"phase": "start"})
+                            streaming_started[0] = True
+                    self.gui.append_to_last_message(chunk)
+                    if hasattr(self.gui, "_send"):
+                        try:
+                            self.gui._send("agentWrite", chunk)   # 활동 패널 실시간 작성
+                        except Exception:
+                            pass
 
-                def _on_korean(text: str):
-                    _ensure_stream_started()
-                    ko_text[0] += text
-                    if self.gui:
-                        self.gui.append_to_last_message(text)
-                        if hasattr(self.gui, "_send"):
-                            try:
-                                self.gui._send("agentWrite", text)  # 활동 패널 실시간 작성
-                            except Exception:
-                                pass
+            # 스트리밍 모드로 LLM 호출 (화면 표시는 한국어)
+            response = self.llm_client.chat_stream(message, on_chunk=on_chunk)
 
-                def _on_japanese(sentence: str):
-                    if sentence in spoken_ja:    # 같은 문장 재발화 방지 (조기 flush + 완료 flush 중복 등)
-                        return
-                    spoken_ja.add(sentence)
-                    ja_count[0] += 1
-                    jp_queue.put(sentence)   # 소비자 스레드가 곧바로 발화
-
-                parser = _BilingualStreamParser(_on_korean, _on_japanese)
-
-                def on_chunk(chunk: str):
-                    full_response[0] += chunk
-                    parser.feed(chunk)
-
-                system_suffix = _JA_BILINGUAL_INSTRUCTION
-            else:
-                parser = None
-
-                def on_chunk(chunk: str):
-                    """스트리밍 청크 처리"""
-                    full_response[0] += chunk
-                    if self.gui:
-                        # 첫 청크면 메시지 시작
-                        if len(full_response[0]) == len(chunk):
-                            self.gui.start_jarvis_message_streaming()
-                            # Second UI 의 VRM 아바타에게 응답 시작 알림 (한 번만)
-                            if not streaming_started[0]:
-                                self._push_visualize("llm_streaming", {"phase": "start"})
-                                streaming_started[0] = True
-                        # 텍스트 추가
-                        self.gui.append_to_last_message(chunk)
-                        if hasattr(self.gui, "_send"):
-                            try:
-                                self.gui._send("agentWrite", chunk)  # 활동 패널 실시간 작성
-                            except Exception:
-                                pass
-
-            # 스트리밍 모드로 LLM 호출
-            response = self.llm_client.chat_stream(
-                message, on_chunk=on_chunk, system_suffix=system_suffix
-            )
-
-            # 일본어 모드: 스트림 잔여 flush + 폴백 + 히스토리 정리
-            if speak_ja:
-                if parser is not None:
-                    parser.close()
-                # 형식 미준수로 일본어가 0문장이면 한국어를 그대로 읽음(폴백).
-                if ja_count[0] == 0:
-                    fallback = (ko_text[0] or response or "").strip()
-                    if fallback and jp_queue is not None:
-                        jp_queue.put(fallback)
-                # 대화 기록을 한국어만으로 정리 — 마커/일본어가 히스토리에 누적되지 않게.
-                if ko_text[0].strip():
-                    try:
-                        hist = self.llm_client.conversation_history
-                        if hist and hist[-1].get("role") == "assistant":
-                            hist[-1]["content"] = ko_text[0].strip()
-                    except Exception:
-                        pass
-
-            # ── 공통 후처리 ──
-            display_text = (ko_text[0] if speak_ja else (response or "")).strip()
+            display_text = (response or "").strip()
 
             # 스트리밍 완료 후 처리
             if response and self.gui:
-                # 메시지 완료 (스트리밍 버블이 시작됐을 때만)
                 if streaming_started[0]:
                     self.gui.finish_last_message()
-
-                # 생각 중 표시 해제 (텍스트가 이미 표시되었으므로)
                 self.gui.set_thinking(False)
 
                 if display_text:
-                    # 상태 추적기에 AI 메시지 추적 (표시된 한국어 기준)
+                    # 상태 추적기에 AI 메시지 추적
                     if self.state_tracker:
                         self.state_tracker.track_ai_message(display_text)
 
@@ -1229,14 +1060,21 @@ class JarvisApp:
                     if self.unity_communicator and self.response_analyzer:
                         self._send_unity_response(display_text)
 
-                # 단일언어 모드만 여기서 TTS 시작. 일본어 모드는 소비자 스레드가 진행 중.
-                if not speak_ja and self.voice_synthesis:
-                    tts_thread = threading.Thread(
+                # ── TTS ──
+                if voice_agent_on:
+                    # 음성 에이전트가 한국어 답변을 바탕으로 캐릭터 일본어 대사를 생성·발화
+                    threading.Thread(
+                        target=self._voice_agent_and_speak,
+                        args=(message, display_text, my_gen),
+                        daemon=True,
+                    ).start()
+                elif self.voice_synthesis and self.tts_enabled:
+                    # 레거시: 답변 텍스트를 그대로 낭독
+                    threading.Thread(
                         target=self._speak_with_lipsync,
                         args=(response, my_gen),
-                        daemon=True
-                    )
-                    tts_thread.start()
+                        daemon=True,
+                    ).start()
             elif not response:
                 if self.gui:
                     self.gui.set_thinking(False)
@@ -1250,61 +1088,31 @@ class JarvisApp:
             # start 를 발행했으면 반드시 end 를 균형있게 발행 (예외/실패 경로 포함).
             if streaming_started[0]:
                 self._push_visualize("llm_streaming", {"phase": "end"})
-            # 일본어 TTS 소비자 종료 신호 (정상/예외 모두) — 미전송 시 스레드가 영구 대기.
-            if speak_ja and jp_queue is not None:
-                try:
-                    jp_queue.put_nowait(None)
-                except Exception:
-                    pass
 
-    def _japanese_tts_consumer(self, jp_queue, gen=None):
-        """일본어 문장 큐를 받아 순차적으로 TTS 재생 (스트리밍 조기 발화).
+    def _tts_system_prompt(self) -> str:
+        """음성 에이전트가 쓸 TTS 시스템 프롬프트(설정 값 또는 기본값)."""
+        sp = (self.config.get("tts", {}) or {}).get("system_prompt", "")
+        if isinstance(sp, str) and sp.strip():
+            return sp.strip()
+        return DEFAULT_TTS_SYSTEM_PROMPT
 
-        _llm_chat_thread 가 '일본어 발음' 모드에서 시작한다. 큐에서 문장을 하나씩
-        꺼내 GPT-SoVITS 로 동기 재생하므로, 첫 문장은 LLM 이 뒷문장을 생성하는 동안
-        먼저 발화된다. None 을 받으면 종료한다.
-        gen: 이 소비자의 TTS 세대. self._tts_gen 이 더 커지면(새 메시지) 즉시 멈춘다(barge-in).
-        """
-        import queue as _q
-        started = False
-        stop = False
+    def _voice_agent_and_speak(self, user_message: str, answer: str, gen=None):
+        """음성 에이전트로 캐릭터 일본어 대사를 생성한 뒤 TTS 로 발화(별도 스레드).
+        gen 세대가 바뀌면(새 메시지) 생성/발화하지 않는다(barge-in)."""
+        if gen is not None and self._tts_gen != gen:
+            return
+        if not self.tts_enabled or not self.voice_synthesis or self.voice_agent is None:
+            return
         try:
-            while not stop:
-                if gen is not None and self._tts_gen != gen:   # 새 메시지로 세대 변경 → 옛 응답 발화 중단
-                    break
-                first = jp_queue.get()         # 블로킹 — 첫 문장 대기
-                if first is None:
-                    break
-                # 이미 큐에 쌓인 문장을 모두 끌어모아 한 번에 합성한다. 그러면 voice.py 내부
-                # generate/play 파이프라인이 문장 사이를 끊김 없이 이어주어(다음 문장을 합성하는
-                # 동안 현재 문장 재생) 발화 사이 공백이 사라진다. 첫 발화는 보통 1문장이라 지연 유지.
-                batch = [first]
-                while True:
-                    try:
-                        nxt = jp_queue.get_nowait()
-                    except _q.Empty:
-                        break
-                    if nxt is None:
-                        stop = True
-                        break
-                    batch.append(nxt)
-                if gen is not None and self._tts_gen != gen:   # get() 대기 중 세대가 바뀌었을 수 있음
-                    break
-                if not self.tts_enabled or not self.voice_synthesis:
-                    continue   # 비활성화 상태여도 종료 신호까지 큐를 비운다
-                text = " ".join(batch)
-                if not started:
-                    self._push_visualize("tts_playback", {"phase": "start", "text": text})
-                    started = True
-                try:
-                    self.voice_synthesis.speak(text, async_mode=False)
-                    if self.lipsync_handler:
-                        self._handle_lipsync(text)
-                except Exception as e:
-                    self.logger.error(f"일본어 TTS 재생 오류: {e}")
-        finally:
-            if started:
-                self._push_visualize("tts_playback", {"phase": "end"})
+            line = self.voice_agent.generate_line(user_message, answer)
+        except Exception as e:
+            self.logger.error(f"음성 에이전트 생성 오류: {e}")
+            line = ""
+        if not line:
+            return
+        if gen is not None and self._tts_gen != gen:   # 생성 도중 새 메시지로 대체됨
+            return
+        self._speak_with_lipsync(line, gen)
 
     def _speak_with_lipsync(self, text: str, gen=None):
         """TTS 및 립싱크 처리 (별도 스레드에서 실행).

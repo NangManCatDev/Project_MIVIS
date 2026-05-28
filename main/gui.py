@@ -7,6 +7,8 @@ from typing import Optional, Callable, Dict, Any
 from datetime import datetime
 import threading
 
+from .voice_agent import DEFAULT_TTS_SYSTEM_PROMPT
+
 # JARVIS 색상 팔레트
 COLORS = {
     'bg_dark': '#0a0a0a',
@@ -994,16 +996,16 @@ class SettingsWindow:
         )
         self.tts_model_combo.pack(anchor='w', pady=(0, 15))
 
-        # 일본어로 발음 (GPT-SoVITS 전용)
-        # 답변 텍스트는 한국어로 표시하되 음성만 일본어로 출력. LLM 이 한국어/일본어를
-        # 함께 생성하므로(번역기 미사용) 캐릭터 말투가 유지된다.
-        self.tts_speak_japanese_var = tk.BooleanVar(
-            value=tts_config.get("speak_in_japanese", False)
+        # 음성 에이전트 (GPT-SoVITS 전용)
+        # 화면에는 한국어 답변을 표시하고, 음성은 별도 '음성 에이전트'가 아래 'TTS 시스템
+        # 프롬프트'의 캐릭터로 일본어 대사를 따로 생성해 발화한다(한국어는 발화하지 않음).
+        self.tts_voice_agent_var = tk.BooleanVar(
+            value=tts_config.get("voice_agent", tts_config.get("speak_in_japanese", False))
         )
-        self.tts_speak_japanese_check = tk.Checkbutton(
+        self.tts_voice_agent_check = tk.Checkbutton(
             inner,
-            text="일본어로 발음 (한국어로 답변, 음성만 일본어)",
-            variable=self.tts_speak_japanese_var,
+            text="음성 에이전트 (화면=한국어, 음성=캐릭터 일본어 대사)",
+            variable=self.tts_voice_agent_var,
             bg=COLORS['bg_panel'],
             fg=COLORS['neon_blue'],
             selectcolor=COLORS['bg_accent'],
@@ -1012,17 +1014,43 @@ class SettingsWindow:
             font=('Consolas', 10),
             anchor='w'
         )
-        self.tts_speak_japanese_check.pack(anchor='w', pady=(0, 15))
+        self.tts_voice_agent_check.pack(anchor='w', pady=(0, 10))
 
-        # TTS 타입 변경 시 모델 선택 / 일본어 발음 활성화·비활성화
+        # TTS 시스템 프롬프트 (음성 에이전트가 쓰는 캐릭터/지시 프롬프트 — 사용자가 편집)
+        tts_prompt_label = tk.Label(
+            inner,
+            text="TTS 시스템 프롬프트:",
+            bg=COLORS['bg_panel'],
+            fg=COLORS['text_primary'],
+            font=('Consolas', 10),
+            anchor='w'
+        )
+        tts_prompt_label.pack(anchor='w', pady=(0, 5))
+        self.tts_prompt_text = scrolledtext.ScrolledText(
+            inner,
+            height=7,
+            wrap=tk.WORD,
+            bg=COLORS['bg_accent'],
+            fg=COLORS['text_primary'],
+            insertbackground=COLORS['text_primary'],
+            font=('Consolas', 9),
+            relief=tk.FLAT
+        )
+        self.tts_prompt_text.pack(fill=tk.X, pady=(0, 15))
+        _tts_sp = tts_config.get("system_prompt", "")
+        self.tts_prompt_text.insert(
+            "1.0", _tts_sp if (isinstance(_tts_sp, str) and _tts_sp.strip()) else DEFAULT_TTS_SYSTEM_PROMPT
+        )
+
+        # TTS 타입 변경 시 모델 선택 / 음성 에이전트 활성화·비활성화
         def on_tts_type_change(event=None):
             is_sovits = self.tts_type_var.get() == "gpt-sovits"
             if is_sovits:
                 self.tts_model_combo.config(state="readonly" if model_names else "disabled")
             else:
                 self.tts_model_combo.config(state="disabled")
-            # 일본어 발음은 GPT-SoVITS 일 때만 의미가 있다 (pyttsx3 는 언어 전환 불가).
-            self.tts_speak_japanese_check.config(state="normal" if is_sovits else "disabled")
+            # 음성 에이전트(일본어 발화)는 GPT-SoVITS 일 때만 의미가 있다.
+            self.tts_voice_agent_check.config(state="normal" if is_sovits else "disabled")
 
         tts_type_combo.bind('<<ComboboxSelected>>', on_tts_type_change)
         
@@ -2185,11 +2213,16 @@ class SettingsWindow:
             tts_config = {
                 "type": tts_type,
                 "enabled": self.tts_output_enabled_var.get(),
-                # 일본어 발음은 GPT-SoVITS 일 때만 적용 (app 측에서도 type 으로 게이트).
-                "speak_in_japanese": (
-                    self.tts_speak_japanese_var.get()
-                    if hasattr(self, 'tts_speak_japanese_var') and tts_type == "gpt-sovits"
+                # 음성 에이전트(캐릭터 일본어 발화)는 GPT-SoVITS 일 때만 적용 (app 측에서도 type 으로 게이트).
+                "voice_agent": (
+                    self.tts_voice_agent_var.get()
+                    if hasattr(self, 'tts_voice_agent_var') and tts_type == "gpt-sovits"
                     else False
+                ),
+                # TTS 시스템 프롬프트(음성 에이전트가 쓰는 캐릭터/지시 프롬프트)
+                "system_prompt": (
+                    self.tts_prompt_text.get("1.0", tk.END).strip()
+                    if hasattr(self, 'tts_prompt_text') else ""
                 )
             }
 

@@ -50,6 +50,12 @@ class LLMClient:
             return f"{self.system_prompt}{system_suffix}"
         return self.system_prompt
     
+    def complete(self, system_prompt: str, user_content: str,
+                 max_tokens: int = 300, temperature: float = 0.8) -> str:
+        """대화 기록·도구 없이 1회성 보조 생성(예: 음성 에이전트).
+        기본 구현은 미지원('') — 제공자별 클라이언트에서 오버라이드한다."""
+        return ""
+
     def reset_conversation(self):
         """대화 기록 초기화"""
         self.conversation_history = []
@@ -122,6 +128,22 @@ class OpenAILLMClient(LLMClient):
             logger.error(f"OpenAI 클라이언트 초기화 실패: {e}")
             return False
     
+    def complete(self, system_prompt: str, user_content: str,
+                 max_tokens: int = 300, temperature: float = 0.8) -> str:
+        """대화 기록·도구 없이 1회성 호출(음성 에이전트 등 보조 생성용)."""
+        try:
+            resp = self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "system", "content": system_prompt},
+                          {"role": "user", "content": user_content}],
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            return (resp.choices[0].message.content or "").strip()
+        except Exception as e:
+            logger.error(f"complete 오류: {e}")
+            return ""
+
     def chat(self, message: str) -> Optional[str]:
         """OpenAI와 대화"""
         try:
