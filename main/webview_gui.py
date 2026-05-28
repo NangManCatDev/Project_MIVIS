@@ -14,7 +14,7 @@ from typing import Optional, Callable, Dict, Any
 
 import webview
 
-from .gui import SettingsWindow
+from .settings_window import SettingsWindow
 
 logger = logging.getLogger(__name__)
 

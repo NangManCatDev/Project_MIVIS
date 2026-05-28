@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 import uvicorn
 
-from .gui import SettingsWindow
+from .settings_window import SettingsWindow
 from .webview_gui import JsApi
 
 logger = logging.getLogger(__name__)
