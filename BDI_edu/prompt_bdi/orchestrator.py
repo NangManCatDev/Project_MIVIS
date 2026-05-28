@@ -116,6 +116,50 @@ class PromptBDIOrchestrator:
                               KNOWLEDGE=knowledge, QUESTION=question,
                               MODEL_ANSWER=model_answer, USER_ANSWER=user_answer)
 
+    # ── 오답 3단계 에스컬레이션 (우선순위 2) ─────────────────────
+    def escalate(self, stage: int, question: str, model_answer: str,
+                 user_answer: str, unit_id: Optional[int] = None) -> Dict[str, Any]:
+        """오답 시 단계별 유도. stage 1=힌트, 2=유도질문, 3=직접설명.
+        stage 1·2 는 정답을 노출하지 않는다(프롬프트가 보장)."""
+        knowledge = self.knowledge.build_context(unit_id) if unit_id else ""
+        fb = {1: "조금만 더 생각해볼까? 핵심 인물이나 시기를 떠올려봐.",
+              2: "비슷한 사건이 그 전후로 있었지? 그것과 연결해보면?",
+              3: f"정답은 다음과 같아: {model_answer}"}
+        return self.nodes.run("escalate", fallback={"message": fb.get(stage, fb[3])},
+                              STAGE=str(stage), QUESTION=question,
+                              MODEL_ANSWER=model_answer, USER_ANSWER=user_answer,
+                              KNOWLEDGE=knowledge)
+
+    # ── AI 선제 발화 — 세션 진입 (우선순위 2) ────────────────────
+    def proactive_opener(self, belief: BeliefState) -> Dict[str, Any]:
+        """세션 진입 직후 약점·목표 기반 선제 발화. Intention 을 명시한다."""
+        weak = ", ".join(f"{u}단원 {self.knowledge.unit_name(u)}" for u in belief.weak_units)
+        nxt = (belief.weak_units[0] if belief.weak_units
+               else next((u for u in range(1, 8) if u not in belief.units_visited), 1))
+        fb_msg = (f"{nxt}단원 {self.knowledge.unit_name(nxt)}부터 가볍게 점검해볼까? "
+                  "'퀴즈 내줘'라고 하면 바로 시작할게.")
+        return self.nodes.run("proactive_opener", fallback={"message": fb_msg, "suggested_unit": nxt},
+                              DIAGNOSED=str(belief.diagnosed),
+                              TARGET_GRADE=str(belief.target_grade or ""),
+                              WEAK_UNITS=weak or "아직 약점 데이터 없음",
+                              NEXT_UNIT=f"{nxt}단원 {self.knowledge.unit_name(nxt)}",
+                              UNIT_LIST=self.knowledge.unit_list_text())
+
+    # ── 단원 포커스 진입 안내 (우선순위 3) ───────────────────────
+    def unit_focus_message(self, belief: BeliefState, unit_id: int) -> Dict[str, Any]:
+        """단원 사이드바에서 단원 선택 시, 해당 단원 진입 안내 + Belief 기반 시작점."""
+        name = self.knowledge.unit_name(unit_id)
+        u = self.knowledge.units.get(unit_id)
+        summary = (u.summary[:600] if (u and u.summary) else "")
+        mastery = belief.unit_mastery.get(unit_id)
+        fb = f"{unit_id}단원 {name} 시작하자. 핵심 개념부터 짚고 퀴즈로 점검할게. 틀려도 괜찮아."
+        return self.nodes.run("unit_focus", fallback={"message": fb},
+                              UNIT_ID=str(unit_id), UNIT_NAME=name,
+                              KNOWLEDGE_SUMMARY=summary,
+                              MASTERY=("%.0f" % mastery if mastery is not None else "미측정"),
+                              DIAGNOSED=str(belief.diagnosed),
+                              TARGET_GRADE=str(belief.target_grade or ""))
+
     # ── 진단평가 문항 생성(콜드스타트) ───────────────────────────
     def generate_diagnostic(self, distribution: Dict[int, int], level: str = "simhwa",
                             seed_bank: Optional[SeedBank] = None) -> List[Dict[str, Any]]:

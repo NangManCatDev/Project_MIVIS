@@ -1275,6 +1275,8 @@ def _prompt_bdi_enabled() -> bool:
 
 _prompt_orch = None                    # PromptBDIOrchestrator (지연 초기화)
 _prompt_beliefs: Dict[str, Any] = {}   # user_id -> BeliefState (세션 단위)
+# 오답 에스컬레이션 시도 추적(전이 상태): user_id -> {"qkey":str, "attempts":int}
+_quiz_attempts: Dict[str, Dict[str, Any]] = {}
 
 _DESIRE_TO_INTENTION = {
     "study_unit": "qa", "take_quiz": "quiz",
@@ -1350,14 +1352,24 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str
         except Exception as e:
             logger.warning(f"Belief 저장 실패({user_id}): {e}")
 
+    # 퀴즈 데이터 정규화 — 프런트 createQuizHTML 구조화 분기가 쓰도록 보강
+    quiz_data = res.get("quiz_data")
+    if quiz_data:
+        quiz_data = dict(quiz_data)
+        quiz_data["success"] = True
+        quiz_data.setdefault("quiz_type", quiz_data.get("type", "objective"))
+        if unit_key:
+            quiz_data.setdefault("unit_id", unit_key)
+
     return {
         "success": True,
         "final_answer": answer,
         "intention": intention,
         "refined_input": res.get("debug", {}).get("refined", question),
-        "result": {"type": "quiz" if desire == "take_quiz" else "answer"},
+        "result": {"type": "quiz" if desire == "take_quiz" else "answer",
+                   "quiz_data": quiz_data},
         "suggestions": [],
-        "quiz_data": res.get("quiz_data"),
+        "quiz_data": quiz_data,
         "bdi_assessment": {
             "prompt_bdi": True,
             "desire": desire,
@@ -2056,6 +2068,295 @@ def _save_grading_to_db(data: "SubjectiveGradingInput", score: float, is_correct
         logger.warning(f"채점 결과 DB 저장 실패: {str(e)}")
 
 
+# ==== 우선순위 2: 오답 3단계 에스컬레이션 + AI 선제 발화 ====
+_CIRCLED_NUM = {"①": 1, "②": 2, "③": 3, "④": 4, "⑤": 5}
+
+
+def _answer_choice_num(s: Optional[str]) -> Optional[int]:
+    """답안 문자열에서 보기 번호(1~5) 추출. ①~⑤ 또는 선두 숫자."""
+    if not s:
+        return None
+    t = str(s).strip()
+    for ch, n in _CIRCLED_NUM.items():
+        if ch in t:
+            return n
+    import re as _re
+    m = _re.match(r"\s*(\d)", t)
+    if m and 1 <= int(m.group(1)) <= 5:
+        return int(m.group(1))
+    return None
+
+
+class QuizAnswerInput(BaseModel):
+    question: str
+    user_answer: str
+    model_answer: str
+    q_type: str = "objective"          # objective | subjective
+    unit_id: Optional[str] = None
+    reference: Optional[str] = None
+    user_id: Optional[str] = "default"
+
+
+@app.post("/api/quiz/answer")
+def quiz_answer(data: QuizAnswerInput, authorization: Optional[str] = Header(None)):
+    """퀴즈 답안 채점 + 오답 3단계 에스컬레이션.
+
+    오답 시 정답을 즉시 공개하지 않는다: 1차 힌트 → 2차 유도질문 → 3차 직접설명.
+    정답이거나 3차에 도달하면 reveal=true 로 정답을 공개하고 결과를 DB 에 저장한다.
+    """
+    user_id = data.user_id or "default"
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1]
+        email = get_email_from_token(token)
+        if email:
+            user_id = email
+    is_student = "@" in user_id and user_id != "default"
+
+    question = (data.question or "").strip()
+    user_ans = (data.user_answer or "").strip()
+    unit_id_int = int(data.unit_id) if (data.unit_id and str(data.unit_id).isdigit()) else None
+
+    # 채점
+    score = 0.0
+    feedback = ""
+    if data.q_type == "subjective":
+        try:
+            orch = _get_prompt_orchestrator()
+            g = orch.grade(question, data.model_answer, user_ans, unit_id=unit_id_int)
+            score = float(g.get("score", 0) or 0)
+            feedback = g.get("feedback", "") or ""
+            is_correct = score >= 0.7
+        except Exception as e:
+            logger.error(f"주관식 채점 실패: {e}")
+            score, is_correct = 0.0, False
+    else:
+        un, cn = _answer_choice_num(user_ans), _answer_choice_num(data.model_answer)
+        is_correct = (un is not None and cn is not None and un == cn)
+        score = 1.0 if is_correct else 0.0
+
+    # 시도 상태 (질문이 바뀌면 리셋)
+    qkey = str(abs(hash(question)))
+    st = _quiz_attempts.get(user_id)
+    if not st or st.get("qkey") != qkey:
+        st = {"qkey": qkey, "attempts": 0}
+        _quiz_attempts[user_id] = st
+
+    unit_name = UNIT_KEYWORDS.get(str(unit_id_int), {}).get("name", "미분류") if unit_id_int else "미분류"
+
+    def _persist(correct: bool):
+        if is_student and unit_id_int:
+            try:
+                save_quiz_result(user_id, str(unit_id_int), unit_name, question,
+                                 user_ans, data.model_answer, correct, score, feedback)
+            except Exception as e:
+                logger.warning(f"퀴즈 결과 저장 실패: {e}")
+
+    if is_correct:
+        _quiz_attempts.pop(user_id, None)
+        _persist(True)
+        return {"correct": True, "stage": "correct", "reveal": True,
+                "answer": data.model_answer,
+                "message": feedback or "정답이야! 잘했어. 다음으로 넘어가볼까?",
+                "score": score, "can_retry": False}
+
+    # 오답 → 에스컬레이션
+    st["attempts"] += 1
+    attempt = st["attempts"]
+    orch = _get_prompt_orchestrator()
+    if attempt < 3:
+        stage = attempt  # 1=힌트, 2=유도질문
+        msg = orch.escalate(stage, question, data.model_answer, user_ans, unit_id=unit_id_int)
+        return {"correct": False, "stage": "hint" if stage == 1 else "leading",
+                "reveal": False, "can_retry": True, "attempt": attempt,
+                "message": msg.get("message", "조금만 더 생각해볼까?")}
+    # 3차 — 직접 설명 + 정답 공개
+    msg = orch.escalate(3, question, data.model_answer, user_ans, unit_id=unit_id_int)
+    _quiz_attempts.pop(user_id, None)
+    _persist(False)
+    return {"correct": False, "stage": "explain", "reveal": True,
+            "answer": data.model_answer, "can_retry": False, "attempt": attempt,
+            "message": msg.get("message", f"정답은 {data.model_answer} 야.")}
+
+
+@app.get("/api/proactive/opener")
+def proactive_opener(authorization: Optional[str] = Header(None)):
+    """세션 진입 직후 AI 선제 발화. 약점·목표 기반으로 먼저 말을 건다."""
+    user_id = "default"
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1]
+        email = get_email_from_token(token)
+        if email:
+            user_id = email
+    from prompt_bdi.state import BeliefState
+    from prompt_bdi import belief_store
+    belief = None
+    if "@" in user_id and user_id != "default":
+        try:
+            conn = get_student_db_connection(user_id)
+            try:
+                belief = belief_store.load_belief(conn)
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"opener Belief 로드 실패: {e}")
+    belief = belief or BeliefState()
+    try:
+        orch = _get_prompt_orchestrator()
+        res = orch.proactive_opener(belief)
+        return {"success": True, "message": res.get("message", ""),
+                "suggested_unit": res.get("suggested_unit"),
+                "diagnosed": belief.diagnosed}
+    except Exception as e:
+        logger.error(f"선제 발화 생성 실패: {e}")
+        return {"success": False, "message": "", "suggested_unit": None,
+                "diagnosed": belief.diagnosed}
+
+
+# ==== 우선순위 3: 단원 네비게이션 사이드바 ====
+_MASTERY_PCT = {"excellent": 90, "good": 70, "fair": 50, "weak": 30, "unknown": 0}
+
+
+def _weakness_label(progress: float, has_data: bool) -> str:
+    if not has_data:
+        return "미측정"
+    if progress < 50:
+        return "약"
+    if progress < 70:
+        return "중"
+    return "강"
+
+
+@app.get("/api/units/overview")
+def units_overview(authorization: Optional[str] = Header(None)):
+    """단원별 진행도·숙련도·신뢰구간·취약도·마지막 학습일 + AI 추천 단원."""
+    user_id = "default"
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1]
+        email = get_email_from_token(token)
+        if email:
+            user_id = email
+    is_student = "@" in user_id and user_id != "default"
+
+    diag: Dict[int, Dict[str, float]] = {}
+    prog: Dict[int, Dict[str, Any]] = {}
+    diagnosed = False
+    recommended = None
+    if is_student:
+        try:
+            conn = get_student_db_connection(user_id)
+            try:
+                row = conn.execute(
+                    "SELECT id FROM diagnostic_sessions WHERE status='completed' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    diagnosed = True
+                    for r in conn.execute(
+                        "SELECT unit_id, mastery, ci_low, ci_high FROM diagnostic_mastery WHERE session_id=?",
+                        (row["id"],),
+                    ):
+                        diag[int(r["unit_id"])] = {"mastery": r["mastery"], "ci_low": r["ci_low"], "ci_high": r["ci_high"]}
+                for r in conn.execute(
+                    "SELECT unit_id, mastery_level, last_studied FROM unit_progress"
+                ):
+                    if str(r["unit_id"]).isdigit():
+                        prog[int(r["unit_id"])] = {"mastery_level": r["mastery_level"], "last_studied": r["last_studied"]}
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"units overview 조회 실패: {e}")
+        # AI 추천 단원: 진단 약점 우선, 없으면 unit_progress 요약의 next_recommended
+        weak = sorted(u for u, d in diag.items() if d["mastery"] < 50)
+        if weak:
+            recommended = weak[0]
+        else:
+            summary = get_unit_progress_summary(user_id)
+            nr = summary.get("next_recommended")
+            recommended = int(nr) if nr and str(nr).isdigit() else None
+
+    units = []
+    for uid in range(1, 8):
+        name = UNIT_KEYWORDS.get(str(uid), {}).get("name", f"{uid}단원")
+        has_ci = uid in diag
+        if has_ci:
+            mastery = round(diag[uid]["mastery"], 1)
+            ci_low, ci_high = diag[uid]["ci_low"], diag[uid]["ci_high"]
+            progress = mastery
+            has_data = True
+        else:
+            ml = prog.get(uid, {}).get("mastery_level", "unknown")
+            progress = _MASTERY_PCT.get(ml, 0)
+            mastery, ci_low, ci_high = progress, None, None
+            has_data = uid in prog
+        last_studied = (prog.get(uid, {}).get("last_studied") or "")[:10]
+        units.append({
+            "unit_id": uid, "unit_name": name,
+            "progress": progress, "mastery": mastery,
+            "ci_low": ci_low, "ci_high": ci_high, "has_ci": has_ci,
+            "weakness": _weakness_label(progress, has_data),
+            "last_studied": last_studied,
+            "recommended": (uid == recommended),
+        })
+    return {"success": True, "diagnosed": diagnosed,
+            "recommended_unit": recommended, "units": units}
+
+
+class UnitFocusInput(BaseModel):
+    unit_id: int
+
+
+@app.post("/api/unit/focus")
+def unit_focus(data: UnitFocusInput, authorization: Optional[str] = Header(None)):
+    """단원 선택 시 세션 포커스 전환(채팅 컨텍스트 유지). 진행 중 퀴즈는 강제 종료(거부권)."""
+    uid = int(data.unit_id)
+    if not (1 <= uid <= 7):
+        raise HTTPException(status_code=400, detail="단원 번호는 1~7 이어야 합니다.")
+    user_id = "default"
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1]
+        email = get_email_from_token(token)
+        if email:
+            user_id = email
+    is_student = "@" in user_id and user_id != "default"
+
+    from prompt_bdi.state import BeliefState
+    from prompt_bdi import belief_store
+    belief = None
+    if is_student:
+        try:
+            conn = get_student_db_connection(user_id)
+            try:
+                belief = belief_store.load_belief(conn)
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"focus Belief 로드 실패: {e}")
+    belief = belief or _prompt_beliefs.get(user_id) or BeliefState()
+
+    # 거부권/스킵: 진행 중이던 오답 에스컬레이션 강제 종료
+    _quiz_attempts.pop(user_id, None)
+    belief.visit_unit(uid)  # current_unit + units_visited 갱신
+    _prompt_beliefs[user_id] = belief
+    if is_student:
+        try:
+            conn = get_student_db_connection(user_id)
+            try:
+                belief_store.save_belief(conn, belief)
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"focus Belief 저장 실패: {e}")
+
+    name = UNIT_KEYWORDS.get(str(uid), {}).get("name", f"{uid}단원")
+    try:
+        orch = _get_prompt_orchestrator()
+        res = orch.unit_focus_message(belief, uid)
+        message = res.get("message", "")
+    except Exception as e:
+        logger.error(f"단원 포커스 메시지 생성 실패: {e}")
+        message = f"{uid}단원 {name} 시작하자. 핵심부터 짚고 퀴즈로 점검할게."
+    return {"success": True, "unit_id": uid, "unit_name": name, "message": message}
+
+
 @app.get("/progress")
 def get_progress(authorization: Optional[str] = Header(None)):
     """학생의 단원별 학습 현황 조회"""
@@ -2213,9 +2514,40 @@ def chat_page():
                 display: flex;
                 flex-direction: column;
             }
+            /* 📚 우측 단원 네비게이션 */
+            .unit-sidebar {
+                width: 300px; background:#fff; border-left:2px solid #dee2e6;
+                display:flex; flex-direction:column; overflow:hidden;
+            }
+            .unit-nav-header {
+                background:#f1f5f9; color:#475569; font-weight:700;
+                padding:10px 12px; font-size:13px; border-bottom:1px solid #e5e7eb; flex-shrink:0;
+            }
+            .unit-nav-list { flex:1; overflow-y:auto; padding:8px; }
+            .unit-nav-empty { font-size:12px; color:#94a3b8; padding:10px; text-align:center; }
+            .unit-card {
+                border:1px solid #e5e7eb; border-radius:10px; padding:9px 10px; margin-bottom:7px;
+                cursor:pointer; background:#fff; transition:all .15s;
+            }
+            .unit-card:hover { background:#f8fafc; border-color:#c7d2fe; }
+            .unit-card.active { border-color:#667eea; box-shadow:0 0 0 2px rgba(102,126,234,.18); }
+            .unit-card-top { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+            .unit-card-name { font-size:12.5px; font-weight:600; color:#1f2937; line-height:1.3; }
+            .unit-badge { font-size:10px; font-weight:700; padding:1px 6px; border-radius:10px; flex-shrink:0; }
+            .unit-badge.강 { background:#e7f0ea; color:#3f7a5a; }
+            .unit-badge.중 { background:#f3eede; color:#8a6d3b; }
+            .unit-badge.약 { background:#f5e6e6; color:#9b5050; }
+            .unit-badge.미측정 { background:#f1f5f9; color:#64748b; }
+            .unit-bar { height:7px; background:#eef2f7; border-radius:5px; overflow:hidden; margin:6px 0 4px; }
+            .unit-bar > span { display:block; height:100%; background:#667eea; }
+            .unit-bar.약 > span { background:#d99a9a; }
+            .unit-bar.중 > span { background:#d8b878; }
+            .unit-bar.강 > span { background:#86b89c; }
+            .unit-meta { font-size:10.5px; color:#94a3b8; display:flex; justify-content:space-between; gap:6px; }
+            .unit-rec { font-size:10px; color:#4f46e5; font-weight:700; margin-top:3px; }
             /* 📚 참고 자료(PDF) 패널 */
             .pdf-ref-header {
-                background:#eef2ff; color:#3730a3; font-weight:700;
+                background:#f1f5f9; color:#475569; font-weight:700;
                 padding:10px 12px; font-size:13px; border-bottom:1px solid #e5e7eb;
             }
             .pdf-ref-hint { font-size:11px; color:#64748b; padding:6px 12px 4px; }
@@ -2401,14 +2733,14 @@ def chat_page():
             .quiz-title {
                 font-weight: bold;
                 font-size: 16px;
-                color: #333;
+                color: #334155;
                 margin-bottom: 15px;
-                border-bottom: 2px solid #007bff;
+                border-bottom: 2px solid #667eea;
                 padding-bottom: 8px;
             }
-            
+
             .quiz-question {
-                color: #0066cc;
+                color: #334155;
                 font-size: 15px;
                 font-weight: 500;
                 margin-bottom: 15px;
@@ -2438,22 +2770,22 @@ def chat_page():
             }
             
             .quiz-option.selected {
-                background: #fff3cd;
-                border-color: #ffc107;
+                background: #eef1f8;
+                border-color: #c7d2fe;
             }
-            
+
             .quiz-option.correct {
-                background: #d4edda;
-                border-color: #28a745;
+                background: #e7f0ea;
+                border-color: #a9cdb8;
             }
-            
+
             .quiz-option.incorrect {
-                background: #f8d7da;
-                border-color: #dc3545;
+                background: #f5e6e6;
+                border-color: #e0b4b4;
             }
-            
+
             .quiz-option-number {
-                background: #007bff;
+                background: #667eea;
                 color: white;
                 border-radius: 50%;
                 width: 24px;
@@ -2468,11 +2800,11 @@ def chat_page():
             }
             
             .quiz-option.correct .quiz-option-number {
-                background: #28a745;
+                background: #5a9e78;
             }
-            
+
             .quiz-option.incorrect .quiz-option-number {
-                background: #dc3545;
+                background: #c06868;
             }
             
             .quiz-result {
@@ -2491,15 +2823,15 @@ def chat_page():
             }
             
             .quiz-feedback.correct {
-                background: #d4edda;
-                border: 1px solid #c3e6cb;
-                color: #155724;
+                background: #e7f0ea;
+                border: 1px solid #a9cdb8;
+                color: #3f7a5a;
             }
-            
+
             .quiz-feedback.incorrect {
-                background: #f8d7da;
-                border: 1px solid #f5c6cb;
-                color: #721c24;
+                background: #f5e6e6;
+                border: 1px solid #e0b4b4;
+                color: #9b5050;
             }
             
             .quiz-answer {
@@ -2735,15 +3067,15 @@ def chat_page():
         /* 좌측 디버그/학습분석 사이드바 — 흰색 + 우측 실선 */
         .debug-sidebar { background:#fafbfc !important; color:#1f2937 !important;
                          border-left:none !important; border-right:1px solid #e2e8f0 !important; }
-        .debug-sidebar-header { background:#eef2ff !important; color:#3730a3 !important; border-bottom:1px solid #e5e7eb !important; }
+        .debug-sidebar-header { background:#f1f5f9 !important; color:#475569 !important; border-bottom:1px solid #e5e7eb !important; }
         .debug-info, .debug-item { background:#fff !important; color:#1f2937 !important; border-left:2px solid #667eea !important; }
         .debug-item strong, .debug-item label, .assessment-item strong { color:#475569 !important; }
         .debug-item span, .debug-info span, .assessment-item span { color:#1f2937 !important; }
         .debug-log { background:#f1f5f9 !important; color:#334155 !important; border:1px solid #e5e7eb !important; }
         .assessment-section { background:#fff !important; border:1px solid #e5e7eb !important; }
-        .assessment-section-title { background:#eef2ff !important; color:#3730a3 !important; border-bottom:1px solid #e5e7eb !important; }
+        .assessment-section-title { background:#f1f5f9 !important; color:#475569 !important; border-bottom:1px solid #e5e7eb !important; }
         .assessment-item { background:transparent !important; color:#1f2937 !important; border-bottom:1px solid #f0f2f5 !important; }
-        .assessment-tag { background:#eef2ff !important; color:#3730a3 !important; border:1px solid #c7d2fe !important; }
+        .assessment-tag { background:#eef1f8 !important; color:#475569 !important; border:1px solid #dbe1f3 !important; }
         .assessment-tag.weak { background:#fee2e2 !important; color:#991b1b !important; border-color:#fca5a5 !important; }
         .assessment-tag.ok { background:#d1fae5 !important; color:#065f46 !important; border-color:#6ee7b7 !important; }
         /* 중앙 채팅 영역 */
@@ -2778,6 +3110,46 @@ def chat_page():
         .login-card input::placeholder, .login-input::placeholder { color:#94a3b8 !important; }
         .login-submit-btn { background:#667eea !important; color:#fff !important; border:1px solid #667eea !important; }
         .login-error { color:#dc2626 !important; }
+        /* ── 우측 단원 네비게이션 (다크 [class*="-sidebar"]/[class$="-card"] 다시 라이트로) ── */
+        .unit-sidebar { background:#fff !important; border-left:1px solid #e2e8f0 !important; color:#1f2937 !important; }
+        .unit-nav-header, .pdf-ref-header { background:#f1f5f9 !important; color:#475569 !important;
+            border-bottom:1px solid #e5e7eb !important; letter-spacing:0 !important; text-transform:none !important; }
+        .unit-nav-empty, .unit-meta { color:#94a3b8 !important; }
+        .unit-card { background:#fff !important; border:1px solid #e5e7eb !important; color:#1f2937 !important; }
+        .unit-card:hover { background:#f8fafc !important; border-color:#c7d2fe !important; }
+        .unit-card.active { border-color:#667eea !important; box-shadow:0 0 0 2px rgba(102,126,234,.18) !important; }
+        .unit-card-name { color:#1f2937 !important; }
+        .unit-rec { color:#4f46e5 !important; }
+        .unit-bar { background:#eef2f7 !important; }
+        .unit-bar > span { background:#667eea !important; }
+        .unit-bar.약 > span { background:#d99a9a !important; }
+        .unit-bar.중 > span { background:#d8b878 !important; }
+        .unit-bar.강 > span { background:#86b89c !important; }
+        .unit-badge.강 { background:#e7f0ea !important; color:#3f7a5a !important; }
+        .unit-badge.중 { background:#f3eede !important; color:#8a6d3b !important; }
+        .unit-badge.약 { background:#f5e6e6 !important; color:#9b5050 !important; }
+        .unit-badge.미측정 { background:#f1f5f9 !important; color:#64748b !important; }
+
+        /* ── 퀴즈 — 라이트 톤 (다크 .quiz-*/teal/pink override) ── */
+        .quiz-container, [class*="quiz"] { background:#fff !important; border:1px solid #e5e7eb !important;
+            border-left:2px solid #667eea !important; color:#1f2937 !important; }
+        .quiz-title { color:#334155 !important; border-bottom:2px solid #667eea !important; }
+        .quiz-question { color:#334155 !important; }
+        .quiz-option { background:#f8fafc !important; border:1px solid #e5e7eb !important; color:#1f2937 !important; }
+        .quiz-option:hover { background:#eef1f8 !important; border-color:#c7d2fe !important; color:#1f2937 !important; }
+        .quiz-option.selected { background:#eef1f8 !important; border-color:#c7d2fe !important; color:#1f2937 !important; }
+        .quiz-option.correct { background:#e7f0ea !important; border-color:#a9cdb8 !important; color:#3f7a5a !important; }
+        .quiz-option.incorrect, .quiz-option.wrong { background:#f5e6e6 !important; border-color:#e0b4b4 !important; color:#9b5050 !important; }
+        .quiz-option-number, .message.bot .quiz-option-number { background:#667eea !important; color:#fff !important; }
+        .quiz-option.correct .quiz-option-number { background:#5a9e78 !important; }
+        .quiz-option.incorrect .quiz-option-number { background:#c06868 !important; }
+        .quiz-result { background:#fff !important; border:1px solid #e5e7eb !important; }
+        .quiz-feedback.correct { background:#e7f0ea !important; border:1px solid #a9cdb8 !important; color:#3f7a5a !important; }
+        .quiz-feedback.incorrect { background:#f5e6e6 !important; border:1px solid #e0b4b4 !important; color:#9b5050 !important; }
+        .quiz-answer { background:#f1f5f9 !important; border:1px solid #e5e7eb !important; color:#1f2937 !important; }
+        .quiz-subjective-input { background:#fff !important; color:#1f2937 !important; border:1px solid #cbd5e1 !important; }
+        .quiz-next-btn, .quiz-submit-btn { background:#667eea !important; color:#fff !important; border:1px solid #667eea !important; }
+
         /* 드래그 선택 가독성 */
         ::selection { background:rgba(125,211,252,0.6) !important; color:#1f2937 !important; }
         ::-moz-selection { background:rgba(125,211,252,0.6) !important; color:#1f2937 !important; }
@@ -2899,8 +3271,16 @@ def chat_page():
                 <div class="loading" id="loading">AI가 답변을 생성하고 있습니다...</div>
 
                 <div class="input-area">
-                    <input type="text" id="user-input" placeholder="한국사 질문을 입력하세요..." />
+                    <input type="text" id="user-input" placeholder="답하거나, 모르면 '모름'이라고 적어도 돼." />
                     <button class="send-btn" id="send-btn">전송</button>
+                </div>
+            </div>
+
+            <!-- 우측 사이드바: 단원 네비게이션 (클릭=세션 포커스 전환) -->
+            <div class="unit-sidebar" id="unit-sidebar">
+                <div class="unit-nav-header">📚 단원 네비게이션</div>
+                <div class="unit-nav-list" id="unit-nav-list">
+                    <div class="unit-nav-empty">불러오는 중…</div>
                 </div>
             </div>
         </div>
@@ -2940,6 +3320,7 @@ def chat_page():
                     adminLinks[i].style.display = accessToken ? "inline-block" : "none";
                 }
                 loadPdfList();
+                loadUnitOverview();
                 if (!skipWelcome) {
                     generateWelcomeMessage();
                 }
@@ -3076,6 +3457,8 @@ def chat_page():
 
                     renderSuggestions(result.suggestions, chatBox);
                     chatBox.scrollTop = chatBox.scrollHeight;
+                    // 세션 진입 직후 AI 선제 발화 (약점·목표 기반)
+                    fireProactiveOpener();
                 })
                 .catch(function(err) {
                     if (err === "401") return;
@@ -3087,6 +3470,7 @@ def chat_page():
                     msgDiv.className = "message bot";
                     msgDiv.textContent = (currentUserEmail || "") + "님, 환영합니다! 질문을 입력해주세요.";
                     chatBox.appendChild(msgDiv);
+                    fireProactiveOpener();
                 });
             }
 
@@ -3420,9 +3804,127 @@ def chat_page():
                 }
 
                 chatBox.scrollTop = chatBox.scrollHeight;
+                return messageDiv;
             }
 
-            
+            // ── AI 선제 발화: 침묵 넛지(약 25초) + 세션 진입 발화 ──
+            var SILENCE_MS = 25000;
+            var silenceTimer = null, silenceIdx = 0, silenceCount = 0;
+            var silenceNudges = [
+                "어디서 막히는지 알려줄래? 같이 풀어보자.",
+                "방금 내용 중 헷갈리는 부분 있어?",
+                "다른 각도로 다시 설명해줄까?",
+                "원하면 관련 퀴즈로 점검해볼까? '퀴즈 내줘'라고 해봐."
+            ];
+            function clearSilenceTimer() { if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; } }
+            function scheduleSilence() {
+                if (!accessToken) return;
+                silenceTimer = setTimeout(fireSilenceNudge, SILENCE_MS);
+            }
+            function bumpSilenceTimer() { clearSilenceTimer(); silenceCount = 0; scheduleSilence(); }
+            function fireSilenceNudge() {
+                silenceTimer = null;
+                var appEl = document.getElementById("app-container");
+                if (!appEl || appEl.style.display === "none" || document.hidden) return;
+                var sendBtnEl = document.getElementById("send-btn");
+                if (sendBtnEl && sendBtnEl.disabled) return;  // 응답 대기 중이면 보류
+                addMessage(silenceNudges[silenceIdx % silenceNudges.length], "bot");
+                silenceIdx++; silenceCount++;
+                if (silenceCount < 2) scheduleSilence();  // 최대 2회까지만 부드럽게 넛지
+            }
+
+            // 세션 진입 직후 선제 발화 (약점·목표 기반, LLM)
+            function fireProactiveOpener() {
+                if (!accessToken) return;
+                fetch("/api/proactive/opener", { headers: { "Authorization": "Bearer " + accessToken } })
+                  .then(function(r){ return r.json(); })
+                  .then(function(d){
+                      if (d && d.message) {
+                          var sug = [];
+                          if (d.suggested_unit) {
+                              sug = [{ text: "📝 " + d.suggested_unit + "단원 퀴즈", action: d.suggested_unit + "단원 퀴즈 내줘" },
+                                     { text: "📖 " + d.suggested_unit + "단원 설명", action: d.suggested_unit + "단원 알려줘" }];
+                          }
+                          addMessage(d.message, "bot", sug);
+                      }
+                      bumpSilenceTimer();
+                  })
+                  .catch(function(){ bumpSilenceTimer(); });
+            }
+
+            // ── 우측 단원 네비게이션 ────────────────────────────
+            var activeUnitId = null;
+            function escapeUnit(s){ return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+            function loadUnitOverview() {
+                if (!accessToken) return;
+                fetch("/api/units/overview", { headers: { "Authorization": "Bearer " + accessToken } })
+                  .then(function(r){ return r.json(); })
+                  .then(function(d){ renderUnitNav(d); })
+                  .catch(function(){});
+            }
+            function renderUnitNav(d) {
+                var listEl = document.getElementById("unit-nav-list");
+                if (!listEl) return;
+                var units = (d && d.units) || [];
+                if (units.length === 0) { listEl.innerHTML = '<div class="unit-nav-empty">단원 정보 없음</div>'; return; }
+                listEl.innerHTML = "";
+                units.forEach(function(u){
+                    var w = u.weakness || "미측정";
+                    var pct = Math.max(0, Math.min(100, u.progress || 0));
+                    var ciTxt;
+                    if (u.has_ci && u.ci_low != null && u.ci_high != null) {
+                        ciTxt = Math.round(u.mastery) + " ±" + Math.round((u.ci_high - u.ci_low) / 2);
+                    } else {
+                        ciTxt = Math.round(u.progress || 0) + "";
+                    }
+                    var card = document.createElement("div");
+                    card.className = "unit-card" + (u.unit_id === activeUnitId ? " active" : "");
+                    card.setAttribute("data-unit", u.unit_id);
+                    var html = '<div class="unit-card-top">' +
+                        '<span class="unit-card-name">' + u.unit_id + '. ' + escapeUnit(u.unit_name) + '</span>' +
+                        '<span class="unit-badge ' + w + '">' + w + '</span></div>' +
+                        '<div class="unit-bar ' + w + '"><span style="width:' + pct + '%"></span></div>' +
+                        '<div class="unit-meta"><span>숙련도 ' + ciTxt + '</span><span>' + (u.last_studied || '미학습') + '</span></div>' +
+                        (u.recommended ? '<div class="unit-rec">⭐ AI 추천 단원</div>' : '');
+                    card.innerHTML = html;
+                    card.addEventListener("click", function(){ focusUnit(u.unit_id); });
+                    listEl.appendChild(card);
+                });
+            }
+            var lastFocusMsg = null;   // 직전 단원 진입 메시지 DOM (교체/중복 방지)
+            var focusReqId = 0;
+            function focusUnit(unitId) {
+                if (!accessToken) return;
+                if (unitId === activeUnitId) return;  // 같은 단원 재클릭 무시 → 도배 방지
+                activeUnitId = unitId;
+                var myReq = ++focusReqId;
+                var cards = document.querySelectorAll('.unit-card');
+                for (var i = 0; i < cards.length; i++) {
+                    cards[i].classList.toggle('active', parseInt(cards[i].getAttribute('data-unit')) === unitId);
+                }
+                clearSilenceTimer();  // 진행 중 흐름 중단(거부권) — 서버에서 퀴즈 에스컬레이션도 종료
+                var headers = { "Content-Type": "application/json", "Authorization": "Bearer " + accessToken };
+                fetch("/api/unit/focus", { method:"POST", headers: headers, body: JSON.stringify({ unit_id: unitId }) })
+                  .then(function(r){ return r.json(); })
+                  .then(function(d){
+                      if (myReq !== focusReqId) return;  // 더 최근 클릭이 있으면 이 응답 폐기
+                      if (d && d.message) {
+                          clearSuggestions();
+                          // 직전 진입 메시지가 아직 마지막이면 교체(연타 시 인삿말 누적 방지)
+                          if (lastFocusMsg && lastFocusMsg.parentNode &&
+                              lastFocusMsg === lastFocusMsg.parentNode.lastElementChild) {
+                              lastFocusMsg.parentNode.removeChild(lastFocusMsg);
+                          }
+                          lastFocusMsg = addMessage(d.message, "bot",
+                              [{ text: "📝 " + unitId + "단원 퀴즈", action: unitId + "단원 퀴즈 내줘" },
+                               { text: "📖 핵심 설명", action: unitId + "단원 핵심 설명해줘" }]);
+                      }
+                      bumpSilenceTimer();
+                  })
+                  .catch(function(){ bumpSilenceTimer(); });
+            }
+
+
             // 퀴즈 HTML 생성 함수
             function createQuizHTML(quizContent, quizData) {
                 var question = '';
@@ -3603,164 +4105,149 @@ def chat_page():
 
 
             
-            // 퀴즈 답안 선택 함수
+            // 퀴즈 답안 선택 함수 (오답 3단계 에스컬레이션: 힌트→유도→설명)
             function selectQuizOption(selectedOption) {
-                console.log('답안 선택됨:', selectedOption);
-                
                 var quizContainer = selectedOption.closest('.quiz-container');
-                var correctAnswer = parseInt(quizContainer.getAttribute('data-correct-answer'));
-                var selectedAnswer = parseInt(selectedOption.getAttribute('data-option'));
+                if (quizContainer.getAttribute('data-locked') === '1') return;
+
+                var correctNum = quizContainer.getAttribute('data-correct-answer') || '';
+                var selectedNum = selectedOption.getAttribute('data-option');
                 var allOptions = quizContainer.querySelectorAll('.quiz-option');
                 var resultDiv = quizContainer.querySelector('.quiz-result');
                 var feedbackDiv = quizContainer.querySelector('.quiz-feedback');
+                var answerDiv = quizContainer.querySelector('.quiz-answer');
                 var nextBtn = quizContainer.querySelector('.quiz-next-btn');
-                
-                console.log('정답 번호:', correctAnswer);
-                console.log('선택한 답안:', selectedAnswer);
-                
-                // 모든 옵션 비활성화
-                allOptions.forEach(function(option) {
-                    option.style.pointerEvents = 'none';
-                    option.classList.remove('selected', 'correct', 'incorrect');
-                });
-                
-                // 선택된 옵션 표시
+                var qEl = quizContainer.querySelector('.quiz-question');
+                var question = qEl ? qEl.textContent : '';
+                var unitId = quizContainer.getAttribute('data-unit-id') || '';
+                var refEnc = quizContainer.getAttribute('data-reference') || '';
+                var reference = refEnc ? decodeURIComponent(refEnc) : '';
+
+                bumpSilenceTimer();
+                allOptions.forEach(function(o){ o.classList.remove('selected'); o.style.pointerEvents = 'none'; });
                 selectedOption.classList.add('selected');
-                
-                // 정답 표시
-                var correctOption = quizContainer.querySelector('[data-option="' + correctAnswer + '"]');
-                if (correctOption) {
-                    correctOption.classList.add('correct');
-                }
-                
-                // 정답/오답 판정
-                if (selectedAnswer === correctAnswer) {
-                    selectedOption.classList.add('correct');
-                    feedbackDiv.innerHTML = '<div class="feedback-correct">✅ 정답입니다!</div>';
-                    feedbackDiv.className = 'quiz-feedback correct';
-                } else {
-                    selectedOption.classList.add('incorrect');
-                    feedbackDiv.innerHTML = '<div class="feedback-incorrect">❌ 틀렸습니다. 정답은 ' + correctAnswer + '번입니다.</div>';
-                    feedbackDiv.className = 'quiz-feedback incorrect';
-                }
-                
-                // 결과 표시
-                resultDiv.style.display = 'block';
-                nextBtn.style.display = 'block';
-                
-                console.log('결과 표시 완료');
+
+                var headers = { 'Content-Type': 'application/json' };
+                if (accessToken) headers['Authorization'] = 'Bearer ' + accessToken;
+                var payload = { question: question, user_answer: selectedNum, model_answer: correctNum,
+                                q_type: 'objective', unit_id: unitId || null,
+                                reference: reference || null, user_id: currentUserEmail || 'default' };
+
+                fetch('/api/quiz/answer', { method: 'POST', headers: headers, body: JSON.stringify(payload) })
+                  .then(function(r){ return r.json(); })
+                  .then(function(d){
+                      resultDiv.style.display = 'block';
+                      feedbackDiv.innerHTML = '<div class="feedback-detail">' + (d.message || '') + '</div>';
+                      if (d.correct) {
+                          selectedOption.classList.add('correct');
+                          feedbackDiv.className = 'quiz-feedback correct';
+                          if (answerDiv) answerDiv.style.display = 'none';
+                          nextBtn.style.display = 'block';
+                          quizContainer.setAttribute('data-locked', '1');
+                          addDebugLog('객관식 정답');
+                      } else if (d.can_retry) {
+                          // 오답 1·2차 — 정답 비공개, 재선택 허용
+                          selectedOption.classList.add('incorrect');
+                          feedbackDiv.className = 'quiz-feedback incorrect';
+                          if (answerDiv) answerDiv.style.display = 'none';
+                          nextBtn.style.display = 'none';
+                          addDebugLog('객관식 오답 ' + d.attempt + '차 (' + d.stage + ') — 다시 시도');
+                          setTimeout(function(){
+                              allOptions.forEach(function(o){ o.style.pointerEvents = 'auto'; o.classList.remove('incorrect','selected'); });
+                          }, 1400);
+                      } else {
+                          // 3차 — 직접 설명 + 정답 공개
+                          selectedOption.classList.add('incorrect');
+                          feedbackDiv.className = 'quiz-feedback incorrect';
+                          var co = quizContainer.querySelector('[data-option="' + correctNum + '"]');
+                          if (co) co.classList.add('correct');
+                          if (answerDiv) answerDiv.style.display = 'block';
+                          nextBtn.style.display = 'block';
+                          quizContainer.setAttribute('data-locked', '1');
+                          addDebugLog('객관식 3차 — 정답 공개');
+                      }
+                      var cb = document.getElementById('chat-box'); if (cb) cb.scrollTop = cb.scrollHeight;
+                  })
+                  .catch(function(e){
+                      resultDiv.style.display = 'block';
+                      var ok = String(selectedNum) === String(correctNum);
+                      selectedOption.classList.add(ok ? 'correct' : 'incorrect');
+                      feedbackDiv.innerHTML = ok ? '✅ 정답!' : '❌ 다시 생각해봐.';
+                      feedbackDiv.className = 'quiz-feedback ' + (ok ? 'correct' : 'incorrect');
+                      nextBtn.style.display = 'block';
+                      quizContainer.setAttribute('data-locked', '1');
+                  });
             }
             
             // 주관식 답안 제출 함수
             function submitSubjectiveAnswer(button) {
                 var quizContainer = button.closest('.quiz-container');
+                if (quizContainer.getAttribute('data-locked') === '1') return;
                 var textarea = quizContainer.querySelector('.quiz-subjective-input');
                 var userAnswer = textarea ? textarea.value.trim() : '';
                 var resultDiv = quizContainer.querySelector('.quiz-result');
                 var feedbackDiv = quizContainer.querySelector('.quiz-feedback');
+                var answerDiv = quizContainer.querySelector('.quiz-answer');
                 var nextBtn = quizContainer.querySelector('.quiz-next-btn');
                 var answerContent = quizContainer.querySelector('.quiz-answer-content');
-                var question = quizContainer.querySelector('.quiz-question').textContent;
+                var qEl = quizContainer.querySelector('.quiz-question');
+                var question = qEl ? qEl.textContent : '';
                 var modelAnswer = answerContent ? answerContent.textContent : '';
-                
-                // reference 정보 가져오기 (문제 생성 시 사용된 참고 자료)
-                var reference = '';
-                var referenceAttr = quizContainer.getAttribute('data-reference');
-                if (referenceAttr) {
-                    reference = decodeURIComponent(referenceAttr);
-                }
-                
-                if (!userAnswer) {
-                    alert('답을 작성해주세요.');
-                    return;
-                }
-                
-                // 답안 제출 버튼 비활성화 및 로딩 표시
-                button.disabled = true;
-                textarea.disabled = true;
-                button.textContent = '채점 중...';
-                
-                // 사용자 답안 표시
-                var userAnswerDiv = document.createElement('div');
-                userAnswerDiv.className = 'quiz-user-answer';
-                userAnswerDiv.innerHTML = '<div class="quiz-answer-label">제출한 답안:</div><div class="quiz-answer-content">' + userAnswer + '</div>';
-                resultDiv.insertBefore(userAnswerDiv, answerContent.parentElement);
-                
-                // 서버에 채점 요청 (reference 포함)
+                var refEnc = quizContainer.getAttribute('data-reference') || '';
+                var reference = refEnc ? decodeURIComponent(refEnc) : '';
+                var unitId = quizContainer.getAttribute('data-unit-id') || '';
+
+                if (!userAnswer) { alert('답을 작성해주세요.'); return; }
+                bumpSilenceTimer();
+                button.disabled = true; textarea.disabled = true; button.textContent = '채점 중...';
+
                 var headers = { "Content-Type": "application/json" };
-                if (accessToken) {
-                    headers["Authorization"] = "Bearer " + accessToken;
-                }
-                
-                var gradingPayload = {
-                    question: question,
-                    user_answer: userAnswer,
-                    model_answer: modelAnswer,
-                    user_id: currentUserEmail || "default"
-                };
+                if (accessToken) headers["Authorization"] = "Bearer " + accessToken;
+                var payload = { question: question, user_answer: userAnswer, model_answer: modelAnswer,
+                                q_type: 'subjective', unit_id: unitId || null,
+                                reference: reference || null, user_id: currentUserEmail || "default" };
 
-                // unit_id가 있으면 포함
-                var unitIdAttr = quizContainer.getAttribute('data-unit-id');
-                if (unitIdAttr) {
-                    gradingPayload.unit_id = unitIdAttr;
-                }
-
-                // reference가 있으면 포함
-                if (reference) {
-                    gradingPayload.reference = reference;
-                    addDebugLog('채점 요청: 참고 자료 포함 (' + reference.length + '자)');
-                } else {
-                    addDebugLog('채점 요청: 참고 자료 없음 (경고)');
-                }
-                
-                fetch("/grade/subjective", {
-                    method: "POST",
-                    headers: headers,
-                    body: JSON.stringify(gradingPayload)
-                })
-                .then(function(response) {
-                    return response.json();
-                })
-                .then(function(data) {
-                    // 결과 표시
+                fetch("/api/quiz/answer", { method: "POST", headers: headers, body: JSON.stringify(payload) })
+                .then(function(response) { return response.json(); })
+                .then(function(d) {
                     resultDiv.style.display = 'block';
-                    nextBtn.style.display = 'block';
-                    
-                    if (data.success) {
-                        var score = Math.round((data.score || 0) * 100);
-                        var isCorrect = data.is_correct || false;
-                        var feedback = data.feedback || '';
-                        
-                        // 점수 및 피드백 표시
-                        var scoreText = '점수: ' + score + '점';
-                        var resultText = isCorrect ? '✅ 정답입니다!' : '❌ 다시 확인해주세요.';
-                        
-                        feedbackDiv.innerHTML = '<div class="feedback-score">' + scoreText + '</div>' +
-                                               '<div class="feedback-result">' + resultText + '</div>' +
-                                               '<div class="feedback-detail">' + (feedback || '') + '</div>';
-                        feedbackDiv.className = 'quiz-feedback ' + (isCorrect ? 'correct' : 'incorrect');
-                        
-                        addDebugLog('주관식 채점 완료: ' + score + '점 (' + (isCorrect ? '정답' : '오답') + ')');
-                    } else {
-                        // 채점 실패 시 기본 메시지
-                        feedbackDiv.innerHTML = '<div class="feedback-submitted">✅ 답안이 제출되었습니다. 모범답안을 확인해주세요.</div>';
+                    feedbackDiv.innerHTML = '<div class="feedback-detail">' + (d.message || '') + '</div>';
+                    if (d.correct) {
                         feedbackDiv.className = 'quiz-feedback correct';
-                        addDebugLog('채점 실패: ' + (data.error || '알 수 없는 오류'));
+                        if (answerDiv) answerDiv.style.display = 'block';
+                        nextBtn.style.display = 'block';
+                        quizContainer.setAttribute('data-locked', '1');
+                        button.textContent = '답안 제출';
+                        addDebugLog('주관식 정답');
+                    } else if (d.can_retry) {
+                        // 오답 1·2차 — 모범답안 비공개, 재시도 허용
+                        feedbackDiv.className = 'quiz-feedback incorrect';
+                        if (answerDiv) answerDiv.style.display = 'none';
+                        nextBtn.style.display = 'none';
+                        textarea.disabled = false; button.disabled = false;
+                        button.textContent = '다시 제출 (' + d.attempt + '/3)';
+                        try { textarea.focus(); } catch (e) {}
+                        addDebugLog('주관식 오답 ' + d.attempt + '차 (' + d.stage + ') — 다시 시도');
+                    } else {
+                        // 3차 — 직접 설명 + 모범답안 공개
+                        feedbackDiv.className = 'quiz-feedback incorrect';
+                        if (answerDiv) answerDiv.style.display = 'block';
+                        nextBtn.style.display = 'block';
+                        quizContainer.setAttribute('data-locked', '1');
+                        button.textContent = '답안 제출';
+                        addDebugLog('주관식 3차 — 모범답안 공개');
                     }
-                    
-                    button.textContent = '답안 제출';
+                    var cb = document.getElementById('chat-box'); if (cb) cb.scrollTop = cb.scrollHeight;
                 })
                 .catch(function(error) {
-                    // 네트워크 오류 시 기본 메시지
-                    resultDiv.style.display = 'block';
-                    nextBtn.style.display = 'block';
-                    feedbackDiv.innerHTML = '<div class="feedback-submitted">✅ 답안이 제출되었습니다. 모범답안을 확인해주세요.</div>';
-                    feedbackDiv.className = 'quiz-feedback correct';
-                    button.textContent = '답안 제출';
-                    addDebugLog('채점 네트워크 오류: ' + error.message);
+                    resultDiv.style.display = 'block'; nextBtn.style.display = 'block';
+                    feedbackDiv.innerHTML = '<div class="feedback-submitted">답안이 제출되었습니다.</div>';
+                    feedbackDiv.className = 'quiz-feedback';
+                    if (answerDiv) answerDiv.style.display = 'block';
+                    textarea.disabled = false; button.disabled = false; button.textContent = '답안 제출';
+                    quizContainer.setAttribute('data-locked', '1');
+                    addDebugLog('주관식 채점 네트워크 오류: ' + error.message);
                 });
-                
-                console.log('주관식 답안 제출 및 채점 요청 완료');
             }
             
             // 다음 퀴즈 함수
@@ -3880,6 +4367,7 @@ def chat_page():
 
                 // 이전 제안 칩 제거
                 clearSuggestions();
+                clearSilenceTimer();  // 사용자 활동 — 침묵 넛지 보류
 
                 startDebugging();
                 addDebugLog("sendMessage 함수 호출됨");
@@ -4114,6 +4602,8 @@ def chat_page():
                 })
                 .finally(function() {
                     setSending(false);  // 성공·실패 모두 잠금 해제
+                    bumpSilenceTimer(); // 응답 후 침묵 타이머 재시작
+                    loadUnitOverview(); // 단원 진행도 갱신
                 });
             }
 
@@ -4130,6 +4620,8 @@ def chat_page():
                             sendMessage();
                         }
                     });
+                    // 입력 중에는 침묵 넛지 보류
+                    userInput.addEventListener("input", function() { clearSilenceTimer(); });
                 }
                 
                 // 전송 버튼 이벤트 리스너
