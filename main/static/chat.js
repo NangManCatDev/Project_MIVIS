@@ -78,9 +78,47 @@ function loadNaverMaps(clientId) {
     document.head.appendChild(script);
 }
 
+// ─── LaTeX 수식 렌더 (KaTeX) ────────────────────────────────────────────────
+// 마크다운 전에 수식 구간(\[..\], $$..$$, \(..\), $..$)을 KaTeX HTML 로 렌더해 두고
+// 자리표시자로 치환한다. marked 가 \( \[ 의 백슬래시를 먹어 구분자가 깨지는 것도 함께 회피.
+// (자리표시자는 영숫자라 marked/DOMPurify 가 건드리지 않음 → 정화 후 원래 HTML 로 복원.)
+function _renderMath(tex, displayMode) {
+    if (typeof katex === 'undefined') return null;
+    try {
+        return katex.renderToString(tex.trim(), {
+            displayMode: displayMode, throwOnError: false, output: 'html'
+        });
+    } catch (e) { return null; }
+}
+
+function protectMath(text, store) {
+    if (typeof katex === 'undefined' || !text) return text;
+    function put(html) {
+        var key = 'ZZKTX' + store.length + 'ZZ';
+        store.push({ key: key, html: html });
+        return key;
+    }
+    function repl(re, display) {
+        text = text.replace(re, function (m, tex) {
+            var h = _renderMath(tex, display);
+            return h ? put(h) : m;          // 렌더 실패 시 원문 유지
+        });
+    }
+    repl(/\\\[([\s\S]+?)\\\]/g, true);      // \[ ... \]  (블록)
+    repl(/\$\$([\s\S]+?)\$\$/g, true);       // $$ ... $$  (블록)
+    repl(/\\\(([\s\S]+?)\\\)/g, false);      // \( ... \)  (인라인)
+    // $ ... $ (인라인) — 통화/오탐 방지: 공백으로 시작·끝 금지, 줄바꿈 불가
+    repl(/\$(?!\s)([^\$\n]+?)(?<!\s)\$/g, false);
+    return text;
+}
+
 // ─── 메시지 포맷 ────────────────────────────────────────────────────────────
 function formatMessage(text) {
     if (!text) return '';
+
+    // 수식 보호(마크다운 전) — KaTeX 렌더 결과를 자리표시자로 치환
+    var mathStore = [];
+    text = protectMath(text, mathStore);
 
     // [[MAP:...]] 패턴을 지도 placeholder로 교체
     var mapPlaceholders = {};
@@ -122,6 +160,11 @@ function formatMessage(text) {
             '<div class="map-loading">지도를 불러오는 중...</div>' +
             '</div>';
         safe = safe.replace('<MAP_PLACEHOLDER id="' + mapId + '">', mapHtml);
+    });
+
+    // 수식 자리표시자를 KaTeX HTML 로 복원 (정화 후 — KaTeX 출력은 신뢰)
+    mathStore.forEach(function (m) {
+        safe = safe.split(m.key).join(m.html);
     });
 
     return safe;
