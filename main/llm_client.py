@@ -204,7 +204,7 @@ class OpenAILLMClient(LLMClient):
             # 도구를 호출하면 결과를 넣어 LLM 을 다시 부르고, 더 부를 도구가 없을 때(최종 텍스트)
             # 까지 반복한다. 매 라운드 tools 를 넘겨야 open_web_page 다음에 read_web_page 후
             # 요약 같은 다단계 행동이 가능하다. (무한루프 방지 — 최대 _MAX_TOOL_ROUNDS 회)
-            _MAX_TOOL_ROUNDS = 5
+            _MAX_TOOL_ROUNDS = 6
             final_text = ""
             for _round in range(_MAX_TOOL_ROUNDS):
                 stream = self.client.chat.completions.create(
@@ -259,8 +259,26 @@ class OpenAILLMClient(LLMClient):
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
                                      "name": function_name, "content": function_result})
             else:
-                # 최대 라운드 도달 — 마지막 텍스트라도 사용
-                final_text = text_this or final_text
+                # 최대 라운드 도달. 마지막 라운드까지 도구만 부르고 텍스트가 없으면, 도구 없이
+                # 한 번 더 호출해 '최종 답변'을 강제로 받아낸다(빈 응답='실패' 방지).
+                final_text = text_this
+                if not final_text.strip():
+                    try:
+                        stream2 = self.client.chat.completions.create(
+                            model=self.model,
+                            messages=messages,
+                            temperature=0.7,
+                            max_tokens=500,
+                            stream=True,
+                        )
+                        for chunk in stream2:
+                            d = chunk.choices[0].delta
+                            if d.content:
+                                final_text += d.content
+                                if on_chunk:
+                                    on_chunk(d.content)
+                    except Exception as e:
+                        logger.warning("최종 답변 강제 호출 실패: %s", e)
 
             # 대화 기록에 추가
             self._remember("assistant", final_text)
