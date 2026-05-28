@@ -48,6 +48,22 @@ function stopBackend() { if (pyProc) { try { pyProc.kill(); } catch (e) {} pyPro
 app.on('render-process-gone', (e, wc, d) => console.error('[render-process-gone]', d));
 app.on('child-process-gone', (e, d) => console.error('[child-process-gone]', d));
 
+// webview 안의 사이트가 window.open / target=_blank / 팝업으로 '새 최상위 창'을 열어
+// JARVIS UI 전체를 덮어버리는 것을 막는다. 새 창은 항상 거부하고, 진짜 http(s) URL 이면
+// 같은 webview 안에서 이동시킨다(탭 밖으로 튀어나오지 않게). webview 타입에만 적용.
+app.on('web-contents-created', (event, contents) => {
+  try {
+    if (contents.getType && contents.getType() === 'webview') {
+      contents.setWindowOpenHandler(({ url }) => {
+        if (url && /^https?:\/\//i.test(url)) {
+          try { contents.loadURL(url); } catch (e) {}
+        }
+        return { action: 'deny' };
+      });
+    }
+  } catch (e) {}
+});
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1500, height: 900, backgroundColor: '#030C12',
