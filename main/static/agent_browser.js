@@ -115,6 +115,25 @@
         '      return ok;',
         '    } catch(e){ return false; }',
         '  };',
+        '  window.__jvExtractText = function(){',
+        '    function clean(el){',
+        '      var c = el.cloneNode(true);',
+        '      var sel = "script,style,noscript,nav,header,footer,aside,iframe,form,button,[role=navigation],.toc,#toc,.navbox,ins,.adsbygoogle,figure,figcaption,.mw-editsection";',
+        '      var junk = c.querySelectorAll(sel);',
+        '      for(var i=0;i<junk.length;i++){ try{ junk[i].remove(); }catch(e){} }',
+        '      return (c.innerText||"").replace(/\\n{3,}/g,"\\n\\n").trim();',
+        '    }',
+        '    var SEL = [".mw-parser-output","#mw-content-text","article","main","[role=main]","#content","#article",".article",".entry-content","#bodyContent"];',
+        '    var root=null, best=0, i, el, L;',
+        '    for(i=0;i<SEL.length;i++){ el=document.querySelector(SEL[i]); if(el){ L=(el.innerText||"").length; if(L>best){best=L; root=el;} } }',
+        '    if(!root || best<800){',
+        '      var ps=document.querySelectorAll("p"), m=new Map(), bestC=null, bestS=0, k, t, par, s;',
+        '      for(k=0;k<ps.length;k++){ t=(ps[k].innerText||"").trim(); if(t.length<40) continue; par=ps[k].parentElement; if(!par) continue; s=(m.get(par)||0)+t.length; m.set(par,s); if(s>bestS){bestS=s; bestC=par;} }',
+        '      if(bestC) root=bestC;',
+        '    }',
+        '    var title=document.title||"";',
+        '    return title + "\\n\\n" + clean(root||document.body);',
+        '  };',
         '  return true;',
         '})();'
     ].join('\n');
@@ -252,7 +271,9 @@
             function extract() {
                 try {
                     wv.executeJavaScript(
-                        '(document.title||"") + "\\n\\n" + ((document.body && document.body.innerText) || "")',
+                        // 본문만 추출(메뉴·각주·동영상 임베드·광고·관련 링크 제거). 미주입 시 폴백.
+                        '(window.__jvExtractText ? window.__jvExtractText() : ' +
+                        '((document.title||"") + "\\n\\n" + ((document.body && document.body.innerText) || "")))',
                         false
                     ).then(function (txt) {
                         // RAG(서버측 청킹·임베딩)를 위해 넉넉히 넘긴다. LLM 에 들어가는 양은

@@ -19,10 +19,27 @@ logger = logging.getLogger(__name__)
 _EMBED_MODEL = "text-embedding-3-small"
 _CHUNK_CHARS = 800          # 청크 크기(대략)
 _CHUNK_OVERLAP = 150        # 매우 긴 문단을 슬라이딩 분할할 때 겹침
-_TOP_K = 6                  # 검색해 넣을 청크 수
-_CTX_CHAR_BUDGET = 6000     # top-k 합산 글자 예산(컨텍스트 보호)
+_TOP_K = 8                  # 검색해 넣을 청크 수
+_CTX_CHAR_BUDGET = 9000     # top-k 합산 글자 예산(관련 본문을 넉넉히 — 큰 컨텍스트 모델 권장)
 _MAX_EMBED_CHARS = 60000    # 임베딩 비용/시간 보호: 이 글자수까지만 청킹
 _CACHE_MAX = 8              # 세션 캐시에 보관할 페이지 수
+
+
+def _is_boilerplate(chunk: str) -> bool:
+    """네비게이션/링크목록/UI 같은 본문 외 청크인지 판단(검색 후보에서 제외)."""
+    s = chunk.strip()
+    if len(s) < 40:
+        return True
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if len(lines) >= 4:
+        short = sum(1 for ln in lines if len(ln) < 15)
+        if short / len(lines) > 0.6:        # 짧은 줄(링크/메뉴 항목) 위주
+            return True
+    noise = (s.count("[편집]") + s.count("목차") + s.count("다음에서 보기")
+             + s.count("바로가기") + s.count("더 보기"))
+    if noise >= 2:
+        return True
+    return False
 
 # key -> (signature, chunks, embeddings)  — 같은 페이지 재읽기 시 재임베딩 방지
 _cache: "Dict[str, Tuple[str, List[str], object]]" = {}
@@ -88,7 +105,7 @@ def retrieve(client, url: str, full_text: str, query: str) -> Optional[str]:
         if cached and cached[0] == sig:
             chunks, embs = cached[1], cached[2]
         else:
-            chunks = _split_chunks(material)
+            chunks = [c for c in _split_chunks(material) if not _is_boilerplate(c)]
             if not chunks:
                 return None
             embs = _embed(client, chunks)
