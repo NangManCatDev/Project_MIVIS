@@ -11,12 +11,16 @@ logger = logging.getLogger(__name__)
 
 
 def _detect_lang(s: str) -> str:
-    """TTS 언어 감지 — 한글 음절 있으면 ko(한자 섞여도), 없고 가나면 ja, 그 외 CJK 한자면 zh.
-    (한국어+한자 텍스트가 zh 로 새어 Chinese g2pw(G2PWModel)를 받다 죽는 것을 막는다)"""
-    if any(0xAC00 <= ord(c) <= 0xD7A3 for c in s):       # 한글 음절
-        return "ko"
+    """TTS 언어 감지 (우선순위: 가나 → 한글 → 한자).
+    - 가나(ひらがな/カタカナ)가 있으면 ja: 한국어엔 가나가 없으므로, 일본어 문장에 한국어
+      단어가 조금 섞여도 일본어로 본다(예: '인공지능은、人間の…' → ja). 이게 없으면 일본어가
+      한국어 엔진으로 처리돼 발음이 안 됨.
+    - 가나 없이 한글이면 ko(한자 섞여도 — 한국어+한자가 zh 로 새어 Chinese g2pw 받다 죽는 것 방지).
+    - 가나·한글 모두 없고 한자만이면 zh."""
     if any((0x3040 <= ord(c) <= 0x309F) or (0x30A0 <= ord(c) <= 0x30FF) for c in s):
         return "ja"
+    if any(0xAC00 <= ord(c) <= 0xD7A3 for c in s):       # 한글 음절
+        return "ko"
     if any(0x4E00 <= ord(c) <= 0x9FFF for c in s):       # CJK 한자(가나·한글 없음)
         return "zh"
     return "ko"
