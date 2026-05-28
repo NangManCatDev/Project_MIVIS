@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
+import re
+from typing import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +22,24 @@ DEFAULT_TTS_SYSTEM_PROMPT = """너는 사용자의 AI 비서 캐릭터다. 친�
 - 오직 일본어로만 말한다. 한글을 단 한 글자도 쓰지 않는다.
 - [한국어 답변]의 핵심 정보를 담는다. 정보가 많으면 충분히, 단순하면 짧게 말한다(정보밀도에 맞춰 길이 조절). 불필요하게 늘이지 않는다.
 - 단순 직역이 아니라, 캐릭터의 성격·인칭·어미가 드러나는 자연스러운 일본어로 옮긴다.
+- 코드·명령어·URL·파일 경로·수식·마크다운 기호(```, `, *, # 등)는 절대 소리 내어 읽지 않는다.
+  코드나 표가 답변에 있으면 그것을 낭독하지 말고, 무엇을 하는지와 결과만 말로 설명한다
+  (예: "コードは画面に書いておいたよ。実行すると合計は5050になるよ").
 - 머리말·설명·따옴표·마크다운 없이, 실제로 말할 대사 그 자체만 출력한다."""
+
+# 음성으로 읽으면 안 되는 부분(코드블록·인라인코드)을 제거하는 필터. 모델이 규칙을 어기고
+# 코드를 포함해도 TTS 가 코드를 한 글자씩 읽는 사고를 막는 안전망이다.
+_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_RE = re.compile(r"`+")
+
+
+def _strip_unspeakable(text: str) -> str:
+    """발화 대사에서 펜스 코드블록·백틱을 제거하고 한 흐름으로 다듬는다."""
+    s = _FENCE_RE.sub(" ", text)               # 펜스 코드블록 통째 제거
+    s = _INLINE_RE.sub("", s)                  # 남은 백틱 제거(내용은 유지)
+    s = re.sub(r"[ \t]*\r?\n[ \t]*", " ", s)   # 줄바꿈 → 공백(코드 줄이 문장으로 쪼개지지 않게)
+    s = re.sub(r"\s{2,}", " ", s)
+    return s.strip()
 
 
 class VoiceAgent:
@@ -67,4 +85,4 @@ class VoiceAgent:
         except Exception as e:
             logger.error("음성 에이전트 생성 실패: %s", e)
             return ""
-        return (line or "").strip()
+        return _strip_unspeakable((line or "").strip())
