@@ -883,7 +883,23 @@ class JarvisApp:
         )
         
         self.logger.info("교통 정보 조회 함수 등록 완료")
-    
+
+    def _register_agent_tools(self):
+        """Main Chat 에이전트 행동 권한 도구 등록 + 등록된 전체 도구 목록 출력.
+        제한은 agent_tools(코드)에서 강제 — 미등록 도구 = 능력 부재."""
+        try:
+            from .agent_tools import register_agent_tools
+            names = register_agent_tools(self.llm_client, self)
+            self.logger.info("에이전트 도구 등록 완료: %s", names)
+        except Exception as e:
+            self.logger.error(f"에이전트 도구 등록 실패: {e}")
+        # 요구사항: 등록된 전체 도구 목록 출력
+        try:
+            all_names = [d.get("name") for d in self.llm_client.function_definitions]
+            self.logger.info(f"LLM 에 등록된 전체 도구 ({len(all_names)}개): {all_names}")
+        except Exception:
+            pass
+
     def _add_calendar_context_to_prompt(self, system_prompt: str) -> str:
         """시스템 프롬프트에 일정 컨텍스트 추가"""
         if not self.calendar_service:
@@ -952,6 +968,8 @@ class JarvisApp:
                 self._register_calendar_functions()
                 # 교통 정보 함수 등록
                 self._register_transport_functions()
+                # Main Chat 에이전트 행동 권한 도구 등록 (코드로 제한 강제)
+                self._register_agent_tools()
                 self.logger.info(f"LLM 클라이언트 초기화 완료 (프롬프트: {prompt_name})")
             else:
                 self.logger.warning("LLM 클라이언트 초기화 실패")
