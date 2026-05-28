@@ -1060,6 +1060,9 @@ class JarvisApp:
         이전 응답의 소비자/립싱크 스레드는 자기 세대가 더 이상 활성이 아님을 보고 멈춘다
         (그래서 두 응답의 합성이 겹쳐 음성이 섞이지 않는다).
         """
+        # 에이전트 RAG 가 query 없이 read_web_page 를 호출할 때 쓸 기본 질의(사용자 질문).
+        self._current_user_message = message
+
         with self._tts_gen_lock:
             self._tts_gen += 1
             my_gen = self._tts_gen

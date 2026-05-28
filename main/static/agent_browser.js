@@ -39,58 +39,81 @@
         '})(1800);'
     ].join('\n');
 
-    // 페이지 안에서 '핵심 근거 문장'을 찾아 색으로 강조하고 그 위치로 스크롤하는 주입 스크립트.
-    // 인라인 스타일만 사용(CSP 의 style-src 영향 없음). pointer-events 변화 없음 = 보기/읽기 전용 유지.
+    // 페이지에서 '핵심 근거 문장'을 찾아 정확한 범위만 강조하고 그 위치로 스크롤하는 주입 스크립트.
+    // 모든 텍스트 노드를 평탄화→정규화(각주 [12]·연속 공백 제거)해 인라인 링크/각주로 노드가
+    // 쪼개진 문장도 찾고, CSS Custom Highlight API 로 DOM 변형 없이 정확한 Range 만 강조한다
+    // (구식 환경 폴백: surroundContents). 완전 일치가 안 되면 앞 28자 접두 매칭으로 한 번 더 시도.
+    // 스타일은 Constructable StyleSheet 로 넣어 페이지 CSP(style-src) 영향을 받지 않는다.
     var HIGHLIGHT_JS = [
         '(function(){',
-        '  if (window.__jvHighlight) return true;',
-        '  function norm(s){ return String(s||"").replace(/\\s+/g," ").trim(); }',
-        '  function styleEl(el, imp){',
-        '    var bg = imp==="high" ? "rgba(255,107,157,0.55)" : imp==="low" ? "rgba(57,197,187,0.16)" : "rgba(57,197,187,0.40)";',
-        '    el.style.backgroundColor = bg;',
-        '    el.style.borderRadius = "3px";',
-        '    el.style.boxShadow = "0 0 0 2px " + bg;',
-        '    el.style.transition = "background-color .35s ease, box-shadow .35s ease";',
-        '    if(imp==="high") el.style.color = "#1a0410";',
+        '  if (window.__jvHL) return true;',
+        '  var styled = false;',
+        '  var RULES = "::highlight(jvh){background:rgba(255,107,157,.55);color:#1a0410;}::highlight(jvm){background:rgba(57,197,187,.40);}::highlight(jvl){background:rgba(57,197,187,.18);}";',
+        '  function ensureStyle(){',
+        '    if (styled) return;',
+        '    try { var sh=new CSSStyleSheet(); sh.replaceSync(RULES);',
+        '          document.adoptedStyleSheets = document.adoptedStyleSheets.concat(sh); styled=true; }',
+        '    catch(e){ try { var st=document.createElement("style"); st.textContent=RULES;',
+        '          (document.head||document.documentElement).appendChild(st); styled=true; } catch(e2){} }',
         '  }',
-        '  window.__jvHighlight = function(quote, importance){',
-        '    var q = String(quote||"").trim(); if(!q) return false;',
-        '    var qn = norm(q); if(qn.length < 4) return false;',
-        '    try {',
-        '      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);',
-        '      var node;',
-        '      while((node = walker.nextNode())){',
-        '        var raw = node.nodeValue; if(!raw || !raw.trim()) continue;',
-        '        var p = node.parentNode; if(!p) continue;',
-        '        var pn = p.nodeName; if(pn==="SCRIPT"||pn==="STYLE"||pn==="MARK") continue;',
-        '        var idx = raw.indexOf(q);',
-        '        if(idx === -1 && norm(raw).indexOf(qn) === -1) continue;',
-        '        var mark = document.createElement("mark"); styleEl(mark, importance);',
-        '        if(idx !== -1){',
-        '          var before = raw.slice(0, idx), after = raw.slice(idx + q.length);',
-        '          mark.textContent = raw.slice(idx, idx + q.length);',
-        '          var frag = document.createDocumentFragment();',
-        '          if(before) frag.appendChild(document.createTextNode(before));',
-        '          frag.appendChild(mark);',
-        '          if(after) frag.appendChild(document.createTextNode(after));',
-        '          p.replaceChild(frag, node);',
-        '        } else { mark.textContent = raw; p.replaceChild(mark, node); }',
-        '        mark.scrollIntoView({behavior:"smooth", block:"center"});',
-        '        return true;',
+        '  function norm(s){ return String(s||"").replace(/\\[\\d+\\]/g,"").replace(/\\s+/g," ").trim(); }',
+        '  function buildFlat(){',
+        '    var nodes=[], starts=[], flat="", cum=0;',
+        '    var w=document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null), n;',
+        '    while((n=w.nextNode())){',
+        '      var p=n.parentNode; if(!p) continue;',
+        '      var pn=p.nodeName; if(pn==="SCRIPT"||pn==="STYLE"||pn==="NOSCRIPT") continue;',
+        '      var v=n.nodeValue; if(!v) continue;',
+        '      nodes.push(n); starts.push(cum); flat+=v; cum+=v.length;',
+        '    }',
+        '    return {nodes:nodes, starts:starts, flat:flat};',
+        '  }',
+        '  function buildNorm(flat){',
+        '    var out="", map=[], prevSpace=true, i=0, L=flat.length;',
+        '    while(i<L){',
+        '      var c=flat.charAt(i);',
+        '      if(c==="["){',
+        '        var j=i+1, k=0, dig=true;',
+        '        while(j<L && flat.charAt(j)!=="]"){ var d=flat.charAt(j); if(d<"0"||d>"9") dig=false; j++; k++; }',
+        '        if(dig && k>0 && j<L){ i=j+1; continue; }',
         '      }',
-        '    } catch(e){}',
+        '      if(c===" "||c==="\\n"||c==="\\t"||c==="\\r"||c==="\\u00a0"){',
+        '        if(!prevSpace){ out+=" "; map.push(i); prevSpace=true; }',
+        '      } else { out+=c; map.push(i); prevSpace=false; }',
+        '      i++;',
+        '    }',
+        '    if(out.charAt(out.length-1)===" "){ out=out.slice(0,-1); map.pop(); }',
+        '    return {norm:out, map:map};',
+        '  }',
+        '  function locate(rawIdx, nodes, starts){',
+        '    var lo=0, hi=starts.length-1, ans=0;',
+        '    while(lo<=hi){ var m=(lo+hi)>>1; if(starts[m]<=rawIdx){ans=m;lo=m+1;} else hi=m-1; }',
+        '    return {node:nodes[ans], offset: rawIdx-starts[ans]};',
+        '  }',
+        '  window.__jvClearHL = function(){ try { if(window.CSS&&CSS.highlights) CSS.highlights.clear(); } catch(e){} };',
+        '  window.__jvHL = function(quote, importance){',
+        '    var qn=norm(quote); if(qn.length<4) return false;',
         '    try {',
-        '      var blocks = document.querySelectorAll("p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote,figcaption,dd,dt");',
-        '      for(var i=0;i<blocks.length;i++){',
-        '        var el = blocks[i];',
-        '        if(norm(el.innerText).indexOf(qn) !== -1){',
-        '          styleEl(el, importance);',
-        '          el.scrollIntoView({behavior:"smooth", block:"center"});',
-        '          return true;',
-        '        }',
+        '      var fb=buildFlat(); if(!fb.flat) return false;',
+        '      var nb=buildNorm(fb.flat);',
+        '      var pos=nb.norm.indexOf(qn), mlen=qn.length;',
+        '      if(pos===-1){ var head=qn.slice(0, Math.min(qn.length,28)); pos=nb.norm.indexOf(head); if(pos===-1) return false; mlen=head.length; }',
+        '      var rs=nb.map[pos], re=nb.map[Math.min(pos+mlen-1, nb.map.length-1)]+1;',
+        '      var a=locate(rs, fb.nodes, fb.starts), b=locate(re-1, fb.nodes, fb.starts);',
+        '      var range=document.createRange();',
+        '      range.setStart(a.node, Math.min(a.offset, a.node.nodeValue.length));',
+        '      range.setEnd(b.node, Math.min(b.offset+1, b.node.nodeValue.length));',
+        '      var imp=(importance==="high")?"jvh":(importance==="low")?"jvl":"jvm";',
+        '      var ok=false;',
+        '      if(window.CSS&&CSS.highlights&&window.Highlight){',
+        '        ensureStyle();',
+        '        var h=CSS.highlights.get(imp); if(!h){ h=new Highlight(); CSS.highlights.set(imp,h); }',
+        '        h.add(range); ok=true;',
         '      }',
-        '    } catch(e){}',
-        '    return false;',
+        '      if(!ok){ try{ var mk=document.createElement("mark"); mk.style.backgroundColor=(importance==="high")?"rgba(255,107,157,.55)":(importance==="low")?"rgba(57,197,187,.18)":"rgba(57,197,187,.40)"; range.surroundContents(mk); ok=true; }catch(e2){} }',
+        '      try{ var rect=range.getBoundingClientRect(); var y=(window.scrollY||window.pageYOffset)+rect.top-window.innerHeight*0.4; window.scrollTo({top:Math.max(0,y), behavior:"smooth"}); }catch(e3){}',
+        '      return ok;',
+        '    } catch(e){ return false; }',
         '  };',
         '  return true;',
         '})();'
@@ -268,6 +291,7 @@
         if (typeof items === 'string') { try { items = JSON.parse(items); } catch (e) { items = []; } }
         if (!Array.isArray(items)) items = [];
         ensureHL();
+        try { ws.wv.executeJavaScript('window.__jvClearHL && window.__jvClearHL()', false); } catch (e) {}
         addStep('🖍', '핵심 근거 강조 — ' + items.length + '개');
         var i = 0;
         function next() {
@@ -277,7 +301,7 @@
             var imp = String(it.importance || 'medium').toLowerCase();
             if (imp !== 'high' && imp !== 'low') imp = 'medium';
             var dwell = imp === 'high' ? 1500 : imp === 'low' ? 750 : 1050;  // 집중(머무름) — 중요도별
-            var js = 'window.__jvHighlight && window.__jvHighlight(' +
+            var js = 'window.__jvHL && window.__jvHL(' +
                      JSON.stringify(quote) + ',' + JSON.stringify(imp) + ')';
             var pr;
             try { pr = ws.wv.executeJavaScript(js, false); } catch (e) { pr = Promise.resolve(false); }

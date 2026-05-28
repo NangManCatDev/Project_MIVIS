@@ -176,6 +176,10 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             return "페이지 텍스트를 읽지 못했습니다(아직 안 열렸거나 로딩 중일 수 있음)."
         text = str(text)
         q = (query or "").strip()
+        # LLM 이 query 를 빼먹어도, 사용자의 현재 질문을 기본 질의로 써서 RAG 가 동작하게 한다
+        # (그래야 인트로만 보지 않고 문서 전체에서 관련 부분을 찾는다).
+        if not q and app is not None:
+            q = str(getattr(app, "_current_user_message", "") or "").strip()
         # 질문이 있고 문서가 길면 → 임베딩 RAG 로 '관련 부분만' 추려 반환(토큰 절약·정확도↑).
         if q and len(text) >= _MIN_RAG_CHARS:
             client = getattr(getattr(app, "llm_client", None), "client", None) if app else None
