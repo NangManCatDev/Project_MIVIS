@@ -496,22 +496,20 @@ class VoiceSynthesis:
                     pygame_available = False
                     logger.warning("pygame이 설치되지 않았습니다. Windows 기본 오디오를 사용합니다.")
 
-                # 텍스트 언어 자동 감지 (간단한 휴리스틱)
-                text_lang = "ko"
-                if any(ord(c) >= 0x3040 and ord(c) <= 0x309F for c in text) or \
-                   any(ord(c) >= 0x30A0 and ord(c) <= 0x30FF for c in text):
-                    text_lang = "ja"
-                elif any(ord(c) >= 0x4E00 and ord(c) <= 0x9FFF for c in text):
-                    text_lang = "zh"
-                
-                # 프롬프트 언어 자동 감지
-                prompt_lang = "ko"
-                if self._prompt_text:
-                    if any(ord(c) >= 0x3040 and ord(c) <= 0x309F for c in self._prompt_text) or \
-                       any(ord(c) >= 0x30A0 and ord(c) <= 0x30FF for c in self._prompt_text):
-                        prompt_lang = "ja"
-                    elif any(ord(c) >= 0x4E00 and ord(c) <= 0x9FFF for c in self._prompt_text):
-                        prompt_lang = "zh"
+                # 텍스트 언어 자동 감지 — 한글이 있으면 ko(한자 섞여도). 한글 없고 가나면 ja,
+                # 그 외 CJK 한자면 zh. 한국어+한자 텍스트가 zh 로 새어 Chinese g2pw(G2PWModel)를
+                # 받으려다 FileNotFoundError 로 죽던 문제를 막는다.
+                def _detect_lang(s):
+                    if any(0xAC00 <= ord(c) <= 0xD7A3 for c in s):      # 한글 음절
+                        return "ko"
+                    if any((0x3040 <= ord(c) <= 0x309F) or (0x30A0 <= ord(c) <= 0x30FF) for c in s):
+                        return "ja"
+                    if any(0x4E00 <= ord(c) <= 0x9FFF for c in s):      # CJK 한자(가나·한글 없음)
+                        return "zh"
+                    return "ko"
+
+                text_lang = _detect_lang(text)
+                prompt_lang = _detect_lang(self._prompt_text) if self._prompt_text else "ko"
                 
                 logger.debug(f"TTS 생성: text_lang={text_lang}, prompt_lang={prompt_lang}")
                 
