@@ -166,6 +166,31 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             return "페이지 텍스트를 읽지 못했습니다(아직 안 열렸거나 로딩 중일 수 있음)."
         return text
 
+    def highlight_evidence(items=None) -> str:
+        """읽은 페이지에서 '결론의 근거'가 되는 핵심 문장만 화면에서 강조 표시한다(시각 전용).
+        화면이 각 문장으로 스크롤되며 중요도별 색으로 강조된다 — 클릭/입력은 일으키지 않는다."""
+        gui = _gui()
+        if gui is None or not hasattr(gui, "_send"):
+            return "강조 표시를 사용할 수 없습니다(렌더러 미연결)."
+        if not isinstance(items, list):
+            return "items 는 [{quote, importance}] 형식의 배열이어야 합니다."
+        norm = []
+        for it in items[:12]:                       # 과도한 강조 방지: 최대 12개
+            if not isinstance(it, dict):
+                continue
+            quote = str(it.get("quote") or it.get("text") or "").strip()
+            if not quote:
+                continue
+            imp = str(it.get("importance") or "medium").lower()
+            if imp not in ("high", "medium", "low"):
+                imp = "medium"
+            norm.append({"quote": quote[:600], "importance": imp})
+        if not norm:
+            return "강조할 문장이 없습니다. quote 는 페이지 원문에서 그대로 인용하세요."
+        gui._send("agentHighlight", norm)
+        return (f"{len(norm)}개 문장을 화면에서 강조 표시했습니다(중요도별 색). "
+                "이 문장들을 근거로 결론을 설명하세요.")
+
     llm_client.register_function(
         name="open_web_page",
         description=(
@@ -191,8 +216,41 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         parameters={"type": "object", "properties": {}, "required": []},
         func=read_web_page,
     )
+    llm_client.register_function(
+        name="highlight_evidence",
+        description=(
+            "read_web_page 로 문서를 읽은 뒤, 결론의 '근거'가 되는 핵심 문장만 화면에서 강조 표시한다. "
+            "화면이 각 문장으로 스크롤되며 중요도별 색으로 강조되어 사용자가 근거를 눈으로 따라갈 수 있다. "
+            "규칙: (1) quote 는 페이지 원문에서 '그대로' 인용한다(요약·변형 금지 — 안 그러면 화면에서 못 찾는다). "
+            "(2) 핵심만 — 결론에 직접 영향을 주는 문장 위주로 소수만(보통 2~6개). 전체/과도한 강조 금지. "
+            "(3) importance 로 중요도를 구분: high=결론의 직접 근거, medium=보조, low=참고. "
+            "(4) 강조한 문장과 최종 결론은 반드시 연결되어야 한다."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "강조할 근거 문장 목록(핵심만, 보통 2~6개).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "quote": {"type": "string",
+                                      "description": "페이지 원문에서 그대로 인용한 핵심 문장."},
+                            "importance": {"type": "string", "enum": ["high", "medium", "low"],
+                                           "description": "결론에 대한 중요도."},
+                        },
+                        "required": ["quote", "importance"],
+                    },
+                }
+            },
+            "required": ["items"],
+        },
+        func=highlight_evidence,
+    )
 
     registered = ["list_directory", "read_file",
-                  "open_web_page", "navigate_web_page", "read_web_page"]
+                  "open_web_page", "navigate_web_page", "read_web_page",
+                  "highlight_evidence"]
     logger.info("에이전트 도구 등록(파일 읽기전용 루트=%s + 격리 브라우저): %s", AGENT_FS_ROOT, registered)
     return registered

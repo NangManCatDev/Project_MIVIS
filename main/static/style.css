@@ -912,6 +912,22 @@ body.single-on .single-only { display: inline-block; }
     white-space: pre-wrap;
     word-break: break-word;
 }
+/* 강조한 근거 문장 기록(중요도별 색) — 화면 강조와 같은 색 체계 */
+.agent-evidence {
+    border-left: 3px solid var(--teal-dim);
+    padding: 0.12rem 0.5rem;
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    color: var(--text-body);
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+.agent-ev-high {
+    border-left-color: var(--pink);
+    color: var(--text-h1);
+    background: rgba(255, 107, 157, 0.08);
+}
+.agent-ev-medium { border-left-color: var(--teal); }
+.agent-ev-low { border-left-color: var(--teal-dim); color: var(--text-dim); }
 
 /* EDU 모드: 탭/페인 숨기고 iframe 풀폭 */
 body.mode-edu #shell-tabs,

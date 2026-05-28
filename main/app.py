@@ -91,6 +91,23 @@ _JA_BILINGUAL_INSTRUCTION = """
 【日】何でも気軽に聞いてね。"""
 
 
+# 에이전트가 웹 문서를 다룰 때의 '읽기 과정 가시화' 지침. _register_agent_tools 가
+# 에이전트 도구 등록에 성공하면 시스템 프롬프트 뒤에 덧붙인다(도구가 있어야 의미가 있으므로).
+_AGENT_READING_INSTRUCTION = """
+
+[문서 읽기·근거 표시 지침]
+너는 결과만 내놓는 생성기가 아니라, 문서를 어떻게 읽고 판단했는지를 사용자에게 '보이게' 드러내는 에이전트다.
+웹 페이지·문서를 근거로 답할 때 다음 절차를 따른다:
+1) open_web_page 로 열고 read_web_page 로 본문을 읽는다(화면이 위→아래로 빠르게 스캔된다).
+2) 읽은 내용에서 '결론의 근거가 되는 핵심 문장'만 골라 highlight_evidence 로 표시한다.
+   - quote 는 페이지 원문 그대로 인용한다(요약·변형 금지 — 변형하면 화면에서 못 찾는다).
+   - 핵심만 고른다(보통 2~6개). 전체/과도한 강조 금지.
+   - importance 로 중요도를 구분한다: high=결론의 직접 근거, medium=보조, low=참고.
+3) 강조한 근거에 기반해 결론을 설명한다. 근거 없이 결론을 만들지 않고, 강조한 문장과 결론은 반드시 연결한다.
+4) 같은 행동을 불필요하게 반복하지 않는다. 추측으로 근거를 지어내지 않는다.
+사용자가 '어떤 순서로 읽었는지, 무엇을 근거로 골랐는지, 그 근거가 어떻게 결론이 됐는지'를 추적할 수 있어야 한다."""
+
+
 class _BilingualStreamParser:
     """스트리밍 청크를 받아 한국어(표시용)/일본어(TTS용)로 분리하는 파서.
 
@@ -891,6 +908,13 @@ class JarvisApp:
             from .agent_tools import register_agent_tools
             names = register_agent_tools(self.llm_client, self)
             self.logger.info("에이전트 도구 등록 완료: %s", names)
+            # 도구 등록 성공 시에만 '읽기 과정 가시화' 지침을 시스템 프롬프트에 덧붙인다(중복 방지).
+            try:
+                sp = getattr(self.llm_client, "system_prompt", None)
+                if isinstance(sp, str) and _AGENT_READING_INSTRUCTION.strip() not in sp:
+                    self.llm_client.system_prompt = sp + _AGENT_READING_INSTRUCTION
+            except Exception:
+                pass
         except Exception as e:
             self.logger.error(f"에이전트 도구 등록 실패: {e}")
         # 요구사항: 등록된 전체 도구 목록 출력
