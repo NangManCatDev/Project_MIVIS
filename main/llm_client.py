@@ -182,103 +182,81 @@ class OpenAILLMClient(LLMClient):
             # API 호출
             messages = [{"role": "system", "content": self._effective_system_prompt(system_suffix)}]
             messages.extend(self.conversation_history[-10:])  # 최근 10개만 사용
-            
+
             # Function Calling 지원
             tools = None
             if self.function_definitions:
-                tools = [{"type": "function", "function": func_def} 
-                        for func_def in self.function_definitions]
-            
-            stream = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=0.7,
-                max_tokens=500,
-                stream=True,  # 스트리밍 활성화
-                tools=tools,
-                tool_choice="auto" if tools else None
-            )
-            
-            full_response = ""
-            tool_calls = []
-            current_tool_call = None
-            
-            for chunk in stream:
-                delta = chunk.choices[0].delta
-                
-                # 일반 텍스트 응답
-                if delta.content:
-                    content = delta.content
-                    full_response += content
-                    if on_chunk:
-                        on_chunk(content)
-                
-                # Function Calling 처리
-                if delta.tool_calls:
-                    for tool_call_delta in delta.tool_calls:
-                        if tool_call_delta.index is not None:
-                            # 새 tool call 시작
-                            if tool_call_delta.index >= len(tool_calls):
-                                tool_calls.append({
-                                    "id": tool_call_delta.id,
-                                    "type": "function",
-                                    "function": {"name": "", "arguments": ""}
-                                })
-                            
-                            current_tool_call = tool_calls[tool_call_delta.index]
-                            
-                            if tool_call_delta.id:
-                                current_tool_call["id"] = tool_call_delta.id
-                            if tool_call_delta.function:
-                                if tool_call_delta.function.name:
-                                    current_tool_call["function"]["name"] = tool_call_delta.function.name
-                                if tool_call_delta.function.arguments:
-                                    current_tool_call["function"]["arguments"] += tool_call_delta.function.arguments
-            
-            # Function Calling이 있었으면 처리
-            if tool_calls:
-                messages.append({
-                    "role": "assistant",
-                    "content": full_response if full_response else None,
-                    "tool_calls": tool_calls
-                })
-                
-                # 함수 실행
-                for tool_call in tool_calls:
-                    function_name = tool_call["function"]["name"]
-                    function_args = json.loads(tool_call["function"]["arguments"])
-                    function_result = self._execute_function(function_name, function_args)
-                    
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call["id"],
-                        "name": function_name,
-                        "content": function_result
-                    })
-                
-                # 함수 실행 결과를 포함하여 다시 호출 (스트리밍)
+                tools = [{"type": "function", "function": func_def}
+                         for func_def in self.function_definitions]
+
+            # ── 멀티스텝 도구 호출 루프 ──
+            # 도구를 호출하면 결과를 넣어 LLM 을 다시 부르고, 더 부를 도구가 없을 때(최종 텍스트)
+            # 까지 반복한다. 매 라운드 tools 를 넘겨야 open_web_page 다음에 read_web_page 후
+            # 요약 같은 다단계 행동이 가능하다. (무한루프 방지 — 최대 _MAX_TOOL_ROUNDS 회)
+            _MAX_TOOL_ROUNDS = 5
+            final_text = ""
+            for _round in range(_MAX_TOOL_ROUNDS):
                 stream = self.client.chat.completions.create(
                     model=self.model,
                     messages=messages,
                     temperature=0.7,
                     max_tokens=500,
-                    stream=True
+                    stream=True,
+                    tools=tools,
+                    tool_choice="auto" if tools else None,
                 )
-                
-                full_response = ""
+
+                text_this = ""
+                tool_calls = []
                 for chunk in stream:
-                    if chunk.choices[0].delta.content:
-                        content = chunk.choices[0].delta.content
-                        full_response += content
+                    delta = chunk.choices[0].delta
+                    if delta.content:
+                        text_this += delta.content
                         if on_chunk:
-                            on_chunk(content)
-            
+                            on_chunk(delta.content)
+                    if delta.tool_calls:
+                        for tcd in delta.tool_calls:
+                            if tcd.index is None:
+                                continue
+                            while tcd.index >= len(tool_calls):
+                                tool_calls.append({"id": "", "type": "function",
+                                                   "function": {"name": "", "arguments": ""}})
+                            cur = tool_calls[tcd.index]
+                            if tcd.id:
+                                cur["id"] = tcd.id
+                            if tcd.function:
+                                if tcd.function.name:
+                                    cur["function"]["name"] = tcd.function.name
+                                if tcd.function.arguments:
+                                    cur["function"]["arguments"] += tcd.function.arguments
+
+                if not tool_calls:
+                    final_text = text_this          # 더 부를 도구 없음 = 최종 답변
+                    break
+
+                # 도구 호출 → 실행하고 결과를 넣어 다음 라운드로 (도구 호출 중간 텍스트도 스트리밍됨)
+                messages.append({"role": "assistant",
+                                 "content": text_this if text_this else None,
+                                 "tool_calls": tool_calls})
+                for tc in tool_calls:
+                    function_name = tc["function"]["name"]
+                    try:
+                        function_args = json.loads(tc["function"]["arguments"] or "{}")
+                    except Exception:
+                        function_args = {}
+                    function_result = self._execute_function(function_name, function_args)
+                    messages.append({"role": "tool", "tool_call_id": tc["id"],
+                                     "name": function_name, "content": function_result})
+            else:
+                # 최대 라운드 도달 — 마지막 텍스트라도 사용
+                final_text = text_this or final_text
+
             # 대화 기록에 추가
-            self.conversation_history.append({"role": "assistant", "content": full_response})
-            
-            logger.info(f"LLM 스트리밍 응답 완료: {full_response[:50]}...")
-            return full_response
-            
+            self.conversation_history.append({"role": "assistant", "content": final_text})
+
+            logger.info(f"LLM 스트리밍 응답 완료: {final_text[:50]}...")
+            return final_text
+
         except Exception as e:
             logger.error(f"LLM 스트리밍 통신 오류: {e}")
             return None
