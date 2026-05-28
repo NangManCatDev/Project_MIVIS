@@ -33,6 +33,9 @@ function startBackend() {
   try {
     const env = Object.assign({}, process.env);
     delete env.ELECTRON_RUN_AS_NODE;   // 자식 python 에 영향 없도록(안전)
+    env.PYTHONIOENCODING = 'utf-8';     // cp949(한국어 Windows) stdout 인코딩 에러 방지
+                                        // — GPT-SoVITS 가 출력하는 중국어 문자로 TTS 가 죽던 문제
+    env.PYTHONUTF8 = '1';
     pyProc = spawn('python', [path.join(__dirname, 'backend.py'), String(WS_PORT)],
       { cwd: REPO, env });
     pyProc.stdout.on('data', (d) => console.log('[py]', String(d).trim()));

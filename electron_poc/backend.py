@@ -12,6 +12,15 @@ import os
 import sys
 from pathlib import Path
 
+# stdout/stderr 를 UTF-8 로 — 한국어 Windows 기본(cp949)에선 GPT-SoVITS 등이 출력하는
+# 중국어 문자(예: 处)가 cp949 인코딩 불가라 UnicodeEncodeError 가 나고, 그게 TTS
+# fragment 생성을 중단시킨다(=GPT-SoVITS 무음). UTF-8 로 모든 유니코드를 안전하게 출력.
+for _stream in ("stdout", "stderr"):
+    try:
+        getattr(sys, _stream).reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)                      # config.json / 상대 경로 기준
