@@ -28,6 +28,21 @@ function connectWS() {
         if (d.fn === 'jarvisExit') { ipcRenderer.send('jarvis-exit'); return; }
         if (d.fn === 'jarvisHide') { ipcRenderer.send('jarvis-hide'); return; }
         if (d.fn === 'jarvisShow') { ipcRenderer.send('jarvis-show'); return; }
+        // 요청-응답: Py 가 반환값을 기다림(reqId). window[fn] 결과(Promise 가능)를 돌려준다.
+        if (d.reqId != null) {
+          var reply = function (result, error) {
+            try {
+              ws.send(JSON.stringify({ method: '__resp', reqId: d.reqId,
+                result: (result === undefined ? null : result), error: error || null }));
+            } catch (e) { /* noop */ }
+          };
+          if (typeof window[d.fn] !== 'function') { reply(null, 'no such fn: ' + d.fn); return; }
+          try {
+            Promise.resolve(window[d.fn].apply(window, d.args || []))
+              .then(function (r) { reply(r); }, function (e) { reply(null, String(e)); });
+          } catch (e) { reply(null, String(e)); }
+          return;
+        }
         // 그 외는 렌더러 함수 호출 (addJarvisMessage 등)
         if (typeof window[d.fn] === 'function') window[d.fn].apply(window, d.args || []);
       } catch (e) { /* noop */ }

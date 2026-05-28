@@ -96,8 +96,9 @@ def read_file(path: str) -> str:
 def register_agent_tools(llm_client, app=None) -> List[str]:
     """허용된 에이전트 도구만 LLM 에 등록. 등록된 도구 이름 목록을 반환.
 
-    현재(Phase 1): 파일 읽기 전용(list_directory, read_file) — agent_workspace 하위만.
-    (브라우저 열기/이동/읽기는 Phase 2 에서 추가 예정. 쓰기/셸 등은 의도적으로 미구현.)
+    등록 도구: 파일 읽기(list_directory, read_file — agent_workspace 하위만) + 격리 프로필
+    브라우저(open_web_page, navigate_web_page, read_web_page — 보기/읽기 전용).
+    (쓰기/삭제/이동·셸·브라우저 클릭/로그인/결제·캘린더 쓰기 등은 의도적으로 미구현 = 능력 부재.)
     """
     try:
         AGENT_FS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -137,6 +138,61 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         func=read_file,
     )
 
-    registered = ["list_directory", "read_file"]
-    logger.info("에이전트 도구 등록(읽기 전용, 루트=%s): %s", AGENT_FS_ROOT, registered)
+    # ── 브라우저(격리 프로필) — 열기/이동/읽기만. 클릭·폼·다운로드·로그인·결제 도구는 없음 ──
+    # 렌더러(agent_browser.js)를 ws_gui 의 _send(단방향)/request(요청-응답)로 제어한다.
+    def _gui():
+        return getattr(app, "gui", None) if app is not None else None
+
+    def open_web_page(url: str) -> str:
+        gui = _gui()
+        if gui is None or not hasattr(gui, "_send"):
+            return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
+        gui._send("openAgentWebPage", str(url))
+        return f"격리 프로필 브라우저 탭에서 열었습니다: {url}  (read_web_page 로 내용을 읽을 수 있음)"
+
+    def navigate_web_page(url: str) -> str:
+        gui = _gui()
+        if gui is None or not hasattr(gui, "_send"):
+            return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
+        gui._send("navigateAgentWebPage", str(url))
+        return f"에이전트 브라우저를 이동했습니다: {url}"
+
+    def read_web_page() -> str:
+        gui = _gui()
+        if gui is None or not hasattr(gui, "request"):
+            return "페이지 읽기를 사용할 수 없습니다(렌더러 미연결)."
+        text = gui.request("readAgentWebPage", timeout=15.0)
+        if not text:
+            return "페이지 텍스트를 읽지 못했습니다(아직 안 열렸거나 로딩 중일 수 있음)."
+        return text
+
+    llm_client.register_function(
+        name="open_web_page",
+        description=(
+            "격리된 브라우저 탭(기존 로그인·쿠키와 분리)에서 웹 페이지를 연다. "
+            "보기/읽기 전용 — 클릭·폼 제출·로그인·결제·다운로드는 할 수 없다."
+        ),
+        parameters={"type": "object",
+                    "properties": {"url": {"type": "string", "description": "열 페이지 URL"}},
+                    "required": ["url"]},
+        func=open_web_page,
+    )
+    llm_client.register_function(
+        name="navigate_web_page",
+        description="에이전트 브라우저 탭을 다른 URL 로 이동한다(보기 전용).",
+        parameters={"type": "object",
+                    "properties": {"url": {"type": "string", "description": "이동할 URL"}},
+                    "required": ["url"]},
+        func=navigate_web_page,
+    )
+    llm_client.register_function(
+        name="read_web_page",
+        description="에이전트 브라우저 탭에 현재 열린 페이지의 보이는 텍스트를 읽어 반환한다.",
+        parameters={"type": "object", "properties": {}, "required": []},
+        func=read_web_page,
+    )
+
+    registered = ["list_directory", "read_file",
+                  "open_web_page", "navigate_web_page", "read_web_page"]
+    logger.info("에이전트 도구 등록(파일 읽기전용 루트=%s + 격리 브라우저): %s", AGENT_FS_ROOT, registered)
     return registered

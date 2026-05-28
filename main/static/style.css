@@ -842,6 +842,19 @@ body.single-on .single-only { display: inline-block; }
 }
 .browser-webview { display: inline-flex; }   /* <webview> 가 영역을 가득 채우도록 */
 
+/* AI 에이전트 브라우저 배지 (격리 프로필 — browser.js 와 구분) */
+.agent-badge {
+    flex-shrink: 0;
+    font-family: var(--font-mono);
+    font-size: 0.6rem;
+    letter-spacing: 0.08em;
+    color: var(--pink);
+    border: 1px solid rgba(255, 107, 157, 0.4);
+    border-radius: var(--radius-sm);
+    padding: 0.1rem 0.4rem;
+    white-space: nowrap;
+}
+
 /* EDU 모드: 탭/페인 숨기고 iframe 풀폭 */
 body.mode-edu #shell-tabs,
 body.mode-edu #panes { display: none !important; }

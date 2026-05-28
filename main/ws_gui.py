@@ -71,6 +71,10 @@ class JarvisWsGUI:
         self._out_queue: list = []             # 연결 전 Py→JS 버퍼
         self._out_lock = threading.Lock()
         self._app: Optional[FastAPI] = None
+        # Py→JS 요청-응답 (반환값이 필요한 호출용 — 예: read_web_page)
+        self._pending: Dict[int, Dict[str, Any]] = {}
+        self._pending_lock = threading.Lock()
+        self._req_seq = 0
 
     # ─── 생명주기 ───────────────────────────────────────────────────────────
     def initialize(self) -> bool:
@@ -88,7 +92,10 @@ class JarvisWsGUI:
                 try:
                     while True:
                         msg = await websocket.receive_json()
-                        gui._dispatch(msg.get("method"), msg.get("args", []) or [])
+                        if msg.get("method") == "__resp":      # JS→Py 요청 응답
+                            gui._resolve_response(msg.get("reqId"), msg.get("result"))
+                        else:
+                            gui._dispatch(msg.get("method"), msg.get("args", []) or [])
                 except WebSocketDisconnect:
                     pass
                 except Exception as e:
@@ -139,16 +146,42 @@ class JarvisWsGUI:
 
     # ─── Py→JS 전송 (스레드 안전) ─────────────────────────────────────────────
     def _send(self, fn: str, *args):
-        payload = json.dumps({"fn": fn, "args": list(args)}, ensure_ascii=False)
+        self._send_payload({"fn": fn, "args": list(args)})
+
+    def _send_payload(self, payload: Dict[str, Any]):
+        text = json.dumps(payload, ensure_ascii=False)
         loop, conn = self._loop, self._conn
         if loop is not None and conn is not None:
             try:
-                asyncio.run_coroutine_threadsafe(conn.send_text(payload), loop)
+                asyncio.run_coroutine_threadsafe(conn.send_text(text), loop)
                 return
             except Exception as e:
                 logger.debug("ws 전송 오류: %s", e)
         with self._out_lock:
-            self._out_queue.append(payload)
+            self._out_queue.append(text)
+
+    def request(self, fn: str, *args, timeout: float = 12.0):
+        """Py→JS 호출 후 JS 의 반환값을 동기 대기(스레드에서 호출). 연결 없음/타임아웃 시 None.
+        (예: read_web_page — 렌더러에서 페이지 텍스트를 받아온다.)"""
+        if self._conn is None:
+            return None
+        with self._pending_lock:
+            self._req_seq += 1
+            req_id = self._req_seq
+            ev = threading.Event()
+            self._pending[req_id] = {"event": ev, "result": None}
+        self._send_payload({"fn": fn, "args": list(args), "reqId": req_id})
+        ok = ev.wait(timeout)
+        with self._pending_lock:
+            slot = self._pending.pop(req_id, None)
+        return slot["result"] if (ok and slot) else None
+
+    def _resolve_response(self, req_id, result):
+        with self._pending_lock:
+            slot = self._pending.get(req_id)
+            if slot:
+                slot["result"] = result
+                slot["event"].set()
 
     def _flush_out(self):
         with self._out_lock:
