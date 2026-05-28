@@ -1,7 +1,7 @@
 """
 JarvisWsGUI — Electron(WebSocket) 백엔드용 GUI drop-in.
 
-JarvisWebGUI/JarvisQtGUI 와 동일한 public 인터페이스를 제공하되, JS 호출 대신 로컬
+JarvisWebGUI 와 동일한 public 인터페이스를 제공하되, JS 호출 대신 로컬
 WebSocket 으로 {fn, args} 를 Electron 렌더러에 보낸다. 렌더러는 window[fn](...args) 를
 호출(chat.js 의 addJarvisMessage/startJarvisStreaming/appendToStreaming/finishStreaming 등).
 

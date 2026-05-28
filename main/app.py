@@ -13,10 +13,9 @@ from datetime import timedelta
 
 import os
 
-# 메인 GUI 백엔드(webview/qt)는 initialize_gui 에서 lazy 선택한다(아래).
+# 메인 GUI 백엔드(ws/webview)는 initialize_gui 에서 lazy 선택한다(아래).
 # 선택 우선순위: 환경변수 JARVIS_GUI > config.json 의 ui.gui_backend > 기본 'webview'.
-# qt 백엔드(PyQt5/QtWebEngine)는 중앙 셸에 인앱 브라우저 탭을 띄우기 위한 경로다.
-# (lazy import 라 webview 모드에선 QtWebEngine 을 import 하지 않는다)
+# ws(Electron/WebSocket)가 production 경로, webview(pywebview)는 Electron 없이 직접 실행하는 폴백.
 from .voice import VoiceRecognition, VoiceSynthesis
 from .llm_client import create_llm_client, LLMClient
 from .prompt_manager import PromptManager
@@ -335,10 +334,7 @@ class JarvisApp:
             backend = (os.environ.get("JARVIS_GUI", "").strip().lower()
                        or str(self.config.get("ui", {}).get("gui_backend", "")).strip().lower()
                        or "webview")
-            if backend == "qt":
-                from .qt_gui import JarvisQtGUI as GUICls
-                self.logger.info("GUI 백엔드: qt (PyQt5/QtWebEngine) — 인앱 브라우저 탭 지원")
-            elif backend == "ws":
+            if backend == "ws":
                 from .ws_gui import JarvisWsGUI as GUICls
                 self.logger.info("GUI 백엔드: ws (Electron/WebSocket)")
             else:
