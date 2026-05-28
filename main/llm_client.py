@@ -56,6 +56,19 @@ class LLMClient:
         기본 구현은 미지원('') — 제공자별 클라이언트에서 오버라이드한다."""
         return ""
 
+    def complete_stream(self, system_prompt: str, user_content: str,
+                        on_chunk=None, max_tokens: int = 300, temperature: float = 0.8) -> str:
+        """1회성 스트리밍 보조 생성. on_chunk(델타) 를 호출하며 전체 텍스트를 반환.
+        기본 구현은 비스트리밍 complete() 로 폴백(델타 한 번)."""
+        text = self.complete(system_prompt, user_content,
+                             max_tokens=max_tokens, temperature=temperature)
+        if text and on_chunk:
+            try:
+                on_chunk(text)
+            except Exception:
+                pass
+        return text
+
     def reset_conversation(self):
         """대화 기록 초기화"""
         self.conversation_history = []
@@ -142,6 +155,30 @@ class OpenAILLMClient(LLMClient):
             return (resp.choices[0].message.content or "").strip()
         except Exception as e:
             logger.error(f"complete 오류: {e}")
+            return ""
+
+    def complete_stream(self, system_prompt: str, user_content: str,
+                        on_chunk=None, max_tokens: int = 300, temperature: float = 0.8) -> str:
+        """1회성 스트리밍 호출 — 델타를 on_chunk 로 흘리며 전체 텍스트 반환(음성 에이전트 조기 발화용)."""
+        try:
+            stream = self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "system", "content": system_prompt},
+                          {"role": "user", "content": user_content}],
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=True,
+            )
+            full = ""
+            for chunk in stream:
+                delta = chunk.choices[0].delta
+                if delta and delta.content:
+                    full += delta.content
+                    if on_chunk:
+                        on_chunk(delta.content)
+            return full.strip()
+        except Exception as e:
+            logger.error(f"complete_stream 오류: {e}")
             return ""
 
     def chat(self, message: str) -> Optional[str]:

@@ -38,6 +38,10 @@ DEFAULT_TTS_SYSTEM_PROMPT = (
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)         # 펜스 코드블록
 _MATH_RE = re.compile(r"[=+*/^<>_\\|$~∑∏∫√∞±×÷≠≈≤≥]+")   # 수식 연산자·기호
 
+# 일본어 문장 종결부호 — 스트리밍 중 문장 단위로 잘라 TTS 로 조기 발화하기 위함.
+_SENT_ENDERS = "。！？!?"
+_SENT_RE = re.compile(r"[^。！？!?]*[。！？!?]")
+
 
 def _strip_unspeakable(text: str) -> str:
     """발화 대사에서 코드블록·백틱·수식 기호를 제거하고 한 흐름으로 다듬는다."""
@@ -60,20 +64,9 @@ class VoiceAgent:
         self._get_client = get_client
         self._get_prompt = get_prompt
 
-    def generate_line(self, user_message: str = "", answer: str = "", situation: str = "") -> str:
-        """발화할 일본어 대사를 생성해 반환. 불가/실패 시 빈 문자열(→ 발화 안 함)."""
-        client = None
-        try:
-            client = self._get_client()
-        except Exception:
-            client = None
-        if client is None or not hasattr(client, "complete"):
-            return ""
-
-        if not (answer or "").strip() and not (user_message or "").strip():
-            return ""
-
-        # 사용자 편집 칸은 '캐릭터'만 담당. 코어 규칙(밀도 압축·기호 미발화)을 항상 앞에 붙여 강제.
+    def _build(self, user_message: str, answer: str, situation: str):
+        """시스템 프롬프트(코어 규칙 + 캐릭터)와 사용자 블록을 만든다.
+        사용자 편집 칸은 '캐릭터'만 담당하고, 코어 규칙(밀도 압축·기호 미발화)을 항상 앞에 붙여 강제한다."""
         try:
             character = (self._get_prompt() or "").strip()
         except Exception:
@@ -81,15 +74,25 @@ class VoiceAgent:
         if not character:
             character = DEFAULT_TTS_SYSTEM_PROMPT
         system_prompt = f"{CORE_VOICE_RULES}\n\n[캐릭터]\n{character}"
-
         parts = []
         if user_message:
             parts.append(f"[사용자 질문]\n{user_message}")
         parts.append(f"[한국어 답변]\n{answer}")
         if situation:
             parts.append(f"[상황]\n{situation}")
-        user_block = "\n\n".join(parts)
+        return system_prompt, "\n\n".join(parts)
 
+    def generate_line(self, user_message: str = "", answer: str = "", situation: str = "") -> str:
+        """발화할 일본어 대사를 한 번에 생성(비스트리밍). 불가/실패 시 빈 문자열(→ 발화 안 함)."""
+        try:
+            client = self._get_client()
+        except Exception:
+            client = None
+        if client is None or not hasattr(client, "complete"):
+            return ""
+        if not (answer or "").strip() and not (user_message or "").strip():
+            return ""
+        system_prompt, user_block = self._build(user_message, answer, situation)
         try:
             # max_tokens 로 길이 상한을 둬 장황한 1:1 번역을 강제로 막는다(압축 유도).
             line = client.complete(system_prompt, user_block, max_tokens=180, temperature=0.8)
@@ -97,3 +100,51 @@ class VoiceAgent:
             logger.error("음성 에이전트 생성 실패: %s", e)
             return ""
         return _strip_unspeakable((line or "").strip())
+
+    def generate_stream(self, user_message: str = "", answer: str = "",
+                        on_sentence=None, situation: str = "") -> str:
+        """스트리밍 생성 — 일본어 문장(。！？)이 완성될 때마다 on_sentence(정제된 문장)를 호출한다.
+        LLM 이 뒷문장을 생성하는 동안 앞문장을 먼저 TTS 로 발화(생성↔합성 겹침)하기 위함. 전체 텍스트 반환.
+        complete_stream 미지원 클라이언트는 generate_line 으로 폴백(통째로 한 번 전달)."""
+        try:
+            client = self._get_client()
+        except Exception:
+            client = None
+        if client is None or not hasattr(client, "complete_stream"):
+            line = self.generate_line(user_message, answer, situation)
+            if line and on_sentence:
+                on_sentence(line)
+            return line
+        if not (answer or "").strip() and not (user_message or "").strip():
+            return ""
+        system_prompt, user_block = self._build(user_message, answer, situation)
+
+        buf = [""]
+
+        def feed(delta):
+            buf[0] += delta
+            s = buf[0]
+            idx = -1
+            for ch in _SENT_ENDERS:                  # 가장 뒤쪽 종결부호까지가 '완성된 문장들'
+                p = s.rfind(ch)
+                if p > idx:
+                    idx = p
+            if idx < 0:
+                return
+            complete, buf[0] = s[:idx + 1], s[idx + 1:]
+            for sent in _SENT_RE.findall(complete):
+                clean = _strip_unspeakable(sent)
+                if clean and on_sentence:
+                    on_sentence(clean)
+
+        try:
+            full = client.complete_stream(system_prompt, user_block,
+                                          on_chunk=feed, max_tokens=180, temperature=0.8)
+        except Exception as e:
+            logger.error("음성 에이전트 스트리밍 실패: %s", e)
+            full = ""
+        # 마지막 종결부호 없는 잔여 문장 flush
+        rem = _strip_unspeakable(buf[0].strip())
+        if rem and on_sentence:
+            on_sentence(rem)
+        return full

@@ -1097,22 +1097,74 @@ class JarvisApp:
         return DEFAULT_TTS_SYSTEM_PROMPT
 
     def _voice_agent_and_speak(self, user_message: str, answer: str, gen=None):
-        """음성 에이전트로 캐릭터 일본어 대사를 생성한 뒤 TTS 로 발화(별도 스레드).
-        gen 세대가 바뀌면(새 메시지) 생성/발화하지 않는다(barge-in)."""
+        """음성 에이전트(스트리밍)와 GPT-SoVITS 를 파이프라인으로 돌린다(별도 스레드).
+
+        생산자(이 스레드): 음성 에이전트를 스트리밍으로 돌려 일본어 '문장'이 완성될 때마다 큐에 넣는다.
+        소비자(하위 스레드): 큐에서 문장을 꺼내(쌓인 건 배치로 묶어 문장 사이 공백 제거) 동기 발화한다.
+        → LLM 이 뒷문장을 생성하는 동안 앞문장이 합성·재생되어 첫 발화까지 지연이 준다.
+        gen 세대가 바뀌면(새 메시지) 생산·소비 모두 즉시 멈춘다(barge-in)."""
         if gen is not None and self._tts_gen != gen:
             return
         if not self.tts_enabled or not self.voice_synthesis or self.voice_agent is None:
             return
+
+        import queue as _q
+        jp_queue: "_q.Queue" = _q.Queue()
+
+        def consumer():
+            started = False
+            stop = False
+            try:
+                while not stop:
+                    if gen is not None and self._tts_gen != gen:   # 새 메시지 → 옛 응답 발화 중단
+                        break
+                    first = jp_queue.get()             # 첫 문장 대기(블로킹)
+                    if first is None:
+                        break
+                    # 이미 쌓인 문장을 모두 모아 한 번에 합성 → voice.py 파이프라인이 문장 사이를
+                    # 끊김 없이 이어준다(발화 사이 공백 제거). 첫 발화는 보통 1문장이라 지연 유지.
+                    batch = [first]
+                    while True:
+                        try:
+                            nxt = jp_queue.get_nowait()
+                        except _q.Empty:
+                            break
+                        if nxt is None:
+                            stop = True
+                            break
+                        batch.append(nxt)
+                    if gen is not None and self._tts_gen != gen:
+                        break
+                    if not self.tts_enabled or not self.voice_synthesis:
+                        continue
+                    text = " ".join(batch)
+                    if not started:
+                        self._push_visualize("tts_playback", {"phase": "start", "text": text})
+                        started = True
+                    try:
+                        self.voice_synthesis.speak(text, async_mode=False)
+                        if self.lipsync_handler:
+                            self._handle_lipsync(text)
+                    except Exception as e:
+                        self.logger.error(f"음성 에이전트 TTS 재생 오류: {e}")
+            finally:
+                if started:
+                    self._push_visualize("tts_playback", {"phase": "end"})
+
+        t = threading.Thread(target=consumer, name="voice-agent-tts", daemon=True)
+        t.start()
+
+        def on_sentence(sentence: str):
+            if gen is not None and self._tts_gen != gen:   # 생성 도중 새 메시지면 버림
+                return
+            jp_queue.put(sentence)
+
         try:
-            line = self.voice_agent.generate_line(user_message, answer)
+            self.voice_agent.generate_stream(user_message, answer, on_sentence=on_sentence)
         except Exception as e:
             self.logger.error(f"음성 에이전트 생성 오류: {e}")
-            line = ""
-        if not line:
-            return
-        if gen is not None and self._tts_gen != gen:   # 생성 도중 새 메시지로 대체됨
-            return
-        self._speak_with_lipsync(line, gen)
+        finally:
+            jp_queue.put(None)   # 소비자 종료 신호(정상/예외 모두) — 미전송 시 영구 대기
 
     def _speak_with_lipsync(self, text: str, gen=None):
         """TTS 및 립싱크 처리 (별도 스레드에서 실행).
