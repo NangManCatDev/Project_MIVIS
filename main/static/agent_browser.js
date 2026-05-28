@@ -15,6 +15,62 @@
     var seq = 0;
     var ws = null;   // { pid, wv, addr, lbl, log, ready, taskActive, writeBody }
 
+    // 페이지 안에 '가상 마우스'(에이전트가 조작하는 커서)를 띄우는 주입 스크립트.
+    // pointer-events:none → 실제 클릭/입력은 일으키지 않는 순수 시각 요소(보기/읽기 전용 유지).
+    var CURSOR_JS = [
+        '(function(){',
+        '  if (window.__jvCursor) return true;',
+        '  var c = document.createElement("div");',
+        '  c.id = "__jv_cursor";',
+        '  c.style.cssText = "position:fixed;left:50%;top:28%;width:26px;height:26px;z-index:2147483647;pointer-events:none;transition:left .6s cubic-bezier(.34,.1,.2,1),top .6s cubic-bezier(.34,.1,.2,1);filter:drop-shadow(0 0 6px rgba(57,197,187,.9))";',
+        '  c.innerHTML = \'<svg width="26" height="26" viewBox="0 0 24 24"><path d="M4 2 L4 20 L9.2 15 L12.6 22 L15.4 20.8 L12 14 L19 14 Z" fill="#39C5BB" stroke="#02181c" stroke-width="1.3" stroke-linejoin="round"/></svg>\';',
+        '  (document.body||document.documentElement).appendChild(c);',
+        '  window.__jvCursor = c;',
+        '  window.__jvMove = function(x,y){ c.style.left=x+"px"; c.style.top=y+"px"; };',
+        '  return true;',
+        '})();'
+    ].join('\n');
+
+    // 페이지를 위→아래로 스크롤하며 커서가 본문을 따라 훑는 '읽기 동작'(Promise 반환).
+    // 화면이 에이전트의 읽기에 따라 실제로 움직인다.
+    var READ_ANIM_JS = [
+        '(function(dur){',
+        '  var c = window.__jvCursor; if(!c) return false;',
+        '  return new Promise(function(resolve){',
+        '    var winH = window.innerHeight, winW = window.innerWidth;',
+        '    var bH = document.body ? document.body.scrollHeight : 0;',
+        '    var docH = Math.max(bH, document.documentElement.scrollHeight);',
+        '    var maxScroll = Math.max(0, docH - winH);',
+        '    var steps = 12, i = 0;',
+        '    function step(){',
+        '      var t = steps ? i/steps : 1;',
+        '      window.scrollTo({top: Math.round(maxScroll*t), behavior:"smooth"});',
+        '      var cx = winW*(0.22 + 0.50*(i%2));',     // 줄을 읽듯 좌↔우 교차
+        '      var cy = winH*(0.30 + 0.42*t);',         // 스크롤에 맞춰 아래로
+        '      c.style.left = Math.round(cx)+"px";',
+        '      c.style.top = Math.round(cy)+"px";',
+        '      i++;',
+        '      if(i<=steps) setTimeout(step, Math.max(130, dur/steps));',
+        '      else setTimeout(resolve, 320);',
+        '    }',
+        '    step();',
+        '  });',
+        '})(2800);'
+    ].join('\n');
+
+    function ensureCursor() {
+        if (!ws || !ws.wv) return;
+        try { ws.wv.executeJavaScript(CURSOR_JS, false); } catch (e) {}
+    }
+    // 읽기 스윕(스크롤 + 커서 이동) 실행. 항상 Promise 반환.
+    function readSweep() {
+        if (!ws || !ws.wv) return Promise.resolve();
+        try {
+            var p = ws.wv.executeJavaScript(READ_ANIM_JS, true);
+            return (p && p.then) ? p.catch(function () {}) : Promise.resolve();
+        } catch (e) { return Promise.resolve(); }
+    }
+
     function normalize(u) {
         u = String(u || '').trim();
         if (!u) return 'about:blank';
@@ -102,7 +158,7 @@
             ws = null;
             window.activatePane('pane-shell');
         });
-        wv.addEventListener('dom-ready', function () { if (ws) ws.ready = true; });
+        wv.addEventListener('dom-ready', function () { if (ws) ws.ready = true; ensureCursor(); });
         wv.addEventListener('did-navigate', function (e) { if (e.url) addr.value = e.url; });
         wv.addEventListener('page-title-updated', function (e) { if (e.title) lbl.textContent = e.title; });
         return ws;
@@ -125,17 +181,24 @@
     };
     window.navigateAgentWebPage = function (url) { return window.openAgentWebPage(url); };
 
-    // 현재 페이지 텍스트 반환(Promise). 읽는 과정을 활동 패널에도 표시.
+    // 가상 마우스를 화면 비율(0~1)로 이동(시각 전용). 백엔드/에이전트가 호출 가능.
+    window.agentPointCursor = function (xr, yr) {
+        if (!ws || !ws.wv) return false;
+        ensureCursor();
+        var x = 'Math.round(window.innerWidth*' + (Number(xr) || 0.5) + ')';
+        var y = 'Math.round(window.innerHeight*' + (Number(yr) || 0.4) + ')';
+        try { ws.wv.executeJavaScript('window.__jvMove && window.__jvMove(' + x + ',' + y + ')', true); } catch (e) {}
+        return true;
+    };
+
+    // 현재 페이지 텍스트 반환(Promise). 읽기 전에 화면을 따라 스크롤+커서를 움직여
+    // 에이전트가 '읽는 동작'을 탭 안에서 실제로 보이게 한 뒤 텍스트를 추출한다.
     window.readAgentWebPage = function () {
         return new Promise(function (resolve) {
             if (!ws || !ws.wv) { resolve(''); return; }
             var wv = ws.wv, tries = 0;
             addStep('📖', '페이지 읽는 중…');
-            function tryRead() {
-                tries += 1;
-                var loading = true;
-                try { loading = wv.isLoading(); } catch (e) { loading = false; }
-                if ((!ws.ready || loading) && tries < 40) { setTimeout(tryRead, 200); return; }
+            function extract() {
                 try {
                     wv.executeJavaScript(
                         '(document.title||"") + "\\n\\n" + ((document.body && document.body.innerText) || "")',
@@ -154,6 +217,15 @@
                         resolve(s);
                     }).catch(function () { resolve(''); });
                 } catch (e) { resolve(''); }
+            }
+            function tryRead() {
+                tries += 1;
+                var loading = true;
+                try { loading = wv.isLoading(); } catch (e) { loading = false; }
+                if ((!ws.ready || loading) && tries < 40) { setTimeout(tryRead, 200); return; }
+                ensureCursor();
+                addStep('👆', '화면을 따라 읽는 중…');   // 가상 마우스로 본문을 훑음
+                readSweep().then(extract);
             }
             tryRead();
         });
