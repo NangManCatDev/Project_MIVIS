@@ -13,6 +13,8 @@
 window.JARVIS_APPS = [
     { id: 'chrome', label: 'Chrome', icon: '🌐', type: 'browser', url: 'https://www.google.com' },
     { id: 'terminal', label: 'Terminal', icon: '🖥', type: 'terminal' },
+    // Discord 웹앱 — 인앱 브라우저 탭(persist 세션이라 로그인 유지). 데스크톱 앱 대신 웹 클라이언트.
+    { id: 'discord', label: 'Discord', icon: '💬', type: 'browser', url: 'https://discord.com/app' },
     // 예) { id: 'code', label: 'VS Code', icon: '🧩' },               // 외부 실행
     // 예) { id: 'yt', label: 'YouTube', icon: '▶', type: 'browser', url: 'https://www.youtube.com' },
 ];
