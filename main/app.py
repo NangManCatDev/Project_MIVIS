@@ -130,8 +130,8 @@ class JarvisApp:
             )
         self.logger = logging.getLogger(__name__)
         
-        # GUI
-        self.gui: Optional[JarvisMainGUI] = None
+        # GUI (백엔드는 initialize_gui 에서 lazy 선택: ws/webview)
+        self.gui: Optional[Any] = None
         
         # 음성 인식/합성
         self.voice_recognition: Optional[VoiceRecognition] = None

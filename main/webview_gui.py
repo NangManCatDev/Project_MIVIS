@@ -316,7 +316,6 @@ class JsApi:
 class JarvisWebGUI:
     """
     JARVIS 메인 GUI - pywebview 기반 카카오톡 스타일 채팅 UI.
-    JarvisMainGUI와 동일한 public interface를 제공합니다.
     """
 
     def __init__(self, config: Optional[Dict[str, Any]] = None,
