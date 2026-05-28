@@ -37,8 +37,23 @@ _date_format = "%Y-%m-%d %H:%M:%S"
 
 _handlers: list[logging.Handler] = [logging.StreamHandler()]
 try:
+    import time as _time
     from logging.handlers import TimedRotatingFileHandler
-    _app_log = TimedRotatingFileHandler(
+
+    class _SafeTimedRotatingFileHandler(TimedRotatingFileHandler):
+        """다른 프로세스(예: 중복 실행된 BDI_edu)가 bdi.log 를 잠그면 자정 롤오버
+        rename 이 WinError 32 로 실패한다. 그대로 두면 rolloverAt 이 갱신되지 않아
+        로그 한 줄마다 롤오버를 재시도→실패→트레이스백을 반복(도배)하므로, 실패 시
+        현재 파일을 계속 쓰고 재시도를 다음 주기로 미뤄 조용히 넘어간다."""
+        def doRollover(self):  # noqa: N802
+            try:
+                super().doRollover()
+            except OSError:
+                if self.stream is None:
+                    self.stream = self._open()
+                self.rolloverAt = self.computeRollover(int(_time.time()))
+
+    _app_log = _SafeTimedRotatingFileHandler(
         settings.log_dir / "bdi.log", when="midnight", backupCount=14, encoding="utf-8"
     )
     _app_log.setLevel(_log_level)

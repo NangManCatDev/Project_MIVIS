@@ -113,9 +113,15 @@ class NEOEngine:
     def load_kb_file(self, kb_file_path: str) -> bool:
         """KB 파일을 NEO 엔진에 로드"""
         try:
+            # NEO 네이티브 엔진이 비활성(폴백)이면 KB를 파싱해도 0개라, 줄마다 경고를
+            # 찍지 않고 조기 종료한다. 엔진 재활성(DLL 존재) 시 아래 정상 경로가 동작.
+            if self.neo_executor is None:
+                logger.debug("NEO 엔진 폴백 모드 - KB 로드 건너뜀: %s", kb_file_path)
+                return True
+
             logger.info(f"NEO KB 파일 발견: {kb_file_path}")
             logger.info(f"NEO KB 파일 로드 시작: {kb_file_path}")
-            
+
             if not os.path.exists(kb_file_path):
                 logger.error(f"KB 파일이 존재하지 않음: {kb_file_path}")
                 return False

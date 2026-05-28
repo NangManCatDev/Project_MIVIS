@@ -412,6 +412,93 @@ def _stop_visualize_screen(proc: "mp.Process | None") -> None:
 # ── BDI_edu (uvicorn) ────────────────────────────────────────────────────────
 
 
+def _pid_on_port(host: str, port: int) -> "int | None":
+    """host:port 를 LISTENING 중인 프로세스의 PID (없으면 None).
+
+    psutil 이 있으면 그것을, 없으면 Windows netstat 출력을 파싱한다.
+    """
+    try:
+        import psutil  # 선택적 의존성
+        for c in psutil.net_connections(kind="inet"):
+            laddr = c.laddr
+            if (c.status == psutil.CONN_LISTEN and laddr and laddr.port == port
+                    and laddr.ip in (host, "127.0.0.1", "0.0.0.0", "::")):
+                return c.pid
+        return None
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        try:
+            out = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if (len(parts) >= 5 and parts[0] == "TCP"
+                        and parts[3].upper() == "LISTENING"
+                        and parts[1].rsplit(":", 1)[-1] == str(port)):
+                    return int(parts[4])
+        except Exception:
+            pass
+    return None
+
+
+def _free_bdi_edu_port() -> None:
+    """기동 전, 이전 실행에서 죽지 않은 BDI_edu(uvicorn) 가 포트를 점유 중이면 정리한다.
+
+    이 orphan 은 포트와 logs/bdi.log 를 잡고 있어 새 인스턴스의 바인딩 실패 + 로그
+    롤오버 실패(WinError 32) 도배를 유발한다. 단, 포트를 쓰는 게 우리 uvicorn 이 아닌
+    (파이썬이 아닌) 프로세스로 확인되면 건드리지 않고 경고만 남긴다.
+    """
+    pid = _pid_on_port(BDI_EDU_HOST, BDI_EDU_PORT)
+    if pid is None or pid == os.getpid():
+        return
+
+    name, cmdline = "", ""
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        name = p.name() or ""
+        cmdline = " ".join(p.cmdline())
+    except Exception:
+        pass
+
+    looks_like_ours = ("python" in name.lower()) or ("chat_ui" in cmdline) or ("uvicorn" in cmdline)
+    if name and not looks_like_ours:
+        log.warning("포트 %s 를 다른 프로세스가 점유 중 (pid=%s, %s) — 자동 정리 안 함; "
+                    "BDI_edu 기동이 실패할 수 있음", BDI_EDU_PORT, pid, name)
+        return
+
+    log.info("이전 BDI_edu 잔여 프로세스 정리 (pid=%s, name=%s, port=%s)",
+             pid, name or "?", BDI_EDU_PORT)
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        p.terminate()
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            p.kill()
+    except Exception:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                               capture_output=True, timeout=5)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except Exception as e:
+            log.warning("잔여 프로세스 정리 실패 (pid=%s): %s", pid, e)
+            return
+
+    # 포트가 실제로 풀릴 때까지 잠깐 대기
+    for _ in range(15):
+        if _pid_on_port(BDI_EDU_HOST, BDI_EDU_PORT) is None:
+            return
+        time.sleep(0.2)
+
+
 def _start_bdi_edu() -> "subprocess.Popen | None":
     """BDI_edu uvicorn 서버를 별도 프로세스로 기동.
 
@@ -421,6 +508,9 @@ def _start_bdi_edu() -> "subprocess.Popen | None":
     if not BDI_EDU_DIR.exists():
         log.warning("BDI_edu 디렉토리 없음 — EDU Chat 비활성")
         return None
+
+    # 이전 실행의 잔여 인스턴스가 포트를 점유 중이면 정리 (orphan 재발 방지)
+    _free_bdi_edu_port()
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(BDI_EDU_DIR) + os.pathsep + env.get("PYTHONPATH", "")
