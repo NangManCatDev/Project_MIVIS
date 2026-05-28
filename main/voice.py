@@ -371,6 +371,10 @@ class VoiceSynthesis:
                     import torch
                     device = "cuda" if torch.cuda.is_available() else "cpu"
                     is_half = device == "cuda"  # GPU에서만 half precision 사용
+                    if device == "cuda":
+                        # Ampere TF32 — fp32 경로 무손실 수준 가속 (공짜)
+                        torch.backends.cuda.matmul.allow_tf32 = True
+                        torch.backends.cudnn.allow_tf32 = True
                     logger.info(f"TTS 디바이스: {device}")
                 except ImportError:
                     device = "cpu"
@@ -434,10 +438,12 @@ class VoiceSynthesis:
             logger.info("TTS 초기화 완료 대기 중...")
             self._ready_event.wait()
 
-        if not self._tts_engine:
+        # 이미 초기화됐으면 재초기화 금지. gpt-sovits 는 _tts_pipeline, pyttsx3 는 _tts_engine 을
+        # 쓰는데, 기존엔 _tts_engine 만 봐서 gpt-sovits 가 매 발화마다 모델 전체를 재로딩하던 버그.
+        if not (self._tts_pipeline or self._tts_engine):
             if not self.initialize():
                 return False
-        
+
         if async_mode:
             # 비동기로 재생
             thread = threading.Thread(target=self._speak_sync, args=(text,), daemon=True)
@@ -517,7 +523,8 @@ class VoiceSynthesis:
                     "prompt_text": self._prompt_text,
                     "prompt_lang": prompt_lang,
                     "text_split_method": "cut5",
-                    "batch_size": 5,  # 병렬 처리 증가 (1 → 5)
+                    "batch_size": 1,  # 첫 문장을 만들자마자 재생 → 첫 음성 지연 최소화
+                                      # (return_fragment 와 함께 문장 단위 스트리밍. 5는 첫 소리가 5문장 뒤로 밀림)
                     "parallel_infer": True,  # 병렬 추론 명시적 활성화
                     "return_fragment": True,  # 각 문장별로 오디오 반환
                     "fragment_interval": 0.2,  # fragment 간 간격 감소 (0.3 → 0.2초)
