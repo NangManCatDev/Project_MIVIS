@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from .knowledge import KnowledgeStore
 from .nodes import Nodes
+from .seed_bank import SeedBank
 from .state import (
     BeliefState,
     DESIRE_DESCRIPTION,
@@ -114,6 +115,44 @@ class PromptBDIOrchestrator:
                               fallback={"score": 0.0, "is_correct": False, "feedback": "채점에 실패했습니다."},
                               KNOWLEDGE=knowledge, QUESTION=question,
                               MODEL_ANSWER=model_answer, USER_ANSWER=user_answer)
+
+    # ── 진단평가 문항 생성(콜드스타트) ───────────────────────────
+    def generate_diagnostic(self, distribution: Dict[int, int], level: str = "simhwa",
+                            seed_bank: Optional[SeedBank] = None) -> List[Dict[str, Any]]:
+        """단원별 분배에 따라 진단 문항을 생성. 시드(기출)가 있으면 few-shot 으로,
+        없으면 단원 지식만으로 생성(우아한 degrade). 각 문항에 unit_id/idx 태깅."""
+        seed_bank = seed_bank if seed_bank is not None else SeedBank()
+        difficulty = "심화" if level == "simhwa" else "기본"
+        collected: List[Dict[str, Any]] = []
+        for uid in sorted(distribution):
+            count = int(distribution[uid])
+            if count <= 0:
+                continue
+            knowledge = self.knowledge.build_context(uid)
+            if not knowledge:
+                logger.warning("진단 생성: %s단원 지식 없음 — 건너뜀", uid)
+                continue
+            seeds_text = SeedBank.format_fewshot(seed_bank.sample(uid, 5))
+            r = self.nodes.run("diag_quiz", fallback={"questions": []},
+                               KNOWLEDGE=knowledge, SEEDS=seeds_text,
+                               COUNT=count, DIFFICULTY=difficulty)
+            unit_items = [q for q in (r.get("questions") or [])
+                          if isinstance(q, dict) and q.get("question")][:count]
+            # 부족분은 quiz.txt 단문 생성으로 top-up
+            tries = 0
+            while len(unit_items) < count and tries < count:
+                tries += 1
+                tq = self.nodes.run("quiz", fallback={},
+                                    KNOWLEDGE=knowledge, QUESTION=f"{difficulty} 난이도 객관식 문제")
+                if tq and tq.get("question"):
+                    unit_items.append(tq)
+            for q in unit_items:
+                item = dict(q)
+                item["unit_id"] = uid
+                collected.append(item)
+        for i, item in enumerate(collected):
+            item["idx"] = i
+        return collected
 
     # ── 내부 헬퍼 ────────────────────────────────────────────────
     def _route_unit(self, refined: str, history: str,

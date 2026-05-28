@@ -7,7 +7,7 @@ intention 분류 프롬프트에 주입된다.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 # ── Desire 카테고리 ──────────────────────────────────────────────
 DESIRE_STUDY = "study_unit"        # 단원 내용 학습/질문
@@ -42,6 +42,12 @@ class BeliefState:
     last_topic: Optional[str] = None
     # 외부(학생 DB)에서 주입되는 진도 요약 — check_progress/라우팅 힌트용
     weak_units: List[int] = field(default_factory=list)
+    # ── 진단/목표 영속 필드(우선순위 1) ──────────────────────────────
+    target_grade: Optional[int] = None              # Desire: 목표 한능검 급수 1~6
+    exam_date: Optional[str] = None                 # Desire: 시험일 ISO date(선택)
+    unit_mastery: Dict[int, float] = field(default_factory=dict)  # 진단 산출 단원 숙련도 0~100
+    misconceptions: List[str] = field(default_factory=list)       # 오개념 태그/요약
+    diagnosed: bool = False                          # 진단 완료 여부(콜드스타트 게이트)
 
     def visit_unit(self, unit_id: Optional[int]) -> None:
         if unit_id is None:

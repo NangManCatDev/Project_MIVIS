@@ -254,6 +254,13 @@ h1 {{ margin-top:0; }}
 <script>
 const TOKEN = localStorage.getItem('bdi_access_token') || '';
 if (!TOKEN) {{ location.href = '/chat'; }}
+// 신규 학습자 게이트: 진단 미완료면 진단 페이지로
+if (TOKEN) {{
+  fetch('/api/diagnostic/status', {{ headers: {{ 'Authorization': 'Bearer ' + TOKEN }} }})
+    .then(r => r.json())
+    .then(st => {{ if (st && st.has_diagnostic === false) {{ location.href = '/diagnostic'; }} }})
+    .catch(() => {{}});
+}}
 {TOPBAR_SCRIPT}
 function authHeaders(extra) {{
   return Object.assign({{'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'}}, extra||{{}});

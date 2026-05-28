@@ -196,6 +196,94 @@ def init_student_db(email: str):
             """
         )
 
+        # 진단평가 세션 (한 번의 진단 시도 = 한 행)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS diagnostic_sessions (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                mode         TEXT NOT NULL,                       -- 'real'(실전) | 'measure'(수준측정)
+                level        TEXT NOT NULL DEFAULT 'simhwa',      -- 'simhwa'(심화) | 'gibon'(기본)
+                status       TEXT NOT NULL DEFAULT 'in_progress', -- in_progress|paused|completed|abandoned
+                questions    TEXT NOT NULL,                       -- JSON: 생성된 문항(정답/해설 포함, 서버 보관)
+                answers      TEXT,                                -- JSON: {idx: user_answer}
+                time_limit_s INTEGER,                             -- 실전 전용(측정은 NULL)
+                started_at   TEXT NOT NULL,
+                finished_at  TEXT,
+                elapsed_s    INTEGER DEFAULT 0,
+                est_grade    INTEGER,                             -- 산출 급수 1~6 (0=미달)
+                raw_score    REAL,
+                last_updated TEXT NOT NULL
+            )
+            """
+        )
+
+        # 진단 산출 단원 숙련도 (세션별 단원별 1행) — Belief 1차 근거
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS diagnostic_mastery (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                unit_id    INTEGER NOT NULL,
+                n_items    INTEGER NOT NULL,
+                n_correct  INTEGER NOT NULL,
+                mastery    REAL NOT NULL,                         -- 0~100 점추정
+                ci_low     REAL NOT NULL,
+                ci_high    REAL NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(session_id, unit_id)
+            )
+            """
+        )
+
+        # 오답/오개념 맵 (Belief 약점 패턴). session_id NULL → 추후 채팅 오답 누적
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS misconception_map (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id     INTEGER,
+                unit_id        INTEGER NOT NULL,
+                question       TEXT NOT NULL,
+                user_answer    TEXT,
+                correct_answer TEXT,
+                q_type         TEXT,
+                misconception  TEXT,
+                created_at     TEXT NOT NULL
+            )
+            """
+        )
+
+        # 학습 목표 (활성 목표 = status='active' 1행)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS student_goals (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_grade INTEGER NOT NULL,                    -- 목표 급수 1~6
+                exam_date    TEXT,                                -- 시험일 ISO date (선택)
+                session_goal TEXT,                                -- 세션 목표 (예약)
+                status       TEXT NOT NULL DEFAULT 'active',      -- active|achieved|archived
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL
+            )
+            """
+        )
+
+        # 간격 반복(spaced repetition) 자리만 확보 — 우선순위 1 미사용
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS review_queue (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                unit_id       INTEGER NOT NULL,
+                item_ref      TEXT,
+                due_at        TEXT,
+                interval_days INTEGER DEFAULT 0,
+                ease          REAL DEFAULT 2.5,
+                reps          INTEGER DEFAULT 0,
+                created_at    TEXT,
+                last_updated  TEXT
+            )
+            """
+        )
+
         conn.commit()
         logger.info(f"학생 DB 초기화 완료: {email}")
     finally:
@@ -350,9 +438,11 @@ if os.path.isdir(_static_dir):
 from .admin_routes import router as admin_router  # noqa: E402
 from .home_routes import router as home_router  # noqa: E402
 from .pdf_routes import router as pdf_router  # noqa: E402
+from .diagnostic_routes import router as diagnostic_router  # noqa: E402
 app.include_router(admin_router)
 app.include_router(home_router)
 app.include_router(pdf_router)
+app.include_router(diagnostic_router)
 
 # ==== 헬퍼 함수 ====
 def get_user_state(user_id: str = "default") -> StateManager:
@@ -1176,7 +1266,12 @@ initialize_neo_rag()
 # ==== 프롬프트 기반 BDI (bdi-tutor 브랜치) — PROMPT_BDI 플래그로 활성화 ====
 # 각 BDI 노드를 prompts/*.txt 로, 지식을 knowledge/unit_*.md 로 주입하는 실험 경로.
 def _prompt_bdi_enabled() -> bool:
-    return os.getenv("PROMPT_BDI", "").lower() in ("1", "true", "yes", "on")
+    # 프롬프트 기반 BDI 가 기본 경로. PROMPT_BDI 명시값이 우선, 없으면
+    # LEGACY_BDI 가 켜지지 않은 한 ON. (레거시 NEO/RAG 경로는 예외 폴백으로 유지)
+    v = os.getenv("PROMPT_BDI")
+    if v is not None:
+        return v.lower() in ("1", "true", "yes", "on")
+    return os.getenv("LEGACY_BDI", "").lower() not in ("1", "true", "yes", "on")
 
 _prompt_orch = None                    # PromptBDIOrchestrator (지연 초기화)
 _prompt_beliefs: Dict[str, Any] = {}   # user_id -> BeliefState (세션 단위)
@@ -1200,14 +1295,32 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str
     """프롬프트 기반 BDI 경로. 기존 /ask 응답 키와 호환되도록 결과를 매핑한다.
     (참조 PDF 주입은 이 경로 v1에서 미지원 — 단원 지식 파일이 1차 근거다.)"""
     from prompt_bdi.state import BeliefState
+    from prompt_bdi import belief_store
     orch = _get_prompt_orchestrator()
-    belief = _prompt_beliefs.get(user_id)
+    is_student = "@" in user_id and user_id != "default"
+
+    # Belief 로드: 학생이면 DB(영속)에서, 아니면 인메모리 캐시
+    belief = None
+    if is_student:
+        try:
+            conn = get_student_db_connection(user_id)
+            try:
+                belief = belief_store.load_belief(conn)
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"Belief 로드 실패({user_id}): {e}")
     if belief is None:
-        belief = BeliefState()
-        _prompt_beliefs[user_id] = belief
+        belief = _prompt_beliefs.get(user_id) or BeliefState()
+    _prompt_beliefs[user_id] = belief
+
+    # weak_units: 진단 숙련도(<50) 우선, 없으면 unit_progress 요약 폴백
     try:
-        summary = get_unit_progress_summary(user_id)
-        belief.weak_units = [int(u) for u in summary.get("weak_units", []) if str(u).isdigit()]
+        if belief.unit_mastery:
+            belief.weak_units = sorted(u for u, m in belief.unit_mastery.items() if m < 50)
+        else:
+            summary = get_unit_progress_summary(user_id)
+            belief.weak_units = [int(u) for u in summary.get("weak_units", []) if str(u).isdigit()]
     except Exception:
         pass
 
@@ -1222,9 +1335,20 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str
     unit_name = UNIT_KEYWORDS.get(unit_key, {}).get("name", "") if unit_key else ""
 
     add_to_conversation_history(user_id, question, answer, intention=intention, topic=unit_key)
-    if unit_key and "@" in user_id and user_id != "default":
+    if unit_key and is_student:
         save_unit_progress(user_id, unit_key, unit_name or "미분류",
                            is_quiz=(desire == "take_quiz"))
+
+    # Belief 영속(턴 후) — visit_unit 등 process 내부 변경 저장
+    if is_student:
+        try:
+            conn = get_student_db_connection(user_id)
+            try:
+                belief_store.save_belief(conn, belief)
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"Belief 저장 실패({user_id}): {e}")
 
     return {
         "success": True,
@@ -1699,13 +1823,15 @@ def login(user: UserLogin):
     # 학생별 개인 DB 확인 및 초기화 (없으면 생성)
     try:
         student_db_path = get_student_db_path(email)
-        if not os.path.exists(student_db_path):
-            init_student_db(email)
-            logger.info(f"학생 DB 생성 완료 (로그인 시): {email}")
-        else:
+        existed = os.path.exists(student_db_path)
+        # IF NOT EXISTS DDL 이므로 항상 호출해 기존 사용자에게 누락 테이블을 보충(idempotent)
+        init_student_db(email)
+        if existed:
             # 기존 DB가 있으면 대화 이력 로드
             load_student_conversation_history(email)
             logger.info(f"학생 DB 확인 완료: {email}")
+        else:
+            logger.info(f"학생 DB 생성 완료 (로그인 시): {email}")
     except Exception as e:
         logger.error(f"학생 DB 확인/생성 실패 ({email}): {str(e)}")
 
@@ -2797,6 +2923,13 @@ def chat_page():
 
             // ── 페이지 전환 ────────────────────────────────────
             function showApp(skipWelcome) {
+                // 신규 학습자 게이트: 진단 미완료면 진단 페이지로 이동
+                if (accessToken) {
+                    fetch("/api/diagnostic/status", { headers: { "Authorization": "Bearer " + accessToken } })
+                        .then(function(r){ return r.json(); })
+                        .then(function(st){ if (st && st.has_diagnostic === false) { location.href = "/diagnostic"; } })
+                        .catch(function(){});
+                }
                 document.getElementById("login-page").style.display = "none";
                 document.getElementById("app-container").style.display = "flex";
                 var emailEl = document.getElementById("logged-user-email");
