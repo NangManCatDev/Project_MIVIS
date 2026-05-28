@@ -1,0 +1,202 @@
+"""프롬프트 기반 BDI 오케스트레이터.
+
+턴 루프(RAG-BDI 흐름도):
+  input_refine → desire → intention → (단원 라우팅 → 지식 주입) → qa/quiz/progress → output_refine
+
+오케스트레이터는 상태(Belief)와 노드 체이닝만 담당하고, 판단 로직은 prompts/*.txt 가 가진다.
+지식은 KnowledgeStore 가 현재 단원 DETAIL + 이전 단원 SUMMARY(need_prev는 DETAIL)로 주입.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, List, Optional
+
+from .knowledge import KnowledgeStore
+from .nodes import Nodes
+from .state import (
+    BeliefState,
+    DESIRE_DESCRIPTION,
+    DESIRE_IRRELEVANT,
+    DESIRE_PROGRESS,
+    DESIRE_QUIZ,
+    DESIRE_STUDY,
+    INTENT_QUESTION,
+    VALID_DESIRES,
+)
+
+logger = logging.getLogger(__name__)
+
+_REDIRECT = "한국사 학습과 관련된 질문을 해주세요. 예: '고려 무신정권에 대해 알려줘', '3단원 퀴즈 내줘'."
+
+
+def _as_int(v: Any) -> Optional[int]:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    if isinstance(v, str) and v.strip().isdigit():
+        return int(v.strip())
+    return None
+
+
+class PromptBDIOrchestrator:
+    def __init__(self, connector=None, knowledge: Optional[KnowledgeStore] = None):
+        self._connector = connector
+        self.knowledge = knowledge or KnowledgeStore()
+        self.nodes = Nodes(self._get_connector())
+
+    def _get_connector(self):
+        if self._connector is None:
+            from interface.llm_connector import LLMConnector
+            self._connector = LLMConnector()
+        return self._connector
+
+    # ── 메인 턴 ─────────────────────────────────────────────────
+    def process(self, user_input: str, history: str = "",
+                belief: Optional[BeliefState] = None) -> Dict[str, Any]:
+        belief = belief or BeliefState()
+        debug: Dict[str, Any] = {}
+
+        # 1. Input_Refiner
+        r = self.nodes.run("input_refine", fallback={"refine_text": user_input},
+                           HISTORY=history, INPUT=user_input)
+        refined = (r.get("refine_text") or user_input).strip()
+        debug["refined"] = refined
+        if refined == "Unrelated input.":
+            return self._final(_REDIRECT, belief, DESIRE_IRRELEVANT, debug, refine=False)
+
+        # 2. Desire_Classifier
+        d = self.nodes.run("desire", fallback={"desire": DESIRE_STUDY},
+                          HISTORY=history, INPUT=refined)
+        desire = d.get("desire") if d.get("desire") in VALID_DESIRES else DESIRE_STUDY
+        debug["desire"] = desire
+        debug["desire_reason"] = d.get("reason")
+        if desire == DESIRE_IRRELEVANT:
+            return self._final(_REDIRECT, belief, desire, debug, refine=False)
+
+        # 3. Intention_Classifier
+        it = self.nodes.run("intention", fallback={"intent": INTENT_QUESTION},
+                           DESIRE=desire, DESCRIPTION=DESIRE_DESCRIPTION[desire], INPUT=refined)
+        intent = it.get("intent") or INTENT_QUESTION
+        debug["intent"] = intent
+
+        # 4. check_progress 는 단원 불필요
+        if desire == DESIRE_PROGRESS:
+            return self._final(self._progress_text(belief), belief, desire, debug)
+
+        # 5. 단원 라우팅(하이브리드) → 지식 주입
+        unit_id, need_prev = self._route_unit(refined, history, belief)
+        debug["unit_id"] = unit_id
+        debug["need_prev"] = need_prev
+        knowledge = self.knowledge.build_context(unit_id, need_prev)
+        if not knowledge:
+            msg = ("어떤 단원이나 주제를 다룰지 알려주시겠어요? "
+                   "예: '3단원' 또는 '임진왜란'.\n\n" + self.knowledge.unit_list_text())
+            return self._final(msg, belief, desire, debug, refine=False)
+        belief.visit_unit(unit_id)
+
+        # 6. 라우팅: 퀴즈 vs QA
+        if desire == DESIRE_QUIZ and intent != INTENT_QUESTION:
+            q = self.nodes.run("quiz", fallback={}, KNOWLEDGE=knowledge, QUESTION=refined)
+            return self._final(self._format_quiz(q), belief, desire, debug,
+                               refine=False, quiz_data=q, unit_id=unit_id, need_prev=need_prev)
+
+        a = self.nodes.run("qa", fallback={"answer": "답변을 생성하지 못했습니다."},
+                          KNOWLEDGE=knowledge, HISTORY=history, QUESTION=refined)
+        return self._final(a.get("answer", ""), belief, desire, debug)
+
+    # ── 주관식 채점(별도 상호작용) ───────────────────────────────
+    def grade(self, question: str, model_answer: str, user_answer: str,
+              unit_id: Optional[int] = None, need_prev: Optional[List[int]] = None) -> Dict[str, Any]:
+        knowledge = self.knowledge.build_context(unit_id, need_prev) if unit_id else ""
+        return self.nodes.run("grade",
+                              fallback={"score": 0.0, "is_correct": False, "feedback": "채점에 실패했습니다."},
+                              KNOWLEDGE=knowledge, QUESTION=question,
+                              MODEL_ANSWER=model_answer, USER_ANSWER=user_answer)
+
+    # ── 내부 헬퍼 ────────────────────────────────────────────────
+    def _route_unit(self, refined: str, history: str,
+                    belief: BeliefState) -> tuple[Optional[int], List[int]]:
+        # 결정론적 선판정
+        uid = self.knowledge.detect_unit(refined)
+        if uid:
+            return uid, []
+        # LLM 라우터 폴백
+        r = self.nodes.run("unit_router", fallback={},
+                          UNIT_LIST=self.knowledge.unit_list_text(), HISTORY=history,
+                          CURRENT_UNIT=belief.current_unit or "", INPUT=refined)
+        ruid = _as_int(r.get("unit_id"))
+        need_prev = [n for n in (_as_int(x) for x in (r.get("need_prev") or [])) if n is not None]
+        if ruid in self.knowledge.units:
+            return ruid, [p for p in need_prev if p < ruid]
+        # Belief 폴백
+        return belief.current_unit, []
+
+    def _final(self, raw: str, belief: BeliefState, desire: str, debug: Dict[str, Any],
+               refine: bool = True, **extra: Any) -> Dict[str, Any]:
+        final = raw
+        if refine and raw:
+            o = self.nodes.run("output_refine", fallback={"refine_text": raw}, RAW_OUTPUT=raw)
+            final = o.get("refine_text") or raw
+        res: Dict[str, Any] = {
+            "success": True,
+            "final_answer": final,
+            "desire": desire,
+            "current_unit": belief.current_unit,
+            "debug": debug,
+        }
+        res.update(extra)
+        return res
+
+    def _format_quiz(self, q: Dict[str, Any]) -> str:
+        if not q or not q.get("question"):
+            return "문제를 생성하지 못했습니다. 다시 시도해주세요."
+        lines = [f"문제: {q['question']}"]
+        for opt in (q.get("options") or []):
+            lines.append(str(opt))
+        if q.get("type") == "subjective":
+            lines.append(f"\n(모범답안) {q.get('answer', '')}")
+        else:
+            lines.append(f"\n정답: {q.get('answer', '')}")
+        if q.get("explanation"):
+            lines.append(f"해설: {q['explanation']}")
+        return "\n".join(lines)
+
+    def _progress_text(self, belief: BeliefState) -> str:
+        if not belief.units_visited:
+            return ("아직 학습 기록이 없습니다. 1단원부터 시작해볼까요? "
+                    "'1단원 알려줘' 라고 해보세요.\n\n" + self.knowledge.unit_list_text())
+        visited = ", ".join(f"{u}단원" for u in belief.units_visited)
+        txt = f"지금까지 학습한 단원: {visited}.\n"
+        if belief.weak_units:
+            txt += "취약 단원: " + ", ".join(f"{u}단원" for u in belief.weak_units) + " — 복습을 권장합니다.\n"
+        nxt = next((u for u in range(1, 8) if u not in belief.units_visited), None)
+        if nxt:
+            txt += f"다음 추천: {nxt}단원 {self.knowledge.unit_name(nxt)}."
+        return txt
+
+
+# ── CLI 테스트 (python -m prompt_bdi.orchestrator) ───────────────
+def _cli() -> None:
+    import sys
+    logging.basicConfig(level=logging.WARNING)
+    orch = PromptBDIOrchestrator()
+    belief = BeliefState()
+    print("🎓 프롬프트 BDI 한국사 튜터 (종료: quit)")
+    while True:
+        try:
+            msg = input("\n[나] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if msg.lower() in ("quit", "exit", "종료"):
+            break
+        if not msg:
+            continue
+        res = orch.process(msg, belief=belief)
+        print(f"\n[튜터] {res['final_answer']}")
+        print(f"  · desire={res['desire']} unit={res.get('current_unit')} debug={res['debug']}")
+
+
+if __name__ == "__main__":
+    _cli()
