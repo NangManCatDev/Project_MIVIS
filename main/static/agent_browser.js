@@ -39,6 +39,24 @@
         '})(1800);'
     ].join('\n');
 
+    // 유튜브 검색 결과에서 '첫 영상'의 watch 링크/제목을 찾아내는 주입 스크립트.
+    // 클릭이 아니라 링크(href)를 읽어 그 URL 로 이동(재생)하기 위함 — 보기/이동 전용.
+    var YT_FIRST_JS = [
+        '(function(){',
+        '  try {',
+        '    var all = document.querySelectorAll("a[href]");',
+        '    for (var i=0;i<all.length;i++){',
+        '      var a=all[i], href=a.href||"";',
+        '      if(href.indexOf("/watch?v=")===-1) continue;',
+        '      var t=(a.getAttribute("title")||a.textContent||"").trim();',
+        '      if(t.length<2) continue;',          // 썸네일만 있는 빈 링크 건너뜀
+        '      return JSON.stringify({href:href, title:t});',
+        '    }',
+        '  } catch(e){}',
+        '  return "";',
+        '})()'
+    ].join('\n');
+
     // 페이지에서 '핵심 근거 문장'을 찾아 정확한 범위만 강조하고 그 위치로 스크롤하는 주입 스크립트.
     // 모든 텍스트 노드를 평탄화→정규화(각주 [12]·연속 공백 제거)해 인라인 링크/각주로 노드가
     // 쪼개진 문장도 찾고, CSS Custom Highlight API 로 DOM 변형 없이 정확한 Range 만 강조한다
@@ -187,6 +205,7 @@
         var wv = document.createElement('webview');
         wv.className = 'browser-webview';
         wv.setAttribute('partition', 'jarvis-agent');           // persist 아님 → 격리
+        wv.setAttribute('webpreferences', 'autoplayPolicy=no-user-gesture-required');  // 유튜브 자동재생
         wv.setAttribute('src', initialUrl || 'about:blank');    // 초기 src 로 로드
 
         // ── 하단: 활동 패널 ──
@@ -254,6 +273,63 @@
         return true;
     };
     window.navigateAgentWebPage = function (url) { return window.openAgentWebPage(url); };
+
+    function _ytDirect(q) {   // 이미 유튜브 URL/ID 면 그대로 재생
+        var s = String(q || '').trim();
+        if (/youtube\.com\/watch\?v=|youtu\.be\//i.test(s)) {
+            return /^https?:\/\//i.test(s) ? s : 'https://' + s.replace(/^\/+/, '');
+        }
+        return null;
+    }
+
+    // 유튜브에서 query 로 검색 → 첫 영상의 watch URL 로 이동(재생). {url,title} 반환(Promise).
+    // 검색=결과 URL 이동, 재생=watch URL 이동. 클릭/폼/로그인 없음(보기·이동 전용).
+    window.playYoutube = function (query) {
+        return new Promise(function (resolve) {
+            var q = String(query || '').trim();
+            if (!q) { resolve(null); return; }
+            var direct = _ytDirect(q);
+            var initial = direct || ('https://www.youtube.com/results?search_query=' + encodeURIComponent(q));
+            if (ws && document.getElementById(ws.pid)) {
+                try { ws.wv.loadURL(initial); } catch (e) { try { ws.wv.src = initial; } catch (e2) {} }
+            } else {
+                ensureWorkspace(initial);
+            }
+            if (!ws) { resolve(null); return; }
+            ws.addr.value = initial;
+            window.activatePane(ws.pid);
+            if (direct) {
+                addStep('▶', '유튜브 재생: ' + direct);
+                resolve({ url: direct, title: q });
+                return;
+            }
+            addStep('🔎', '유튜브 검색: ' + q);
+            var tries = 0;
+            function findFirst() {
+                tries += 1;
+                var loading = true;
+                try { loading = ws.wv.isLoading(); } catch (e) { loading = false; }
+                if ((!ws.ready || loading) && tries < 30) { setTimeout(findFirst, 300); return; }
+                ws.wv.executeJavaScript(YT_FIRST_JS, false).then(function (r) {
+                    var o = null; if (r) { try { o = JSON.parse(r); } catch (e) {} }
+                    if (o && o.href) {
+                        try { ws.wv.loadURL(o.href); } catch (e) {}
+                        ws.addr.value = o.href;
+                        addStep('▶', '재생: ' + (o.title || o.href));
+                        resolve({ url: o.href, title: o.title || '' });
+                        return;
+                    }
+                    if (tries < 30) { setTimeout(findFirst, 300); return; }
+                    addStep('⚠', '검색 결과에서 영상을 특정하지 못함(결과 페이지를 표시함).');
+                    resolve({ url: initial, title: null });
+                }).catch(function () {
+                    if (tries < 30) { setTimeout(findFirst, 300); return; }
+                    resolve({ url: initial, title: null });
+                });
+            }
+            setTimeout(findFirst, 600);
+        });
+    };
 
     // 현재 페이지 텍스트 반환(Promise). 읽기 전에 화면을 위→아래로 빠르게 훑어(스캔)
     // 에이전트가 '읽는 동작'을 탭 안에서 실제로 보이게 한 뒤 텍스트를 추출한다.

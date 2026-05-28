@@ -201,6 +201,23 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
                       "query 를 주면 관련 부분만 추려 더 정확히 읽을 수 있습니다.)")
         return text
 
+    def play_youtube(query: str) -> str:
+        """유튜브에서 검색어로 영상을 찾아 격리 브라우저 탭에서 바로 재생한다.
+        URL 이동(검색결과 URL → 첫 영상 watch URL)만 쓴다 — 클릭·로그인·결제 없음."""
+        gui = _gui()
+        if gui is None or not hasattr(gui, "request"):
+            return "유튜브 재생을 사용할 수 없습니다(렌더러 미연결)."
+        q = str(query or "").strip()
+        if not q:
+            return "재생할 검색어가 필요합니다."
+        res = gui.request("playYoutube", q, timeout=20.0)
+        if isinstance(res, dict) and res.get("url"):
+            if res.get("title"):
+                return f"유튜브에서 '{res['title']}' 영상을 찾아 재생했습니다. ({res['url']})"
+            return (f"유튜브 검색 결과를 열었지만 자동 재생할 영상을 특정하지 못했습니다"
+                    f"(결과 페이지를 표시함): {res['url']}")
+        return "유튜브에서 영상을 찾지 못했습니다."
+
     def highlight_evidence(items=None) -> str:
         """읽은 페이지에서 '결론의 근거'가 되는 핵심 문장만 화면에서 강조 표시한다(시각 전용).
         화면이 각 문장으로 스크롤되며 중요도별 색으로 강조된다 — 클릭/입력은 일으키지 않는다."""
@@ -296,8 +313,26 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         func=highlight_evidence,
     )
 
+    llm_client.register_function(
+        name="play_youtube",
+        description=(
+            "유튜브에서 검색어로 영상을 찾아 격리 브라우저 탭에서 바로 재생한다. "
+            "사용자가 '유튜브에서 ~ 틀어줘/재생해줘/들려줘/보여줘'라고 하면 이 도구를 쓴다. "
+            "검색결과 URL→첫 영상 watch URL 로 이동하는 방식이라 클릭·로그인·결제는 하지 않는다."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string",
+                          "description": "검색해서 재생할 영상(노래·제목·키워드). 유튜브 URL 을 줘도 된다."}
+            },
+            "required": ["query"],
+        },
+        func=play_youtube,
+    )
+
     registered = ["list_directory", "read_file",
                   "open_web_page", "navigate_web_page", "read_web_page",
-                  "highlight_evidence"]
+                  "highlight_evidence", "play_youtube"]
     logger.info("에이전트 도구 등록(파일 읽기전용 루트=%s + 격리 브라우저): %s", AGENT_FS_ROOT, registered)
     return registered
