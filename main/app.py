@@ -217,6 +217,10 @@ class JarvisApp:
         # 교통 정보 서비스
         self.transport_service: Optional[Any] = None
         
+        # TTS 세대(generation) — 새 메시지가 오면 +1 해서 이전 응답의 발화를 무효화(barge-in).
+        self._tts_gen = 0
+        self._tts_gen_lock = threading.Lock()
+
         # Unity 통신
         self.unity_communicator: Optional[UnityCommunicator] = None
         self.response_analyzer: Optional[ResponseAnalyzer] = None
@@ -1007,7 +1011,20 @@ class JarvisApp:
         tts.speak_in_japanese 가 켜진 GPT-SoVITS 환경에서는 '일본어 발음' 모드로
         동작한다: 화면에는 한국어만 표시하고, LLM 이 함께 생성한 일본어 문장을
         스트리밍 도중 TTS 큐로 흘려보내 조기 발화한다. 그 외에는 기존 단일언어 경로.
+
+        barge-in: 새 메시지가 오면 세대 번호를 올리고 진행 중 음성을 즉시 중단한다.
+        이전 응답의 소비자/립싱크 스레드는 자기 세대가 더 이상 활성이 아님을 보고 멈춘다
+        (그래서 두 응답의 합성이 겹쳐 음성이 섞이지 않는다).
         """
+        with self._tts_gen_lock:
+            self._tts_gen += 1
+            my_gen = self._tts_gen
+        if self.voice_synthesis:
+            try:
+                self.voice_synthesis.interrupt()   # 진행 중 합성/재생 즉시 중단
+            except Exception:
+                pass
+
         streaming_started = [False]
 
         tts_cfg = self.config.get("tts", {})
@@ -1040,7 +1057,7 @@ class JarvisApp:
                 jp_queue = _queue.Queue()
                 threading.Thread(
                     target=self._japanese_tts_consumer,
-                    args=(jp_queue,),
+                    args=(jp_queue, my_gen),
                     name="ja-tts-consumer",
                     daemon=True,
                 ).start()
@@ -1140,7 +1157,7 @@ class JarvisApp:
                 if not speak_ja and self.voice_synthesis:
                     tts_thread = threading.Thread(
                         target=self._speak_with_lipsync,
-                        args=(response,),
+                        args=(response, my_gen),
                         daemon=True
                     )
                     tts_thread.start()
@@ -1164,18 +1181,21 @@ class JarvisApp:
                 except Exception:
                     pass
 
-    def _japanese_tts_consumer(self, jp_queue):
+    def _japanese_tts_consumer(self, jp_queue, gen=None):
         """일본어 문장 큐를 받아 순차적으로 TTS 재생 (스트리밍 조기 발화).
 
         _llm_chat_thread 가 '일본어 발음' 모드에서 시작한다. 큐에서 문장을 하나씩
         꺼내 GPT-SoVITS 로 동기 재생하므로, 첫 문장은 LLM 이 뒷문장을 생성하는 동안
         먼저 발화된다. None 을 받으면 종료한다.
+        gen: 이 소비자의 TTS 세대. self._tts_gen 이 더 커지면(새 메시지) 즉시 멈춘다(barge-in).
         """
         import queue as _q
         started = False
         stop = False
         try:
             while not stop:
+                if gen is not None and self._tts_gen != gen:   # 새 메시지로 세대 변경 → 옛 응답 발화 중단
+                    break
                 first = jp_queue.get()         # 블로킹 — 첫 문장 대기
                 if first is None:
                     break
@@ -1192,6 +1212,8 @@ class JarvisApp:
                         stop = True
                         break
                     batch.append(nxt)
+                if gen is not None and self._tts_gen != gen:   # get() 대기 중 세대가 바뀌었을 수 있음
+                    break
                 if not self.tts_enabled or not self.voice_synthesis:
                     continue   # 비활성화 상태여도 종료 신호까지 큐를 비운다
                 text = " ".join(batch)
@@ -1208,11 +1230,14 @@ class JarvisApp:
             if started:
                 self._push_visualize("tts_playback", {"phase": "end"})
 
-    def _speak_with_lipsync(self, text: str):
-        """TTS 및 립싱크 처리 (별도 스레드에서 실행)"""
+    def _speak_with_lipsync(self, text: str, gen=None):
+        """TTS 및 립싱크 처리 (별도 스레드에서 실행).
+        gen: TTS 세대. self._tts_gen 이 바뀌었으면(새 메시지) 발화하지 않는다(barge-in)."""
         if not self.tts_enabled:
             return
         if not self.voice_synthesis:
+            return
+        if gen is not None and self._tts_gen != gen:   # 이미 새 메시지로 대체됨 → 발화 스킵
             return
         # 이 함수 자체가 daemon 스레드에서 호출되므로 speak 를 sync 모드로 돌려야
         # TTS 재생이 끝난 정확한 시점에 "end" 이벤트를 발행할 수 있다.

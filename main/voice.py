@@ -202,6 +202,8 @@ class VoiceSynthesis:
         self._prompt_text = None
         self._original_cwd = None
         self._pygame_initialized = False
+        self._tts_lock = threading.Lock()    # 합성/재생 직렬화 — 동시 발화 시 음성 섞임 방지
+        self._interrupt = threading.Event()  # set 되면 진행 중 합성/재생 중단 (barge-in)
         # lazy/백그라운드 initialize 지원: speak() 가 이 이벤트로 완료 대기
         self._ready_event = threading.Event()
         self._ready_result: Optional[bool] = None
@@ -501,17 +503,29 @@ class VoiceSynthesis:
         
         return True
     
+    def interrupt(self):
+        """진행 중인 합성/재생을 즉시 중단(barge-in). 새 발화가 끼어들 때 호출."""
+        self._interrupt.set()
+        try:
+            import pygame
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()
+        except Exception:
+            pass
+
     def _speak_sync(self, text: str):
-        """동기 음성 재생"""
+        """동기 음성 재생 — lock 으로 직렬화(동시 발화 음성 섞임 방지)."""
         try:
             self.is_speaking = True
             logger.info(f"음성 재생: {text}")
-            
-            if self._tts_type == "gpt-sovits":
-                self._speak_gpt_sovits(text)
-            else:
-                self._speak_pyttsx3(text)
-            
+
+            with self._tts_lock:          # 한 번에 하나만 합성/재생
+                self._interrupt.clear()   # 이 발화가 현재 활성 발화
+                if self._tts_type == "gpt-sovits":
+                    self._speak_gpt_sovits(text)
+                else:
+                    self._speak_pyttsx3(text)
+
             self.is_speaking = False
         except Exception as e:
             logger.error(f"음성 재생 오류: {e}")
@@ -576,6 +590,8 @@ class VoiceSynthesis:
                     try:
                         fragment_count = 0
                         for frag_sr, audio_fragment in tts_generator:
+                            if self._interrupt.is_set():   # barge-in — 생성 중단
+                                break
                             fragment_count += 1
                             logger.debug(f"TTS fragment {fragment_count} 생성 완료 (길이: {len(audio_fragment)/frag_sr:.2f}초)")
                             play_queue.put((frag_sr, audio_fragment, fragment_count))
@@ -592,7 +608,12 @@ class VoiceSynthesis:
                     fragment_count = 0
                     while True:
                         item = play_queue.get()
-                        if item is None:  # 종료 신호
+                        if item is None or self._interrupt.is_set():  # 종료 신호 / barge-in
+                            try:
+                                if pygame_available and pygame.mixer.get_init():
+                                    pygame.mixer.music.stop()
+                            except Exception:
+                                pass
                             break
 
                         frag_sr, audio_fragment, frag_num = item
@@ -608,6 +629,9 @@ class VoiceSynthesis:
                                 pygame.mixer.music.load(buf)
                                 pygame.mixer.music.play()
                                 while pygame.mixer.music.get_busy():
+                                    if self._interrupt.is_set():   # barge-in — 재생 즉시 중단
+                                        pygame.mixer.music.stop()
+                                        break
                                     pygame.time.wait(10)
                             except Exception as e:
                                 logger.error(f"pygame fragment 재생 오류: {e}")
