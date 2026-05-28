@@ -1010,6 +1010,7 @@ class JarvisApp:
 
         jp_queue = None            # 일본어 문장 → TTS 소비자 스레드
         ja_count = [0]
+        spoken_ja = set()          # 이미 큐에 넣은 일본어 문장 (같은 문장 중복 발화 방지)
         ko_text = [""]             # 화면에 표시된 한국어 누적(상태추적/폴백용)
         system_suffix = None
 
@@ -1041,6 +1042,9 @@ class JarvisApp:
                         self.gui.append_to_last_message(text)
 
                 def _on_japanese(sentence: str):
+                    if sentence in spoken_ja:    # 같은 문장 재발화 방지 (조기 flush + 완료 flush 중복 등)
+                        return
+                    spoken_ja.add(sentence)
                     ja_count[0] += 1
                     jp_queue.put(sentence)   # 소비자 스레드가 곧바로 발화
 
@@ -1157,21 +1161,37 @@ class JarvisApp:
         꺼내 GPT-SoVITS 로 동기 재생하므로, 첫 문장은 LLM 이 뒷문장을 생성하는 동안
         먼저 발화된다. None 을 받으면 종료한다.
         """
+        import queue as _q
         started = False
+        stop = False
         try:
-            while True:
-                sentence = jp_queue.get()
-                if sentence is None:
+            while not stop:
+                first = jp_queue.get()         # 블로킹 — 첫 문장 대기
+                if first is None:
                     break
+                # 이미 큐에 쌓인 문장을 모두 끌어모아 한 번에 합성한다. 그러면 voice.py 내부
+                # generate/play 파이프라인이 문장 사이를 끊김 없이 이어주어(다음 문장을 합성하는
+                # 동안 현재 문장 재생) 발화 사이 공백이 사라진다. 첫 발화는 보통 1문장이라 지연 유지.
+                batch = [first]
+                while True:
+                    try:
+                        nxt = jp_queue.get_nowait()
+                    except _q.Empty:
+                        break
+                    if nxt is None:
+                        stop = True
+                        break
+                    batch.append(nxt)
                 if not self.tts_enabled or not self.voice_synthesis:
                     continue   # 비활성화 상태여도 종료 신호까지 큐를 비운다
+                text = " ".join(batch)
                 if not started:
-                    self._push_visualize("tts_playback", {"phase": "start", "text": sentence})
+                    self._push_visualize("tts_playback", {"phase": "start", "text": text})
                     started = True
                 try:
-                    self.voice_synthesis.speak(sentence, async_mode=False)
+                    self.voice_synthesis.speak(text, async_mode=False)
                     if self.lipsync_handler:
-                        self._handle_lipsync(sentence)
+                        self._handle_lipsync(text)
                 except Exception as e:
                     self.logger.error(f"일본어 TTS 재생 오류: {e}")
         finally:
