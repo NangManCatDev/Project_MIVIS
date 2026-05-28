@@ -2,7 +2,7 @@
  * JARVIS — 하단 FILESYSTEM 패널 + 중앙 터미널 탭 편집기
  *
  * 파일 클릭 → 중앙 셸 영역에 탭이 추가되고 그 자리(인라인)에서 편집·저장한다.
- * (별도 창/오버레이가 아니라 MAIN SHELL 옆에 탭으로 열린다.)
+ * (별도 창/오버레이가 아니라 MAIN CHAT 옆에 탭으로 열린다.)
  * Python(JsApi.fs_list / fs_read / fs_save)을 호출하며 반환은 Promise.
  */
 'use strict';
@@ -650,7 +650,7 @@
     }
 
     document.addEventListener('DOMContentLoaded', function () {
-        // MAIN SHELL 탭 클릭 → 채팅 페인으로 전환
+        // MAIN CHAT 탭 클릭 → 채팅 페인으로 전환
         var shellTab = document.querySelector('.shell-tab[data-pane="pane-shell"]');
         if (shellTab) shellTab.addEventListener('click', function () { activatePane('pane-shell'); });
 

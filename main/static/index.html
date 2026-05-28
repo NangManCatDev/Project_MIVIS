@@ -114,16 +114,16 @@
                 </div>
             </div>
 
-            <!-- 터미널 탭 바 (MAIN SHELL + 열린 파일 탭, fs_browser.js 가 파일 탭 추가) -->
+            <!-- 터미널 탭 바 (MAIN CHAT + 열린 파일 탭, fs_browser.js 가 파일 탭 추가) -->
             <div id="shell-tabs" role="tablist">
                 <button class="shell-tab active" data-pane="pane-shell" role="tab">
-                    <span class="tab-label">MAIN SHELL</span>
+                    <span class="tab-label">MAIN CHAT</span>
                 </button>
             </div>
 
             <!-- 탭 콘텐츠 영역 -->
             <div id="panes">
-                <!-- MAIN SHELL = 채팅 (DOM 보존, 모드 전환 시 CSS 로 hide) -->
+                <!-- MAIN CHAT = 채팅 (DOM 보존, 모드 전환 시 CSS 로 hide) -->
                 <div id="pane-shell" class="pane active">
                     <div id="chat-area" role="log" aria-live="polite"></div>
 
@@ -173,23 +173,15 @@
                 </div>
             </div>
 
-            <!-- 월드뷰 (장식 글로브) -->
+            <!-- 월드뷰 — 점 글로브 (GLOBAL NETWORK MAP, worldview.js) -->
             <div class="panel-block">
-                <div class="block-title">WORLD VIEW</div>
+                <div class="block-title">WORLD VIEW<span class="block-sub">GLOBAL NETWORK MAP</span></div>
                 <div class="globe-wrap">
-                    <svg class="globe" viewBox="0 0 100 100">
-                        <circle class="rim" cx="50" cy="50" r="40"/>
-                        <g class="spin">
-                            <ellipse cx="50" cy="50" rx="40" ry="40"/>
-                            <ellipse cx="50" cy="50" rx="26" ry="40"/>
-                            <ellipse cx="50" cy="50" rx="12" ry="40"/>
-                        </g>
-                        <line x1="10" y1="50" x2="90" y2="50"/>
-                        <ellipse cx="50" cy="50" rx="40" ry="14"/>
-                        <ellipse cx="50" cy="50" rx="40" ry="27"/>
-                        <circle class="dot" cx="63" cy="37" r="1.8"/>
-                        <circle class="dot" cx="41" cy="61" r="1.8"/>
-                    </svg>
+                    <canvas id="worldview-canvas"></canvas>
+                </div>
+                <div class="globe-meta">
+                    <span class="k">ENDPOINT LAT/LON</span>
+                    <span class="v" id="worldview-ll">--</span>
                 </div>
             </div>
 
@@ -246,6 +238,8 @@
     <script src="terminal_tab.js"></script>
     <script src="apps.js"></script>
     <script src="sysmon.js"></script>
+    <script src="landdots.js"></script>
+    <script src="worldview.js"></script>
 
     <!-- ── eDEX 패널 장식: 라이브 시계 (나머지 값은 추후 실데이터 연결) ── -->
     <script>
