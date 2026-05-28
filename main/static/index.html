@@ -41,7 +41,7 @@
                 <!-- 시스템 정보 (placeholder) -->
                 <div class="kv-grid">
                     <div class="kv-cell"><span class="k">TYPE</span><span class="v" id="sys-type">--</span></div>
-                    <div class="kv-cell"><span class="k">NODE</span><span class="v" id="sys-node">--</span></div>
+                    <div class="kv-cell"><span class="k">NODE</span><span class="v sensitive-value" id="sys-node">--</span></div>
                     <div class="kv-cell"><span class="k">UPTIME</span><span class="v" id="sys-uptime">--:--:--</span></div>
                     <div class="kv-cell"><span class="k">POWER</span><span class="v">AC</span></div>
                 </div>
@@ -95,6 +95,9 @@
                     <div id="toolbar-main" class="mode-toolbar">
                         <button class="toolbar-btn" id="btn-voice" onclick="handleVoice()" title="음성 인식">
                             🎤 <span id="voice-label">음성 인식 시작</span>
+                        </button>
+                        <button class="toolbar-btn" id="btn-broadcast" onclick="handleBroadcast()" title="방송 모드 — IP·위치 등 민감 정보 가리기">
+                            📡 <span id="broadcast-label">방송 모드</span>
                         </button>
                         <button class="toolbar-btn" id="btn-reset" onclick="handleReset()" title="대화 초기화">🔄</button>
                         <button class="toolbar-btn" id="btn-bdi" onclick="handleBdi()" title="BDI 디버그">🧠</button>
@@ -169,8 +172,8 @@
                 <div class="kv-grid">
                     <div class="kv-cell"><span class="k">STATE</span><span class="v online" id="net-state">--</span></div>
                     <div class="kv-cell"><span class="k">PING</span><span class="v" id="net-ping">-- ms</span></div>
-                    <div class="kv-cell"><span class="k">IPv4</span><span class="v" id="net-ipv4">--</span></div>
-                    <div class="kv-cell"><span class="k">IFACE</span><span class="v" id="net-iface">--</span></div>
+                    <div class="kv-cell"><span class="k">IPv4</span><span class="v sensitive-value" id="net-ipv4">--</span></div>
+                    <div class="kv-cell"><span class="k">IFACE</span><span class="v sensitive-value" id="net-iface">--</span></div>
                 </div>
             </div>
 
@@ -182,7 +185,7 @@
                 </div>
                 <div class="globe-meta">
                     <span class="k">ENDPOINT LAT/LON</span>
-                    <span class="v" id="worldview-ll">--</span>
+                    <span class="v sensitive-value" id="worldview-ll">--</span>
                 </div>
             </div>
 

@@ -446,6 +446,15 @@ window.handleVoice = function () {
     window.pywebview.api.on_voice_toggle();
 };
 
+// 방송 모드 — IP·위치·호스트명 등 민감 정보를 가린다(화면 전용 토글, 백엔드 무관).
+window.handleBroadcast = function () {
+    var on = document.body.classList.toggle('broadcast');
+    var btn = document.getElementById('btn-broadcast');
+    if (btn) btn.classList.toggle('active', on);
+    var lbl = document.getElementById('broadcast-label');
+    if (lbl) lbl.textContent = on ? '방송 모드 ON' : '방송 모드';
+};
+
 window.handleReset = function () {
     window.pywebview.api.on_reset();
 };

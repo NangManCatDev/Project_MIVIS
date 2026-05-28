@@ -213,6 +213,20 @@ body {
 
 #voice-label { letter-spacing: 0.077rem; }
 
+/* 방송 모드 — 켜면 민감 정보(IP·IFACE·호스트명·위치)를 가린다 */
+#btn-broadcast.active {
+    color: var(--pink);
+    border-color: rgba(255, 107, 157, 0.45);
+    background: rgba(255, 107, 157, 0.08);
+}
+body.broadcast .sensitive-value {
+    color: transparent !important;      /* 텍스트 숨김 */
+    background: var(--teal-dim);         /* 가림 막대 */
+    border-radius: 3px;
+    padding: 0 0.35em;
+    user-select: none;
+}
+
 /* EXIT 버튼 — 핑크 강조로 일반 액션과 구분 */
 .toolbar-btn.exit-btn {
     color: var(--pink);
