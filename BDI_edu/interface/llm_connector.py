@@ -26,14 +26,16 @@ class LLMConnector:
         if not api_key:
             raise ValueError("OPENAI_API_KEY가 .env에 설정되어 있지 않습니다.")
         
-        self.client = OpenAI(api_key=api_key)
+        # max_retries=0: SDK 내부 재시도를 끄고 아래 우리 재시도 루프만 사용
+        # (둘 다 켜면 타임아웃 시 30s×SDK재시도×우리재시도로 수 분간 매달림)
+        self.client = OpenAI(api_key=api_key, max_retries=0)
         self.model = model
         self.max_retries = max_retries
         self.timeout = timeout
         
         logger.info(f"LLMConnector 초기화 완료 - 모델: {model}")
 
-    def ask(self, prompt: str, system: Optional[str] = None) -> str:
+    def ask(self, prompt: str, system: Optional[str] = None, timeout: Optional[int] = None) -> str:
         """
         LLM에 프롬프트를 전달하고 응답을 문자열로 반환
         
@@ -62,7 +64,7 @@ class LLMConnector:
                     model=self.model,
                     messages=messages,
                     temperature=0.2,
-                    timeout=self.timeout
+                    timeout=timeout or self.timeout
                 )
                 
                 result = response.choices[0].message.content.strip()
@@ -83,7 +85,7 @@ class LLMConnector:
         
         raise Exception("최대 재시도 횟수 초과")
 
-    def ask_with_fallback(self, prompt: str, system: Optional[str] = None, fallback_response: str = "죄송합니다. 답변을 생성할 수 없습니다.") -> str:
+    def ask_with_fallback(self, prompt: str, system: Optional[str] = None, fallback_response: str = "죄송합니다. 답변을 생성할 수 없습니다.", timeout: Optional[int] = None) -> str:
         """
         LLM 호출 실패 시 대체 응답을 반환하는 안전한 메서드
         
@@ -96,7 +98,7 @@ class LLMConnector:
             LLM 응답 또는 대체 응답
         """
         try:
-            return self.ask(prompt, system)
+            return self.ask(prompt, system, timeout=timeout)
         except Exception as e:
             logger.error(f"LLM 호출 실패, 대체 응답 사용: {str(e)}")
             return fallback_response

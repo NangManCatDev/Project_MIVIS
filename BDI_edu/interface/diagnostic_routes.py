@@ -436,6 +436,7 @@ h1 {{ margin-top:0; }}
 </style>
 <link rel="stylesheet" href="/static/jarvis-theme.css">
 <link rel="stylesheet" href="/static/light-theme.css">
+<link rel="stylesheet" href="/static/topbar-unify.css">
 </head>
 <body>
 {topbar_html()}
@@ -467,6 +468,15 @@ function escapeHtml(s) {{ return (s==null?'':String(s)).replace(/&/g,'&amp;').re
 
 
 _DIAG_BODY = """
+<style>
+.run-head{position:sticky;top:0;background:#fff;display:flex;justify-content:space-between;align-items:center;padding:0.7rem 0;border-bottom:1px solid #eef1f5;margin-bottom:0.5rem;z-index:5;}
+.q-card{border:1px solid #e5e7eb;border-radius:12px;padding:0.9rem 1.05rem;margin:0.8rem 0;}
+.q-card .q-no{font-weight:700;}
+.q-card .q-unit{color:#667eea;font-size:0.8rem;margin-left:0.35rem;}
+.q-card .q-text{font-size:1.02rem;font-weight:600;margin:0.35rem 0 0.7rem;white-space:pre-wrap;}
+.q-card.answered{border-color:#a5b4fc;background:#fafbff;}
+.submit-bar{position:sticky;bottom:0;background:#fff;padding:0.85rem 0 0.2rem;border-top:1px solid #eef1f5;display:flex;justify-content:flex-end;align-items:center;gap:0.8rem;margin-top:0.8rem;}
+</style>
 <div id="screen-intro" class="card">
   <h1>📋 초기 진단평가</h1>
   <p style="color:#64748b;">50문항으로 단원별 실력을 측정해 학습을 개인화합니다. 정답을 모르면 비워두거나 '모름'이라고 적어도 됩니다.</p>
@@ -493,19 +503,15 @@ _DIAG_BODY = """
 </div>
 
 <div id="screen-run" class="card" style="display:none;">
-  <div style="display:flex; justify-content:space-between; align-items:center;">
+  <div class="run-head">
     <div id="runProgress" style="font-weight:600;"></div>
     <div><span id="timer" class="timer"></span>
       <button class="btn sec" id="btnPause" style="display:none; margin-left:0.6rem;">일시정지</button>
     </div>
   </div>
-  <div id="qUnit" style="color:#667eea; font-size:0.85rem; margin-top:0.8rem;"></div>
-  <div id="qText" style="font-size:1.1rem; font-weight:600; margin:0.4rem 0 0.8rem; white-space:pre-wrap;"></div>
-  <div id="qBody"></div>
-  <div class="grid-nav" id="gridNav"></div>
-  <div style="display:flex; justify-content:space-between; margin-top:1.2rem;">
-    <button class="btn sec" id="btnPrev">← 이전</button>
-    <button class="btn sec" id="btnNext">다음 →</button>
+  <div id="qList"></div>
+  <div class="submit-bar">
+    <span id="submitHint" style="color:#94a3b8; font-size:0.85rem;"></span>
     <button class="btn" id="btnSubmit">제출하고 채점</button>
   </div>
 </div>
@@ -566,8 +572,6 @@ document.addEventListener('DOMContentLoaded', function () {
 
   $('btnResume').onclick = () => doResume(S.resumeId);
   $('btnStart').onclick = startTest;
-  $('btnPrev').onclick = () => goto(S.cur - 1);
-  $('btnNext').onclick = () => goto(S.cur + 1);
   $('btnPause').onclick = pause;
   $('btnSubmit').onclick = () => { if (confirm('제출하고 채점할까요? 제출 후에는 수정할 수 없습니다.')) submit(); };
   $('btnGoal').onclick = saveGoal;
@@ -591,8 +595,7 @@ document.addEventListener('DOMContentLoaded', function () {
     S.questions = r.questions; S.answers = savedAnswers || {}; S.cur = 0;
     S.timeLimit = r.time_limit_s;
     show('run');
-    buildGrid();
-    render();
+    renderAll();
     if (S.timeLimit) startTimer((S.timeLimit - (elapsed || 0)));
     $('btnPause').style.display = (S.mode === 'measure') ? 'inline-block' : 'none';
     S.autosaveId = setInterval(() => autosave(false), 20000);
@@ -615,47 +618,49 @@ document.addEventListener('DOMContentLoaded', function () {
     $('timer').textContent = '⏱ ' + m + ':' + String(s).padStart(2,'0');
   }
 
-  function buildGrid() {
-    const g = $('gridNav'); g.innerHTML = '';
+  // 실제 시험지처럼 전체 문항을 한 페이지에 나열
+  function renderAll() {
+    const list = $('qList'); list.innerHTML = '';
     S.questions.forEach((q, i) => {
-      const b = document.createElement('button');
-      b.className = 'gn'; b.textContent = (i+1); b.onclick = () => goto(i);
-      g.appendChild(b);
+      const card = document.createElement('div'); card.className = 'q-card'; card.id = 'q-' + i;
+      const head = document.createElement('div');
+      head.innerHTML = '<span class="q-no">' + (i+1) + '.</span>' +
+                       '<span class="q-unit">' + escapeHtml(String(q.unit_id)) + '단원</span>';
+      const txt = document.createElement('div'); txt.className = 'q-text'; txt.textContent = q.question;
+      card.appendChild(head); card.appendChild(txt);
+      if (q.type === 'subjective') {
+        const ta = document.createElement('textarea');
+        ta.style.cssText = 'width:100%; min-height:80px; padding:0.6rem; border-radius:8px; border:1px solid #d1d5db;';
+        ta.value = S.answers[i] || '';
+        ta.oninput = () => { S.answers[i] = ta.value; markAnswered(i); updateProgress(); };
+        card.appendChild(ta);
+      } else {
+        (q.options || []).forEach(opt => {
+          const d = document.createElement('div');
+          d.className = 'opt' + (S.answers[i] === opt ? ' sel' : '');
+          d.textContent = opt;
+          d.onclick = () => {
+            S.answers[i] = opt;
+            card.querySelectorAll('.opt').forEach(x => x.classList.remove('sel'));
+            d.classList.add('sel');
+            markAnswered(i); updateProgress();
+          };
+          card.appendChild(d);
+        });
+      }
+      if (isAnswered(i)) card.classList.add('answered');
+      list.appendChild(card);
     });
+    updateProgress();
   }
-  function refreshGrid() {
-    $('gridNav').querySelectorAll('.gn').forEach((b, i) => {
-      b.classList.toggle('ans', S.answers[i] != null && S.answers[i] !== '');
-      b.classList.toggle('cur', i === S.cur);
-    });
+  function isAnswered(i) { return S.answers[i] != null && S.answers[i] !== ''; }
+  function markAnswered(i) { const c = $('q-' + i); if (c) c.classList.toggle('answered', isAnswered(i)); }
+  function answeredCount() { let n = 0; S.questions.forEach((q, i) => { if (isAnswered(i)) n++; }); return n; }
+  function updateProgress() {
+    const n = answeredCount(), tot = S.questions.length;
+    $('runProgress').textContent = '응답 ' + n + ' / ' + tot;
+    const hint = $('submitHint'); if (hint) hint.textContent = (n < tot) ? ('미응답 ' + (tot - n) + '문항') : '모든 문항 응답 완료';
   }
-
-  function render() {
-    const q = S.questions[S.cur];
-    $('runProgress').textContent = '문항 ' + (S.cur+1) + ' / ' + S.questions.length;
-    $('qUnit').textContent = q.unit_id + '단원';
-    $('qText').textContent = q.question;
-    const body = $('qBody'); body.innerHTML = '';
-    if (q.type === 'subjective') {
-      const ta = document.createElement('textarea');
-      ta.style.cssText = 'width:100%; min-height:90px; padding:0.6rem; border-radius:8px; border:1px solid #d1d5db;';
-      ta.value = S.answers[S.cur] || '';
-      ta.oninput = () => { S.answers[S.cur] = ta.value; refreshGrid(); };
-      body.appendChild(ta);
-    } else {
-      (q.options || []).forEach(opt => {
-        const d = document.createElement('div');
-        d.className = 'opt' + (S.answers[S.cur] === opt ? ' sel' : '');
-        d.textContent = opt;
-        d.onclick = () => { S.answers[S.cur] = opt; render(); refreshGrid(); };
-        body.appendChild(d);
-      });
-    }
-    $('btnPrev').disabled = (S.cur === 0);
-    $('btnNext').disabled = (S.cur === S.questions.length - 1);
-    refreshGrid();
-  }
-  function goto(i) { if (i < 0 || i >= S.questions.length) return; S.cur = i; render(); }
 
   async function autosave(pause) {
     if (!S.sessionId) return;

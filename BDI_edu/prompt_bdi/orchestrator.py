@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import date
 from typing import Any, Dict, List, Optional
 
 from .knowledge import KnowledgeStore
@@ -29,6 +30,14 @@ from .state import (
 logger = logging.getLogger(__name__)
 
 _REDIRECT = "한국사 학습과 관련된 질문을 해주세요. 예: '고려 무신정권에 대해 알려줘', '3단원 퀴즈 내줘'."
+
+# Overview Agent 빠른 액션 — 단원 무관 전역 의도(띄어쓰기 무시 부분일치)
+_OVERVIEW_NS = (
+    ("학습계획", "plan"), ("로드맵", "plan"),
+    ("종합문제", "quiz_all"), ("종합퀴즈", "quiz_all"),
+    ("단원연결", "links"), ("단원간연결", "links"), ("흐름분석", "links"),
+    ("전체개념", "concepts"), ("전반적인개념", "concepts"), ("개념정리", "concepts"),
+)
 
 
 def _as_int(v: Any) -> Optional[int]:
@@ -59,6 +68,12 @@ class PromptBDIOrchestrator:
                 pdf_context: Optional[str] = None) -> Dict[str, Any]:
         belief = belief or BeliefState()
         debug: Dict[str, Any] = {}
+
+        # 0. 오버뷰(전체) 빠른 액션 — 단원 무관, 학습자 데이터 기반 전용 처리
+        ov = self._detect_overview(user_input)
+        if ov:
+            return self.overview(ov, belief)
+
         use_pdf = bool(pdf_context)
 
         # 1. Input_Refiner
@@ -277,6 +292,162 @@ class PromptBDIOrchestrator:
         if nxt:
             txt += f"다음 추천: {nxt}단원 {self.knowledge.unit_name(nxt)}."
         return txt
+
+    # ── 오버뷰(전체) 빠른 액션 ───────────────────────────────────
+    def _detect_overview(self, text: str) -> Optional[str]:
+        t = (text or "").replace(" ", "")
+        for key, kind in _OVERVIEW_NS:
+            if key in t:
+                return kind
+        return None
+
+    @staticmethod
+    def _dday(exam_date: Optional[str]) -> Optional[int]:
+        if not exam_date:
+            return None
+        try:
+            y, m, d = (int(x) for x in str(exam_date).split("-")[:3])
+            return (date(y, m, d) - date.today()).days
+        except (ValueError, TypeError):
+            return None
+
+    def _profile_text(self, belief: BeliefState) -> str:
+        lines = [
+            f"- 진단 완료: {'예' if belief.diagnosed else '아니오'}",
+            f"- 목표 급수: {str(belief.target_grade) + '급' if belief.target_grade else '미설정'}",
+        ]
+        if belief.exam_date:
+            dd = self._dday(belief.exam_date)
+            lines.append(f"- 시험일: {belief.exam_date}" + (f" (D-{dd})" if dd is not None and dd >= 0 else ""))
+        else:
+            lines.append("- 시험일: 미설정")
+        mast = []
+        for uid in sorted(self.knowledge.units):
+            m = belief.unit_mastery.get(uid)
+            tag = f"{m:.0f}%" if m is not None else "미측정"
+            weak = " (취약)" if uid in (belief.weak_units or []) else ""
+            mast.append(f"  {uid}단원 {self.knowledge.unit_name(uid)}: {tag}{weak}")
+        lines.append("- 단원별 숙련도:\n" + "\n".join(mast))
+        if belief.weak_units:
+            lines.append("- 취약 단원: " + ", ".join(f"{u}단원 {self.knowledge.unit_name(u)}" for u in belief.weak_units))
+        if belief.units_visited:
+            lines.append("- 학습한 단원: " + ", ".join(f"{u}단원" for u in belief.units_visited))
+        if belief.misconceptions:
+            lines.append("- 오개념: " + "; ".join(belief.misconceptions[:8]))
+        return "\n".join(lines)
+
+    def overview(self, kind: str, belief: BeliefState) -> Dict[str, Any]:
+        debug = {"overview": kind}
+        if kind == "quiz_all":
+            return self._comprehensive_quiz(belief, debug)
+        if kind == "plan":
+            return self._study_plan(belief, debug)
+        profile = self._profile_text(belief)
+        if kind == "concepts":
+            a = self.nodes.run("overview_concepts", fallback={"answer": ""},
+                               KNOWLEDGE=self.knowledge.summaries_text(), PROFILE=profile)
+        else:  # links
+            a = self.nodes.run("unit_links", fallback={"answer": ""},
+                               KNOWLEDGE=self.knowledge.summaries_text(), PROFILE=profile)
+        ans = (a.get("answer") or "").strip() or self._overview_fallback(kind, belief)
+        return self._final(ans, belief, DESIRE_PROGRESS, debug, refine=False)
+
+    # ── 학습 로드맵: 단원별 전담 에이전트가 각자 채워 조립 ────────────
+    def _study_plan(self, belief: BeliefState, debug: Dict[str, Any]) -> Dict[str, Any]:
+        units = sorted(self.knowledge.units)
+        debug["plan_units"] = units
+        parts = [self._plan_header(belief, units)]
+        for uid in units:
+            parts.append(self._plan_unit_segment(uid, belief))
+        parts.append(self._plan_footer(belief, units))
+        return self._final("\n\n".join(parts), belief, DESIRE_PROGRESS, debug, refine=False)
+
+    def _plan_header(self, belief: BeliefState, units: List[int]) -> str:
+        tg = f"{belief.target_grade}급" if belief.target_grade else "미설정"
+        dd = self._dday(belief.exam_date)
+        L = ["# 맞춤 학습 로드맵"]
+        if belief.exam_date and dd is not None and dd >= 0:
+            L.append(f"**목표 {tg} · 시험일 {belief.exam_date} (D-{dd}, 약 {max(1, dd // 7)}주)**")
+        else:
+            L.append(f"**목표 {tg}**")
+        weak = [u for u in units if u in (belief.weak_units or [])]
+        if weak:
+            order = ", ".join(f"{u}단원 {self.knowledge.unit_name(u)}" for u in weak)
+            L.append(f"> 🔺 우선순위(취약 먼저): {order} — 이 단원들에 시간을 더 배분하세요.")
+        if not belief.diagnosed:
+            L.append("> 아직 진단평가 전이에요. 진단을 먼저 보면 약점이 정확해져 계획이 더 정밀해집니다.")
+        return "\n\n".join(L)
+
+    def _plan_unit_segment(self, uid: int, belief: BeliefState) -> str:
+        name = self.knowledge.unit_name(uid)
+        m = belief.unit_mastery.get(uid)
+        weak = uid in (belief.weak_units or [])
+        visited = uid in (belief.units_visited or [])
+        misc = [x for x in (belief.misconceptions or []) if f"{uid}단원" in x]
+        knowledge = self.knowledge.build_context(uid)
+        a = self.nodes.run(
+            "plan_unit", fallback={"answer": ""},
+            UNIT_ID=uid, UNIT_NAME=name,
+            MASTERY=(f"{m:.0f}%" if m is not None else "미측정"),
+            WEAK=("예(집중 필요)" if weak else "아니오"),
+            VISITED=("학습함" if visited else "아직 안 함"),
+            MISCONCEPTIONS=("; ".join(misc) if misc else "특이사항 없음"),
+            TARGET_GRADE=(f"{belief.target_grade}급" if belief.target_grade else "미설정"),
+            KNOWLEDGE=knowledge,
+        )
+        body = (a.get("answer") or "").strip() or self._plan_unit_fallback(uid, weak)
+        badge = f" · 숙련도 {m:.0f}%" if m is not None else " · 미측정"
+        flag = " ⚠️ 집중" if weak else ""
+        return f"## {uid}단원 {name}{badge}{flag}\n{body}"
+
+    def _plan_footer(self, belief: BeliefState, units: List[int]) -> str:
+        weak = [u for u in units if u in (belief.weak_units or [])]
+        unvisited = [u for u in units if u not in (belief.units_visited or [])]
+        first = (weak or unvisited or units)[0]
+        nm = self.knowledge.unit_name(first)
+        return (f"## ✅ 오늘 당장 할 일\n- **{first}단원 {nm}** 핵심 개념부터 보고, "
+                "바로 '퀴즈 내줘'로 점검하세요.")
+
+    def _plan_unit_fallback(self, uid: int, weak: bool) -> str:
+        pace = "기초 개념부터 차근차근" if weak else "핵심만 빠르게 복습"
+        return (f"- 집중 주제: {uid}단원 핵심 개념\n"
+                f"- 학습 순서: 개념 학습 → 퀴즈 점검 ({pace})\n"
+                "- 점검: 객관식 5문항")
+
+    def _comprehensive_quiz(self, belief: BeliefState, debug: Dict[str, Any]) -> Dict[str, Any]:
+        targets = list(belief.weak_units) or list(belief.units_visited) or sorted(self.knowledge.units)
+        targets = [u for u in targets if u in self.knowledge.units][:3]
+        kn = "\n\n".join(c for c in (self.knowledge.build_context(u) for u in targets) if c)
+        if not kn:
+            kn = self.knowledge.summaries_text()
+        diff = "심화" if (belief.target_grade and belief.target_grade <= 3) else "기본"
+        r = self.nodes.run("diag_quiz", fallback={"questions": []},
+                           KNOWLEDGE=kn, SEEDS="", COUNT=3, DIFFICULTY=diff)
+        items = [x for x in (r.get("questions") or []) if isinstance(x, dict) and x.get("question")][:3]
+        if not items:
+            for u in targets:
+                k = self.knowledge.build_context(u)
+                q = self.nodes.run("quiz", fallback={}, KNOWLEDGE=k, QUESTION="종합 점검 문제")
+                if q and q.get("question"):
+                    items.append(q)
+                if len(items) >= 3:
+                    break
+        if targets:
+            belief.visit_unit(targets[0])   # 채점 라우팅용 current_unit
+        head = self._format_quiz(items[0]) if items else "문제를 생성하지 못했습니다. 잠시 후 다시 시도해주세요."
+        return self._final(head, belief, DESIRE_QUIZ, debug, refine=False,
+                           quiz_data=(items[0] if items else {}), quiz_list=items)
+
+    def _overview_fallback(self, kind: str, belief: BeliefState) -> str:
+        weak = ", ".join(f"{u}단원 {self.knowledge.unit_name(u)}" for u in (belief.weak_units or [])) or "없음(진단평가를 먼저 권장)"
+        if kind == "plan":
+            return ("맞춤 계획을 불러오지 못했어요. 우선 취약 단원부터 '개념 설명 → 퀴즈' 순으로 점검해보세요.\n"
+                    f"취약 단원: {weak}")
+        if kind == "concepts":
+            return "전체 개념 정리를 불러오지 못했어요. 잠시 후 다시 시도해주세요.\n\n" + self.knowledge.unit_list_text()
+        if kind == "links":
+            return "단원 연결 분석을 불러오지 못했어요. 잠시 후 다시 시도해주세요."
+        return "잠시 후 다시 시도해주세요."
 
 
 # ── CLI 테스트 (python -m prompt_bdi.orchestrator) ───────────────

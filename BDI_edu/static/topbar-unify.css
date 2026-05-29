@@ -1,0 +1,55 @@
+/* 모든 카테고리 페이지의 헤더(.topbar)를 튜터 채팅(/chat)의 TOPBAR_CSS 와 동일하게 통일한다.
+   jarvis-theme.css 가 .topbar 를 !important 로 어둡게 덮으므로, 이 파일을 그 '뒤'에 로드해
+   같은 특이도 + 나중 선언 + !important 로 다시 보라 그라데이션 헤더로 되돌린다.
+   본문(.header/.page-header 등)은 건드리지 않고 .topbar 만 대상으로 한다. */
+
+.topbar {
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%) !important;
+  color: #fff !important;
+  border-bottom: none !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12) !important;
+}
+.topbar::after { display: none !important; }
+
+.topbar .brand {
+  color: #fff !important;
+  letter-spacing: normal !important;
+  font-weight: 700 !important;
+  text-shadow: none !important;
+}
+
+.topbar nav a {
+  background: rgba(255, 255, 255, 0.10) !important;
+  color: #fff !important;
+  border: 1px solid rgba(255, 255, 255, 0.25) !important;
+  border-radius: 20px !important;
+  padding: 0.45rem 0.95rem !important;
+  font-size: 0.88rem !important;
+  letter-spacing: normal !important;
+  font-weight: 500 !important;
+}
+.topbar nav a:hover {
+  background: rgba(255, 255, 255, 0.25) !important;
+  color: #fff !important;
+  border-color: rgba(255, 255, 255, 0.25) !important;
+}
+.topbar nav a.active {
+  background: rgba(255, 255, 255, 0.30) !important;
+  color: #fff !important;
+  border-color: rgba(255, 255, 255, 0.25) !important;
+  font-weight: 600 !important;
+}
+
+.topbar .user, .topbar .user span {
+  color: #fff !important;
+  opacity: 0.9 !important;
+  letter-spacing: normal !important;
+}
+.topbar .user button {
+  background: rgba(255, 255, 255, 0.18) !important;
+  color: #fff !important;
+  border: 1px solid rgba(255, 255, 255, 0.40) !important;
+  border-radius: 18px !important;
+  letter-spacing: normal !important;
+}
+.topbar .user button:hover { background: rgba(255, 255, 255, 0.30) !important; }

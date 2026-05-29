@@ -267,6 +267,17 @@ def init_student_db(email: str):
             """
         )
 
+        # 필기 모드 — 에이전트/단원별 메모 (agent_key: 'overview' 또는 단원 '1'~'7')
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS notes (
+                agent_key  TEXT PRIMARY KEY,
+                content    TEXT,
+                updated_at TEXT
+            )
+            """
+        )
+
         # 간격 반복(spaced repetition) 자리만 확보 — 우선순위 1 미사용
         conn.execute(
             """
@@ -440,11 +451,13 @@ from .home_routes import router as home_router  # noqa: E402
 from .pdf_routes import router as pdf_router  # noqa: E402
 from .diagnostic_routes import router as diagnostic_router  # noqa: E402
 from .textbook_routes import router as textbook_router  # noqa: E402
+from .textbook_book_routes import router as textbook_book_router  # noqa: E402
 app.include_router(admin_router)
 app.include_router(home_router)
 app.include_router(pdf_router)
 app.include_router(diagnostic_router)
 app.include_router(textbook_router)
+app.include_router(textbook_book_router)
 
 # ==== 헬퍼 함수 ====
 def get_user_state(user_id: str = "default") -> StateManager:
@@ -2322,6 +2335,7 @@ def units_overview(authorization: Optional[str] = Header(None)):
             "weakness": _weakness_label(progress, has_data),
             "last_studied": last_studied,
             "recommended": (uid == recommended),
+            "keywords": (UNIT_KEYWORDS.get(str(uid), {}).get("keywords", []) or [])[:14],
         })
     return {"success": True, "diagnosed": diagnosed,
             "recommended_unit": recommended, "units": units}
@@ -2382,6 +2396,305 @@ def unit_focus(data: UnitFocusInput, authorization: Optional[str] = Header(None)
         logger.error(f"단원 포커스 메시지 생성 실패: {e}")
         message = f"{uid}단원 {name} 시작하자. 핵심부터 짚고 퀴즈로 점검할게."
     return {"success": True, "unit_id": uid, "unit_name": name, "message": message}
+
+
+# ==== 필기 모드 — 에이전트/단원별 메모 (서버 저장) ====
+class NoteInput(BaseModel):
+    content: str = ""
+
+
+def _note_key_ok(key: str) -> bool:
+    return key == "overview" or (key.isdigit() and 1 <= int(key) <= 7)
+
+
+@app.get("/api/notes/{key}")
+def get_note(key: str, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
+    email = get_email_from_token(authorization.split(" ", 1)[1])
+    if not email:
+        raise HTTPException(status_code=401, detail="유효하지 않은 토큰입니다.")
+    if not _note_key_ok(key):
+        raise HTTPException(status_code=400, detail="잘못된 노트 키입니다.")
+    content = ""
+    try:
+        conn = get_student_db_connection(email)
+        try:
+            row = conn.execute("SELECT content FROM notes WHERE agent_key=?", (key,)).fetchone()
+            if row:
+                content = row["content"] or ""
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"노트 로드 실패({email}/{key}): {e}")
+    return {"key": key, "content": content}
+
+
+@app.post("/api/notes/{key}")
+def save_note(key: str, data: NoteInput, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
+    email = get_email_from_token(authorization.split(" ", 1)[1])
+    if not email:
+        raise HTTPException(status_code=401, detail="유효하지 않은 토큰입니다.")
+    if not _note_key_ok(key):
+        raise HTTPException(status_code=400, detail="잘못된 노트 키입니다.")
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn = get_student_db_connection(email)
+        try:
+            conn.execute(
+                "INSERT INTO notes (agent_key, content, updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(agent_key) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at",
+                (key, data.content or "", now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"노트 저장 실패({email}/{key}): {e}")
+        return {"ok": False}
+    return {"ok": True, "updated_at": now}
+
+
+# ==== 단원 집중 모드 페이지 (/unit/{id}) ====
+_UNIT_PAGE_HTML = r"""<!DOCTYPE html>
+<html lang="ko"><head>
+<meta charset="utf-8"/>
+<script src="/static/marked.min.js"></script><script src="/static/purify.min.js"></script>
+<title>단원 집중 모드 · BDI Tutor</title>
+<style>
+/*__TOPBAR_CSS__*/
+*{box-sizing:border-box;} body{margin:0;font-family:'Segoe UI','Malgun Gothic',sans-serif;background:#eef1f5;color:#1f2937;}
+.u-wrap{height:calc(100vh - 56px);display:flex;flex-direction:column;}
+.u-subbar{display:flex;align-items:center;gap:12px;padding:10px 18px;background:#fff;border-bottom:1px solid #e8ecf3;flex-shrink:0;}
+.u-back{background:#f1f5f9;border:1px solid #e8ecf3;border-radius:9px;padding:7px 12px;cursor:pointer;font-size:13px;color:#475569;}
+.u-title{font-weight:800;font-size:15px;}
+.u-badge{background:#eef1ff;color:#4f46e5;border:1px solid #c7d2fe;border-radius:9px;padding:5px 10px;font-size:12px;font-weight:700;}
+.u-agent{margin-left:8px;color:#64748b;font-size:12.5px;} .u-agent b{color:#1f2937;}
+.u-sw{margin-left:auto;background:#f5f6ff;border:1px solid #e0e7ff;color:#4f46e5;border-radius:9px;padding:7px 12px;cursor:pointer;font-size:12.5px;font-weight:600;}
+.u-cols{flex:1;display:flex;min-height:0;}
+.u-left{width:40%;min-width:300px;border-right:1px solid #e8ecf3;background:#fff;display:flex;flex-direction:column;min-height:0;}
+.u-left-bar{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid #eef1f5;flex-shrink:0;}
+.u-left-bar label{font-size:11.5px;color:#64748b;white-space:nowrap;}
+.u-left-bar select{flex:1;min-width:0;border:1px solid #cbd5e1;border-radius:8px;padding:6px 8px;font-size:12.5px;background:#fff;color:#334155;}
+.u-pdfwrap{flex:1;min-height:0;position:relative;background:#525659;}
+.u-pdfwrap iframe{width:100%;height:100%;border:0;display:none;}
+.u-left-empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;color:#cbd5e1;}
+.u-left-empty .ic{font-size:40px;} .u-left-empty .t{margin-top:10px;font-size:13px;line-height:1.6;}
+.u-left-empty a{margin-top:14px;background:#667eea;color:#fff;border-radius:10px;padding:9px 16px;text-decoration:none;font-size:13px;}
+.u-left .ic{font-size:40px;} .u-left .t{margin-top:10px;font-size:13px;line-height:1.6;}
+.u-left a{margin-top:14px;background:#667eea;color:#fff;border-radius:10px;padding:9px 16px;text-decoration:none;font-size:13px;}
+.u-center{flex:1;display:flex;flex-direction:column;min-width:0;background:#fff;}
+.u-greet{display:flex;gap:12px;align-items:center;background:#f7f8ff;border:1px solid #e8ecf3;border-radius:14px;padding:14px 16px;margin:14px 18px 0;flex-shrink:0;}
+.u-greet .av{width:40px;height:40px;border-radius:50%;background:#e0e7ff;display:flex;align-items:center;justify-content:center;font-size:20px;}
+.u-greet b{font-size:14px;} .u-greet div small{color:#64748b;font-size:12.5px;display:block;margin-top:3px;}
+.u-qa{display:flex;gap:8px;flex-wrap:wrap;padding:12px 18px 0;flex-shrink:0;}
+.u-qa button{background:#fff;border:1px solid #e8ecf3;border-radius:10px;padding:8px 12px;font-size:12.5px;color:#475569;cursor:pointer;}
+.u-qa button:hover{border-color:#c7d2fe;background:#fafbff;}
+.u-chat{flex:1;overflow-y:auto;padding:14px 18px;min-height:0;}
+.u-msg{margin:8px 0;padding:11px 14px;border-radius:14px;max-width:80%;width:fit-content;line-height:1.55;font-size:14px;}
+.u-msg.bot{background:#f1f5f9;border:1px solid #e5e7eb;border-left:2px solid #667eea;color:#1f2937;margin-right:auto;}
+.u-msg.user{background:#667eea;color:#fff;margin-left:auto;}
+.u-input{display:flex;gap:10px;padding:14px 18px;border-top:1px solid #eef0f4;flex-shrink:0;}
+.u-input input{flex:1;border:1px solid #cbd5e1;border-radius:22px;padding:11px 16px;font-size:14px;outline:none;}
+.u-input button{background:#667eea;color:#fff;border:none;border-radius:22px;padding:11px 22px;cursor:pointer;font-weight:700;}
+.uq{border:1px solid #e5e7eb;border-radius:12px;padding:14px;margin:8px 0;background:#fff;}
+.uq .qt{font-weight:700;color:#334155;margin-bottom:6px;}
+.uq .qq{color:#1f2937;margin-bottom:10px;}
+.uq-opts{display:flex;flex-wrap:wrap;gap:8px;}
+.uq-opt{flex:1 1 0;min-width:120px;border:1px solid #cbd5e1;border-radius:9px;padding:9px 11px;cursor:pointer;font-size:13px;background:#f8fafc;}
+.uq-opt:hover{background:#eef1f8;border-color:#c7d2fe;}
+.uq-opt.sel{background:#4f46e5;color:#fff;border-color:#4f46e5;font-weight:700;}
+.uq-opt.ok{background:#e7f0ea;border-color:#a9cdb8;} .uq-opt.no{background:#f5e6e6;border-color:#e0b4b4;}
+.uq-fb{margin-top:10px;font-size:13px;color:#334155;background:#f8fafc;border:1px solid #e5e7eb;border-radius:9px;padding:10px;display:none;}
+.uq-sub{width:100%;border:1px solid #cbd5e1;border-radius:9px;padding:10px;font-size:13px;min-height:70px;}
+.uq-submit{margin-top:8px;background:#667eea;color:#fff;border:none;border-radius:9px;padding:8px 16px;cursor:pointer;}
+.u-right{width:330px;border-left:1px solid #e8ecf3;background:#fff;display:flex;flex-direction:column;overflow-y:auto;padding:16px;gap:18px;}
+.u-sec h4{margin:0 0 10px;font-size:13.5px;color:#1f2937;}
+.u-ring-row{display:flex;align-items:center;gap:14px;}
+.u-ring{width:84px;height:84px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:conic-gradient(#6366f1 0%,#e8ecf3 0);}
+.u-ring .in{width:62px;height:62px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;}
+.u-ring .in b{font-size:16px;color:#4f46e5;} .u-ring .in small{font-size:9px;color:#94a3b8;}
+.u-leg{font-size:12px;color:#475569;display:flex;flex-direction:column;gap:6px;flex:1;}
+.u-leg div{display:flex;align-items:center;gap:6px;} .u-leg b{margin-left:auto;color:#1f2937;}
+.u-leg i{width:8px;height:8px;border-radius:50%;display:inline-block;}
+.u-tools{display:grid;grid-template-columns:1fr 1fr;gap:9px;}
+.u-tool{display:flex;flex-direction:column;align-items:center;gap:5px;border:1px solid #e8ecf3;border-radius:11px;padding:12px 8px;cursor:pointer;font-size:12px;color:#475569;background:#fff;}
+.u-tool:hover{border-color:#c7d2fe;background:#fafbff;} .u-tool span{font-size:12px;}
+.u-tags{display:flex;flex-wrap:wrap;gap:6px;}
+.u-tag{background:#f1f5f9;color:#475569;border-radius:8px;padding:3px 9px;font-size:11.5px;}
+#u-note{width:100%;border:1px solid #cbd5e1;border-radius:10px;padding:10px;font-size:13px;min-height:90px;resize:vertical;outline:none;}
+.u-rec a{display:flex;justify-content:space-between;border:1px solid #e8ecf3;border-radius:10px;padding:11px 12px;text-decoration:none;color:#1f2937;font-size:13px;margin-bottom:8px;cursor:pointer;}
+.u-rec a:hover{background:#fafbff;border-color:#c7d2fe;}
+</style></head>
+<body>
+<!--__TOPBAR_HTML__-->
+<div class="u-wrap">
+  <div class="u-subbar">
+    <button class="u-back" onclick="location.href='/chat'">← 단원 목록으로</button>
+    <span class="u-title">__UNIT_ID__. __UNIT_NAME__</span>
+    <span class="u-badge">🎯 집중 모드</span>
+    <span class="u-agent">현재 Agent <b>__UNIT_NAME__ Agent</b></span>
+    <button class="u-sw" onclick="location.href='/chat'">↗ Overview Agent로 전환</button>
+  </div>
+  <div class="u-cols">
+    <div class="u-left">
+      <div class="u-left-bar"><label>교재 단원</label>
+        <select id="u-booksel"><option value="">— 연결 안 됨 —</option></select></div>
+      <div class="u-pdfwrap">
+        <iframe id="u-pdf" title="단원 교재 PDF"></iframe>
+        <div class="u-left-empty" id="u-pdf-empty">
+          <div class="ic">📄</div>
+          <div class="t">이 단원에 연결된 교재가 없습니다.<br>교재 분할에서 PDF를 나눈 뒤 위에서 단원을 선택하세요.</div>
+          <a href="/textbook-split">교재 분할로 이동 →</a>
+        </div>
+      </div>
+    </div>
+    <div class="u-center">
+      <div class="u-greet"><div class="av">👋</div><div><b>안녕하세요! 저는 __UNIT_NAME__ Agent입니다.</b><small>이 단원에 집중해 설명과 문제로 도와드릴게요.</small></div></div>
+      <div class="u-qa">
+        <button onclick="uSend('이 단원 핵심 개념 설명해줘')">📘 핵심 개념 설명</button>
+        <button onclick="uSend('중요 내용 정리해줘')">🗂 중요 내용 정리</button>
+        <button onclick="uSend('문제 내줘')">❓ 문제 내줘</button>
+        <button onclick="uSend('용어 설명해줘')">💡 용어 설명</button>
+      </div>
+      <div class="u-chat" id="u-chat"></div>
+      <div class="u-input"><input id="u-in" placeholder="이 단원에 대해 질문하세요..."/><button onclick="uSendInput()">전송</button></div>
+    </div>
+    <div class="u-right">
+      <div class="u-sec"><h4>학습 진행 현황</h4>
+        <div class="u-ring-row"><div class="u-ring" id="u-ring"><div class="in"><b id="u-pct">--%</b><small>이 단원</small></div></div>
+        <div class="u-leg">
+          <div><i style="background:#22c55e"></i> 숙련도 <b id="u-mastery">-</b></div>
+          <div><i style="background:#6366f1"></i> 상태 <b id="u-state">-</b></div>
+          <div><i style="background:#cbd5e1"></i> 최근 <b id="u-last">-</b></div>
+        </div></div></div>
+      <div class="u-sec"><h4>학습 도구</h4>
+        <div class="u-tools">
+          <div class="u-tool" onclick="uSend('이 단원 핵심 요약 노트 만들어줘')">📝<span>요약 노트</span></div>
+          <div class="u-tool" onclick="alert('개념 카드는 추후 지원됩니다.')">🃏<span>개념 카드</span></div>
+          <div class="u-tool" onclick="alert('마인드맵은 추후 지원됩니다.')">🕸<span>마인드맵</span></div>
+          <div class="u-tool" onclick="uSend('퀴즈 내줘')">❓<span>퀴즈 모드</span></div>
+        </div></div>
+      <div class="u-sec"><h4>단원 핵심 개념</h4><div class="u-tags" id="u-tags"><span class="u-tag">불러오는 중…</span></div></div>
+      <div class="u-sec"><h4>단원 메모</h4><textarea id="u-note" placeholder="이 단원 메모를 적어보세요. 자동 저장됩니다."></textarea><div style="font-size:11px;color:#94a3b8;margin-top:5px" id="u-note-st"></div></div>
+      <div class="u-sec u-rec"><h4>추천 활동</h4>
+        <a onclick="uSend('이 단원 개념을 요약해줘')">📑 이 단원 개념 요약 <span>›</span></a>
+        <a href="/diagnostic">🧪 진단 / 실력 테스트 <span>›</span></a>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+/*__TOPBAR_SCRIPT__*/
+var UID = "__UNIT_ID__";
+var TOKEN = localStorage.getItem('bdi_access_token') || '';
+if (!TOKEN) location.href = '/chat';
+var EMAIL = localStorage.getItem('bdi_user_email') || '';
+function H(extra){ return Object.assign({'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'}, extra||{}); }
+function esc(s){ return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function addMsg(text, who){
+  var box=document.getElementById('u-chat'); var d=document.createElement('div'); d.className='u-msg '+who;
+  if (who==='bot' && window.marked){ var h=marked.parse(text); d.innerHTML=window.DOMPurify?DOMPurify.sanitize(h):h; }
+  else d.textContent=text;
+  box.appendChild(d); box.scrollTop=box.scrollHeight; return d;
+}
+function addQuiz(list){ var box=document.getElementById('u-chat'); (list||[]).forEach(function(q,i){ if(q&&q.question) box.appendChild(buildQuiz(q,i+1)); }); box.scrollTop=box.scrollHeight; }
+function buildQuiz(q, idx){
+  var wrap=document.createElement('div'); wrap.className='uq'; wrap.__q=q;
+  var sub=(q.quiz_type||q.type)==='subjective';
+  var html='<div class="qt">문제 '+idx+(sub?' (주관식)':'')+'</div><div class="qq">'+esc(q.question||'')+'</div>';
+  if (sub){ html+='<textarea class="uq-sub" placeholder="답을 작성하세요"></textarea><br><button class="uq-submit">답안 제출</button>'; }
+  else { html+='<div class="uq-opts">'+(q.options||[]).map(function(o){ return '<button class="uq-opt">'+esc(o)+'</button>'; }).join('')+'</div>'; }
+  html+='<div class="uq-fb"></div>'; wrap.innerHTML=html;
+  if (sub){ wrap.querySelector('.uq-submit').onclick=function(){ var t=wrap.querySelector('.uq-sub').value.trim(); if(t) gradeQuiz(wrap,t,'subjective',null); }; }
+  else { wrap.querySelectorAll('.uq-opt').forEach(function(b){ b.onclick=function(){ if(wrap.getAttribute('data-lock')==='1')return; wrap.querySelectorAll('.uq-opt').forEach(function(x){x.classList.remove('sel');}); b.classList.add('sel'); gradeQuiz(wrap,b.textContent,'objective',b); }; }); }
+  return wrap;
+}
+function gradeQuiz(wrap, ans, type, btn){
+  var q=wrap.__q, fb=wrap.querySelector('.uq-fb');
+  fetch('/api/quiz/answer',{method:'POST',headers:H(),body:JSON.stringify({question:q.question,user_answer:ans,model_answer:q.answer||'',q_type:type,unit_id:UID})})
+   .then(function(r){return r.json();}).then(function(d){
+     fb.style.display='block'; fb.textContent=d.message||'';
+     if (d.correct){ if(btn) btn.classList.add('ok'); wrap.setAttribute('data-lock','1'); }
+     else if (d.can_retry){ if(btn){ btn.classList.add('no'); setTimeout(function(){ wrap.querySelectorAll('.uq-opt').forEach(function(x){x.classList.remove('no','sel');}); },1200); } }
+     else { if(btn) btn.classList.add('no'); wrap.setAttribute('data-lock','1'); }
+   }).catch(function(){ fb.style.display='block'; fb.textContent='채점 오류'; });
+}
+function uSendInput(){ var i=document.getElementById('u-in'); var t=i.value.trim(); if(!t)return; i.value=''; uSend(t); }
+function uSend(text){
+  addMsg(text,'user');
+  fetch('/ask',{method:'POST',headers:H(),body:JSON.stringify({text:text,user_id:EMAIL||'web_user',selected_pdf_ids:[]})})
+   .then(function(r){return r.json();}).then(function(res){
+     var d=res.data||{}; var ql=(d.result&&d.result.quiz_list)||d.quiz_list||[];
+     if (d.result && d.result.type==='quiz'){ addQuiz(ql.length?ql:[d.quiz_data]); refreshStatus(); }
+     else addMsg(d.final_answer||'(응답이 없습니다.)','bot');
+   }).catch(function(){ addMsg('네트워크 오류가 발생했습니다.','bot'); });
+}
+function refreshStatus(){
+  fetch('/api/units/overview',{headers:H()}).then(function(r){return r.json();}).then(function(d){
+    var u=(d.units||[]).filter(function(x){return String(x.unit_id)===String(UID);})[0]; if(!u)return;
+    var pct=Math.round(u.progress||0);
+    document.getElementById('u-pct').textContent=pct+'%';
+    document.getElementById('u-ring').style.background='conic-gradient(#6366f1 '+pct+'%,#e8ecf3 '+pct+'%)';
+    document.getElementById('u-mastery').textContent=pct+'%';
+    var st=(u.weakness==='미측정'||pct<=0)?'대기':(pct>=80?'완료':'학습중');
+    document.getElementById('u-state').textContent=st;
+    document.getElementById('u-last').textContent=u.last_studied||'미학습';
+    var tg=document.getElementById('u-tags'); var ks=u.keywords||[];
+    tg.innerHTML=ks.length?ks.map(function(k){return '<span class="u-tag"># '+esc(k)+'</span>';}).join(''):'<span class="u-tag">개념 정보 없음</span>';
+  }).catch(function(){});
+}
+function showBookPdf(n){
+  var f=document.getElementById('u-pdf'), em=document.getElementById('u-pdf-empty');
+  if(n){ f.src='/api/textbook-book/unit/'+n+'/file?token='+encodeURIComponent(TOKEN); f.style.display='block'; em.style.display='none'; }
+  else { f.src=''; f.style.display='none'; em.style.display='flex'; }
+}
+function loadTextbook(){
+  var sel=document.getElementById('u-booksel');
+  fetch('/api/textbook-book/manifest',{headers:H()}).then(function(r){return r.json();}).then(function(mf){
+    var units=(mf&&mf.units)||[];
+    if(!units.length){ sel.innerHTML='<option value="">— 분할된 교재 없음 —</option>'; showBookPdf(null); return; }
+    var map=(mf&&mf.map)||{};
+    var chosen=(map[UID]!=null)?String(map[UID]):'';
+    if(!chosen && units.some(function(u){return String(u.n)===String(UID);})) chosen=String(UID);
+    sel.innerHTML='<option value="">— 연결 안 됨 —</option>'+units.map(function(u){
+      return '<option value="'+u.n+'"'+(String(u.n)===chosen?' selected':'')+'>'+esc(u.label)+' (p'+u.start+'–'+u.end+')</option>'; }).join('');
+    showBookPdf(chosen||null);
+    sel.addEventListener('change', function(){
+      var v=this.value;
+      fetch('/api/textbook-book/map',{method:'POST',headers:H(),body:JSON.stringify({tutor_unit:parseInt(UID,10),book_unit:v?parseInt(v,10):0})}).catch(function(){});
+      showBookPdf(v||null);
+    });
+  }).catch(function(){ showBookPdf(null); });
+}
+function init(){
+  document.getElementById('u-in').addEventListener('keypress',function(e){ if(e.key==='Enter') uSendInput(); });
+  loadTextbook();
+  fetch('/api/unit/focus',{method:'POST',headers:H(),body:JSON.stringify({unit_id:parseInt(UID,10)})})
+   .then(function(r){return r.json();}).then(function(d){ if(d&&d.message) addMsg(d.message,'bot'); }).catch(function(){});
+  refreshStatus();
+  var ta=document.getElementById('u-note'), nst=document.getElementById('u-note-st');
+  fetch('/api/notes/'+UID,{headers:H()}).then(function(r){return r.json();}).then(function(d){ ta.value=(d&&d.content)||''; nst.textContent='자동 저장됨'; }).catch(function(){});
+  var nt=null;
+  ta.addEventListener('input',function(){ nst.textContent='저장 중…'; if(nt)clearTimeout(nt); nt=setTimeout(function(){
+     fetch('/api/notes/'+UID,{method:'POST',headers:H(),body:JSON.stringify({content:ta.value})}).then(function(){nst.textContent='자동 저장됨';}).catch(function(){nst.textContent='저장 실패';});
+  },700); });
+}
+document.addEventListener('DOMContentLoaded', init);
+</script>
+</body></html>"""
+
+
+@app.get("/unit/{uid}")
+def unit_page(uid: int):
+    from fastapi.responses import HTMLResponse
+    if not (1 <= uid <= 7):
+        raise HTTPException(status_code=404, detail="단원을 찾을 수 없습니다.")
+    name = UNIT_KEYWORDS.get(str(uid), {}).get("name", f"{uid}단원")
+    html = _UNIT_PAGE_HTML.replace("__UNIT_ID__", str(uid)).replace("__UNIT_NAME__", name)
+    return HTMLResponse(inject_topbar(html))
 
 
 @app.get("/progress")
@@ -2520,15 +2833,15 @@ def chat_page():
                 background-color: #f5f5f5;
             }
             .container {
-                width: calc(100vw - 48px);
-                max-width: 1760px;
-                margin: 20px auto;
+                width: 100%;
+                max-width: none;
+                margin: 0;
                 background: white;
-                border-radius: 10px;
-                box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+                border-radius: 0;
+                box-shadow: none;
                 overflow: hidden;
                 display: flex;
-                height: calc(100vh - 40px - 56px);
+                height: calc(100vh - 56px);
             }
             .main-content {
                 flex: 1;
@@ -3094,15 +3407,15 @@ def chat_page():
                 background:linear-gradient(90deg,#667eea,#764ba2); transition:width 0.5s; }
             /* ── 앱 상단 사용자 바 ─────────────────────────── */
         </style>
-        <!-- visualize_screen 디자인 언어 적용 (override layer) -->
-        <link rel="stylesheet" href="/static/jarvis-theme.css">
-        <!-- 튜터 채팅: 헤더(topbar) 제외하고 PDF 학습처럼 회색-흰색 톤으로 (jarvis 다크 테마 override) -->
+        <!-- 튜터 채팅 개편: 본문은 라이트 전용(다크 jarvis-theme 미로딩). 헤더는 TOPBAR_CSS로 유지 -->
+        <!-- 튜터 채팅: 헤더(topbar) 제외하고 회색-흰색 라이트 톤 -->
         <style>
         html, body { background:#eef1f5 !important; }   /* 본문 주변 여백 = 연한 회색 */
         /* 메인 앱 컨테이너 = 흰 카드 */
-        #app-container.container { background:#fff !important; color:#1f2937 !important; border:1px solid #e2e8f0 !important;
-                                   border-radius:14px !important; box-shadow:0 1px 10px rgba(0,0,0,0.06) !important;
-                                   width:calc(100vw - 48px) !important; max-width:1760px !important; }
+        #app-container.container { background:#fff !important; color:#1f2937 !important; border:none !important;
+                                   border-radius:0 !important; box-shadow:none !important;
+                                   width:100% !important; max-width:none !important; margin:0 !important;
+                                   height:calc(100vh - 56px) !important; }
         /* 좌측 디버그/학습분석 사이드바 — 흰색 + 우측 실선 */
         .debug-sidebar { background:#fafbfc !important; color:#1f2937 !important;
                          border-left:none !important; border-right:1px solid #e2e8f0 !important; }
@@ -3219,6 +3532,87 @@ def chat_page():
             width:auto !important; height:auto !important; }
         .quiz-more-btn:hover { background:#e0e7ff !important; }
 
+        /* ===================== 튜터 채팅 개편 ===================== */
+        .agent-panel, .status-panel { display:flex !important; flex-direction:column; background:#fff !important; min-height:0; }
+        .agent-panel { width:300px !important; border-right:1px solid #e8ecf3 !important; }
+        .status-panel { width:330px !important; border-left:1px solid #e8ecf3 !important; }
+        .panel-head { padding:16px 16px 12px; font-weight:800; font-size:14px; color:#1f2937; flex-shrink:0; }
+        .agent-scroll, .status-scroll { flex:1; overflow-y:auto; padding:0 12px 12px; min-height:0; }
+        .agent-card { border:1px solid #e8ecf3; border-radius:14px; padding:12px 13px; margin-bottom:10px; cursor:pointer; background:#fff; transition:all .15s; }
+        .agent-card:hover { border-color:#c7d2fe; box-shadow:0 2px 10px rgba(99,102,241,.08); }
+        .agent-card.active, .agent-card.overview { background:#f5f6ff; }
+        .agent-card.active { border-color:#6366f1; }
+        .agent-top { display:flex; align-items:center; gap:10px; }
+        .agent-ico { width:38px; height:38px; border-radius:11px; display:flex; align-items:center; justify-content:center; font-size:18px; background:#eef1ff; flex-shrink:0; }
+        .agent-name { font-weight:700; font-size:13.5px; color:#1f2937; }
+        .agent-badge { font-size:10px; background:#e0e7ff; color:#4f46e5; border-radius:8px; padding:1px 7px; margin-left:4px; }
+        .agent-desc { font-size:12px; color:#64748b; margin-top:7px; line-height:1.45; }
+        .agent-online { font-size:11px; color:#16a34a; margin-top:8px; display:flex; align-items:center; gap:5px; }
+        .agent-online i { width:7px; height:7px; border-radius:50%; background:#22c55e; display:inline-block; }
+        .agent-group-title { font-size:12px; font-weight:700; color:#94a3b8; margin:6px 2px 10px; }
+        .agent-row { display:flex; align-items:center; gap:10px; border:1px solid #e8ecf3; border-radius:12px; padding:10px 11px; margin-bottom:8px; cursor:pointer; background:#fff; transition:all .15s; }
+        .agent-row:hover { border-color:#c7d2fe; background:#fafbff; }
+        .agent-row.active { border-color:#6366f1; background:#f5f6ff; }
+        .agent-row .ai { width:34px; height:34px; border-radius:10px; display:flex; align-items:center; justify-content:center; font-size:15px; flex-shrink:0; }
+        .agent-row .am { min-width:0; flex:1; }
+        .agent-row .an { font-weight:700; font-size:12.5px; color:#1f2937; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+        .agent-row .ad { font-size:11px; color:#94a3b8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+        .agent-row .ao { width:7px; height:7px; border-radius:50%; background:#22c55e; flex-shrink:0; }
+        .agent-tip { background:#f5f6ff; border:1px solid #e0e7ff; border-radius:12px; padding:11px; margin-top:6px; }
+        .agent-tip b { font-size:12px; color:#4f46e5; } .agent-tip p { font-size:11.5px; color:#64748b; margin:6px 0 0; line-height:1.5; }
+        .agent-empty { font-size:12px; color:#94a3b8; padding:8px; text-align:center; }
+        /* 중앙 */
+        .chat-panel { flex:1; display:flex; flex-direction:column; min-width:0; background:#fff !important; }
+        .chat-tabs { display:flex; gap:8px; padding:14px 18px 0; flex-shrink:0; }
+        .ctab { background:#f1f5f9; border:1px solid #e8ecf3; color:#64748b; border-radius:10px; padding:8px 16px; font-size:13px; font-weight:600; cursor:pointer; }
+        .ctab.active { background:#eef1ff; color:#4f46e5; border-color:#c7d2fe; }
+        .tab-pane { flex:1; display:flex; flex-direction:column; min-height:0; padding:14px 18px 0; }
+        .agent-greeting { display:flex; gap:12px; align-items:center; background:#f7f8ff; border:1px solid #e8ecf3; border-radius:14px; padding:14px 16px; flex-shrink:0; }
+        .ag-avatar { width:40px; height:40px; border-radius:50%; background:#e0e7ff; display:flex; align-items:center; justify-content:center; font-size:20px; flex-shrink:0; }
+        .ag-text b { color:#1f2937; font-size:14px; } .ag-text #ag-sub { color:#64748b; font-size:12.5px; margin-top:3px; }
+        .quick-actions { flex-shrink:0; margin-top:12px; }
+        .qa-title { font-size:13px; font-weight:700; color:#475569; margin-bottom:8px; }
+        .qa-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
+        .qa-card { display:flex; flex-direction:column; align-items:flex-start; gap:3px; background:#fff; border:1px solid #e8ecf3; border-radius:12px; padding:11px 12px; cursor:pointer; text-align:left; transition:all .15s; }
+        .qa-card:hover { border-color:#c7d2fe; box-shadow:0 2px 10px rgba(99,102,241,.08); }
+        .qa-card b { font-size:12.5px; color:#1f2937; } .qa-card span { font-size:11px; color:#94a3b8; }
+        #chat-box { flex:1; overflow-y:auto; padding:14px 0; min-height:0; background:transparent !important; }
+        .input-area { flex-shrink:0; border-top:1px solid #eef0f4 !important; }
+        .note-head { font-weight:700; color:#1f2937; padding:4px 0 10px; flex-shrink:0; }
+        #note-area { flex:1; width:100%; border:1px solid #cbd5e1; border-radius:12px; padding:14px; font-size:14px; line-height:1.6; resize:none; outline:none; min-height:0; }
+        #note-area:focus { border-color:#6366f1; box-shadow:0 0 0 2px rgba(99,102,241,.15); }
+        .note-status { flex-shrink:0; font-size:11.5px; color:#94a3b8; padding:6px 2px; }
+        /* 우측 학습현황 */
+        .status-ring-row { display:flex; align-items:center; gap:14px; padding:6px 16px 14px; flex-shrink:0; }
+        .prog-ring { width:88px; height:88px; border-radius:50%; flex-shrink:0; display:flex; align-items:center; justify-content:center; background:conic-gradient(#6366f1 0%, #e8ecf3 0); }
+        .prog-ring-inner { width:66px; height:66px; border-radius:50%; background:#fff; display:flex; flex-direction:column; align-items:center; justify-content:center; }
+        .prog-ring-inner b { font-size:17px; color:#4f46e5; } .prog-ring-inner small { font-size:9px; color:#94a3b8; }
+        .ring-legend { font-size:12px; color:#475569; display:flex; flex-direction:column; gap:7px; flex:1; }
+        .ring-legend div { display:flex; align-items:center; gap:7px; } .ring-legend b { color:#1f2937; margin-left:auto; }
+        .ldot { width:9px; height:9px; border-radius:50%; display:inline-block; }
+        .ldot.done { background:#22c55e; } .ldot.prog { background:#6366f1; } .ldot.wait { background:#cbd5e1; }
+        .status-tabs { display:flex; gap:6px; padding:0 16px 10px; flex-shrink:0; }
+        .stab { flex:1; background:#f1f5f9; border:1px solid #e8ecf3; color:#64748b; border-radius:10px; padding:7px; font-size:12.5px; font-weight:600; cursor:pointer; }
+        .stab.active { background:#eef1ff; color:#4f46e5; border-color:#c7d2fe; }
+        .unit-stat { border:1px solid #e8ecf3; border-radius:12px; padding:11px 12px; margin-bottom:9px; }
+        .unit-stat-top { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+        .unit-stat-name { font-size:12.5px; font-weight:700; color:#1f2937; }
+        .unit-stat-badge { font-size:10px; font-weight:700; border-radius:8px; padding:2px 8px; flex-shrink:0; }
+        .unit-stat-badge.done { background:#dcfce7; color:#166534; }
+        .unit-stat-badge.prog { background:#eef1ff; color:#4f46e5; }
+        .unit-stat-badge.wait { background:#f1f5f9; color:#94a3b8; }
+        .unit-stat-meta { font-size:11px; color:#94a3b8; margin:8px 0 5px; }
+        .unit-stat-bar { height:6px; background:#eef2f7; border-radius:4px; overflow:hidden; }
+        .unit-stat-bar > span { display:block; height:100%; background:#6366f1; }
+        .status-more { flex-shrink:0; margin:10px 16px 14px; background:#f5f6ff; color:#4f46e5; border:1px solid #e0e7ff; border-radius:12px; padding:11px; font-size:13px; font-weight:600; cursor:pointer; }
+        .status-more:hover { background:#e0e7ff; }
+        .hist-item { border-bottom:1px solid #f0f2f5; padding:9px 2px; font-size:12px; }
+        .hist-item .hq { color:#1f2937; font-weight:600; } .hist-item .ha { color:#94a3b8; margin-top:2px; }
+        /* 퀴즈: 세로 스택(전체폭) + 옵션 가로 pill (목업) */
+        .quiz-set { display:flex !important; grid-template-columns:none !important; flex-direction:column !important; gap:16px !important; }
+        #chat-box .quiz-options { display:flex !important; flex-wrap:wrap !important; gap:8px !important; }
+        #chat-box .quiz-option { flex:1 1 0 !important; min-width:130px !important; }
+
         /* 드래그 선택 가독성 */
         ::selection { background:rgba(125,211,252,0.6) !important; color:#1f2937 !important; }
         ::-moz-selection { background:rgba(125,211,252,0.6) !important; color:#1f2937 !important; }
@@ -3270,94 +3664,96 @@ def chat_page():
 
         <!-- ── 메인 앱 (로그인 후 표시) ── -->
         <div id="app-container" class="container" style="display:none">
-            <!-- 좌측 사이드바: 참고 자료(PDF) + 개발자 보기 -->
-            <div class="debug-sidebar">
-                <!-- 📚 참고 자료(PDF) — PDF 참조 토글 ON 시에만 노출 -->
-                <div id="pdf-section">
-                    <div class="pdf-ref-header">📚 참고 자료 (PDF)</div>
+            <!-- 좌측: 학습 에이전트 선택 -->
+            <aside class="agent-panel">
+                <div class="panel-head">✨ 학습 에이전트 선택</div>
+                <div class="agent-scroll">
+                    <div class="agent-card overview active" data-agent="overview" onclick="selectAgent('overview', this)">
+                        <div class="agent-top">
+                            <div class="agent-ico ov">🤖</div>
+                            <div class="agent-name">Overview Agent <span class="agent-badge">추천</span></div>
+                        </div>
+                        <div class="agent-desc">모든 단원을 아우르는 전반적인 학습 설계와 통합적 조언을 제공해요.</div>
+                        <div class="agent-online"><i></i> 온라인</div>
+                    </div>
+                    <div class="agent-group-title">단원별 전문 Agent</div>
+                    <div id="agent-list"><div class="agent-empty">불러오는 중…</div></div>
+                    <div class="agent-tip">
+                        <b>💡 활용 팁</b>
+                        <p>복합적인 질문은 Overview Agent에게, 특정 단원은 해당 전문 Agent에게 물어보세요!</p>
+                    </div>
+                </div>
+            </aside>
+
+            <!-- 중앙: 탭(대화/PDF참고/필기) + 채팅 -->
+            <section class="chat-panel">
+                <div class="chat-tabs">
+                    <button class="ctab active" data-tab="chat" onclick="switchChatTab('chat')">💬 대화</button>
+                    <button class="ctab" data-tab="pdf" onclick="switchChatTab('pdf')">📄 PDF 참고</button>
+                    <button class="ctab" data-tab="note" onclick="switchChatTab('note')">📝 필기 모드</button>
+                </div>
+
+                <div class="tab-pane" id="pane-chat">
+                    <div class="agent-greeting" id="agent-greeting">
+                        <div class="ag-avatar">👋</div>
+                        <div class="ag-text">
+                            <b id="ag-title">안녕하세요! 저는 Overview Agent입니다.</b>
+                            <div id="ag-sub">전체 단원을 연결하여 학습 목표 달성을 도와드릴게요.</div>
+                        </div>
+                    </div>
+                    <div class="quick-actions" id="quick-actions">
+                        <div class="qa-title">어떤 도움이 필요하신가요?</div>
+                        <div class="qa-grid">
+                            <button class="qa-card" onclick="quickAction('전체 개념을 정리해줘')"><b>🗂 전체 개념 정리</b><span>단원 간 연결성 파악</span></button>
+                            <button class="qa-card" onclick="quickAction('학습 계획을 세워줘')"><b>🎯 학습 계획 수립</b><span>맞춤 학습 로드맵</span></button>
+                            <button class="qa-card" onclick="quickAction('종합 문제 풀이 내줘')"><b>❓ 종합 문제 풀이</b><span>통합적 사고 훈련</span></button>
+                            <button class="qa-card" onclick="quickAction('단원 연결 분석해줘')"><b>🔗 단원 연결 분석</b><span>흐름과 맥락 이해</span></button>
+                        </div>
+                    </div>
+                    <div id="chat-box"></div>
+                    <div class="loading" id="loading">AI가 답변을 생성하고 있습니다...</div>
+                    <div class="input-area">
+                        <input type="text" id="user-input" placeholder="메시지를 입력하세요..." />
+                        <button class="send-btn" id="send-btn">전송</button>
+                    </div>
+                </div>
+
+                <div class="tab-pane" id="pane-pdf" style="display:none">
+                    <div class="pdf-ref-header">📄 참고 자료 (PDF)</div>
                     <div class="pdf-ref-hint">체크한 PDF를 근거로 답변합니다. (PDF 학습에 올린 자료)</div>
-                    <div class="pdf-ref-list" id="pdf-ref-list">
-                        <div class="pdf-ref-empty">불러오는 중…</div>
-                    </div>
+                    <div class="pdf-ref-list" id="pdf-ref-list"><div class="pdf-ref-empty">불러오는 중…</div></div>
                 </div>
 
-                <!-- 🔧 개발자 보기 (BDI 디버그) — 개발자 모드 토글 ON 시에만 노출 -->
-                <div class="dev-panel collapsed" id="dev-panel">
-                    <div class="dev-panel-header" id="dev-panel-toggle">
-                        <span>🔧 개발자 보기 (BDI 디버그)</span><span class="dev-caret">▸</span>
+                <div class="tab-pane" id="pane-note" style="display:none">
+                    <div class="note-head">📝 <span id="note-title">Overview Agent</span> 필기</div>
+                    <textarea id="note-area" placeholder="여기에 필기를 작성하세요. 자동 저장됩니다."></textarea>
+                    <div class="note-status" id="note-status">불러오는 중…</div>
+                </div>
+            </section>
+
+            <!-- 우측: 학습 현황 -->
+            <aside class="status-panel">
+                <div class="panel-head">📊 학습 현황</div>
+                <div class="status-ring-row">
+                    <div class="prog-ring" id="prog-ring">
+                        <div class="prog-ring-inner"><b id="prog-pct">--%</b><small>전체 진도율</small></div>
                     </div>
-                    <div class="dev-panel-body">
-                        <div class="debug-info" id="debug-info">
-                            <div class="debug-item">
-                                <strong>시스템 상태:</strong> <span id="system-status">대기 중</span>
-                            </div>
-                            <div class="debug-item">
-                                <strong>처리 시간:</strong> <span id="processing-time">-</span>
-                            </div>
-                            <div class="debug-item">
-                                <strong>의도 분류:</strong> <span id="intention-type">-</span>
-                            </div>
-                            <div class="debug-item">
-                                <strong>KB 상태:</strong> <span id="kb-status">-</span>
-                            </div>
-                        </div>
-                        <!-- 학습 분석 패널 -->
-                        <div class="assessment-section">
-                            <div class="assessment-section-title">🧠 LLM 사용자 판단 · 학습 분석</div>
-                            <div class="assessment-item">
-                                <strong>학습 수준:</strong> <span id="assess-level">-</span>
-                                <div class="level-bar-wrap">
-                                    <div class="level-bar-bg"><div class="level-bar-fill" id="assess-level-bar" style="width:0%"></div></div>
-                                    <span id="assess-level-score" style="font-size:11px;color:#888">0점</span>
-                                </div>
-                            </div>
-                            <div class="assessment-item">
-                                <strong>의도 분류:</strong> <span id="assess-intention">-</span>
-                            </div>
-                            <div class="assessment-item">
-                                <strong>감지된 단원:</strong> <span id="assess-unit">-</span>
-                            </div>
-                            <div class="assessment-item">
-                                <strong>DB 저장 여부:</strong> <span id="assess-saved">-</span>
-                            </div>
-                            <div class="assessment-item">
-                                <strong>취약 단원:</strong> <span id="assess-weak">-</span>
-                            </div>
-                            <div class="assessment-item">
-                                <strong>추천 단원:</strong> <span id="assess-next">-</span>
-                            </div>
-                        </div>
-                        <div class="debug-log" id="debug-log">디버그 로그가 여기에 표시됩니다...</div>
+                    <div class="ring-legend">
+                        <div><i class="ldot done"></i> 완료 <b id="cnt-done">-</b></div>
+                        <div><i class="ldot prog"></i> 진행중 <b id="cnt-prog">-</b></div>
+                        <div><i class="ldot wait"></i> 대기 <b id="cnt-wait">-</b></div>
                     </div>
                 </div>
-            </div>
-            
-            <div class="main-content">
-                <div class="chat-header">
-                    <label class="chat-toggle"><input type="checkbox" id="pdf-toggle"/><span>📄 PDF 참조</span></label>
-                    <label class="chat-toggle"><input type="checkbox" id="dev-toggle"/><span>🔧 개발자 모드</span></label>
+                <div class="status-tabs">
+                    <button class="stab active" data-stab="units" onclick="switchStatusTab('units')">전체 단원</button>
+                    <button class="stab" data-stab="history" onclick="switchStatusTab('history')">학습 기록</button>
                 </div>
-                <div id="chat-box">
-                    <div class="message bot">
-                        안녕하세요! 한국사 AI 튜터입니다. 궁금한 한국사 질문을 해주세요.
-                    </div>
+                <div class="status-scroll">
+                    <div id="status-units"><div class="agent-empty">불러오는 중…</div></div>
+                    <div id="status-history" style="display:none"><div class="agent-empty">불러오는 중…</div></div>
                 </div>
-
-                <div class="loading" id="loading">AI가 답변을 생성하고 있습니다...</div>
-
-                <div class="input-area">
-                    <input type="text" id="user-input" placeholder="답하거나, 모르면 '모름'이라고 적어도 돼." />
-                    <button class="send-btn" id="send-btn">전송</button>
-                </div>
-            </div>
-
-            <!-- 우측 사이드바: 단원 네비게이션 (클릭=세션 포커스 전환) -->
-            <div class="unit-sidebar" id="unit-sidebar">
-                <div class="unit-nav-header">📚 단원 네비게이션</div>
-                <div class="unit-nav-list" id="unit-nav-list">
-                    <div class="unit-nav-empty">불러오는 중…</div>
-                </div>
-            </div>
+                <button class="status-more" onclick="location.href='/history-view'">전체 진도 상세 보기 →</button>
+            </aside>
         </div>
 
         <script>
@@ -3968,64 +4364,110 @@ def chat_page():
             }
 
             // ── 우측 단원 네비게이션 ────────────────────────────
-            var activeUnitId = null;
+            var activeUnitId = null;        // 현재 포커스 단원, null=overview
+            var currentAgent = "overview";  // 'overview' 또는 '1'~'7'
             function escapeUnit(s){ return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+            var UNIT_DESC = {1:"선사시대의 전개와 국가 형성 과정",2:"고대 국가의 성장과 문화 발전",3:"고려의 건국과 통치 체제",4:"조선의 건국과 통치 체제",5:"근대 국제 질서와 개화 운동",6:"일제 강점기 민족 운동",7:"현대 대한민국의 성장과 발전"};
+            var UNIT_ICON = {1:"🏛",2:"🏯",3:"📜",4:"⚖",5:"🌐",6:"✊",7:"🇰🇷"};
+            window.__unitNames = {};
+
             function loadUnitOverview() {
                 if (!accessToken) return;
                 fetch("/api/units/overview", { headers: { "Authorization": "Bearer " + accessToken } })
                   .then(function(r){ return r.json(); })
-                  .then(function(d){ renderUnitNav(d); })
+                  .then(function(d){ renderAgents(d); renderStatus(d); })
                   .catch(function(){});
             }
-            function renderUnitNav(d) {
-                var listEl = document.getElementById("unit-nav-list");
-                if (!listEl) return;
+            function _statusOf(pct, has) {
+                if (!has || pct <= 0) return { k:"wait", t:"대기" };
+                if (pct >= 80) return { k:"done", t:"완료" };
+                return { k:"prog", t:"학습중" };
+            }
+            // 좌측: 단원별 전문 Agent
+            function renderAgents(d) {
+                var el = document.getElementById("agent-list"); if (!el) return;
                 var units = (d && d.units) || [];
-                if (units.length === 0) { listEl.innerHTML = '<div class="unit-nav-empty">단원 정보 없음</div>'; return; }
-                listEl.innerHTML = "";
+                if (!units.length) { el.innerHTML = '<div class="agent-empty">단원 정보 없음</div>'; return; }
+                el.innerHTML = "";
                 units.forEach(function(u){
-                    var w = u.weakness || "미측정";
-                    var pct = Math.max(0, Math.min(100, u.progress || 0));
-                    var ciTxt;
-                    if (u.has_ci && u.ci_low != null && u.ci_high != null) {
-                        ciTxt = Math.round(u.mastery) + " ±" + Math.round((u.ci_high - u.ci_low) / 2);
-                    } else {
-                        ciTxt = Math.round(u.progress || 0) + "";
-                    }
-                    var card = document.createElement("div");
-                    card.className = "unit-card" + (u.unit_id === activeUnitId ? " active" : "");
-                    card.setAttribute("data-unit", u.unit_id);
-                    var html = '<div class="unit-card-top">' +
-                        '<span class="unit-card-name">' + u.unit_id + '. ' + escapeUnit(u.unit_name) + '</span>' +
-                        '<span class="unit-badge ' + w + '">' + w + '</span></div>' +
-                        '<div class="unit-bar ' + w + '"><span style="width:' + pct + '%"></span></div>' +
-                        '<div class="unit-meta"><span>숙련도 ' + ciTxt + '</span><span>' + (u.last_studied || '미학습') + '</span></div>' +
-                        (u.recommended ? '<div class="unit-rec">⭐ AI 추천 단원</div>' : '');
-                    card.innerHTML = html;
-                    card.addEventListener("click", function(){ focusUnit(u.unit_id); });
-                    listEl.appendChild(card);
+                    var id = u.unit_id;
+                    window.__unitNames[id] = u.unit_name;
+                    var row = document.createElement("div");
+                    row.className = "agent-row" + (String(id) === String(activeUnitId) ? " active" : "");
+                    row.setAttribute("data-agent", id);
+                    row.innerHTML =
+                        '<div class="ai">' + (UNIT_ICON[id] || "📘") + '</div>' +
+                        '<div class="am"><div class="an">' + id + '. ' + escapeUnit(u.unit_name) + '</div>' +
+                        '<div class="ad">' + (UNIT_DESC[id] || "") + '</div></div>' +
+                        '<div class="ao"></div>';
+                    row.addEventListener("click", function(){ selectAgent(String(id), row); });
+                    el.appendChild(row);
                 });
             }
-            var lastFocusMsg = null;   // 직전 단원 진입 메시지 DOM (교체/중복 방지)
-            var focusReqId = 0;
+            // 우측: 학습 현황(진도율 링 + 카운트 + 단원별 상태)
+            function renderStatus(d) {
+                var units = (d && d.units) || [];
+                var el = document.getElementById("status-units"); if (!el) return;
+                var done=0, prog=0, wait=0, sum=0;
+                var rows = "";
+                units.forEach(function(u){
+                    window.__unitNames[u.unit_id] = u.unit_name;
+                    var pct = Math.max(0, Math.min(100, Math.round(u.progress || 0)));
+                    var has = (u.weakness && u.weakness !== "미측정");
+                    var s = _statusOf(pct, has);
+                    if (s.k === "done") done++; else if (s.k === "prog") prog++; else wait++;
+                    sum += pct;
+                    rows +=
+                        '<div class="unit-stat" style="cursor:pointer" onclick="location.href=\'/unit/' + u.unit_id + '\'"><div class="unit-stat-top">' +
+                        '<span class="unit-stat-name">' + u.unit_id + '. ' + escapeUnit(u.unit_name) + '</span>' +
+                        '<span class="unit-stat-badge ' + s.k + '">' + s.t + '</span></div>' +
+                        '<div class="unit-stat-meta">숙련도 ' + pct + '%' + (u.last_studied ? ' · ' + u.last_studied : '') + '</div>' +
+                        '<div class="unit-stat-bar"><span style="width:' + pct + '%"></span></div></div>';
+                });
+                el.innerHTML = rows || '<div class="agent-empty">단원 정보 없음</div>';
+                var overall = Math.round(sum / (units.length || 1));
+                var pe = document.getElementById("prog-pct"); if (pe) pe.textContent = overall + "%";
+                var ring = document.getElementById("prog-ring");
+                if (ring) ring.style.background = "conic-gradient(#6366f1 " + overall + "%, #e8ecf3 " + overall + "%)";
+                var cd=document.getElementById("cnt-done"), cp=document.getElementById("cnt-prog"), cw=document.getElementById("cnt-wait");
+                if (cd) cd.textContent = done; if (cp) cp.textContent = prog; if (cw) cw.textContent = wait;
+            }
+
+            // 에이전트 선택(= 단원 포커스 / overview)
+            function selectAgent(key, el) {
+                currentAgent = key;
+                document.querySelectorAll(".agent-card, .agent-row").forEach(function(c){
+                    c.classList.toggle("active", c.getAttribute("data-agent") === key);
+                });
+                var t=document.getElementById("ag-title"), sub=document.getElementById("ag-sub"), nt=document.getElementById("note-title");
+                var uname = window.__unitNames[key] || "";
+                if (key === "overview") {
+                    activeUnitId = null;
+                    if (t) t.textContent = "안녕하세요! 저는 Overview Agent입니다.";
+                    if (sub) sub.textContent = "전체 단원을 연결하여 학습 목표 달성을 도와드릴게요.";
+                    if (nt) nt.textContent = "Overview Agent";
+                } else {
+                    if (t) t.textContent = key + "단원 " + uname + " 전문 Agent예요.";
+                    if (sub) sub.textContent = "이 단원에 집중해 설명·퀴즈로 도와드릴게요.";
+                    if (nt) nt.textContent = key + "단원 " + uname;
+                    focusUnit(parseInt(key, 10));   // 백엔드 포커스 + 진입 메시지
+                }
+                loadNote(key);
+            }
+
+            var lastFocusMsg = null, focusReqId = 0;
             function focusUnit(unitId) {
                 if (!accessToken) return;
-                if (unitId === activeUnitId) return;  // 같은 단원 재클릭 무시 → 도배 방지
                 activeUnitId = unitId;
                 var myReq = ++focusReqId;
-                var cards = document.querySelectorAll('.unit-card');
-                for (var i = 0; i < cards.length; i++) {
-                    cards[i].classList.toggle('active', parseInt(cards[i].getAttribute('data-unit')) === unitId);
-                }
-                clearSilenceTimer();  // 진행 중 흐름 중단(거부권) — 서버에서 퀴즈 에스컬레이션도 종료
+                clearSilenceTimer();
                 var headers = { "Content-Type": "application/json", "Authorization": "Bearer " + accessToken };
                 fetch("/api/unit/focus", { method:"POST", headers: headers, body: JSON.stringify({ unit_id: unitId }) })
                   .then(function(r){ return r.json(); })
                   .then(function(d){
-                      if (myReq !== focusReqId) return;  // 더 최근 클릭이 있으면 이 응답 폐기
+                      if (myReq !== focusReqId) return;
                       if (d && d.message) {
                           clearSuggestions();
-                          // 직전 진입 메시지가 아직 마지막이면 교체(연타 시 인삿말 누적 방지)
                           if (lastFocusMsg && lastFocusMsg.parentNode &&
                               lastFocusMsg === lastFocusMsg.parentNode.lastElementChild) {
                               lastFocusMsg.parentNode.removeChild(lastFocusMsg);
@@ -4037,6 +4479,66 @@ def chat_page():
                       bumpSilenceTimer();
                   })
                   .catch(function(){ bumpSilenceTimer(); });
+            }
+
+            // 중앙/우측 탭 + 퀵액션
+            function switchChatTab(tab) {
+                ["chat","pdf","note"].forEach(function(t){
+                    var pane=document.getElementById("pane-"+t); if (pane) pane.style.display = (t===tab)?"flex":"none";
+                });
+                document.querySelectorAll(".ctab").forEach(function(b){ b.classList.toggle("active", b.getAttribute("data-tab")===tab); });
+                if (tab==="pdf") loadPdfList();
+                if (tab==="note") loadNote(currentAgent);
+            }
+            function switchStatusTab(stab) {
+                document.querySelectorAll(".stab").forEach(function(b){ b.classList.toggle("active", b.getAttribute("data-stab")===stab); });
+                var u=document.getElementById("status-units"), h=document.getElementById("status-history");
+                if (u) u.style.display = (stab==="units")?"block":"none";
+                if (h) h.style.display = (stab==="history")?"block":"none";
+                if (stab==="history") loadHistory();
+            }
+            function quickAction(text){ sendMessageText(text); }
+
+            function loadHistory() {
+                var h=document.getElementById("status-history"); if (!h || !accessToken) return;
+                fetch("/history", { headers:{ "Authorization":"Bearer "+accessToken } })
+                  .then(function(r){ return r.json(); })
+                  .then(function(d){
+                      var msgs=(d&&d.messages)||[];
+                      if (!msgs.length){ h.innerHTML='<div class="agent-empty">학습 기록이 없습니다.</div>'; return; }
+                      h.innerHTML = msgs.slice(0,30).map(function(m){
+                          return '<div class="hist-item"><div class="hq">'+escapeUnit((m.question||"").slice(0,40))+'</div>'+
+                                 '<div class="ha">'+escapeUnit((m.answer||"").slice(0,50))+'</div></div>';
+                      }).join("");
+                  })
+                  .catch(function(){ h.innerHTML='<div class="agent-empty">불러오기 실패</div>'; });
+            }
+
+            // 필기 모드(서버 저장)
+            var noteTimer=null, noteLoadedKey=null;
+            function loadNote(key) {
+                var ta=document.getElementById("note-area"), st=document.getElementById("note-status");
+                if (!ta || !accessToken) return;
+                noteLoadedKey = key;
+                if (st) st.textContent="불러오는 중…";
+                fetch("/api/notes/"+encodeURIComponent(key), { headers:{ "Authorization":"Bearer "+accessToken } })
+                  .then(function(r){ return r.json(); })
+                  .then(function(d){ if (noteLoadedKey===key){ ta.value=(d&&d.content)||""; if(st) st.textContent="자동 저장됨"; } })
+                  .catch(function(){ if(st) st.textContent="불러오기 실패"; });
+            }
+            function saveNoteSoon() {
+                var ta=document.getElementById("note-area"), st=document.getElementById("note-status");
+                if (!ta || !accessToken) return;
+                if (st) st.textContent="저장 중…";
+                if (noteTimer) clearTimeout(noteTimer);
+                var key=currentAgent, val=ta.value;
+                noteTimer=setTimeout(function(){
+                    fetch("/api/notes/"+encodeURIComponent(key), { method:"POST",
+                        headers:{ "Content-Type":"application/json","Authorization":"Bearer "+accessToken },
+                        body: JSON.stringify({ content: val }) })
+                      .then(function(){ if(st) st.textContent="자동 저장됨"; })
+                      .catch(function(){ if(st) st.textContent="저장 실패"; });
+                }, 700);
             }
 
 
@@ -4490,7 +4992,7 @@ def chat_page():
                 if (sendBtn) sendBtn.disabled = sending;
                 if (input) {
                     input.disabled = sending;
-                    input.placeholder = sending ? "답변을 생성하는 중입니다…" : "한국사 질문을 입력하세요...";
+                    input.placeholder = sending ? "답변을 생성하는 중입니다…" : "메시지를 입력하세요...";
                 }
                 if (!sending && input) input.focus();
             }
@@ -4551,7 +5053,7 @@ def chat_page():
                     body: JSON.stringify({
                         text: message,
                         user_id: currentUserEmail || "web_user",
-                        selected_pdf_ids: (pdfMode ? selectedPdfIds : [])
+                        selected_pdf_ids: selectedPdfIds
                     })
                 })
                 .then(function(response) {
@@ -4770,7 +5272,10 @@ def chat_page():
                     // 입력 중에는 침묵 넛지 보류
                     userInput.addEventListener("input", function() { clearSilenceTimer(); });
                 }
-                
+                // 필기 자동 저장
+                var noteArea = document.getElementById("note-area");
+                if (noteArea) noteArea.addEventListener("input", saveNoteSoon);
+
                 // 전송 버튼 이벤트 리스너
                 var sendBtn = document.getElementById("send-btn");
                 if (sendBtn) {

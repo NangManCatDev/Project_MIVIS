@@ -90,11 +90,31 @@ class KnowledgeStore:
             if uid in self.units:
                 return uid
         low = text.lower()
-        matched_units = [
-            uid for uid in sorted(self.units)
-            if any(len(kw) >= 2 and kw.lower() in low for kw in self.units[uid].keywords)
-        ]
-        return matched_units[0] if len(matched_units) == 1 else None
+        matches: Dict[int, List[str]] = {}
+        for uid in sorted(self.units):
+            kws = [kw for kw in self.units[uid].keywords if len(kw) >= 2 and kw.lower() in low]
+            if kws:
+                matches[uid] = kws
+        if not matches:
+            return None
+        if len(matches) == 1:
+            return next(iter(matches))
+
+        # 여러 단원이 잡힘. 가장 긴 매칭 키워드(anchor)를 가진 단원을 후보로 본다.
+        longest = {uid: max(len(k) for k in kws) for uid, kws in matches.items()}
+        lmax = max(longest.values())
+        top = [uid for uid, n in longest.items() if n == lmax]
+        if len(top) > 1:
+            return None  # 서로 다른 단원이 같은 길이로 경합 → 비교/모호 → LLM 라우터로
+        winner = top[0]
+        anchor = max(matches[winner], key=len).lower()
+        # 다른 단원의 매칭이 모두 anchor의 부분문자열이면(예: '조선'⊂'조선어학회') 오매칭으로 보고 무시.
+        for uid, kws in matches.items():
+            if uid == winner:
+                continue
+            if any(kw.lower() not in anchor for kw in kws):
+                return None  # anchor에 포섭되지 않는 별개 주제 → 모호 → LLM 라우터
+        return winner
 
     def unit_name(self, unit_id: Optional[int]) -> str:
         u = self.units.get(unit_id) if unit_id else None
@@ -102,6 +122,16 @@ class KnowledgeStore:
 
     def unit_list_text(self) -> str:
         return "\n".join(f"{uid}단원: {self.units[uid].name}" for uid in sorted(self.units))
+
+    def summaries_text(self, detail_chars: int = 600) -> str:
+        """전체 단원 요약을 합친 컨텍스트(오버뷰/전체 개념·연결 분석용)."""
+        blocks: List[str] = []
+        for uid in sorted(self.units):
+            u = self.units[uid]
+            body = u.summary or (u.detail[:detail_chars] if u.detail else "")
+            if body:
+                blocks.append(f"## {uid}단원 {u.name}\n{body}")
+        return "\n\n".join(blocks)
 
     # ── 주입 컨텍스트 빌드 ───────────────────────────────────────
     def build_context(self, target_unit: Optional[int],

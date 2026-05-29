@@ -1384,6 +1384,7 @@ body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:#
 </style>
 <!-- visualize_screen 디자인 언어 적용 (override layer) -->
 <link rel="stylesheet" href="/static/jarvis-theme.css">
+<link rel="stylesheet" href="/static/topbar-unify.css">
 <!-- PDF 학습 화면은 가독성을 위해 본문 영역을 라이트 톤으로 되돌린다 (jarvis 다크 테마 override) -->
 <style>
 /* 패널 사이 공백 = 연한 회색 (시각적 분리) */

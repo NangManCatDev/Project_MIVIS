@@ -1,4 +1,5 @@
-"""교재 학습 카테고리 — PDF 기반. 'PDF 학습'(pdf_routes)을 본떠 만든 **독립 영역**이다.
+"""기출 모아풀기 카테고리 — 기출 PDF를 구조화 문제로 풀게 하는 **독립 영역**이다.
+(과거 'PDF 기반 교재 학습'에서 전환: 업로드·OCR·RAG 파이프라인은 pdf_routes 를 그대로 재사용.)
 
 설계 원칙:
 - pdf_routes(=PDF 학습)는 수정하지 않는다. 무거운 RAG/저장/번역/OCR 파이프라인은
@@ -22,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel
 
 from ._layout_shared import inject_topbar
 from . import pdf_routes as P  # PDF 학습 파이프라인 재사용 (수정 금지)
@@ -48,6 +50,10 @@ def _load_exam_key(code: str) -> Optional[Dict[str, Any]]:
         return json.loads(fp.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
+
+
+# 정답표 비전 OCR 호출(페이지당) 타임아웃
+ANSWER_KEY_TIMEOUT_S = 90
 
 
 def _resolve_ns(email: str, pdf_id: str) -> Tuple[str, str]:
@@ -225,6 +231,180 @@ def get_exam_key(code: str, authorization: Optional[str] = Header(None)) -> Dict
     if data is None:
         raise HTTPException(status_code=404, detail="정답표를 찾을 수 없습니다.")
     return data
+
+
+# --- 정답표 PDF 가져오기: 격자를 비전 모델로 직접 JSON 파싱 → 검수 후 저장 ---
+ANSWER_KEY_VISION_PROMPT = (
+    "이 이미지는 한국사 능력검정시험 '정답표(정답 일람표)'입니다. 표를 정확히 읽어 "
+    "각 문항 번호의 정답과 배점을 JSON으로만 출력하세요.\n"
+    "- 정답은 ①=1, ②=2, ③=3, ④=4, ⑤=5 로 숫자화하세요.\n"
+    "- 배점이 표에 있으면 p에 정수로 넣고, 없으면 p는 생략하세요.\n"
+    "- 표에 보이지 않는 문항은 넣지 마세요. 비어 있으면 추측하지 마세요.\n"
+    "- 다른 설명·마크다운 없이 아래 형식의 JSON 객체 하나만 출력하세요.\n"
+    '{"answers": {"1": {"a": 5, "p": 1}, "2": {"a": 2, "p": 3}}}'
+)
+
+
+def _slugify_code(name: str) -> str:
+    s = re.sub(r"\s+", "-", (name or "").strip())
+    s = re.sub(r"[^\w\-]", "", s)
+    return s or "exam"
+
+
+def _vision_parse_answer_key(pdf_path: Path, client, max_pages: int = 4) -> Tuple[Dict[str, Any], List[str]]:
+    """정답표 PDF 각 페이지를 렌더링해 비전 모델로 격자를 JSON 파싱(여러 페이지 병합)."""
+    import base64
+    import fitz  # PyMuPDF
+
+    answers: Dict[str, Any] = {}
+    warnings: List[str] = []
+    doc = fitz.open(str(pdf_path))
+    try:
+        n = min(doc.page_count, max_pages)
+        for i in range(1, n + 1):
+            pix = doc[i - 1].get_pixmap(matrix=fitz.Matrix(P.OCR_ZOOM, P.OCR_ZOOM))
+            b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
+            try:
+                resp = client.chat.completions.create(
+                    model=P.OCR_MODEL, temperature=0, timeout=ANSWER_KEY_TIMEOUT_S,
+                    messages=[{"role": "user", "content": [
+                        {"type": "text", "text": ANSWER_KEY_VISION_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}", "detail": "high"}},
+                    ]}],
+                )
+                txt = (resp.choices[0].message.content or "").strip()
+                if txt.startswith("```"):
+                    txt = re.sub(r"^```[a-zA-Z]*\n?|\n?```$", "", txt).strip()
+                m = re.search(r"\{[\s\S]*\}", txt)
+                page_ans = (json.loads(m.group(0)).get("answers") if m else None) or {}
+            except Exception as e:  # noqa: BLE001 — 비전 호출/JSON 파싱 등 다양한 실패를 페이지 단위로 흡수
+                warnings.append(f"{i}페이지 인식 실패: {e}")
+                continue
+            for k, v in page_ans.items():
+                if not re.fullmatch(r"\d{1,3}", str(k)):
+                    continue
+                a = v.get("a") if isinstance(v, dict) else v
+                try:
+                    a = int(a)
+                except (TypeError, ValueError):
+                    continue
+                if not (1 <= a <= 5):
+                    continue
+                entry: Dict[str, int] = {"a": a}
+                p = v.get("p") if isinstance(v, dict) else None
+                if p is not None:
+                    try:
+                        entry["p"] = int(p)
+                    except (TypeError, ValueError):
+                        pass
+                answers[str(int(k))] = entry
+    finally:
+        doc.close()
+    return answers, warnings
+
+
+@router.post("/api/textbook/exam-keys/parse")
+async def parse_exam_key(file: UploadFile = File(...), authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """정답표 PDF 업로드 → 비전 파싱 → (저장 전) 검수용 결과 반환."""
+    P._require_email(authorization)
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="정답표 PDF 파일을 올려주세요.")
+    client = P._get_openai_client()
+    if client is None:
+        raise HTTPException(status_code=503, detail="정답표 파싱에는 OPENAI_API_KEY가 필요합니다.")
+    data = await file.read()
+    if len(data) > P.MAX_PDF_BYTES:
+        raise HTTPException(status_code=413, detail=f"20MB 이하 PDF만 허용됩니다. (현재 {len(data)//1024}KB)")
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(data)
+        tmp = Path(tf.name)
+    try:
+        answers, warnings = _vision_parse_answer_key(tmp, client)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    if not answers:
+        raise HTTPException(status_code=422, detail="정답표를 인식하지 못했습니다. 표가 선명한지 확인하세요.")
+    points_sum = sum(int(v.get("p", 0) or 0) for v in answers.values())
+    stem = file.filename.rsplit(".", 1)[0]
+    return {"title": stem, "code_suggestion": _slugify_code(stem),
+            "answers": answers, "count": len(answers), "points_sum": points_sum, "warnings": warnings}
+
+
+class ExamKeySave(BaseModel):
+    title: str = ""
+    answers: Dict[str, Any]
+    explanations: Optional[Dict[str, str]] = None
+
+
+@router.post("/api/textbook/exam-keys/{code}")
+def save_exam_key(code: str, body: ExamKeySave, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """검수된 정답표를 exam_keys/<code>.json 으로 저장(업서트)."""
+    P._require_email(authorization)
+    if code.startswith("_") or not re.fullmatch(r"[\w\-]+", code or ""):
+        raise HTTPException(status_code=400, detail="코드는 영문/숫자/한글/하이픈만 가능하며 _로 시작할 수 없습니다.")
+    clean: Dict[str, Any] = {}
+    for k, v in (body.answers or {}).items():
+        if not re.fullmatch(r"\d{1,3}", str(k)):
+            continue
+        a = v.get("a") if isinstance(v, dict) else v
+        try:
+            a = int(a)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= a <= 5):
+            continue
+        entry: Dict[str, int] = {"a": a}
+        p = v.get("p") if isinstance(v, dict) else None
+        if p is not None and str(p) != "":
+            try:
+                entry["p"] = int(p)
+            except (TypeError, ValueError):
+                pass
+        clean[str(int(k))] = entry
+    if not clean:
+        raise HTTPException(status_code=400, detail="저장할 정답이 없습니다.")
+    out: Dict[str, Any] = {"exam_code": code, "title": body.title or code, "answers": clean}
+    if body.explanations:
+        out["explanations"] = {str(k): str(v) for k, v in body.explanations.items() if v}
+    (EXAM_KEYS_DIR / f"{code}.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    points_sum = sum(v.get("p", 0) for v in clean.values())
+    logger.info(f"정답표 저장: {code} ({len(clean)}문항, 배점합 {points_sum})")
+    return {"ok": True, "code": code, "count": len(clean), "points_sum": points_sum}
+
+
+# 세트 목록도 '/api/textbook/{pdf_id}'(1세그먼트) 보다 먼저 등록해야 가려지지 않음.
+@router.get("/api/textbook/sets")
+def list_sets(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """기출 세트 목록 = 업로드된 기출 PDF + 연결된 정답표(exam_code)."""
+    email = P._require_email(authorization)
+    raw = _list_dir(TB_SHARED, "shared", email) + _list_dir(_tb_personal(email), "personal", email)
+    out: List[Dict[str, Any]] = [{
+        "pdf_id": it["pdf_id"], "title": it.get("title", "(제목 없음)"),
+        "pages": it.get("pages"), "scope": it["scope"],
+        "can_delete": it.get("can_delete", False), "scanned": it.get("scanned", False),
+        "exam_code": it.get("exam_code", "") or "",
+    } for it in raw]
+    return {"email": email, "items": out}
+
+
+class ExamCodeLink(BaseModel):
+    exam_code: str = ""
+
+
+@router.post("/api/textbook/{pdf_id}/exam-code")
+def link_exam_code(pdf_id: str, body: ExamCodeLink, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """세트(PDF)에 정답표(exam_code)를 연결/해제해 meta에 영속화."""
+    email = P._require_email(authorization)
+    ns, _ = _resolve_ns(email, pdf_id)
+    paths = P._pdf_paths(ns, pdf_id)
+    meta = P._load_meta(paths["meta"])
+    meta["exam_code"] = (body.exam_code or "").strip()
+    P._save_meta(paths["meta"], meta)
+    return {"pdf_id": pdf_id, "exam_code": meta["exam_code"]}
 
 
 @router.get("/api/textbook/{pdf_id}")
@@ -432,330 +612,378 @@ def ocr_textbook(pdf_id: str, authorization: Optional[str] = Header(None)) -> Di
 
 
 # ---------------------------------------------------------------------------
-# 페이지 — PDF 학습 화면을 그대로 파생(엔드포인트만 /api/textbook/* 로 치환)
+# 페이지 — 기출 풀이(자체 완결형). 좌:기출 세트 / 중앙:원본 PDF 뷰어 / 우:답안지·채점.
+# 문제는 파싱하지 않는다. 원본 PDF를 그대로 보며 옆 답안지에 답을 표시하고 정답표로 채점.
 # ---------------------------------------------------------------------------
-_INJECT = """
+_EXAM_PAGE_HTML = r"""<!DOCTYPE html>
+<html lang="ko"><head>
+<meta charset="utf-8"/>
+<title>기출 풀이 · BDI Tutor</title>
 <style>
-  /* '내 PDF' 패널 안 하위 분류 박스(아코디언) */
-  .tb-scope-line { padding:4px 10px 2px; font-size:11.5px; color:#64748b; }
-  .tb-scope-line label { display:flex; align-items:center; gap:5px; cursor:pointer; }
-  .tb-grp { border:1px solid #e5e7eb; border-radius:10px; margin:8px; overflow:hidden; background:#fff; }
-  .tb-grp-head { display:flex; align-items:center; gap:6px; padding:9px 11px; cursor:pointer;
-      font-weight:700; font-size:13px; color:#334155; background:#f1f5f9; user-select:none; }
-  .tb-grp-head:hover { background:#e9eef5; }
-  .tb-grp-cnt { color:#94a3b8; font-weight:600; font-size:11.5px; }
-  .tb-grp-caret { font-size:11px; color:#94a3b8; transition:transform .15s; display:inline-block; }
-  .tb-grp.open .tb-grp-caret { transform:rotate(90deg); }
-  .tb-grp-add { margin-left:auto; border:1px solid #c7d2fe; background:#eef1f8; color:#4f46e5;
-      border-radius:7px; padding:0 8px; cursor:pointer; font-size:14px; line-height:1.5; }
-  .tb-grp-add:hover { background:#e0e7ff; }
-  .tb-grp-body { display:none; padding:4px; }
-  .tb-grp.open .tb-grp-body { display:block; }
-  .tb-grp-empty { color:#94a3b8; font-size:12px; padding:8px 10px; text-align:center; }
-</style>
+/*__TOPBAR_CSS__*/
+*{box-sizing:border-box;} body{margin:0;font-family:'Segoe UI','Malgun Gothic',sans-serif;background:#eef1f5;color:#1f2937;}
+.ep-wrap{height:calc(100vh - 56px);display:flex;min-height:0;}
+button{font-family:inherit;}
+/* ── 좌: 기출 세트 ── */
+.ep-left{width:288px;flex-shrink:0;border-right:1px solid #e3e8ef;background:#fff;display:flex;flex-direction:column;min-height:0;}
+.ep-lhead{display:flex;align-items:center;gap:6px;padding:13px 14px;border-bottom:1px solid #eef1f5;flex-shrink:0;}
+.ep-lhead b{font-size:15px;margin-right:auto;}
+.ep-add{background:#eef1ff;border:1px solid #c7d2fe;color:#4f46e5;border-radius:9px;padding:6px 9px;cursor:pointer;font-size:12px;font-weight:700;white-space:nowrap;}
+.ep-add:hover{background:#e0e7ff;}
+.ep-setlist{flex:1;overflow-y:auto;padding:10px;min-height:0;}
+.ep-empty{color:#94a3b8;font-size:12.5px;text-align:center;padding:24px 10px;line-height:1.6;}
+.ep-set{border:1px solid #e3e8ef;border-radius:12px;padding:11px;margin-bottom:9px;background:#fff;cursor:pointer;}
+.ep-set:hover{border-color:#c7d2fe;background:#fafbff;}
+.ep-set.act{border-color:#4f46e5;box-shadow:0 0 0 2px #e0e7ff;background:#fafbff;}
+.ep-set-title{font-weight:700;font-size:13px;line-height:1.35;display:flex;align-items:center;gap:6px;}
+.ep-set-title .nm{flex:1;}
+.ep-del{border:none;background:transparent;color:#cbd5e1;font-size:14px;cursor:pointer;padding:0 2px;}
+.ep-del:hover{color:#ef4444;}
+.ep-set-meta{color:#94a3b8;font-size:11.5px;margin-top:5px;}
+.ep-set-key{font-size:11.5px;margin-top:4px;}
+.ep-set-key.on{color:#15803d;} .ep-set-key.off{color:#b45309;}
+/* ── 중앙: 원본 PDF ── */
+.ep-center{flex:1;display:flex;flex-direction:column;min-width:0;background:#525659;border-right:1px solid #e3e8ef;}
+.ep-chead{display:flex;align-items:center;gap:10px;padding:11px 18px;background:#fff;border-bottom:1px solid #eef1f5;flex-shrink:0;}
+.ep-chead .ttl{font-weight:800;font-size:14px;}
+.ep-pdfwrap{flex:1;min-height:0;position:relative;}
+.ep-pdfwrap iframe{width:100%;height:100%;border:0;display:none;background:#525659;}
+.ep-hero{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#cbd5e1;text-align:center;gap:10px;}
+.ep-hero .ic{font-size:46px;} .ep-hero .t{font-size:14px;line-height:1.7;}
+/* ── 우: 답안지·채점 ── */
+.ep-right{width:340px;flex-shrink:0;background:#fff;display:flex;flex-direction:column;min-height:0;}
+.ep-rhead{padding:13px 16px;border-bottom:1px solid #eef1f5;font-weight:800;font-size:14px;flex-shrink:0;}
+.ep-keysel-row{padding:11px 14px;border-bottom:1px solid #eef1f5;flex-shrink:0;}
+.ep-keysel-row label{display:block;font-size:11.5px;color:#64748b;margin-bottom:5px;}
+.ep-keysel-row select{width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:7px 8px;font-size:13px;background:#fff;color:#334155;}
+.ep-rbody{flex:1;overflow-y:auto;padding:8px 12px;min-height:0;}
+.ep-omr-note{color:#94a3b8;font-size:12px;text-align:center;padding:22px 8px;line-height:1.6;}
+.ep-omr-row{display:flex;align-items:center;gap:4px;padding:4px 4px;border-radius:8px;}
+.ep-omr-row.ok{background:#e9f4ed;} .ep-omr-row.no{background:#fbeaea;}
+.ep-omr-q{width:26px;text-align:right;font-size:12.5px;font-weight:700;color:#64748b;}
+.ep-bub{width:30px;height:30px;border-radius:50%;border:1.5px solid #cbd5e1;background:#fff;cursor:pointer;font-size:13px;color:#94a3b8;padding:0;transition:all .12s;}
+.ep-bub:hover{border-color:#a5b4fc;color:#4f46e5;}
+.ep-bub.sel{background:#4f46e5;color:#fff;border-color:#4f46e5;font-weight:800;transform:scale(1.08);}
+.ep-bub.key{outline:2px solid #16a34a;outline-offset:1px;}
+.ep-omr-mark{width:16px;font-weight:800;text-align:center;font-size:13px;}
+.ep-rfoot{padding:11px 14px;border-top:1px solid #eef1f5;flex-shrink:0;display:flex;align-items:center;gap:10px;}
+.ep-grade{flex:1;background:#16a34a;color:#fff;border:none;border-radius:10px;padding:10px;cursor:pointer;font-weight:700;font-size:13.5px;}
+.ep-grade:disabled{background:#bfe3c9;cursor:not-allowed;}
+.ep-score{font-weight:800;color:#334155;font-size:13px;white-space:nowrap;}
+/* ── 정답표 가져오기 모달 ── */
+.ep-modal{position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:150;display:none;align-items:center;justify-content:center;}
+.ep-modal.show{display:flex;}
+.ep-modal-box{background:#fff;border-radius:14px;width:560px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 12px 40px rgba(0,0,0,.25);}
+.ep-modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid #eef1f5;font-weight:800;font-size:15px;}
+.ep-modal-head button{border:none;background:transparent;font-size:18px;cursor:pointer;color:#94a3b8;}
+.ep-modal-body{padding:16px 18px;overflow-y:auto;}
+.ep-modal-body p{color:#64748b;font-size:13px;line-height:1.6;margin:0 0 12px;}
+.ep-modal-body input[type=file]{display:block;margin-bottom:12px;font-size:13px;}
+.ep-modal-foot{padding:12px 18px;border-top:1px solid #eef1f5;display:flex;justify-content:flex-end;gap:8px;}
+.ep-key-meta{display:flex;gap:10px;margin-bottom:10px;}
+.ep-key-meta label{flex:1;font-size:12px;color:#64748b;display:flex;flex-direction:column;gap:4px;}
+.ep-key-meta input{border:1px solid #cbd5e1;border-radius:8px;padding:7px 9px;font-size:13px;}
+.ep-key-sum{font-size:12.5px;font-weight:700;margin-bottom:10px;padding:8px 11px;border-radius:9px;background:#f1f5f9;color:#334155;}
+.ep-key-sum.warn{background:#fef3e2;color:#b45309;}
+.ep-key-table{display:flex;flex-direction:column;gap:5px;max-height:38vh;overflow-y:auto;}
+.ep-krow{display:flex;align-items:center;gap:8px;}
+.ep-krow .qn{width:34px;text-align:right;font-weight:700;color:#64748b;font-size:13px;}
+.ep-krow select,.ep-krow input{border:1px solid #cbd5e1;border-radius:7px;padding:5px 7px;font-size:13px;}
+.ep-krow select{flex:1;} .ep-krow input{width:64px;}
+.ep-krow .del{border:none;background:transparent;color:#cbd5e1;cursor:pointer;font-size:15px;}
+.ep-krow .del:hover{color:#ef4444;}
+.ep-key-addrow{margin-top:8px;border:1px dashed #cbd5e1;background:#f8fafc;border-radius:8px;padding:7px;width:100%;cursor:pointer;font-size:12.5px;color:#475569;}
+/* 토스트 */
+#ep-toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1f2937;color:#fff;padding:10px 18px;border-radius:10px;font-size:13px;z-index:200;opacity:0;transition:opacity .2s;pointer-events:none;}
+#ep-toast.show{opacity:.95;}
+</style></head>
+<body>
+<!--__TOPBAR_HTML__-->
+<div class="ep-wrap">
+  <!-- 좌 -->
+  <aside class="ep-left">
+    <div class="ep-lhead"><b>기출 세트</b>
+      <button class="ep-add" id="ep-keybtn" title="정답표 PDF 가져오기">🔑 정답표</button>
+      <button class="ep-add" id="ep-addbtn">＋ 세트</button></div>
+    <input type="file" id="ep-file" accept="application/pdf" style="display:none"/>
+    <div class="ep-setlist" id="ep-setlist"><div class="ep-empty">불러오는 중…</div></div>
+  </aside>
+  <!-- 중앙 -->
+  <main class="ep-center">
+    <div class="ep-chead"><span class="ttl" id="ep-stitle">기출 풀이</span></div>
+    <div class="ep-pdfwrap">
+      <iframe id="ep-pdf" title="원본 기출 PDF"></iframe>
+      <div class="ep-hero" id="ep-hero"><div class="ic">📄</div><div class="t">왼쪽에서 기출 세트를 선택하면<br/>원본 PDF가 여기에 표시됩니다.</div></div>
+    </div>
+  </main>
+  <!-- 우 -->
+  <aside class="ep-right">
+    <div class="ep-rhead">답안지 · 채점</div>
+    <div class="ep-keysel-row">
+      <label>정답표 연결</label>
+      <select id="ep-keysel" disabled><option value="">— 세트를 먼저 선택하세요 —</option></select>
+    </div>
+    <div class="ep-rbody"><div class="ep-omr-note" id="ep-omr-note">세트를 선택하고 정답표를 연결하면<br/>답안지가 생성됩니다.</div><div id="ep-omr"></div></div>
+    <div class="ep-rfoot"><button class="ep-grade" id="ep-gradebtn" disabled>채점하기</button><span class="ep-score" id="ep-score"></span></div>
+  </aside>
+</div>
+<div class="ep-modal" id="ep-keymodal">
+  <div class="ep-modal-box">
+    <div class="ep-modal-head"><span>🔑 정답표 가져오기</span><button id="ep-key-x">✕</button></div>
+    <div class="ep-modal-body">
+      <div id="ep-key-s1">
+        <p>정답표 PDF(격자)를 올리면 AI가 표를 읽어 정답·배점을 채웁니다. 결과를 검수한 뒤 저장하세요.<br/>※ 격자 인식은 칸 밀림이 날 수 있으니 <b>배점 합계</b>를 꼭 확인하세요.</p>
+        <input type="file" id="ep-keyfile" accept="application/pdf"/>
+        <button class="ep-grade" style="background:#4f46e5" id="ep-key-read">PDF에서 정답표 읽기</button>
+      </div>
+      <div id="ep-key-s2" style="display:none">
+        <div class="ep-key-meta">
+          <label>코드(파일명)<input id="ep-key-code" placeholder="예: 78-simhwa"/></label>
+          <label>제목<input id="ep-key-title" placeholder="예: 제78회 심화"/></label>
+        </div>
+        <div class="ep-key-sum" id="ep-key-sum"></div>
+        <div class="ep-key-table" id="ep-key-table"></div>
+        <button class="ep-key-addrow" id="ep-key-addrow">＋ 문항 추가</button>
+      </div>
+    </div>
+    <div class="ep-modal-foot" id="ep-key-foot" style="display:none">
+      <button class="ep-grade" style="width:auto;background:#16a34a" id="ep-key-save">정답표 저장</button>
+    </div>
+  </div>
+</div>
+<div id="ep-toast"></div>
+/*__TOPBAR_SCRIPT__*/
 <script>
-(function () {
-  // 업로드 분류 + 박스 펼침 상태 (교재/기출문제)
-  window.__tbSub = "교재";
-  window.__tbOpen = { "교재": false, "기출문제": false };
-  var SUBS = ["교재", "기출문제"];
-  var ICON = { "교재": "📘", "기출문제": "📝" };
+(function(){
+  var TOKEN = localStorage.getItem('bdi_access_token') || '';
+  if(!TOKEN){ location.href='/chat'; return; }
+  var CIRC=['','①','②','③','④','⑤'];
+  var SETS=[], EKEYS=[], curSet=null, curKey=null, graded=false;
 
-  // 업로드 시 scope(공용 체크) + subcategory(활성 분류) 부착
-  var _f = window.fetch;
-  window.fetch = function (url, opts) {
-    try {
-      if (typeof url === "string" && url.indexOf("/api/textbook/upload") !== -1 &&
-          opts && opts.body instanceof FormData) {
-        var cb = document.getElementById("tb-shared-scope");
-        opts.body.append("scope", (cb && cb.checked) ? "shared" : "personal");
-        opts.body.append("subcategory", (window.__tbSub === "기출문제") ? "기출문제" : "교재");
-      }
-    } catch (e) {}
-    return _f.apply(this, arguments);
-  };
+  function esc(s){ return (s==null?'':String(s)).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
+  function api(url, opts){ opts=opts||{}; opts.headers=Object.assign({'Authorization':'Bearer '+TOKEN}, opts.headers||{});
+    return fetch(url,opts).then(function(r){
+      if(r.status===401){ location.href='/chat'; throw new Error('인증 필요'); }
+      if(!r.ok) return r.json().then(function(e){ throw new Error(e.detail||('오류 '+r.status)); }, function(){ throw new Error('오류 '+r.status); });
+      return r.json();
+    }); }
+  var _tt; function toast(m){ var t=document.getElementById('ep-toast'); t.textContent=m; t.classList.add('show'); clearTimeout(_tt); _tt=setTimeout(function(){t.classList.remove('show');},2800); }
 
-  window.__tbToggle = function (head, sub) {
-    var grp = head.parentNode;
-    var open = !grp.classList.contains("open");
-    grp.classList.toggle("open", open);
-    window.__tbOpen[sub] = open;
-    if (open) window.__tbSub = sub;   // 펼친 박스가 업로드 대상
-  };
-  window.__tbAdd = function (sub) {
-    window.__tbSub = sub;
-    window.__tbOpen[sub] = true;      // 업로드 후 해당 박스 펼쳐 보이도록
-    var fi = document.getElementById("fileInput");
-    if (fi) fi.click();
-  };
+  function omrKey(pid){ return 'ek_omr_'+pid; }
+  function loadOMR(pid){ try{ return JSON.parse(localStorage.getItem(omrKey(pid))||'{}'); }catch(e){ return {}; } }
+  function saveOMR(pid,o){ try{ localStorage.setItem(omrKey(pid), JSON.stringify(o)); }catch(e){} }
 
-  // '내 PDF' 목록 로더를 분류 박스(아코디언)로 교체
-  window.loadPdfList = async function () {
-    var host = document.getElementById("pdfList");
-    if (!host) return;
-    var items = [];
-    try { var d = await api("/api/textbook/list"); items = (d && d.items) || []; }
-    catch (e) { host.innerHTML = '<div class="tb-grp-empty">목록 로드 실패</div>'; return; }
-    var esc = (typeof escapeHtml === "function") ? escapeHtml : function (s) { return s; };
-    var html = "";
-    SUBS.forEach(function (sub) {
-      var group = items.filter(function (it) { return (it.subcategory || "교재") === sub; });
-      var open = window.__tbOpen[sub] ? " open" : "";
-      var body = group.length
-        ? group.map(function (it) {
-            return '<div class="pdf-item" data-id="' + it.pdf_id + '" onclick="selectPdf(\\'' + it.pdf_id + '\\')">' +
-                     '<div class="name">' + esc(it.title) + '</div>' +
-                     '<div class="meta">' + it.pages + '페이지 · ' + Math.round(it.size / 1024) + 'KB</div>' +
-                   '</div>';
-          }).join("")
-        : '<div class="tb-grp-empty">아직 없습니다. ＋ 로 추가하세요.</div>';
-      html +=
-        '<div class="tb-grp' + open + '" data-sub="' + sub + '">' +
-          '<div class="tb-grp-head" onclick="__tbToggle(this,\\'' + sub + '\\')">' +
-            '<span class="tb-grp-caret">▸</span> ' + ICON[sub] + ' ' + sub +
-            ' <span class="tb-grp-cnt">(' + group.length + ')</span>' +
-            '<button class="tb-grp-add" title="' + sub + ' 추가" ' +
-              'onclick="event.stopPropagation(); __tbAdd(\\'' + sub + '\\')">＋</button>' +
-          '</div>' +
-          '<div class="tb-grp-body">' + body + '</div>' +
-        '</div>';
-    });
-    host.innerHTML = html;
-  };
-
-  document.addEventListener("DOMContentLoaded", function () {
-    // 공용 업로드 토글을 목록 위에 한 줄 삽입
-    var host = document.getElementById("pdfList");
-    if (host && !document.getElementById("tb-shared-scope")) {
-      var line = document.createElement("div");
-      line.className = "tb-scope-line";
-      line.innerHTML = '<label><input type="checkbox" id="tb-shared-scope"/> 📢 공용 교재로 업로드</label>';
-      host.parentNode.insertBefore(line, host);
-    }
-    if (typeof loadPdfList === "function") loadPdfList();
+  // ── 세트 목록 ──
+  async function loadSets(){
+    var host=document.getElementById('ep-setlist');
+    try{ SETS=(await api('/api/textbook/sets')).items||[]; }
+    catch(e){ host.innerHTML='<div class="ep-empty">목록 로드 실패: '+esc(e.message)+'</div>'; return; }
+    try{ EKEYS=(await api('/api/textbook/exam-keys')).items||[]; }catch(e){ EKEYS=[]; }
+    renderSets(); fillKeySelect();
+  }
+  function renderSets(){
+    var host=document.getElementById('ep-setlist');
+    if(!SETS.length){ host.innerHTML='<div class="ep-empty">아직 기출 세트가 없습니다.<br/>＋ 세트로 기출 PDF를 올리세요.</div>'; return; }
+    host.innerHTML = SETS.map(function(s){
+      var act = (curSet===s.pdf_id) ? ' act' : '';
+      var del = s.can_delete ? '<button class="ep-del" data-act="del" data-pid="'+esc(s.pdf_id)+'" title="삭제">🗑</button>' : '';
+      var k = s.exam_code ? '<div class="ep-set-key on">정답표: '+esc(s.exam_code)+'</div>' : '<div class="ep-set-key off">정답표 미연결</div>';
+      return '<div class="ep-set'+act+'" data-act="open" data-pid="'+esc(s.pdf_id)+'">'+
+        '<div class="ep-set-title"><span class="nm">'+esc(s.title)+'</span>'+del+'</div>'+
+        '<div class="ep-set-meta">'+(s.pages||'?')+'페이지'+(s.scanned?' · 스캔':'')+'</div>'+k+'</div>';
+    }).join('');
+  }
+  document.getElementById('ep-setlist').addEventListener('click', function(e){
+    var btn=e.target.closest('[data-act]'); if(!btn) return;
+    var pid=btn.getAttribute('data-pid');
+    if(btn.getAttribute('data-act')==='del'){ e.stopPropagation(); delSet(pid); }
+    else selectSet(pid);
   });
+
+  function fillKeySelect(){
+    var sel=document.getElementById('ep-keysel');
+    var chosen = curSet ? (SETS.filter(function(s){return s.pdf_id===curSet;})[0]||{}).exam_code||'' : '';
+    sel.innerHTML='<option value="">— 정답표 미연결 —</option>'+EKEYS.map(function(k){
+      return '<option value="'+esc(k.code)+'"'+(k.code===chosen?' selected':'')+'>'+esc(k.title)+' ('+k.count+'문항)</option>'; }).join('');
+    sel.disabled = !curSet;
+  }
+
+  // ── 세트 선택 → PDF + 답안지 ──
+  function selectSet(pid){
+    curSet=pid; graded=false;
+    var s=SETS.filter(function(x){return x.pdf_id===pid;})[0]||{};
+    document.getElementById('ep-stitle').textContent=s.title||'기출 풀이';
+    var f=document.getElementById('ep-pdf');
+    f.src='/api/textbook/'+encodeURIComponent(pid)+'/file?token='+encodeURIComponent(TOKEN);
+    f.style.display='block'; document.getElementById('ep-hero').style.display='none';
+    document.getElementById('ep-score').textContent='';
+    renderSets(); fillKeySelect(); applyKey();
+  }
+  async function delSet(pid){
+    if(!confirm('이 기출 세트를 삭제할까요?')) return;
+    try{ await api('/api/textbook/'+pid,{method:'DELETE'}); toast('삭제되었습니다.');
+      if(curSet===pid){ curSet=null; curKey=null;
+        document.getElementById('ep-pdf').style.display='none'; document.getElementById('ep-pdf').src='';
+        document.getElementById('ep-hero').style.display='flex'; document.getElementById('ep-stitle').textContent='기출 풀이';
+        document.getElementById('ep-omr').innerHTML=''; document.getElementById('ep-omr-note').style.display='block';
+        document.getElementById('ep-gradebtn').disabled=true; document.getElementById('ep-score').textContent='';
+      }
+      await loadSets(); }
+    catch(e){ toast('삭제 실패: '+e.message); }
+  }
+
+  // ── 정답표 연결 ──
+  document.getElementById('ep-keysel').addEventListener('change', async function(){
+    if(!curSet) return;
+    var code=this.value;
+    try{ await api('/api/textbook/'+curSet+'/exam-code',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({exam_code:code})}); }
+    catch(e){ toast('연결 저장 실패: '+e.message); }
+    var s=SETS.filter(function(x){return x.pdf_id===curSet;})[0]; if(s) s.exam_code=code;
+    renderSets(); applyKey();
+  });
+  async function applyKey(){
+    graded=false; document.getElementById('ep-score').textContent='';
+    var sel=document.getElementById('ep-keysel'); var code=sel?sel.value:'';
+    var note=document.getElementById('ep-omr-note'), omr=document.getElementById('ep-omr');
+    if(!code){ curKey=null; omr.innerHTML=''; note.style.display='block'; note.innerHTML='이 세트에 정답표를 연결하면<br/>답안지가 생성됩니다.'; document.getElementById('ep-gradebtn').disabled=true; return; }
+    try{ curKey=await api('/api/textbook/exam-keys/'+encodeURIComponent(code)); }
+    catch(e){ curKey=null; toast('정답표 로드 실패: '+e.message); return; }
+    note.style.display='none'; buildGrid(); document.getElementById('ep-gradebtn').disabled=false;
+  }
+  function buildGrid(){
+    var omr=document.getElementById('ep-omr');
+    var qs=Object.keys((curKey&&curKey.answers)||{}).map(function(x){return parseInt(x,10);}).filter(function(x){return !isNaN(x);}).sort(function(a,b){return a-b;});
+    if(!qs.length){ omr.innerHTML='<div class="ep-omr-note">정답표에 문항이 없습니다.</div>'; return; }
+    var saved=loadOMR(curSet);
+    omr.innerHTML=qs.map(function(q){
+      var bubs=''; for(var c=1;c<=5;c++){ var sel=(String(saved[q])===String(c))?' sel':''; bubs+='<button class="ep-bub'+sel+'" data-q="'+q+'" data-c="'+c+'">'+CIRC[c]+'</button>'; }
+      return '<div class="ep-omr-row" data-q="'+q+'"><span class="ep-omr-q">'+q+'</span>'+bubs+'<span class="ep-omr-mark"></span></div>';
+    }).join('');
+  }
+  document.getElementById('ep-omr').addEventListener('click', function(e){
+    var b=e.target.closest('.ep-bub'); if(!b||!curSet) return;
+    var q=b.getAttribute('data-q'), c=b.getAttribute('data-c');
+    var st=loadOMR(curSet); st[q]=parseInt(c,10); saveOMR(curSet,st);
+    Array.prototype.forEach.call(b.parentNode.querySelectorAll('.ep-bub'), function(x){ x.classList.remove('sel'); });
+    b.classList.add('sel');
+  });
+
+  // ── 채점 ──
+  document.getElementById('ep-gradebtn').onclick=function(){
+    if(!curKey||!curKey.answers){ toast('정답표를 먼저 연결하세요.'); return; }
+    var st=loadOMR(curSet); var ans=curKey.answers;
+    var correct=0,total=0,earned=0,possible=0;
+    Object.keys(ans).forEach(function(qs){
+      var q=parseInt(qs,10); if(isNaN(q)) return;
+      var k=ans[qs]; var a=(k&&typeof k==='object')?k.a:k; var p=(k&&typeof k==='object'&&k.p)?Number(k.p):0;
+      total++; possible+=p;
+      var row=document.querySelector('.ep-omr-row[data-q="'+q+'"]');
+      if(row){ row.classList.remove('ok','no');
+        Array.prototype.forEach.call(row.querySelectorAll('.ep-bub'), function(x){ x.classList.remove('key'); });
+        var kb=row.querySelector('.ep-bub[data-c="'+a+'"]'); if(kb) kb.classList.add('key');
+        var mk=row.querySelector('.ep-omr-mark'); if(mk) mk.textContent='';
+      }
+      var u=st[q];
+      if(u && String(u)===String(a)){ correct++; earned+=p; if(row){ row.classList.add('ok'); var m=row.querySelector('.ep-omr-mark'); if(m) m.textContent='○'; } }
+      else if(row){ row.classList.add('no'); var m2=row.querySelector('.ep-omr-mark'); if(m2) m2.textContent='✕'; }
+    });
+    graded=true;
+    var txt='정답 '+correct+'/'+total; if(possible>0) txt+=' · '+earned+'점';
+    document.getElementById('ep-score').textContent=txt;
+    toast('채점 완료: '+correct+'/'+total);
+  };
+
+  // ── 업로드(기출 PDF) ──
+  document.getElementById('ep-addbtn').onclick=function(){ document.getElementById('ep-file').click(); };
+  document.getElementById('ep-file').addEventListener('change', async function(){
+    var f=this.files[0]; if(!f) return;
+    if(!/\.pdf$/i.test(f.name)){ toast('PDF 파일만 업로드할 수 있어요.'); this.value=''; return; }
+    var fd=new FormData(); fd.append('file',f); fd.append('title',''); fd.append('scope','personal'); fd.append('subcategory','기출문제');
+    toast('업로드 중…');
+    try{ var r=await fetch('/api/textbook/upload',{method:'POST',headers:{'Authorization':'Bearer '+TOKEN},body:fd});
+      if(!r.ok){ var e=await r.json().catch(function(){return {};}); throw new Error(e.detail||('오류 '+r.status)); }
+      toast('업로드 완료 — 세트를 선택해 정답표를 연결하세요.'); await loadSets(); }
+    catch(e){ toast('업로드 실패: '+e.message); }
+    this.value='';
+  });
+
+  // ── 정답표 가져오기(PDF) ──
+  var KCODE=['','①','②','③','④','⑤'];
+  function kmodal(show){ document.getElementById('ep-keymodal').classList.toggle('show', show); }
+  document.getElementById('ep-keybtn').onclick=function(){
+    document.getElementById('ep-key-s1').style.display='block';
+    document.getElementById('ep-key-s2').style.display='none';
+    document.getElementById('ep-key-foot').style.display='none';
+    document.getElementById('ep-keyfile').value=''; document.getElementById('ep-key-table').innerHTML='';
+    kmodal(true);
+  };
+  document.getElementById('ep-key-x').onclick=function(){ kmodal(false); };
+  document.getElementById('ep-keymodal').addEventListener('click', function(e){ if(e.target===this) kmodal(false); });
+  document.getElementById('ep-key-read').onclick=async function(){
+    var f=document.getElementById('ep-keyfile').files[0];
+    if(!f){ toast('정답표 PDF를 선택하세요.'); return; }
+    var fd=new FormData(); fd.append('file',f);
+    toast('정답표 읽는 중… 잠시만요');
+    try{
+      var r=await fetch('/api/textbook/exam-keys/parse',{method:'POST',headers:{'Authorization':'Bearer '+TOKEN},body:fd});
+      if(!r.ok){ var e=await r.json().catch(function(){return {};}); throw new Error(e.detail||('오류 '+r.status)); }
+      var d=await r.json();
+      document.getElementById('ep-key-code').value=d.code_suggestion||'';
+      document.getElementById('ep-key-title').value=d.title||'';
+      renderKeyTable(d.answers||{});
+      document.getElementById('ep-key-s1').style.display='none';
+      document.getElementById('ep-key-s2').style.display='block';
+      document.getElementById('ep-key-foot').style.display='flex';
+      if((d.warnings||[]).length) toast('일부 페이지 인식 경고 — 표를 확인하세요.');
+    }catch(e){ toast('정답표 읽기 실패: '+e.message); }
+  };
+  function keyRow(q,a,p){
+    var opts=''; for(var i=1;i<=5;i++){ opts+='<option value="'+i+'"'+(String(a)===String(i)?' selected':'')+'>'+KCODE[i]+'</option>'; }
+    return '<div class="ep-krow" data-q="'+q+'"><span class="qn">'+q+'</span>'+
+           '<select class="kq-a">'+opts+'</select>'+
+           '<input class="kq-p" type="number" min="0" placeholder="배점" value="'+(p==null?'':p)+'"/>'+
+           '<button class="del" title="삭제">🗑</button></div>';
+  }
+  function renderKeyTable(answers){
+    var qs=Object.keys(answers).map(function(x){return parseInt(x,10);}).filter(function(x){return !isNaN(x);}).sort(function(a,b){return a-b;});
+    document.getElementById('ep-key-table').innerHTML=qs.map(function(q){ var v=answers[String(q)]||{}; return keyRow(q, v.a, v.p); }).join('');
+    recalcKeySum();
+  }
+  function recalcKeySum(){
+    var rows=document.querySelectorAll('#ep-key-table .ep-krow'); var sum=0, n=0;
+    Array.prototype.forEach.call(rows, function(r){ n++; var p=parseInt(r.querySelector('.kq-p').value,10); if(!isNaN(p)) sum+=p; });
+    var el=document.getElementById('ep-key-sum');
+    el.textContent='문항 '+n+'개 · 배점 합 '+sum+'점'+(sum===100?' ✓':(sum>0?' (100점 아님 — 확인)':''));
+    el.classList.toggle('warn', sum>0 && sum!==100);
+  }
+  document.getElementById('ep-key-table').addEventListener('input', recalcKeySum);
+  document.getElementById('ep-key-table').addEventListener('click', function(e){ var d=e.target.closest('.del'); if(d){ d.closest('.ep-krow').remove(); recalcKeySum(); } });
+  document.getElementById('ep-key-addrow').onclick=function(){
+    var max=0; Array.prototype.forEach.call(document.querySelectorAll('#ep-key-table .ep-krow'), function(r){ var q=parseInt(r.getAttribute('data-q'),10); if(q>max) max=q; });
+    document.getElementById('ep-key-table').insertAdjacentHTML('beforeend', keyRow(max+1,1,''));
+    recalcKeySum();
+  };
+  document.getElementById('ep-key-save').onclick=async function(){
+    var code=document.getElementById('ep-key-code').value.trim();
+    if(!code){ toast('코드(파일명)를 입력하세요.'); return; }
+    var answers={};
+    Array.prototype.forEach.call(document.querySelectorAll('#ep-key-table .ep-krow'), function(r){
+      var q=r.getAttribute('data-q'); var o={a:parseInt(r.querySelector('.kq-a').value,10)};
+      var p=r.querySelector('.kq-p').value; if(p!=='') o.p=parseInt(p,10); answers[q]=o;
+    });
+    try{
+      var d=await api('/api/textbook/exam-keys/'+encodeURIComponent(code),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:document.getElementById('ep-key-title').value.trim(),answers:answers})});
+      toast('정답표 저장 완료: '+d.code+' ('+d.count+'문항, '+d.points_sum+'점)');
+      kmodal(false); await loadSets();
+    }catch(e){ toast('저장 실패: '+e.message); }
+  };
+
+  loadSets();
 })();
 </script>
-
-<style>
-  /* 텍스트 보기 + 답안지 도구 (버튼은 #viewerToolbar 에 마운트) */
-  .tb-modal { position:fixed; inset:0; background:rgba(0,0,0,.4); z-index:100; display:none;
-      align-items:center; justify-content:center; }
-  .tb-modal-box { background:#fff; border-radius:12px; width:680px; max-width:92vw; max-height:82vh;
-      display:flex; flex-direction:column; overflow:hidden; }
-  .tb-modal-head { display:flex; justify-content:space-between; align-items:center; padding:10px 14px;
-      border-bottom:1px solid #e5e7eb; font-weight:700; color:#334155; }
-  .tb-modal-head button { border:1px solid #cbd5e1; background:#f8fafc; border-radius:7px; padding:3px 10px;
-      cursor:pointer; font-size:12px; margin-left:6px; }
-  .tb-modal-body { padding:12px 14px; overflow:auto; white-space:pre-wrap; font-size:13px; color:#1f2937; line-height:1.55; }
-  #tb-sheet { position:fixed; top:88px; right:432px; width:300px; bottom:14px; z-index:60;
-      background:rgba(255,255,255,.96); border:1px solid #e5e7eb; border-radius:12px;
-      box-shadow:0 4px 18px rgba(0,0,0,.14); display:none; flex-direction:column; }
-  #tb-sheet .hd { padding:9px 12px; border-bottom:1px solid #e5e7eb; font-weight:700; color:#334155;
-      display:flex; justify-content:space-between; align-items:center; }
-  #tb-sheet .hd button { border:none; background:transparent; cursor:pointer; color:#94a3b8; font-size:16px; }
-  #tb-sheet .keyrow { padding:8px 12px; border-bottom:1px solid #f0f2f5; }
-  #tb-sheet .keyrow label { font-size:11.5px; color:#64748b; }
-  #tb-sheet textarea { width:100%; height:44px; border:1px solid #cbd5e1; border-radius:8px;
-      font-size:12px; padding:5px; resize:vertical; margin-top:3px; }
-  #tb-sheet .grid { flex:1; overflow:auto; padding:6px 8px; }
-  #tb-sheet .ft { padding:8px 12px; border-top:1px solid #e5e7eb; display:flex; gap:10px; align-items:center; }
-  .tb-grade-btn { background:#667eea; color:#fff; border:none; border-radius:8px; padding:6px 14px; cursor:pointer; }
-  #tb-score { font-weight:700; color:#334155; font-size:13px; }
-  .tb-omr-row { display:flex; align-items:center; gap:4px; padding:4px 5px; border-radius:8px; }
-  .tb-omr-row.ok { background:#e7f0ea; } .tb-omr-row.no { background:#f7e7e7; }
-  .tb-omr-q { width:26px; text-align:right; font-size:12.5px; font-weight:600; color:#64748b; }
-  .tb-bub { width:30px; height:30px; border-radius:50%; border:1.5px solid #cbd5e1; background:#fff;
-      cursor:pointer; font-size:13px; color:#94a3b8; padding:0; transition:all .12s; }
-  .tb-bub:hover { border-color:#a5b4fc; color:#4f46e5; }
-  .tb-bub.sel { background:#4f46e5; color:#fff; border-color:#4f46e5; font-weight:800;
-      transform:scale(1.1); box-shadow:0 2px 7px rgba(79,70,229,.45); }
-  .tb-bub.key { outline:2px solid #16a34a; outline-offset:1px; }
-  .tb-omr-mark { width:18px; font-weight:800; text-align:center; }
-</style>
-<script>
-(function () {
-  var CIRC = { 1: "①", 2: "②", 3: "③", 4: "④", 5: "⑤" };
-  // 페이지는 currentPdfId 를 let 으로 선언 → window 에 안 붙음. 공유 전역 렉시컬 바인딩을 직접 읽는다.
-  function curPdf() {
-    try { if (typeof currentPdfId !== "undefined" && currentPdfId) return currentPdfId; } catch (e) {}
-    return window.currentPdfId || null;
-  }
-  function loadOMR(id) { try { return JSON.parse(localStorage.getItem("tb_omr_" + id)) || {}; } catch (e) { return {}; } }
-  function saveOMR(id, o) { try { localStorage.setItem("tb_omr_" + id, JSON.stringify(o)); } catch (e) {} }
-  function detectCount(text) {
-    var m = (text || "").match(/(?:^|\\n)\\s*(\\d{1,2})\\.\\s/g) || [];
-    var mx = 0;
-    m.forEach(function (s) { var num = parseInt((s.match(/(\\d{1,2})/) || [])[1], 10); if (num > mx) mx = num; });
-    return Math.max(1, Math.min(mx || 50, 60));
-  }
-
-  // ── 텍스트 보기/다운로드 ──
-  function ensureTextModal() {
-    var m = document.getElementById("tb-text-modal");
-    if (m) return m;
-    m = document.createElement("div"); m.id = "tb-text-modal"; m.className = "tb-modal";
-    m.innerHTML =
-      '<div class="tb-modal-box">' +
-        '<div class="tb-modal-head"><span id="tb-text-title">추출 텍스트</span>' +
-          '<span><button id="tb-text-dl">⬇ 다운로드</button><button id="tb-text-close">닫기</button></span></div>' +
-        '<div class="tb-modal-body" id="tb-text-body"></div></div>';
-    document.body.appendChild(m);
-    m.addEventListener("click", function (e) { if (e.target === m) m.style.display = "none"; });
-    m.querySelector("#tb-text-close").onclick = function () { m.style.display = "none"; };
-    m.querySelector("#tb-text-dl").onclick = function () {
-      var blob = new Blob([m.__text || ""], { type: "text/plain;charset=utf-8" });
-      var a = document.createElement("a");
-      a.href = URL.createObjectURL(blob); a.download = (m.__title || "textbook") + ".txt";
-      a.click(); URL.revokeObjectURL(a.href);
-    };
-    return m;
-  }
-  async function tbShowText() {
-    var id = curPdf(); if (!id) { alert("먼저 교재를 선택하세요."); return; }
-    var d; try { d = await api("/api/textbook/" + id + "/text"); } catch (e) { alert(e.message); return; }
-    var m = ensureTextModal();
-    m.__text = d.text || ""; m.__title = d.title || "textbook";
-    m.querySelector("#tb-text-title").textContent = (d.title || "") + " — 추출 텍스트";
-    m.querySelector("#tb-text-body").textContent = d.text || "(텍스트 없음)";
-    m.style.display = "flex";
-  }
-
-  // ── 답안지(OMR) 오버레이 ──
-  function ensureSheet() {
-    var p = document.getElementById("tb-sheet");
-    if (p) return p;
-    p = document.createElement("div"); p.id = "tb-sheet";
-    p.innerHTML =
-      '<div class="hd"><span>📝 답안지</span><button id="tb-sheet-close">✕</button></div>' +
-      '<div class="keyrow"><label>정답표 (DB에서 선택)</label>' +
-        '<select id="tb-keysel"><option value="">— 정답표를 선택하세요 —</option></select></div>' +
-      '<div class="grid" id="tb-grid"></div>' +
-      '<div class="ft"><button class="tb-grade-btn" id="tb-grade">채점</button><span id="tb-score"></span></div>';
-    document.body.appendChild(p);
-    p.querySelector("#tb-sheet-close").onclick = function () { p.style.display = "none"; };
-    p.querySelector("#tb-grid").addEventListener("click", function (e) {
-      var b = e.target.closest(".tb-bub"); if (!b) return;
-      var q = b.getAttribute("data-q"), c = b.getAttribute("data-c");
-      var id = curPdf(); if (!id) return;
-      var st = loadOMR(id); st.answers = st.answers || {}; st.answers[q] = c; saveOMR(id, st);
-      b.parentNode.querySelectorAll(".tb-bub").forEach(function (x) { x.classList.remove("sel"); });
-      b.classList.add("sel");
-    });
-    p.querySelector("#tb-keysel").addEventListener("change", function () {
-      var id = curPdf(); if (!id) return;
-      var st = loadOMR(id); st.keyCode = this.value; saveOMR(id, st);
-      applyKey(id);
-    });
-    p.querySelector("#tb-grade").onclick = tbGrade;
-    return p;
-  }
-  var curKey = null;   // 선택된 정답표 {exam_code,title,answers:{q:{a,p}},explanations?}
-  function rebuildGrid(id, n) {
-    var p = ensureSheet();
-    var st = loadOMR(id); var ans = st.answers || {};
-    var html = "";
-    for (var q = 1; q <= n; q++) {
-      var bubs = "";
-      for (var c = 1; c <= 5; c++) {
-        var sel = (String(ans[q]) === String(c)) ? " sel" : "";
-        bubs += '<button class="tb-bub' + sel + '" data-q="' + q + '" data-c="' + c + '">' + CIRC[c] + '</button>';
-      }
-      html += '<div class="tb-omr-row" data-q="' + q + '"><span class="tb-omr-q">' + q + '</span>' + bubs +
-              '<span class="tb-omr-mark"></span></div>';
-    }
-    p.querySelector("#tb-grid").innerHTML = html;
-    p.__n = n;
-  }
-  async function loadExamKeys(id) {
-    var sel = document.getElementById("tb-keysel"); if (!sel) return;
-    var list = [];
-    try { list = (await api("/api/textbook/exam-keys")).items || []; } catch (e) {}
-    var st = loadOMR(id); var chosen = st.keyCode || "";
-    sel.innerHTML = '<option value="">— 정답표를 선택하세요 —</option>' +
-      list.map(function (k) { return '<option value="' + k.code + '">' + k.title + " (" + k.count + "문항)</option>"; }).join("");
-    sel.value = chosen;
-    if (chosen) { await applyKey(id); } else { curKey = null; }
-  }
-  async function applyKey(id) {
-    var sel = document.getElementById("tb-keysel"); var code = sel ? sel.value : "";
-    if (!code) { curKey = null; return; }
-    try { curKey = await api("/api/textbook/exam-keys/" + encodeURIComponent(code)); }
-    catch (e) { curKey = null; alert("정답표 로드 실패: " + e.message); return; }
-    var qs = Object.keys(curKey.answers || {}).map(function (x) { return parseInt(x, 10); })
-                   .filter(function (x) { return !isNaN(x); });
-    if (qs.length) rebuildGrid(id, Math.max.apply(null, qs));
-  }
-  function buildSheet(id, n) {
-    var p = ensureSheet();
-    p.querySelector("#tb-score").textContent = "";
-    rebuildGrid(id, n);
-    p.style.display = "flex";
-    loadExamKeys(id);
-  }
-  async function tbToggleSheet() {
-    var id = curPdf(); if (!id) { alert("먼저 교재를 선택하세요."); return; }
-    var p = document.getElementById("tb-sheet");
-    if (p && p.style.display !== "none" && p.dataset.pdf === id) { p.style.display = "none"; return; }
-    var n = 50;
-    try { var d = await api("/api/textbook/" + id + "/text"); n = detectCount(d.text); } catch (e) {}
-    buildSheet(id, n);
-    document.getElementById("tb-sheet").dataset.pdf = id;
-  }
-  function tbGrade() {
-    var id = curPdf(); if (!id) return;
-    var p = document.getElementById("tb-sheet");
-    if (!curKey || !curKey.answers) { alert("정답표(DB)를 먼저 선택하세요."); return; }
-    var st = loadOMR(id); var ans = st.answers || {};
-    var keyAns = curKey.answers;
-    var correctN = 0, totalN = 0, earned = 0, possible = 0;
-    Object.keys(keyAns).forEach(function (qs) {
-      var q = parseInt(qs, 10); if (isNaN(q)) return;
-      var k = keyAns[qs];
-      var a = (k && typeof k === "object") ? k.a : k;          // 정답 번호
-      var pt = (k && typeof k === "object" && k.p) ? Number(k.p) : 0;  // 배점
-      totalN++; possible += pt;
-      var row = p.querySelector('.tb-omr-row[data-q="' + q + '"]');
-      if (row) {
-        row.classList.remove("ok", "no");
-        row.querySelectorAll(".tb-bub").forEach(function (x) { x.classList.remove("key"); });
-        var kb = row.querySelector('.tb-bub[data-c="' + a + '"]'); if (kb) kb.classList.add("key");
-        var mark = row.querySelector(".tb-omr-mark"); if (mark) mark.textContent = "";
-      }
-      var u = ans[q];
-      if (u && String(u) === String(a)) {
-        correctN++; earned += pt;
-        if (row) { row.classList.add("ok"); var m = row.querySelector(".tb-omr-mark"); if (m) m.textContent = "○"; }
-      } else if (row) {
-        row.classList.add("no"); var m2 = row.querySelector(".tb-omr-mark"); if (m2) m2.textContent = "✕";
-      }
-    });
-    var txt = "정답 " + correctN + "/" + totalN;
-    if (possible > 0) txt += " · " + earned + "점 / " + possible;
-    p.querySelector("#tb-score").textContent = txt;
-  }
-
-  // 버튼은 PDF 뷰어 툴바(#viewerToolbar)에 붙인다 — 교재 선택 시에만 노출되고 위치 충돌 없음.
-  function mountTools() {
-    var tb = document.getElementById("viewerToolbar");
-    if (!tb || document.getElementById("tb-text-btn")) return;
-    var t = document.createElement("button"); t.id = "tb-text-btn"; t.textContent = "📄 텍스트";
-    t.style.marginLeft = "8px"; t.onclick = tbShowText;
-    var s = document.createElement("button"); s.id = "tb-sheet-btn"; s.textContent = "📝 답안지";
-    s.onclick = tbToggleSheet;
-    tb.appendChild(t); tb.appendChild(s);
-  }
-  document.addEventListener("DOMContentLoaded", mountTools);
-})();
-</script>
-"""
+</body></html>"""
 
 
 @router.get("/textbook-study", response_class=HTMLResponse)
 def textbook_study_page() -> str:
-    html = P._PDF_STUDY_HTML.replace("/api/pdf/", "/api/textbook/")
-    html = html.replace("PDF 학습", "교재 학습")
-    # 원본의 최상위 초기 목록 호출 제거 → 교재 학습은 inject 의 분류 박스 로더로만 초기화(플랫 렌더 경합 방지)
-    html = html.replace("\nloadPdfList();\n</script>", "\n</script>")
-    html = html.replace("</body>", _INJECT + "</body>")
-    return inject_topbar(html)
+    return inject_topbar(_EXAM_PAGE_HTML)

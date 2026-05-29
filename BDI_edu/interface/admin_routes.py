@@ -326,6 +326,7 @@ input[type=text] {{ width:100%; padding:0.55rem 0.75rem; border:1px solid #cbd5e
 <link rel="stylesheet" href="/static/jarvis-theme.css">
 <!-- 헤더 제외 본문은 라이트(회색-흰색) 톤으로 (PDF 학습/튜터 채팅과 동일) -->
 <link rel="stylesheet" href="/static/light-theme.css">
+<link rel="stylesheet" href="/static/topbar-unify.css">
 </head>
 <body>
 {topbar_html(NAV_LINKS_ADMIN)}

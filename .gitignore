@@ -130,3 +130,7 @@ private/
 # Electron PoC/app deps
 electron_poc/node_modules/
 electron/node_modules/
+
+# 교재 원본/슬라이스 (대용량 PDF — 커밋 금지)
+BDI_edu/textbook_inbox/
+BDI_edu/textbook_book/
