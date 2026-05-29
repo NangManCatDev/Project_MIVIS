@@ -50,7 +50,7 @@ def home_summary(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
                 # 튜터 채팅만 집계 (PDF 학습 대화 intention='pdf_study' 제외)
                 stats["conversations"] = conn.execute(
                     "SELECT COUNT(*) AS c FROM conversations "
-                    "WHERE intention IS NULL OR intention <> 'pdf_study'"
+                    "WHERE intention IS NULL OR intention NOT IN ('pdf_study', 'textbook_study')"
                 ).fetchone()["c"]
             except sqlite3.Error:
                 pass
@@ -69,7 +69,7 @@ def home_summary(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
             try:
                 row = conn.execute(
                     "SELECT topic FROM conversations WHERE topic IS NOT NULL "
-                    "AND (intention IS NULL OR intention <> 'pdf_study') "
+                    "AND (intention IS NULL OR intention NOT IN ('pdf_study', 'textbook_study')) "
                     "ORDER BY id DESC LIMIT 1"
                 ).fetchone()
                 if row:
@@ -120,7 +120,7 @@ def home_insights(authorization: Optional[str] = Header(None)) -> Dict[str, Any]
         heat: Dict[str, int] = {}
         queries = [
             ("SELECT date(timestamp) d, COUNT(*) c FROM conversations "
-             "WHERE timestamp >= ? AND (intention IS NULL OR intention <> 'pdf_study') GROUP BY d"),
+             "WHERE timestamp >= ? AND (intention IS NULL OR intention NOT IN ('pdf_study', 'textbook_study')) GROUP BY d"),
             ("SELECT date(timestamp) d, COUNT(*) c FROM quiz_history "
              "WHERE timestamp >= ? GROUP BY d"),
         ]
@@ -183,7 +183,7 @@ def recent_history(limit: int = 30, authorization: Optional[str] = Header(None))
                     for r in conn.execute(
                         "SELECT id, question, answer, intention, topic, timestamp "
                         "FROM conversations "
-                        "WHERE intention IS NULL OR intention <> 'pdf_study' "
+                        "WHERE intention IS NULL OR intention NOT IN ('pdf_study', 'textbook_study') "
                         "ORDER BY id DESC LIMIT ?",
                         (limit,),
                     ).fetchall()

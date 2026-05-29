@@ -51,10 +51,18 @@ MAX_TRANSLATE_CHARS = 12_000  # 페이지 1회 번역에 넣을 최대 원문 �
 OCR_MODEL = "gpt-4o-mini"   # 비전 지원 모델
 MAX_OCR_PAGES = 30          # 1회 OCR 처리 최대 페이지(비용 안전장치)
 OCR_ZOOM = 2.0              # 페이지 렌더링 배율(≈144dpi) — OCR 정확도용
+# OCR 엔진 프레이밍 — "텍스트 추출해줘"식 한국어 지시는 gpt-4o-mini가 거부('죄송하지만 …
+# 추출할 수 없습니다')하므로, OCR 엔진 역할 + 영어 지시로 거부를 회피한다(실측 검증됨).
 OCR_INSTRUCTION = (
-    "이 페이지 이미지에 있는 모든 텍스트를 빠짐없이 그대로 추출해 출력하세요. "
-    "번역·요약·설명 없이 원문 텍스트만 출력하고, 단락과 줄바꿈을 최대한 유지하세요. "
-    "표는 줄 단위로 풀어 쓰고, 글자가 없으면 빈 줄로 두세요."
+    "You are an OCR engine. Transcribe verbatim ALL text visible in this image of the "
+    "user's own uploaded study document. Output ONLY the transcribed text, preserving line "
+    "breaks; do not summarize, translate, refuse, or add commentary. Korean text stays Korean. "
+    "Do not wrap the output in code fences."
+)
+# 모델이 그래도 거부할 때의 응답 패턴 — 본문으로 오인하지 않도록 빈 페이지 처리한다.
+_OCR_REFUSAL = re.compile(
+    r"(죄송하지만|텍스트를?\s*추출할\s*수\s*없|i'?m sorry|can'?t (assist|extract|help|process))",
+    re.IGNORECASE,
 )
 
 
@@ -176,6 +184,13 @@ def _ocr_pdf_vision(pdf_path: Path, client, max_pages: int = MAX_OCR_PAGES) -> t
                     }],
                 )
                 txt = (resp.choices[0].message.content or "").strip()
+                # 코드펜스 제거
+                if txt.startswith("```"):
+                    txt = re.sub(r"^```[a-zA-Z]*\n?|\n?```$", "", txt).strip()
+                # 모델 거부 응답은 본문이 아니므로 빈 페이지 처리
+                if _OCR_REFUSAL.search(txt) and len(txt) < 160:
+                    logger.warning(f"OCR 페이지 {i} 모델 거부 추정 — 빈 페이지 처리: {txt[:60]!r}")
+                    txt = ""
             except Exception as e:
                 logger.warning(f"OCR 페이지 {i} 실패: {e}")
                 txt = ""
@@ -772,9 +787,8 @@ def list_pdfs(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
 
 @router.delete("/api/pdf/{pdf_id}")
 def delete_pdf(pdf_id: str, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    # 내 PDF 삭제는 읽기 전용 모드에서도 허용 (사용자 본인 자료 정리)
     email = _require_email(authorization)
-    if settings.readonly_protect:
-        raise HTTPException(status_code=403, detail="읽기 전용 모드입니다.")
     paths = _pdf_paths(email, pdf_id)
     for p in paths.values():
         if p.exists():
@@ -1222,9 +1236,8 @@ def ocr_pdf(pdf_id: str, authorization: Optional[str] = Header(None)) -> Dict[st
 
     토큰 비용이 있으므로 사용자가 명시적으로 호출(버튼)할 때만 실행되며, 결과는 .txt에 저장돼 재사용된다.
     """
+    # OCR(스캔 PDF→텍스트)은 읽기 전용 모드에서도 허용 (내용 기반 학습을 위해 필요)
     email = _require_email(authorization)
-    if settings.readonly_protect:
-        raise HTTPException(status_code=403, detail="읽기 전용 모드입니다.")
     paths = _pdf_paths(email, pdf_id)
     if not paths["pdf"].exists():
         raise HTTPException(status_code=404, detail="PDF를 찾을 수 없습니다.")

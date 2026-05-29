@@ -55,15 +55,26 @@ class PromptBDIOrchestrator:
 
     # ── 메인 턴 ─────────────────────────────────────────────────
     def process(self, user_input: str, history: str = "",
-                belief: Optional[BeliefState] = None) -> Dict[str, Any]:
+                belief: Optional[BeliefState] = None,
+                pdf_context: Optional[str] = None) -> Dict[str, Any]:
         belief = belief or BeliefState()
         debug: Dict[str, Any] = {}
+        use_pdf = bool(pdf_context)
 
         # 1. Input_Refiner
         r = self.nodes.run("input_refine", fallback={"refine_text": user_input},
                            HISTORY=history, INPUT=user_input)
         refined = (r.get("refine_text") or user_input).strip()
         debug["refined"] = refined
+
+        # PDF 참조 토글 ON: 선택 PDF를 1차 근거로 QA. 한국사 무관 게이트 우회.
+        if use_pdf:
+            q = refined if refined != "Unrelated input." else user_input
+            a = self.nodes.run("qa", fallback={"answer": "답변을 생성하지 못했습니다."},
+                               KNOWLEDGE=pdf_context, HISTORY=history, QUESTION=q)
+            debug["pdf"] = True
+            return self._final(a.get("answer", ""), belief, DESIRE_STUDY, debug)
+
         if refined == "Unrelated input.":
             return self._final(_REDIRECT, belief, DESIRE_IRRELEVANT, debug, refine=False)
 

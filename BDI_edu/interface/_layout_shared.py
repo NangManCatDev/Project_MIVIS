@@ -13,6 +13,7 @@ NAV_LINKS_FULL: list[NavLink] = [
     ("/home", "홈"),
     ("/chat", "튜터 채팅"),
     ("/pdf-study", "PDF 학습"),
+    ("/textbook-study", "교재 학습"),
     ("/diagnostic", "진단평가"),
     ("/history-view", "학습 기록"),
     ("/admin/prompts", "프롬프트 관리"),

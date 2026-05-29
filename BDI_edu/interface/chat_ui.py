@@ -439,10 +439,12 @@ from .admin_routes import router as admin_router  # noqa: E402
 from .home_routes import router as home_router  # noqa: E402
 from .pdf_routes import router as pdf_router  # noqa: E402
 from .diagnostic_routes import router as diagnostic_router  # noqa: E402
+from .textbook_routes import router as textbook_router  # noqa: E402
 app.include_router(admin_router)
 app.include_router(home_router)
 app.include_router(pdf_router)
 app.include_router(diagnostic_router)
+app.include_router(textbook_router)
 
 # ==== 헬퍼 함수 ====
 def get_user_state(user_id: str = "default") -> StateManager:
@@ -462,7 +464,7 @@ def get_conversation_context(user_id: str, max_history: int = 3) -> str:
             try:
                 cur = conn.execute(
                     "SELECT question, answer FROM conversations "
-                    "WHERE intention IS NULL OR intention <> 'pdf_study' "
+                    "WHERE intention IS NULL OR intention NOT IN ('pdf_study', 'textbook_study') "
                     "ORDER BY id DESC LIMIT ?",
                     (max_history,)
                 )
@@ -810,7 +812,7 @@ def load_student_conversation_history(email: str, limit: int = 50):
         try:
             cur = conn.execute(
                 "SELECT question, answer, timestamp FROM conversations "
-                "WHERE intention IS NULL OR intention <> 'pdf_study' "
+                "WHERE intention IS NULL OR intention NOT IN ('pdf_study', 'textbook_study') "
                 "ORDER BY id DESC LIMIT ?",
                 (limit,)
             )
@@ -1293,9 +1295,10 @@ def _get_prompt_orchestrator():
     return _prompt_orch
 
 
-def run_prompt_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str, Any]:
+def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
+                            selected_pdf_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     """프롬프트 기반 BDI 경로. 기존 /ask 응답 키와 호환되도록 결과를 매핑한다.
-    (참조 PDF 주입은 이 경로 v1에서 미지원 — 단원 지식 파일이 1차 근거다.)"""
+    PDF 참조 토글 ON 으로 선택 PDF가 오면 build_multi_pdf_context 로 검색해 1차 근거로 주입한다."""
     from prompt_bdi.state import BeliefState
     from prompt_bdi import belief_store
     orch = _get_prompt_orchestrator()
@@ -1326,10 +1329,30 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default") -> Dict[str
     except Exception:
         pass
 
+    # PDF 참조 토글 ON: 선택 PDF를 RAG 검색해 1차 근거로 주입
+    pdf_context, pdf_citations = "", []
+    if selected_pdf_ids and is_student:
+        try:
+            from .pdf_routes import build_multi_pdf_context
+            pdf_context, pdf_citations = build_multi_pdf_context(user_id, selected_pdf_ids, question)
+        except Exception as e:
+            logger.warning(f"[PROMPT_BDI] PDF 참조 컨텍스트 생성 실패: {e}")
+
     history = get_conversation_context(user_id)
-    res = orch.process(question, history=history, belief=belief)
+    res = orch.process(question, history=history, belief=belief, pdf_context=(pdf_context or None))
 
     answer = res.get("final_answer", "")
+    # 참고 PDF 출처 푸터 (QA 답변에만)
+    if pdf_citations and answer and not res.get("quiz_data"):
+        by_pdf: Dict[str, list] = {}
+        for c in pdf_citations:
+            by_pdf.setdefault(c["title"], []).append(c["page"])
+        parts = []
+        for title, pages in by_pdf.items():
+            uniq = sorted({p for p in pages if p is not None})
+            pg = ", ".join(f"p.{p}" for p in uniq)
+            parts.append(f"{title} ({pg})" if pg else title)
+        answer += "\n\n---\n*📄 참고 자료: " + " · ".join(parts) + "*"
     desire = res.get("desire")
     unit_id = res.get("current_unit")
     intention = _DESIRE_TO_INTENTION.get(desire, "qa")
@@ -1406,7 +1429,7 @@ def run_bdi_pipeline(question: str, user_id: str = "default",
         if _prompt_bdi_enabled():
             logger.info("[BDI] PROMPT_BDI 활성 — 프롬프트 기반 오케스트레이터로 처리")
             try:
-                return run_prompt_bdi_pipeline(question, user_id)
+                return run_prompt_bdi_pipeline(question, user_id, selected_pdf_ids=selected_pdf_ids)
             except Exception as e:
                 logger.error(f"[BDI] PROMPT_BDI 처리 실패, 기존 경로로 폴백: {e}", exc_info=True)
 
@@ -2404,7 +2427,7 @@ def get_history(authorization: Optional[str] = Header(None)):
             cur = conn.execute(
                 "SELECT question, answer, intention, timestamp "
                 "FROM conversations "
-                "WHERE intention IS NULL OR intention <> 'pdf_study' "
+                "WHERE intention IS NULL OR intention NOT IN ('pdf_study', 'textbook_study') "
                 "ORDER BY id DESC LIMIT 30"
             )
             rows = cur.fetchall()
@@ -2508,12 +2531,22 @@ def chat_page():
                 flex-direction: column;
             }
             .debug-sidebar {
-                width: 350px;
+                width: 300px;
                 background: #f8f9fa;
                 border-left: 2px solid #dee2e6;
-                display: flex;
+                display: none;            /* 기본 숨김 — PDF/개발자 토글 시 노출 */
                 flex-direction: column;
+                min-height: 0;
             }
+            #pdf-section { display:flex; flex-direction:column; flex:1; min-height:0; }
+            /* 채팅 상단 토글 바 */
+            .chat-header {
+                display:flex; gap:16px; align-items:center; flex-shrink:0;
+                padding:8px 14px; border-bottom:1px solid #e5e7eb; background:#fff;
+            }
+            .chat-toggle { display:flex; align-items:center; gap:6px; font-size:12.5px;
+                color:#475569; cursor:pointer; user-select:none; }
+            .chat-toggle input { cursor:pointer; margin:0; }
             /* 📚 우측 단원 네비게이션 */
             .unit-sidebar {
                 width: 300px; background:#fff; border-left:2px solid #dee2e6;
@@ -3203,14 +3236,16 @@ def chat_page():
         <div id="app-container" class="container" style="display:none">
             <!-- 좌측 사이드바: 참고 자료(PDF) + 개발자 보기 -->
             <div class="debug-sidebar">
-                <!-- 📚 참고 자료(PDF) — 체크하면 튜터가 해당 PDF를 근거로 답변 -->
-                <div class="pdf-ref-header">📚 참고 자료 (PDF)</div>
-                <div class="pdf-ref-hint">체크한 PDF를 근거로 답변합니다. (PDF 학습에 올린 자료)</div>
-                <div class="pdf-ref-list" id="pdf-ref-list">
-                    <div class="pdf-ref-empty">불러오는 중…</div>
+                <!-- 📚 참고 자료(PDF) — PDF 참조 토글 ON 시에만 노출 -->
+                <div id="pdf-section">
+                    <div class="pdf-ref-header">📚 참고 자료 (PDF)</div>
+                    <div class="pdf-ref-hint">체크한 PDF를 근거로 답변합니다. (PDF 학습에 올린 자료)</div>
+                    <div class="pdf-ref-list" id="pdf-ref-list">
+                        <div class="pdf-ref-empty">불러오는 중…</div>
+                    </div>
                 </div>
 
-                <!-- 🔧 개발자 보기 (BDI 디버그) — 기본 접힘 -->
+                <!-- 🔧 개발자 보기 (BDI 디버그) — 개발자 모드 토글 ON 시에만 노출 -->
                 <div class="dev-panel collapsed" id="dev-panel">
                     <div class="dev-panel-header" id="dev-panel-toggle">
                         <span>🔧 개발자 보기 (BDI 디버그)</span><span class="dev-caret">▸</span>
@@ -3262,6 +3297,10 @@ def chat_page():
             </div>
             
             <div class="main-content">
+                <div class="chat-header">
+                    <label class="chat-toggle"><input type="checkbox" id="pdf-toggle"/><span>📄 PDF 참조</span></label>
+                    <label class="chat-toggle"><input type="checkbox" id="dev-toggle"/><span>🔧 개발자 모드</span></label>
+                </div>
                 <div id="chat-box">
                     <div class="message bot">
                         안녕하세요! 한국사 AI 튜터입니다. 궁금한 한국사 질문을 해주세요.
@@ -3300,6 +3339,45 @@ def chat_page():
                 var _savedPdfIds = localStorage.getItem("bdi_selected_pdf_ids");
                 if (_savedPdfIds) selectedPdfIds = JSON.parse(_savedPdfIds) || [];
             } catch (e) { selectedPdfIds = []; }
+            // PDF 참조 모드(기본 OFF) / 개발자 모드(기본 OFF) — 토글로 패널 노출
+            var pdfMode = false, devMode = false;
+            try { pdfMode = localStorage.getItem("bdi_pdf_mode") === "1"; } catch (e) {}
+            try { devMode = localStorage.getItem("bdi_dev_mode") === "1"; } catch (e) {}
+
+            // 좌측 패널(PDF/개발자) 노출 제어 — 둘 다 OFF면 2단(채팅+단원), 하나라도 ON이면 3단
+            function applyPanelVisibility() {
+                var left = document.querySelector(".debug-sidebar");
+                var pdfSec = document.getElementById("pdf-section");
+                var devPanel = document.getElementById("dev-panel");
+                if (pdfSec) pdfSec.style.display = pdfMode ? "flex" : "none";
+                if (devPanel) {
+                    devPanel.style.display = devMode ? "block" : "none";
+                    if (devMode) devPanel.classList.remove("collapsed");
+                }
+                if (left) left.style.display = (pdfMode || devMode) ? "flex" : "none";
+            }
+            function initToggles() {
+                var pt = document.getElementById("pdf-toggle");
+                var dt = document.getElementById("dev-toggle");
+                if (pt) {
+                    pt.checked = pdfMode;
+                    pt.addEventListener("change", function () {
+                        pdfMode = pt.checked;
+                        try { localStorage.setItem("bdi_pdf_mode", pdfMode ? "1" : "0"); } catch (e) {}
+                        applyPanelVisibility();
+                        if (pdfMode) loadPdfList();
+                    });
+                }
+                if (dt) {
+                    dt.checked = devMode;
+                    dt.addEventListener("change", function () {
+                        devMode = dt.checked;
+                        try { localStorage.setItem("bdi_dev_mode", devMode ? "1" : "0"); } catch (e) {}
+                        applyPanelVisibility();
+                    });
+                }
+                applyPanelVisibility();
+            }
 
             // ── 페이지 전환 ────────────────────────────────────
             function showApp(skipWelcome) {
@@ -3319,6 +3397,7 @@ def chat_page():
                 for (var i = 0; i < adminLinks.length; i++) {
                     adminLinks[i].style.display = accessToken ? "inline-block" : "none";
                 }
+                applyPanelVisibility();
                 loadPdfList();
                 loadUnitOverview();
                 if (!skipWelcome) {
@@ -4411,7 +4490,7 @@ def chat_page():
                     body: JSON.stringify({
                         text: message,
                         user_id: currentUserEmail || "web_user",
-                        selected_pdf_ids: selectedPdfIds
+                        selected_pdf_ids: (pdfMode ? selectedPdfIds : [])
                     })
                 })
                 .then(function(response) {
@@ -4610,6 +4689,7 @@ def chat_page():
             // DOM 로드 완료 후 초기화
             document.addEventListener("DOMContentLoaded", function() {
                 console.log("DOM 로드 완료");
+                initToggles();  // PDF 참조 / 개발자 모드 토글 초기화
                 
                 // 입력 필드 이벤트 리스너
                 var userInput = document.getElementById("user-input");
