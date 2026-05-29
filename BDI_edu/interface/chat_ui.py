@@ -2398,6 +2398,43 @@ def unit_focus(data: UnitFocusInput, authorization: Optional[str] = Header(None)
     return {"success": True, "unit_id": uid, "unit_name": name, "message": message}
 
 
+# ==== 학습 도구 — 개념 카드 / 마인드맵 (단원 지식 기반 생성) ====
+@app.post("/api/unit/{uid}/cards")
+def unit_concept_cards(uid: int, authorization: Optional[str] = Header(None)):
+    """단원 핵심 개념을 플래시카드(front/back)로 생성."""
+    if not (1 <= uid <= 7):
+        raise HTTPException(status_code=400, detail="단원 번호는 1~7 이어야 합니다.")
+    if authorization and authorization.lower().startswith("bearer "):
+        if not get_email_from_token(authorization.split(" ", 1)[1]):
+            raise HTTPException(status_code=401, detail="인증이 필요합니다.")
+    try:
+        res = _get_prompt_orchestrator().concept_cards(uid)
+    except Exception as e:
+        logger.error(f"개념 카드 생성 실패(uid={uid}): {e}")
+        raise HTTPException(status_code=502, detail="개념 카드를 생성하지 못했습니다. 잠시 후 다시 시도하세요.")
+    if not res.get("cards"):
+        raise HTTPException(status_code=502, detail="개념 카드를 만들지 못했습니다. 잠시 후 다시 시도하세요.")
+    return {"success": True, **res}
+
+
+@app.post("/api/unit/{uid}/mindmap")
+def unit_mindmap(uid: int, authorization: Optional[str] = Header(None)):
+    """단원 구조를 마인드맵(root + branches)으로 생성."""
+    if not (1 <= uid <= 7):
+        raise HTTPException(status_code=400, detail="단원 번호는 1~7 이어야 합니다.")
+    if authorization and authorization.lower().startswith("bearer "):
+        if not get_email_from_token(authorization.split(" ", 1)[1]):
+            raise HTTPException(status_code=401, detail="인증이 필요합니다.")
+    try:
+        res = _get_prompt_orchestrator().mindmap(uid)
+    except Exception as e:
+        logger.error(f"마인드맵 생성 실패(uid={uid}): {e}")
+        raise HTTPException(status_code=502, detail="마인드맵을 생성하지 못했습니다. 잠시 후 다시 시도하세요.")
+    if not res.get("branches"):
+        raise HTTPException(status_code=502, detail="마인드맵을 만들지 못했습니다. 잠시 후 다시 시도하세요.")
+    return {"success": True, **res}
+
+
 # ==== 필기 모드 — 에이전트/단원별 메모 (서버 저장) ====
 class NoteInput(BaseModel):
     content: str = ""
@@ -2527,6 +2564,34 @@ _UNIT_PAGE_HTML = r"""<!DOCTYPE html>
 #u-note{width:100%;border:1px solid #cbd5e1;border-radius:10px;padding:10px;font-size:13px;min-height:90px;resize:vertical;outline:none;}
 .u-rec a{display:flex;justify-content:space-between;border:1px solid #e8ecf3;border-radius:10px;padding:11px 12px;text-decoration:none;color:#1f2937;font-size:13px;margin-bottom:8px;cursor:pointer;}
 .u-rec a:hover{background:#fafbff;border-color:#c7d2fe;}
+/* 학습 도구 모달 — 개념 카드 / 마인드맵 */
+.u-modal{position:fixed;inset:0;background:rgba(15,23,42,.5);z-index:300;display:none;align-items:center;justify-content:center;padding:24px;}
+.u-modal.show{display:flex;}
+.u-modal-box{background:#fff;border-radius:16px;width:780px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 50px rgba(0,0,0,.3);}
+.u-modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid #eef1f5;font-weight:800;font-size:15px;}
+.u-modal-head button{border:none;background:transparent;font-size:18px;cursor:pointer;color:#94a3b8;}
+.u-modal-body{padding:16px 18px;overflow:auto;}
+.u-modal-loading{padding:46px 10px;text-align:center;color:#94a3b8;font-size:13.5px;}
+.u-hint{font-size:12px;color:#94a3b8;margin-bottom:10px;}
+.u-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:12px;}
+.u-card{perspective:900px;height:128px;cursor:pointer;}
+.u-card-inner{position:relative;width:100%;height:100%;transition:transform .5s;transform-style:preserve-3d;}
+.u-card.flip .u-card-inner{transform:rotateY(180deg);}
+.u-face{position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden;border-radius:12px;padding:12px;display:flex;align-items:center;justify-content:center;text-align:center;border:1px solid #e8ecf3;overflow:auto;}
+.u-face.front{background:#fff;font-weight:800;font-size:15px;color:#1f2937;}
+.u-face.back{background:#f7f8ff;transform:rotateY(180deg);font-size:12.5px;color:#334155;line-height:1.55;}
+/* 마인드맵 — 곡선으로 가지가 뻗는 트리형 */
+.mm-canvas{position:relative;padding:10px 6px;min-width:max-content;}
+.mm-lines{position:absolute;top:0;left:0;pointer-events:none;z-index:0;overflow:visible;}
+.mm-flow{position:relative;z-index:1;display:flex;align-items:center;gap:60px;}
+.mm-root{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;border-radius:14px;padding:15px 20px;font-weight:800;font-size:16px;flex-shrink:0;box-shadow:0 8px 20px rgba(99,102,241,.35);text-align:center;max-width:170px;white-space:normal;line-height:1.3;}
+.mm-cols{display:flex;flex-direction:column;gap:18px;}
+.mm-row{display:flex;align-items:center;gap:52px;}
+.mm-branch{border-radius:11px;padding:10px 15px;font-weight:700;font-size:14px;white-space:nowrap;flex-shrink:0;border:2px solid;box-shadow:0 3px 9px rgba(0,0,0,.07);transition:transform .15s;}
+.mm-branch:hover{transform:translateY(-1px);}
+.mm-kids{display:flex;flex-direction:column;gap:8px;}
+.mm-child{background:#fff;color:#334155;border-radius:9px;padding:7px 12px;font-size:12.5px;white-space:nowrap;flex-shrink:0;border:1px solid #e3e8ef;box-shadow:0 1px 3px rgba(0,0,0,.05);transition:transform .15s,box-shadow .15s;}
+.mm-child:hover{transform:translateY(-1px);box-shadow:0 3px 8px rgba(0,0,0,.1);}
 </style></head>
 <body>
 <!--__TOPBAR_HTML__-->
@@ -2573,8 +2638,8 @@ _UNIT_PAGE_HTML = r"""<!DOCTYPE html>
       <div class="u-sec"><h4>학습 도구</h4>
         <div class="u-tools">
           <div class="u-tool" onclick="uSend('이 단원 핵심 요약 노트 만들어줘')">📝<span>요약 노트</span></div>
-          <div class="u-tool" onclick="alert('개념 카드는 추후 지원됩니다.')">🃏<span>개념 카드</span></div>
-          <div class="u-tool" onclick="alert('마인드맵은 추후 지원됩니다.')">🕸<span>마인드맵</span></div>
+          <div class="u-tool" onclick="openCards()">🃏<span>개념 카드</span></div>
+          <div class="u-tool" onclick="openMindmap()">🕸<span>마인드맵</span></div>
           <div class="u-tool" onclick="uSend('퀴즈 내줘')">❓<span>퀴즈 모드</span></div>
         </div></div>
       <div class="u-sec"><h4>단원 핵심 개념</h4><div class="u-tags" id="u-tags"><span class="u-tag">불러오는 중…</span></div></div>
@@ -2584,6 +2649,12 @@ _UNIT_PAGE_HTML = r"""<!DOCTYPE html>
         <a href="/diagnostic">🧪 진단 / 실력 테스트 <span>›</span></a>
       </div>
     </div>
+  </div>
+</div>
+<div class="u-modal" id="u-modal">
+  <div class="u-modal-box">
+    <div class="u-modal-head"><span id="u-modal-title">학습 도구</span><button id="u-modal-x">✕</button></div>
+    <div class="u-modal-body" id="u-modal-body"></div>
   </div>
 </div>
 <script>
@@ -2599,6 +2670,84 @@ function addMsg(text, who){
   if (who==='bot' && window.marked){ var h=marked.parse(text); d.innerHTML=window.DOMPurify?DOMPurify.sanitize(h):h; }
   else d.textContent=text;
   box.appendChild(d); box.scrollTop=box.scrollHeight; return d;
+}
+// ── 학습 도구: 개념 카드 / 마인드맵 ──
+function uModal(show){ document.getElementById('u-modal').classList.toggle('show', !!show); }
+function uModalLoad(title){ document.getElementById('u-modal-title').textContent=title;
+  document.getElementById('u-modal-body').innerHTML='<div class="u-modal-loading">생성 중… 잠시만 기다려 주세요</div>'; uModal(true); }
+function uModalErr(msg){ document.getElementById('u-modal-body').innerHTML='<div class="u-modal-loading">'+esc(msg)+'</div>'; }
+async function uToolFetch(path){
+  var r=await fetch(path,{method:'POST',headers:H()});
+  if(!r.ok){ var e=await r.json().catch(function(){return {};}); throw new Error(e.detail||('오류 '+r.status)); }
+  return r.json();
+}
+async function openCards(){
+  uModalLoad('🃏 개념 카드 · __UNIT_NAME__');
+  try{ var d=await uToolFetch('/api/unit/'+UID+'/cards'); renderCards(d.cards||[]); }
+  catch(e){ uModalErr('개념 카드 생성 실패: '+e.message); }
+}
+function renderCards(cards){
+  if(!cards.length){ uModalErr('카드를 만들지 못했습니다.'); return; }
+  var html='<div class="u-hint">카드를 클릭하면 뒤집혀요. (앞: 용어 · 뒤: 설명)</div><div class="u-cards">'+
+    cards.map(function(c){ return '<div class="u-card"><div class="u-card-inner">'+
+      '<div class="u-face front">'+esc(c.front)+'</div>'+
+      '<div class="u-face back">'+esc(c.back||'')+'</div></div></div>'; }).join('')+'</div>';
+  document.getElementById('u-modal-body').innerHTML=html;
+}
+async function openMindmap(){
+  uModalLoad('🕸 마인드맵 · __UNIT_NAME__');
+  try{ var d=await uToolFetch('/api/unit/'+UID+'/mindmap'); renderMindmap(d); }
+  catch(e){ uModalErr('마인드맵 생성 실패: '+e.message); }
+}
+var MM_COLORS=['#6366f1','#0ea5e9','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899','#14b8a6'];
+function renderMindmap(d){
+  var br=(d.branches||[]);
+  if(!br.length){ uModalErr('마인드맵을 만들지 못했습니다.'); return; }
+  var root=esc(d.root||'__UNIT_NAME__');
+  var rows=br.map(function(b,i){
+    var col=MM_COLORS[i%MM_COLORS.length];
+    var kids=(b.children||[]).map(function(c){
+      return '<div class="mm-child" style="border-left:3px solid '+col+'66">'+esc(c)+'</div>'; }).join('');
+    return '<div class="mm-row" data-col="'+col+'">'+
+      '<div class="mm-branch" style="background:'+col+'14;color:'+col+';border-color:'+col+'">'+esc(b.label)+'</div>'+
+      (kids?'<div class="mm-kids">'+kids+'</div>':'')+'</div>';
+  }).join('');
+  document.getElementById('u-modal-body').innerHTML=
+    '<div class="u-hint">중심 주제에서 가지가 뻗어 나가는 구조예요.</div>'+
+    '<div class="mm-canvas"><svg class="mm-lines"></svg>'+
+    '<div class="mm-flow"><div class="mm-root" data-root="1">'+root+'</div>'+
+    '<div class="mm-cols">'+rows+'</div></div></div>';
+  requestAnimationFrame(drawMindmapLines);
+}
+function mmCurve(x1,y1,x2,y2,col,w,op){
+  var dx=Math.max(22,(x2-x1)*0.5);
+  return '<path d="M'+x1+' '+y1+' C'+(x1+dx)+' '+y1+','+(x2-dx)+' '+y2+','+x2+' '+y2+
+    '" fill="none" stroke="'+col+'" stroke-width="'+w+'" stroke-opacity="'+(op||1)+
+    '" stroke-linecap="round"/>';
+}
+function drawMindmapLines(){
+  var canvas=document.querySelector('.mm-canvas'); if(!canvas) return;
+  var svg=canvas.querySelector('.mm-lines');
+  var cb=canvas.getBoundingClientRect();
+  var w=canvas.scrollWidth, h=canvas.scrollHeight;
+  svg.setAttribute('width',w); svg.setAttribute('height',h);
+  svg.setAttribute('viewBox','0 0 '+w+' '+h);
+  var rootEl=canvas.querySelector('[data-root]'); if(!rootEl) return;
+  var rr=rootEl.getBoundingClientRect();
+  var rx=rr.right-cb.left, ry=rr.top-cb.top+rr.height/2;
+  var paths='';
+  canvas.querySelectorAll('.mm-row').forEach(function(row){
+    var col=row.getAttribute('data-col');
+    var lab=row.querySelector('.mm-branch'); var lr=lab.getBoundingClientRect();
+    var lx=lr.left-cb.left, lcy=lr.top-cb.top+lr.height/2, brx=lr.right-cb.left;
+    paths+=mmCurve(rx,ry,lx,lcy,col,3,1);
+    row.querySelectorAll('.mm-child').forEach(function(ch){
+      var chr=ch.getBoundingClientRect();
+      var cx=chr.left-cb.left, cy=chr.top-cb.top+chr.height/2;
+      paths+=mmCurve(brx,lcy,cx,cy,col,2,.45);
+    });
+  });
+  svg.innerHTML=paths;
 }
 function addQuiz(list){ var box=document.getElementById('u-chat'); (list||[]).forEach(function(q,i){ if(q&&q.question) box.appendChild(buildQuiz(q,i+1)); }); box.scrollTop=box.scrollHeight; }
 function buildQuiz(q, idx){
@@ -2671,6 +2820,9 @@ function loadTextbook(){
 }
 function init(){
   document.getElementById('u-in').addEventListener('keypress',function(e){ if(e.key==='Enter') uSendInput(); });
+  document.getElementById('u-modal-x').onclick=function(){ uModal(false); };
+  document.getElementById('u-modal').addEventListener('click',function(e){ if(e.target===this) uModal(false); });
+  document.getElementById('u-modal-body').addEventListener('click',function(e){ var c=e.target.closest('.u-card'); if(c) c.classList.toggle('flip'); });
   loadTextbook();
   fetch('/api/unit/focus',{method:'POST',headers:H(),body:JSON.stringify({unit_id:parseInt(UID,10)})})
    .then(function(r){return r.json();}).then(function(d){ if(d&&d.message) addMsg(d.message,'bot'); }).catch(function(){});

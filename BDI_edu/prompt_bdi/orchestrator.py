@@ -194,6 +194,38 @@ class PromptBDIOrchestrator:
                               DIAGNOSED=str(belief.diagnosed),
                               TARGET_GRADE=str(belief.target_grade or ""))
 
+    # ── 학습 도구: 개념 카드 / 마인드맵 ──────────────────────────
+    def concept_cards(self, unit_id: int) -> Dict[str, Any]:
+        """단원 지식으로 플래시카드(front/back) 생성."""
+        name = self.knowledge.unit_name(unit_id)
+        knowledge = self.knowledge.build_context(unit_id)
+        r = self.nodes.run("concept_cards", fallback={"cards": []},
+                           UNIT_ID=str(unit_id), UNIT_NAME=name, KNOWLEDGE=knowledge)
+        cards = []
+        for c in (r.get("cards") or []):
+            if isinstance(c, dict) and str(c.get("front") or "").strip():
+                cards.append({"front": str(c.get("front")).strip(),
+                              "back": str(c.get("back") or "").strip()})
+        return {"unit_id": unit_id, "unit_name": name, "cards": cards}
+
+    def mindmap(self, unit_id: int) -> Dict[str, Any]:
+        """단원 지식으로 마인드맵 구조(root + branches[label,children]) 생성."""
+        name = self.knowledge.unit_name(unit_id)
+        knowledge = self.knowledge.build_context(unit_id)
+        r = self.nodes.run("mindmap", fallback={"root": name, "branches": []},
+                           UNIT_ID=str(unit_id), UNIT_NAME=name, KNOWLEDGE=knowledge)
+        branches = []
+        for b in (r.get("branches") or []):
+            if not isinstance(b, dict):
+                continue
+            label = str(b.get("label") or "").strip()
+            if not label:
+                continue
+            children = [str(x).strip() for x in (b.get("children") or []) if str(x).strip()]
+            branches.append({"label": label, "children": children[:6]})
+        root = str(r.get("root") or name).strip() or name
+        return {"unit_id": unit_id, "unit_name": name, "root": root, "branches": branches[:6]}
+
     # ── 진단평가 문항 생성(콜드스타트) ───────────────────────────
     def generate_diagnostic(self, distribution: Dict[int, int], level: str = "simhwa",
                             seed_bank: Optional[SeedBank] = None) -> List[Dict[str, Any]]:
