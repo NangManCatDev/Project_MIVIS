@@ -110,9 +110,17 @@ class PromptBDIOrchestrator:
 
         # 6. 라우팅: 퀴즈 vs QA
         if desire == DESIRE_QUIZ and intent != INTENT_QUESTION:
-            q = self.nodes.run("quiz", fallback={}, KNOWLEDGE=knowledge, QUESTION=refined)
-            return self._final(self._format_quiz(q), belief, desire, debug,
-                               refine=False, quiz_data=q, unit_id=unit_id, need_prev=need_prev)
+            # 한 번에 3문제 생성(diag_quiz 배치). 실패 시 단문 quiz 1개로 폴백.
+            r = self.nodes.run("diag_quiz", fallback={"questions": []},
+                               KNOWLEDGE=knowledge, SEEDS="", COUNT=3, DIFFICULTY="기본")
+            items = [x for x in (r.get("questions") or []) if isinstance(x, dict) and x.get("question")][:3]
+            if not items:
+                q = self.nodes.run("quiz", fallback={}, KNOWLEDGE=knowledge, QUESTION=refined)
+                items = [q] if (q and q.get("question")) else []
+            head = self._format_quiz(items[0]) if items else "문제를 생성하지 못했습니다."
+            return self._final(head, belief, desire, debug, refine=False,
+                               quiz_data=(items[0] if items else {}), quiz_list=items,
+                               unit_id=unit_id, need_prev=need_prev)
 
         a = self.nodes.run("qa", fallback={"answer": "답변을 생성하지 못했습니다."},
                           KNOWLEDGE=knowledge, HISTORY=history, QUESTION=refined)

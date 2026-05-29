@@ -1376,13 +1376,16 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
             logger.warning(f"Belief 저장 실패({user_id}): {e}")
 
     # 퀴즈 데이터 정규화 — 프런트 createQuizHTML 구조화 분기가 쓰도록 보강
-    quiz_data = res.get("quiz_data")
-    if quiz_data:
-        quiz_data = dict(quiz_data)
-        quiz_data["success"] = True
-        quiz_data.setdefault("quiz_type", quiz_data.get("type", "objective"))
+    def _norm_quiz(q):
+        q = dict(q)
+        q["success"] = True
+        q.setdefault("quiz_type", q.get("type", "objective"))
         if unit_key:
-            quiz_data.setdefault("unit_id", unit_key)
+            q.setdefault("unit_id", unit_key)
+        return q
+
+    quiz_data = _norm_quiz(res.get("quiz_data")) if res.get("quiz_data") else None
+    quiz_list = [_norm_quiz(q) for q in (res.get("quiz_list") or []) if q and q.get("question")]
 
     return {
         "success": True,
@@ -1390,9 +1393,10 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
         "intention": intention,
         "refined_input": res.get("debug", {}).get("refined", question),
         "result": {"type": "quiz" if desire == "take_quiz" else "answer",
-                   "quiz_data": quiz_data},
+                   "quiz_data": quiz_data, "quiz_list": quiz_list},
         "suggestions": [],
         "quiz_data": quiz_data,
+        "quiz_list": quiz_list,
         "bdi_assessment": {
             "prompt_bdi": True,
             "desire": desire,
@@ -2516,7 +2520,8 @@ def chat_page():
                 background-color: #f5f5f5;
             }
             .container {
-                max-width: 1200px;
+                width: calc(100vw - 48px);
+                max-width: 1760px;
                 margin: 20px auto;
                 background: white;
                 border-radius: 10px;
@@ -3096,7 +3101,8 @@ def chat_page():
         html, body { background:#eef1f5 !important; }   /* 본문 주변 여백 = 연한 회색 */
         /* 메인 앱 컨테이너 = 흰 카드 */
         #app-container.container { background:#fff !important; color:#1f2937 !important; border:1px solid #e2e8f0 !important;
-                                   border-radius:14px !important; box-shadow:0 1px 10px rgba(0,0,0,0.06) !important; }
+                                   border-radius:14px !important; box-shadow:0 1px 10px rgba(0,0,0,0.06) !important;
+                                   width:calc(100vw - 48px) !important; max-width:1760px !important; }
         /* 좌측 디버그/학습분석 사이드바 — 흰색 + 우측 실선 */
         .debug-sidebar { background:#fafbfc !important; color:#1f2937 !important;
                          border-left:none !important; border-right:1px solid #e2e8f0 !important; }
@@ -3122,6 +3128,16 @@ def chat_page():
         .message.user *, .user * { color:#fff !important; }
         .message.bot a { color:#2563eb !important; }
         .message.bot code, .message.bot pre { background:#eef2f7 !important; }
+        /* 말풍선: 내용 크기에 맞게(짧으면 작게), 좌/우 정렬 */
+        .message { width:fit-content !important; max-width:76% !important; }
+        .message.user { margin-left:auto !important; margin-right:0 !important; }
+        .message.bot { margin-right:auto !important; margin-left:0 !important; }
+        .message.history-separator { width:100% !important; max-width:none !important; text-align:center !important;
+            background:transparent !important; border:none !important; color:#94a3b8 !important; }
+        /* 퀴즈 메시지는 넓게 + 한 줄에 2문제(그리드) */
+        .message.quiz-msg { width:98% !important; max-width:1120px !important;
+            background:transparent !important; border:none !important; padding:0 !important; }
+        .quiz-set { display:grid !important; grid-template-columns:1fr 1fr !important; gap:14px !important; align-items:start !important; }
         .message.error, .error { background:#fee2e2 !important; color:#991b1b !important; border:1px solid #fca5a5 !important; }
         .loading { color:#94a3b8 !important; }
         /* 입력 영역 */
@@ -3182,6 +3198,26 @@ def chat_page():
         .quiz-answer { background:#f1f5f9 !important; border:1px solid #e5e7eb !important; color:#1f2937 !important; }
         .quiz-subjective-input { background:#fff !important; color:#1f2937 !important; border:1px solid #cbd5e1 !important; }
         .quiz-next-btn, .quiz-submit-btn { background:#667eea !important; color:#fff !important; border:1px solid #667eea !important; }
+        /* 높은 우선순위(#chat-box 스코프)로 다크 테마를 확실히 덮어 라이트 보장 */
+        #chat-box .quiz-container, #chat-box [class*="quiz"] {
+            background:#fff !important; color:#1f2937 !important; border-color:#e5e7eb !important; }
+        #chat-box .quiz-title { color:#334155 !important; background:transparent !important; }
+        #chat-box .quiz-question { color:#0f172a !important; background:transparent !important; }
+        #chat-box .quiz-options, #chat-box .quiz-subjective-area, #chat-box .quiz-result { background:transparent !important; }
+        #chat-box .quiz-option { background:#f8fafc !important; color:#1f2937 !important; }
+        #chat-box .quiz-option span { color:#1f2937 !important; }
+        #chat-box .quiz-option.correct { background:#e7f0ea !important; }
+        #chat-box .quiz-option.incorrect, #chat-box .quiz-option.wrong { background:#f5e6e6 !important; }
+        #chat-box .quiz-option-number { background:#667eea !important; color:#fff !important; }
+        /* 3문제 세트: 문제별 '다음'(빨간 원형 float) 숨기고, 맨 아래 '더 풀기' 하나로 */
+        .quiz-set { display:flex; flex-direction:column; gap:14px; }
+        .quiz-set .quiz-next-btn { display:none !important; }
+        .quiz-more-wrap { text-align:center; margin:10px 0 2px; }
+        .quiz-more-btn { background:#eef1f8 !important; color:#4f46e5 !important; border:1px solid #c7d2fe !important;
+            border-radius:18px !important; padding:7px 18px !important; font-size:13px !important;
+            font-weight:600 !important; cursor:pointer !important; float:none !important;
+            width:auto !important; height:auto !important; }
+        .quiz-more-btn:hover { background:#e0e7ff !important; }
 
         /* 드래그 선택 가독성 */
         ::selection { background:rgba(125,211,252,0.6) !important; color:#1f2937 !important; }
@@ -4005,7 +4041,7 @@ def chat_page():
 
 
             // 퀴즈 HTML 생성 함수
-            function createQuizHTML(quizContent, quizData) {
+            function createQuizHTML(quizContent, quizData, idx) {
                 var question = '';
                 var answer = '';
                 var options = [];
@@ -4080,7 +4116,7 @@ def chat_page():
                 var unitId = (quizData && quizData.unit_id) ? quizData.unit_id : '';
 
                 var quizHTML = '<div class="quiz-container" data-quiz-type="' + quizType + '" data-unit-id="' + unitId + '" data-correct-answer="' + correctAnswerNumber + '" data-reference="' + (reference ? encodeURIComponent(reference) : '') + '">';
-                quizHTML += '<div class="quiz-title">문제 1' + (quizType === 'subjective' ? ' (주관식)' : '') + '</div>';
+                quizHTML += '<div class="quiz-title">문제 ' + (idx || 1) + (quizType === 'subjective' ? ' (주관식)' : '') + '</div>';
                 quizHTML += '<div class="quiz-question">' + (question || '다음 중 올바른 답을 선택하세요.') + '</div>';
                 
                 if (quizType === 'subjective') {
@@ -4138,13 +4174,33 @@ def chat_page():
                 if (!chatBox) return;
 
                 var messageDiv = document.createElement("div");
-                messageDiv.className = "message bot";
+                messageDiv.className = "message bot quiz-msg";
                 messageDiv.innerHTML = createQuizHTML(quizContent, quizData);
                 chatBox.appendChild(messageDiv);
                 renderSuggestions(suggestions, chatBox);
                 chatBox.scrollTop = chatBox.scrollHeight;
             }
-            
+
+            // 여러 문제(3문제 세트)를 한 메시지에 순서대로 렌더
+            function addQuizSet(list, assess, suggestions) {
+                var chatBox = document.getElementById("chat-box");
+                if (!chatBox) return;
+                var unitId = (assess && assess.detected_unit && assess.detected_unit.unit_id) || "";
+                var messageDiv = document.createElement("div");
+                messageDiv.className = "message bot quiz-msg";
+                var html = '<div class="quiz-set">';
+                list.forEach(function (q, i) {
+                    if (unitId && !q.unit_id) q.unit_id = unitId;
+                    html += createQuizHTML("", q, i + 1);
+                });
+                html += '</div><div class="quiz-more-wrap">' +
+                        '<button class="quiz-more-btn" onclick="generateNextQuiz()">＋ 더 풀기</button></div>';
+                messageDiv.innerHTML = html;
+                chatBox.appendChild(messageDiv);
+                renderSuggestions(suggestions, chatBox);
+                chatBox.scrollTop = chatBox.scrollHeight;
+            }
+
             // 지도 메시지 추가 함수
             // 지도 메시지 추가 함수 (Google Maps iframe - 디버그용 추후 네이버 지도로 변경
             function addMapMessage(mapContent, mapData) {
@@ -4389,12 +4445,17 @@ def chat_page():
                         var suggestions = data.data["suggestions"] || [];
 
                         if (bdi.result && bdi.result.type === "quiz") {
-                            var quizData = bdi.result.quiz_data || {};
                             var assess = bdi.bdi_assessment || {};
-                            if (assess.detected_unit && assess.detected_unit.unit_id) {
-                                quizData.unit_id = assess.detected_unit.unit_id;
+                            var quizList = bdi.result.quiz_list || [];
+                            if (quizList.length > 1) {
+                                addQuizSet(quizList, assess, suggestions);
+                            } else {
+                                var quizData = bdi.result.quiz_data || quizList[0] || {};
+                                if (assess.detected_unit && assess.detected_unit.unit_id) {
+                                    quizData.unit_id = assess.detected_unit.unit_id;
+                                }
+                                addQuizMessage(botMessage, quizData, suggestions);
                             }
-                            addQuizMessage(botMessage, quizData, suggestions);
                             addDebugLog("새로운 퀴즈 생성 완료");
                         } else {
                             addMessage(botMessage, "bot", suggestions);
@@ -4642,8 +4703,14 @@ def chat_page():
                                 }
                             }
 
-                            addQuizMessage(botMessage, quizData, suggestions);
-                            addDebugLog("퀴즈 렌더링: " + botMessage);
+                            var quizList = bdi.result.quiz_list || [];
+                            if (quizList.length > 1) {
+                                addQuizSet(quizList, quizAssess, suggestions);
+                                addDebugLog("퀴즈 세트 렌더링: " + quizList.length + "문제");
+                            } else {
+                                addQuizMessage(botMessage, quizData, suggestions);
+                                addDebugLog("퀴즈 렌더링: " + botMessage);
+                            }
                         } else if (bdi.result && bdi.result.type === "map") {
                             addMapMessage(botMessage, bdi.result);
                             addDebugLog("지도 렌더링: " + (bdi.result.location || "위치 정보 없음"));
