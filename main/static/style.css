@@ -294,70 +294,167 @@ body.broadcast .sensitive-value {
     -webkit-backdrop-filter: blur(6px);
 }
 
-/* JARVIS 버블 — 캐릭터 대사창(헤더 + 본문) */
-.jarvis-bubble {
-    background: var(--glass-bg);
-    border: 1px solid var(--glass-bdr);
-    border-left: 2px solid var(--teal);
-    border-radius: 0.31rem 1.08rem 1.08rem 1.08rem;
+/* 사용자 버블 — 우측 핑크 강조선 (위에서 재정의) */
+
+/* ════════ JARVIS 대사 패널 (SF 프레임형 캐릭터 대사창) ════════ */
+.jarvis-bubble.vn-panel {
+    background:
+        linear-gradient(135deg, rgba(10, 26, 42, 0.92), rgba(6, 16, 28, 0.92));
+    border: 1px solid rgba(57, 197, 187, 0.45);
+    border-radius: 0.62rem;
     color: var(--text-h1);
-    padding-top: 0.55rem;   /* 헤더 여백 */
+    padding: 0.7rem 1.15rem 1.05rem;
+    box-shadow:
+        0 0 0 1px rgba(57, 197, 187, 0.08),
+        0 8px 30px rgba(0, 0, 0, 0.45),
+        inset 0 0 22px rgba(57, 197, 187, 0.05);
+    overflow: visible;            /* 코너 브래킷/회로선이 밖으로 */
 }
 
-/* ── 대사창 헤더: 얼굴 + 이름//역할 + 상태 ── */
+/* 네 귀퉁이 L자 브래킷 */
+.vn-panel .corner {
+    position: absolute;
+    width: 14px;
+    height: 14px;
+    border: 2px solid var(--teal);
+    pointer-events: none;
+    filter: drop-shadow(0 0 3px rgba(57, 197, 187, 0.6));
+}
+/* 코너는 패널 안쪽 모서리에 붙인다(음수 오프셋 금지 — 스크롤/무대 컨테이너 클리핑 방지). */
+.vn-panel .c-tl { top: 3px; left: 3px;  border-right: none; border-bottom: none; border-radius: 4px 0 0 0; }
+.vn-panel .c-tr { top: 3px; right: 3px; border-left: none;  border-bottom: none; border-radius: 0 4px 0 0; }
+.vn-panel .c-bl { bottom: 3px; left: 3px;  border-right: none; border-top: none; border-radius: 0 0 0 4px; }
+.vn-panel .c-br { bottom: 3px; right: 3px; border-left: none;  border-top: none; border-radius: 0 0 4px 0; }
+
+/* 회로선 장식 — 패널 우측 상단 안쪽(밖으로 넘치지 않게). */
+.vn-panel .vn-circuit {
+    position: absolute;
+    top: 22%;
+    right: 0;
+    width: 1.8rem;
+    height: 2px;
+    background: linear-gradient(270deg, var(--teal), transparent);
+    pointer-events: none;
+}
+.vn-panel .vn-circuit::after {
+    content: '';
+    position: absolute;
+    right: 0;
+    top: -2px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--teal);
+    box-shadow: 0 0 8px var(--teal);
+}
+
+/* ── 대사창 헤더: 얼굴(사각프레임) + 이름//역할 + 상태 + 미니파형 ── */
 .bubble-head {
     display: flex;
     align-items: center;
-    gap: 0.55rem;
-    margin-bottom: 0.5rem;
-    padding-bottom: 0.45rem;
-    border-bottom: 1px solid rgba(57, 197, 187, 0.22);
+    gap: 0.6rem;
+    margin-bottom: 0.6rem;
+    padding-bottom: 0.5rem;
+    border-bottom: 1px solid rgba(57, 197, 187, 0.28);
+}
+.head-face-frame {
+    position: relative;
+    width: 2.4rem;
+    height: 2.4rem;
+    flex-shrink: 0;
+    border-radius: 0.32rem;
+    padding: 2px;
+    background: linear-gradient(135deg, rgba(57,197,187,0.5), rgba(57,197,187,0.12));
+    box-shadow: 0 0 10px rgba(57, 197, 187, 0.25);
 }
 .head-face {
-    width: 2.2rem;
-    height: 2.2rem;
-    flex-shrink: 0;
-    border-radius: 50%;
+    width: 100%;
+    height: 100%;
+    border-radius: 0.24rem;
     object-fit: cover;
     object-position: top center;   /* 얼굴 부분만 */
-    background: rgba(3, 12, 18, 0.6);
-    border: 1px solid var(--teal-dim);
-    box-shadow: 0 0 10px rgba(57, 197, 187, 0.18);
+    background: rgba(3, 12, 18, 0.7);
+    display: block;
 }
 .head-ident {
     display: flex;
     align-items: baseline;
-    gap: 0.4rem;
+    gap: 0.45rem;
     min-width: 0;
 }
 .head-name {
     font-weight: 700;
-    font-size: 0.95rem;
-    letter-spacing: 0.06em;
-    color: var(--text-h1);
+    font-size: 1.02rem;
+    letter-spacing: 0.07em;
+    color: #eafffd;
+    text-shadow: 0 0 8px rgba(57, 197, 187, 0.35);
 }
 .head-role {
-    font-size: 0.66rem;
-    letter-spacing: 0.18em;
+    font-size: 0.68rem;
+    letter-spacing: 0.2em;
     color: var(--teal);
 }
-.head-role::before { content: '// '; opacity: 0.6; }
+.head-role::before { content: '// '; opacity: 0.55; }
+
 .head-status {
     margin-left: auto;
     flex-shrink: 0;
-    font-size: 0.62rem;
+    font-size: 0.66rem;
     font-weight: 700;
-    letter-spacing: 0.16em;
-    padding: 0.12rem 0.5rem;
-    border-radius: 3px;
-    border: 1px solid currentColor;
-    color: var(--text-dim);
+    letter-spacing: 0.18em;
+    color: var(--teal);
 }
-.head-status::before { content: '· '; }
 .head-status.status-thinking { color: var(--mint); animation: pulse 1.2s ease-in-out infinite; }
 .head-status.status-speaking { color: var(--teal); }
 .head-status.status-done     { color: var(--text-dim); }
 .head-status.status-idle     { color: var(--text-dim); }
+/* 레퍼런스 문구: 타이핑 중엔 RESPONDING 으로 보이게 (텍스트는 JS, 색만 여기) */
+
+/* 헤더 미니 음성 파형 — 말하는 중일 때만 움직임 */
+.head-wave {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 0.9rem;
+    margin-left: 0.55rem;
+    flex-shrink: 0;
+}
+.head-wave i {
+    width: 2px;
+    height: 28%;
+    background: var(--teal);
+    border-radius: 1px;
+    opacity: 0.5;
+}
+.bubble.typing .head-wave i { animation: hw 0.6s ease-in-out infinite; opacity: 0.95; }
+.head-wave i:nth-child(2n) { animation-delay: 0.12s; }
+.head-wave i:nth-child(3n) { animation-delay: 0.24s; }
+.head-wave i:nth-child(4n) { animation-delay: 0.36s; }
+@keyframes hw { 0%,100% { height: 24%; } 50% { height: 100%; } }
+
+/* ── '▼ 더 읽기' 하단 중앙 노치 (본문 아래에 내용 남을 때만) ──
+   패널 안쪽 하단에 배치(음수 오프셋 금지). 좌측 정렬 보정에 스크롤바 폭 반영 안 해도
+   되도록 본문 영역 기준이 아닌 패널 기준 중앙. */
+.read-more {
+    display: none;
+    position: absolute;
+    left: 50%;
+    bottom: 0.35rem;
+    transform: translateX(-50%);
+    padding: 0.12rem 1rem;
+    font-size: 0.74rem;
+    letter-spacing: 0.06em;
+    color: var(--teal);
+    background: rgba(8, 22, 36, 0.95);
+    border: 1px solid rgba(57, 197, 187, 0.5);
+    border-radius: 0.6rem;
+    cursor: pointer;
+    z-index: 2;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+}
+.read-more:hover { color: var(--mint); background: rgba(57, 197, 187, 0.2); }
+.vn-panel.has-more .read-more { display: block; animation: rm-bob 1.3s ease-in-out infinite; }
+@keyframes rm-bob { 0%,100% { transform: translateX(-50%) translateY(0); } 50% { transform: translateX(-50%) translateY(2px); } }
 
 /* 사용자 버블 — 우측 핑크 강조선 */
 .user-bubble {
@@ -388,6 +485,40 @@ body.broadcast .sensitive-value {
 .bubble em     { color: var(--text-body); font-style: italic; }
 .bubble a      { color: var(--teal); text-decoration: underline; }
 .bubble a:hover { color: var(--mint); }
+
+/* ── JARVIS 대사 패널 본문: 대사 느낌의 큰 글씨 + 구조적 마크다운 ── */
+.vn-panel .page-body {
+    font-size: 1.06rem;
+    line-height: 1.78;
+    color: #e9f6f4;
+}
+.vn-panel .page-body > :first-child { margin-top: 0; }
+/* 헤더 — 티얼 강조 + 좌측 바 */
+.vn-panel .page-body h1,
+.vn-panel .page-body h2,
+.vn-panel .page-body h3 {
+    color: var(--teal);
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    margin: 1rem 0 0.5rem;
+    padding-left: 0.6rem;
+    border-left: 3px solid var(--teal);
+    text-shadow: 0 0 10px rgba(57, 197, 187, 0.3);
+}
+.vn-panel .page-body h1 { font-size: 1.32rem; }
+.vn-panel .page-body h2 { font-size: 1.16rem; color: var(--mint); border-left-color: var(--mint); }
+.vn-panel .page-body h3 { font-size: 1.05rem; }
+.vn-panel .page-body strong { color: var(--mint); }
+/* 리스트 — 번호/불릿 또렷하게 */
+.vn-panel .page-body ol,
+.vn-panel .page-body ul { padding-left: 1.7rem; margin: 0.4rem 0; }
+.vn-panel .page-body li { margin: 0.3rem 0; }
+.vn-panel .page-body ol > li::marker { color: var(--teal); font-weight: 700; }
+.vn-panel .page-body ul > li::marker { color: var(--teal); }
+/* 중첩 불릿은 한 단계 들여쓰기 강조 */
+.vn-panel .page-body li > ul,
+.vn-panel .page-body li > ol { margin: 0.25rem 0; }
+.vn-panel .page-body p { margin: 0.45rem 0; }
 
 .bubble code {
     background: rgba(3, 12, 18, 0.65);
@@ -960,6 +1091,7 @@ body.single-on .single-only { display: inline-block; }
     max-height: 58vh;
     overflow-y: auto;
     overscroll-behavior: contain;
+    scrollbar-gutter: stable;   /* 스크롤바 등장 시 레이아웃/중앙정렬 흔들림 방지 */
 }
 .jarvis-bubble .page-body::-webkit-scrollbar { width: 5px; }
 .jarvis-bubble .page-body::-webkit-scrollbar-track { background: transparent; }

@@ -277,41 +277,40 @@ function createMessageRow(role, htmlContent, ts) {
     var result = { row: row, bubble: bubble };
 
     if (isUser) {
-        bubble.innerHTML = htmlContent;
+        // 사용자 메시지도 새니타이즈 후 삽입(XSS 방지). 마크다운 렌더는 안 하지만 HTML 정화.
+        bubble.innerHTML = (typeof DOMPurify !== 'undefined')
+            ? DOMPurify.sanitize(htmlContent)
+            : escapeHtml(htmlContent);
     } else {
-        // JARVIS 버블 = 캐릭터 대사창: 헤더(얼굴+이름+상태) + 본문(.page-body)
-        var head = document.createElement('div');
-        head.className = 'bubble-head';
-        var face = document.createElement('img');
-        face.className = 'head-face';
-        face.src = 'chars/Yuuka_neutral.png';
-        face.alt = '';
-        var ident = document.createElement('div');
-        ident.className = 'head-ident';
-        var nm = document.createElement('span');
-        nm.className = 'head-name';
-        nm.textContent = (vn.charName || 'YUUKA');
-        var rl = document.createElement('span');
-        rl.className = 'head-role';
-        rl.textContent = 'OPERATOR';
-        ident.appendChild(nm);
-        ident.appendChild(rl);
-        var status = document.createElement('span');
-        status.className = 'head-status';
-        status.textContent = 'SPEAKING';
-        head.appendChild(face);
-        head.appendChild(ident);
-        head.appendChild(status);
-        bubble.appendChild(head);
+        // JARVIS 버블 = 캐릭터 대사창: SF 프레임 + 헤더(얼굴/이름/상태/파형) + 본문 + '더 읽기' 노치
+        bubble.classList.add('vn-panel');
+        var charName = vn.charName || 'YUUKA';
+        bubble.innerHTML =
+            '<span class="corner c-tl"></span><span class="corner c-tr"></span>' +
+            '<span class="corner c-bl"></span><span class="corner c-br"></span>' +
+            '<span class="vn-circuit"></span>' +
+            '<div class="bubble-head">' +
+                '<span class="head-face-frame">' +
+                    '<img class="head-face" src="chars/Yuuka_neutral.png" alt="">' +
+                '</span>' +
+                '<div class="head-ident">' +
+                    '<span class="head-name">' + escapeHtml(charName) + '</span>' +
+                    '<span class="head-role">OPERATOR</span>' +
+                '</div>' +
+                '<span class="head-status status-speaking">SPEAKING</span>' +
+                '<span class="head-wave">' +
+                    '<i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>' +
+                '</span>' +
+            '</div>' +
+            '<div class="page-body"></div>' +
+            '<button class="read-more" type="button"><span>▼ 더 읽기</span></button>';
 
-        var body = document.createElement('div');
-        body.className = 'page-body';
+        var body = bubble.querySelector('.page-body');
         body.innerHTML = htmlContent || '';
-        bubble.appendChild(body);
-
         result.body = body;
-        result.face = face;
-        result.statusEl = status;
+        result.face = bubble.querySelector('.head-face');
+        result.statusEl = bubble.querySelector('.head-status');
+        result.readMore = bubble.querySelector('.read-more');
     }
 
     wrap.appendChild(bubble);
@@ -341,7 +340,7 @@ var vn = {
 };
 
 // 상태 라벨(헤더 배지)
-var VN_STATUS = { thinking: 'THINKING', speaking: 'SPEAKING', done: 'DONE', idle: 'IDLE' };
+var VN_STATUS = { thinking: 'THINKING', speaking: 'RESPONDING', done: 'DONE', idle: 'IDLE' };
 
 // ── 캐릭터 감정 표정 ──────────────────────────────────────────────
 var VN_EMOTIONS = ['neutral','calm','talk','happy','smug','surprised','flustered','unamused','sad'];
@@ -443,14 +442,34 @@ function JarvisBubble() {
     this.body = made.body;        // .page-body (타이핑/렌더 대상)
     this.face = made.face;        // 헤더 작은 얼굴
     this.statusEl = made.statusEl;// 헤더 상태 배지
+    this.readMore = made.readMore;// '▼ 더 읽기' 노치
     this.full = '';               // 전체 마크다운 원문(완료 렌더용)
     this.timer = null;
     this.shown = 0;
     this.streaming = false;
     // 새 버블은 현재 감정 얼굴로 시작
     if (this.face) this.face.src = 'chars/Yuuka_' + (vn.emotion || 'neutral') + '.png';
+    // '더 읽기' 클릭 → 본문 아래로 한 화면 스크롤
+    var self = this;
+    if (this.readMore) {
+        this.readMore.addEventListener('click', function () {
+            if (!self.body) return;
+            self.body.scrollTop = Math.min(
+                self.body.scrollTop + self.body.clientHeight * 0.85,
+                self.body.scrollHeight
+            );
+            self.updateReadMore();
+        });
+        this.body.addEventListener('scroll', function () { self.updateReadMore(); });
+    }
     document.getElementById('chat-area').appendChild(this.row);
 }
+
+// 정리: 타이머 중단 + speaking 상태 해제 (대화 초기화/교체 시)
+JarvisBubble.prototype.dispose = function () {
+    this.stopTimer();
+    document.body.classList.remove('speaking');
+};
 
 // 헤더 상태 배지 변경 (thinking/speaking/done/idle)
 JarvisBubble.prototype.setStatus = function (key) {
@@ -495,7 +514,10 @@ JarvisBubble.prototype.finish = function () {
     this.shown = this.plain().length;
     this.body.innerHTML = formatMessage(this.full);
     initMapsInElement(this.body);
-    this.keepBottom();
+    // 완료된 긴 답변은 처음부터 읽도록 본문 맨 위로, '더 읽기' 노출 판정.
+    this.body.scrollTop = 0;
+    this.updateReadMore();
+    scrollToBottom();
 };
 
 JarvisBubble.prototype.stopTimer = function () {
@@ -506,7 +528,16 @@ JarvisBubble.prototype.stopTimer = function () {
 JarvisBubble.prototype.keepBottom = function () {
     var b = this.body;
     if (b && b.scrollHeight > b.clientHeight + 2) b.scrollTop = b.scrollHeight;
+    this.updateReadMore();
     scrollToBottom();
+};
+
+// '▼ 더 읽기' 노치: 본문 아래에 안 보이는 내용이 남아있을 때만 노출.
+JarvisBubble.prototype.updateReadMore = function () {
+    if (!this.readMore || !this.body) return;
+    var b = this.body;
+    var hasMoreBelow = b.scrollHeight - b.scrollTop - b.clientHeight > 6;
+    this.bubble.classList.toggle('has-more', hasMoreBelow);
 };
 
 // ─── Public API (Python → JS) ────────────────────────────────────────────────
@@ -636,7 +667,11 @@ window.setListening = function (isListening) {
 };
 
 window.clearConversation = function () {
-    if (vn.active) { vn.active.stopTimer(); vn.active = null; }
+    // 진행 중 버블(활성/스트리밍) 타이머·speaking 상태 정리 후 DOM 제거.
+    if (state.streamingBubble) state.streamingBubble.dispose();
+    if (vn.active) vn.active.dispose();
+    vn.active = null;
+    document.body.classList.remove('speaking');
     var chatArea = document.getElementById('chat-area');
     if (chatArea) chatArea.innerHTML = '';
     var logBody = document.getElementById('vn-log-body');
