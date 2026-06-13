@@ -127,13 +127,14 @@
 
             <!-- 탭 콘텐츠 영역 -->
             <div id="panes">
-                <!-- MAIN CHAT = 비주얼노벨식 대화 (DOM 보존, 모드 전환 시 CSS 로 hide) -->
+                <!-- MAIN CHAT = 말풍선 채팅 + 우측 캐릭터 무대 (긴 응답은 버블 안에서 페이지 분할) -->
                 <div id="pane-shell" class="pane active">
-                    <!-- 비주얼노벨 무대: 배경 위 캐릭터 + 하단 대사창 -->
-                    <div id="vn-stage" role="log" aria-live="polite">
+                    <!-- 무대: 배경 위에 채팅(좌) + 캐릭터(우) -->
+                    <div id="vn-stage">
                         <!-- 캐릭터(우측) — 표정은 chat.js 가 감정 태그에 따라 src 교체 -->
                         <img id="vn-char" src="chars/Yuuka_neutral.png" alt="" draggable="false">
-                        <!-- 우측 상단: 대화 로그 토글 -->
+
+                        <!-- 우측 상단: 대화 로그 토글 (전문 확인용) -->
                         <button id="vn-log-toggle" onclick="toggleConversationLog()" title="대화 로그">🗒 LOG</button>
                         <div id="vn-log-panel" class="hidden">
                             <div id="vn-log-head">
@@ -143,24 +144,28 @@
                             <div id="vn-log-body"></div>
                         </div>
 
-                        <!-- 하단 대사창 (항상 표시) -->
-                        <div id="vn-dialogue">
-                            <div id="vn-name">JARVIS</div>
-                            <div id="vn-text"></div>
-                            <button id="vn-more" onclick="toggleDialogueExpand()">▼ 더보기</button>
-                            <div id="vn-indicator">▼</div>
+                        <!-- 말풍선 채팅 (좌측, 캐릭터를 피해 배치 / 스크롤) -->
+                        <div id="chat-scroll">
+                            <div id="chat-area" role="log" aria-live="polite"></div>
+                            <!-- 생각 중 인디케이터 -->
+                            <div id="thinking-indicator" class="hidden">
+                                <div class="thinking-bubble">
+                                    <span class="thinking-dot"></span>
+                                    <span class="thinking-dot"></span>
+                                    <span class="thinking-dot"></span>
+                                </div>
+                            </div>
                         </div>
-                    </div>
 
-                    <!-- 숨김: 호환용 (구 채팅 영역 — 더 이상 표시하지 않음) -->
-                    <div id="chat-area" role="log" aria-live="polite" hidden></div>
-
-                    <!-- 생각 중 인디케이터 -->
-                    <div id="thinking-indicator" class="hidden">
-                        <div class="thinking-bubble">
-                            <span class="thinking-dot"></span>
-                            <span class="thinking-dot"></span>
-                            <span class="thinking-dot"></span>
+                        <!-- 우하단: OPERATOR 패널 (캐릭터 식별 + 음성 파형) -->
+                        <div id="vn-operator">
+                            <div class="op-name">JARVIS</div>
+                            <div class="op-role">OPERATOR</div>
+                            <div class="op-wave" id="op-wave">
+                                <span></span><span></span><span></span><span></span><span></span>
+                                <span></span><span></span><span></span><span></span><span></span>
+                                <span></span><span></span><span></span><span></span>
+                            </div>
                         </div>
                     </div>
 
@@ -168,12 +173,14 @@
                     <div id="input-area">
                         <textarea
                             id="chat-input"
-                            placeholder="메시지를 입력하세요... (Enter: 전송, Shift+Enter: 줄바꿈)"
+                            placeholder="메시지를 입력하세요..."
                             rows="1"
                             onkeydown="handleInputKeydown(event)"
                             oninput="autoResize(this)"
                         ></textarea>
-                        <button id="send-btn" onclick="handleSend()" title="전송">전송</button>
+                        <span id="input-hint">Enter 전송 · Shift+Enter 줄바꿈</span>
+                        <button id="mic-btn" onclick="handleVoice()" title="음성 인식">🎤</button>
+                        <button id="send-btn" onclick="handleSend()" title="전송">✈ 전송</button>
                     </div>
                 </div>
                 <!-- 파일 편집기 페인은 fs_browser.js 가 동적으로 추가 -->

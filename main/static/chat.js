@@ -259,7 +259,7 @@ function createMessageRow(role, htmlContent, ts) {
     if (!isUser) {
         var avatar = document.createElement('div');
         avatar.className = 'avatar';
-        avatar.textContent = '◈';
+        avatar.textContent = 'J';
         row.appendChild(avatar);
     }
 
@@ -269,35 +269,67 @@ function createMessageRow(role, htmlContent, ts) {
 
     var bubble = document.createElement('div');
     bubble.className = 'bubble ' + (isUser ? 'user-bubble' : 'jarvis-bubble');
-    bubble.innerHTML = htmlContent;
 
     var timestamp = document.createElement('div');
     timestamp.className = 'timestamp';
     timestamp.textContent = ts || getTimestamp();
 
+    var result = { row: row, bubble: bubble };
+
+    if (isUser) {
+        bubble.innerHTML = htmlContent;
+    } else {
+        // JARVIS 버블: 본문(.page-body) + 페이지 푸터(.bubble-page)
+        var body = document.createElement('div');
+        body.className = 'page-body';
+        body.innerHTML = htmlContent || '';
+        bubble.appendChild(body);
+
+        var footer = document.createElement('div');
+        footer.className = 'bubble-page is-hidden';
+        var count = document.createElement('span');
+        count.className = 'page-count';
+        var prev = document.createElement('button');
+        prev.type = 'button';
+        prev.textContent = '▲ 이전';
+        var next = document.createElement('button');
+        next.type = 'button';
+        next.textContent = '▼ 계속 보기';
+        footer.appendChild(count);
+        footer.appendChild(prev);
+        footer.appendChild(next);
+        bubble.appendChild(footer);
+
+        result.body = body;
+        result.footer = footer;
+        result.countEl = count;
+        result.prevBtn = prev;
+        result.nextBtn = next;
+    }
+
     wrap.appendChild(bubble);
     wrap.appendChild(timestamp);
     row.appendChild(wrap);
 
-    return { row: row, bubble: bubble };
+    return result;
 }
 
 function scrollToBottom() {
-    var area = document.getElementById('chat-area');
-    area.scrollTop = area.scrollHeight;
+    // 스크롤 컨테이너는 #chat-scroll (버블 무대). 구버전 호환으로 #chat-area 도 시도.
+    var area = document.getElementById('chat-scroll') || document.getElementById('chat-area');
+    if (area) area.scrollTop = area.scrollHeight;
 }
 
-// ═══════════════ 비주얼노벨 대화 UI ═══════════════
+// ═══════════════ 말풍선 채팅 + 페이지 분할 (BlueArchive) ═══════════════
 // Python → JS 계약(addUserMessage/addJarvisMessage/스트리밍)은 그대로 두고,
-// 출력만 하단 대사창(타자기 효과) + 우측 상단 대화 로그로 바꾼다.
+// 출력을 "왼쪽 말풍선 채팅 + 우측 캐릭터"로 바꾼다. 긴 JARVIS 응답은 버블
+// 안에서 페이지로 나누어 보여준다(타자기 효과 + "1/3" + 계속 보기/이전).
 
 var vn = {
-    name: 'JARVIS',          // 대사창에 표시할 화자명
-    target: '',              // 타이핑으로 도달할 목표 텍스트(평문)
-    shown: 0,                // 현재까지 표시된 글자 수
-    timer: null,             // 타자기 setInterval 핸들
-    speed: 28,               // 글자당 ms (작을수록 빠름)
-    logSeededId: null,       // 스트리밍 로그 엔트리(완료 시 갱신용)
+    name: 'JARVIS',          // 화자명
+    speed: 22,               // 타자기 글자당 ms (작을수록 빠름)
+    pageBudget: 230,         // 한 페이지 최대 평문 글자 수(대략)
+    active: null,            // 현재 타이핑 중인 JARVIS 버블 컨트롤러
 };
 
 // ── 캐릭터 감정 표정 ──────────────────────────────────────────────
@@ -350,13 +382,19 @@ function stripPartialEmotionTag(text) {
     return text;
 }
 
-// HTML/마크다운을 대사창용 평문으로 변환 (타자기는 글자 단위라 평문 필요)
-function toPlainText(text) {
+// 마크다운 마커를 제거한 가벼운 평문화 — 타자기/페이지분할용.
+// 흔한 마크다운 마커만 제거해 타자기/페이지분할용 평문을 만든다.
+function toPlainTextFast(text) {
     if (!text) return '';
-    var html = formatMessage(text);
-    var tmp = document.createElement('div');
-    tmp.innerHTML = html;
-    return (tmp.textContent || tmp.innerText || '').trim();
+    return text
+        .replace(/```[\s\S]*?```/g, function (m) { return m.replace(/```\w*\n?/g, ''); }) // 코드펜스 마커만 제거
+        .replace(/`([^`]+)`/g, '$1')          // 인라인 코드
+        .replace(/^\s{0,3}#{1,6}\s+/gm, '')    // 헤더 #
+        .replace(/\*\*([^*]+)\*\*/g, '$1')      // 볼드
+        .replace(/(^|[^*])\*([^*]+)\*/g, '$1$2') // 이탤릭
+        .replace(/^\s*[-*+]\s+/gm, '• ')        // 불릿
+        .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1') // 링크/이미지 → 텍스트만
+        .replace(/[ \t]+$/gm, '');              // 줄끝 공백
 }
 
 // 대화 로그에 한 줄 추가. 반환: 생성된 엔트리 element (스트리밍 갱신용)
@@ -379,151 +417,225 @@ function appendLog(role, rawText) {
     return entry;
 }
 
-function showDialogue(name) {
-    var box = document.getElementById('vn-dialogue');
-    var nameEl = document.getElementById('vn-name');
-    if (nameEl) nameEl.textContent = name || vn.name;
-    if (box) {
-        box.classList.remove('hidden');
-        // 새 대사는 항상 접힌 상태로 시작
-        box.classList.remove('expanded', 'overflowing', 'has-text');
-        var more = document.getElementById('vn-more');
-        if (more) more.textContent = '▼ 더보기';
-    }
+// ── 페이지 분할 ────────────────────────────────────────────────
+// 평문을 문단/문장 경계 기준으로 budget 글자 이하의 페이지 배열로 나눈다.
+// 짧으면 [원문] 한 페이지. 한글 중간 끊김을 피하려고 경계 우선 분할.
+function paginate(plain, budget) {
+    plain = (plain || '').trim();
+    if (!plain) return [''];
+    budget = budget || vn.pageBudget;
+    if (plain.length <= budget) return [plain];
+
+    // 1차: 빈 줄(문단) 단위로 모으되, 한 문단이 budget 초과면 문장/길이로 재분할
+    var paras = plain.split(/\n{2,}/);
+    var units = [];
+    paras.forEach(function (p) {
+        p = p.trim();
+        if (!p) return;
+        if (p.length <= budget) { units.push(p); return; }
+        // 문장 경계(。.!?…\n 뒤 공백/끝)로 자르기
+        var sentences = p.match(/[^.!?。…\n]+[.!?。…]?\s*|\n+/g) || [p];
+        var buf = '';
+        sentences.forEach(function (s) {
+            if ((buf + s).length > budget && buf) { units.push(buf.trim()); buf = ''; }
+            if (s.length > budget) {
+                // 한 문장이 너무 길면 글자 단위로 강제 분할
+                if (buf) { units.push(buf.trim()); buf = ''; }
+                for (var i = 0; i < s.length; i += budget) units.push(s.slice(i, i + budget).trim());
+            } else {
+                buf += s;
+            }
+        });
+        if (buf.trim()) units.push(buf.trim());
+    });
+
+    // 2차: 인접 units 를 budget 안에서 합쳐 페이지 수 최소화
+    var pages = [];
+    var cur = '';
+    units.forEach(function (u) {
+        if (!cur) { cur = u; return; }
+        if ((cur + '\n\n' + u).length <= budget) cur += '\n\n' + u;
+        else { pages.push(cur); cur = u; }
+    });
+    if (cur) pages.push(cur);
+    return pages.length ? pages : [plain];
 }
 
-// 접힌 상태에서 내용이 넘치는지 검사 → '더보기' 버튼 노출 여부 갱신.
-// 접혀 있을 때는 항상 최신(아래) 텍스트가 보이도록 스크롤한다.
-function refreshOverflow() {
-    var box = document.getElementById('vn-dialogue');
-    var textEl = document.getElementById('vn-text');
-    if (!box || !textEl) return;
-    var overflowing = textEl.scrollHeight > textEl.clientHeight + 2;
-    box.classList.toggle('overflowing', overflowing);
-    if (!box.classList.contains('expanded')) {
-        // 접힘: 타자기가 진행되는 최신 줄을 항상 보이게
-        textEl.scrollTop = textEl.scrollHeight;
-    }
+// ── JARVIS 버블 컨트롤러 ────────────────────────────────────────
+// 하나의 JARVIS 응답 = 하나의 버블. 긴 응답이면 pages[] 를 가지고
+// 현재 페이지만 타자기로 보여주며 하단 푸터(1/3 + 계속/이전)로 넘긴다.
+function JarvisBubble() {
+    var made = createMessageRow('jarvis', '', getTimestamp());
+    this.row = made.row;
+    this.bubble = made.bubble;
+    this.body = made.body;        // .page-body (타이핑 대상)
+    this.footer = made.footer;    // .bubble-page
+    this.countEl = made.countEl;
+    this.prevBtn = made.prevBtn;
+    this.nextBtn = made.nextBtn;
+    this.pages = [''];
+    this.cur = 0;
+    this.full = '';               // 전체 평문(로그/페이지 재계산용)
+    this.timer = null;
+    this.shown = 0;
+    this.typedPage = -1;          // 마지막으로 타이핑 시작한 페이지(전환 감지용)
+    this.streaming = false;
+    document.getElementById('chat-area').appendChild(this.row);
+    var self = this;
+    this.prevBtn.onclick = function () { self.go(self.cur - 1); };
+    this.nextBtn.onclick = function () { self.go(self.cur + 1); };
 }
 
-// '▼ 더보기 / ▲ 접기' 토글
-window.toggleDialogueExpand = function () {
-    var box = document.getElementById('vn-dialogue');
-    var textEl = document.getElementById('vn-text');
-    var more = document.getElementById('vn-more');
-    if (!box) return;
-    var expanded = box.classList.toggle('expanded');
-    if (more) more.textContent = expanded ? '▲ 접기' : '▼ 더보기';
-    if (textEl) textEl.scrollTop = expanded ? 0 : textEl.scrollHeight;
+// 전체 마크다운 텍스트를 설정하고(스트리밍 중간/완료) 페이지 재분할.
+// pages[] 는 '마크다운 원문' 조각을 담는다(완료 시 formatMessage 로 렌더하기 위함).
+// 타자기는 각 페이지의 평문(toPlainTextFast)을 사용한다.
+JarvisBubble.prototype.setFull = function (mdText, repaginate) {
+    this.full = mdText;
+    if (repaginate) {
+        this.pages = paginate(mdText, vn.pageBudget);
+        // 스트리밍 중에는 항상 마지막 페이지를 따라가도록(새 내용이 보이게)
+        if (this.streaming) this.cur = this.pages.length - 1;
+        else if (this.cur >= this.pages.length) this.cur = this.pages.length - 1;
+        if (this.cur < 0) this.cur = 0;
+    }
 };
 
-// 타자기: vn.target 까지 한 글자씩 vn-text 에 채운다.
-function startTyping() {
-    var textEl = document.getElementById('vn-text');
-    var box = document.getElementById('vn-dialogue');
-    if (!textEl) return;
-    if (vn.timer) { clearInterval(vn.timer); vn.timer = null; }
-    textEl.classList.add('typing');
-    if (box) box.classList.add('typing', 'has-text');
-    vn.timer = setInterval(function () {
-        if (vn.shown >= vn.target.length) {
-            // 더 채울 글자가 없으면 (스트리밍 진행 중이면 대기) 멈춘다
-            clearInterval(vn.timer);
-            vn.timer = null;
-            return;
-        }
-        vn.shown++;
-        textEl.textContent = vn.target.slice(0, vn.shown);
-        refreshOverflow();
-    }, vn.speed);
-}
+// 현재 페이지의 평문(타자기 대상) — 마크다운 마커 제거.
+JarvisBubble.prototype.pagePlain = function () {
+    return toPlainTextFast(this.pages[this.cur] || '');
+};
 
-// 타이핑 완료 처리 (커서/인디케이터 정리, 전체 즉시 표시)
-function finishTyping() {
-    var textEl = document.getElementById('vn-text');
-    var box = document.getElementById('vn-dialogue');
-    if (vn.timer) { clearInterval(vn.timer); vn.timer = null; }
-    if (textEl) {
-        textEl.textContent = vn.target;
-        textEl.classList.remove('typing');
-    }
-    if (box) box.classList.remove('typing');
-    vn.shown = vn.target.length;
-    refreshOverflow();
-}
+// 현재 페이지를 타자기로 표시 (평문)
+JarvisBubble.prototype.typeCurrent = function () {
+    var self = this;
+    var target = this.pagePlain();
+    this.stopTimer();
+    this.bubble.classList.add('typing');
+    // 페이지가 바뀌었으면 그 페이지를 처음부터 타이핑(이전 페이지 진행도 무효).
+    // 같은 페이지에서 내용만 늘어난 경우(스트리밍)는 shown 을 이어간다.
+    if (this.typedPage !== this.cur) { this.shown = 0; this.typedPage = this.cur; }
+    if (this.shown > target.length) this.shown = 0;
+    this.updateFooter();
+    this.timer = setInterval(function () {
+        target = self.pagePlain();   // 스트리밍으로 같은 페이지가 길어질 수 있어 매번 갱신
+        if (self.shown >= target.length) { self.stopTimer(); return; }
+        self.shown++;
+        self.body.textContent = target.slice(0, self.shown);
+        scrollToBottom();
+    }, vn.speed);
+};
+
+// 타이핑 즉시 완료(현재 페이지 전체 표시) — 마크다운/지도/수식 렌더
+JarvisBubble.prototype.finishCurrent = function () {
+    this.stopTimer();
+    this.bubble.classList.remove('typing');
+    this.shown = this.pagePlain().length;
+    this.typedPage = this.cur;
+    // 페이지 마크다운을 HTML 로 렌더(완료 시점)
+    this.body.innerHTML = formatMessage(this.pages[this.cur] || '');
+    initMapsInElement(this.body);
+    this.updateFooter();
+    scrollToBottom();
+};
+
+JarvisBubble.prototype.stopTimer = function () {
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+};
+
+// 페이지 이동 (경계 검증)
+JarvisBubble.prototype.go = function (n) {
+    if (n < 0 || n >= this.pages.length) return;
+    this.cur = n;
+    this.shown = 0;
+    this.finishCurrent();   // 페이지 전환은 즉시 표시(타이핑 생략)
+};
+
+// 푸터(1/N + 버튼) 갱신
+JarvisBubble.prototype.updateFooter = function () {
+    var total = this.pages.length;
+    if (total <= 1) { this.footer.classList.add('is-hidden'); return; }
+    this.footer.classList.remove('is-hidden');
+    this.countEl.textContent = (this.cur + 1) + ' / ' + total;
+    this.prevBtn.disabled = (this.cur === 0);
+    this.nextBtn.disabled = (this.cur >= total - 1);
+    this.prevBtn.classList.toggle('is-hidden', this.cur === 0);
+    this.nextBtn.textContent = (this.cur >= total - 1) ? '끝' : '▼ 계속 보기';
+};
 
 // ─── Public API (Python → JS) ────────────────────────────────────────────────
 
 window.addUserMessage = function (htmlText, timestamp) {
-    // 사용자 발화는 대사창을 차지하지 않고 로그에만 남긴다.
+    // 사용자 발화는 우측 정렬 말풍선으로 추가하고 로그에도 남긴다.
+    var made = createMessageRow('user', htmlText, timestamp);
+    document.getElementById('chat-area').appendChild(made.row);
     appendLog('user', htmlText);
+    scrollToBottom();
 };
 
 window.addJarvisMessage = function (htmlText, timestamp) {
-    // 비스트리밍 1회 응답: 감정 태그 분리 후 대사창에 타자기로 출력 + 로그 기록.
+    // 비스트리밍 1회 응답: 감정 태그 분리 → 새 버블 → 페이지 분할 → 1페이지 타이핑.
     var ex = extractEmotion(htmlText);
-    finishTyping();
-    vn.target = toPlainText(ex.text);
-    vn.shown = 0;
-    showDialogue(vn.name);
-    var textEl = document.getElementById('vn-text');
-    if (textEl) textEl.textContent = '';
-    startTyping();
+    if (vn.active) vn.active.finishCurrent();   // 진행 중 버블이 있으면 마무리
+    var b = new JarvisBubble();
+    vn.active = b;
+    b.streaming = false;
+    b.setFull(ex.text, true);   // 마크다운 원문 전달(렌더는 finishCurrent 가 처리)
+    b.cur = 0;
+    b.shown = 0;
+    b.typeCurrent();
     appendLog('jarvis', ex.text);
     if (ex.emotion) setEmotion(ex.emotion);
+    scrollToBottom();
 };
 
 window.startJarvisStreaming = function (messageId) {
     state.streamingId = messageId;
     state.streamingBuffer = '';
-
-    finishTyping();
-    vn.target = '';
-    vn.shown = 0;
-    showDialogue(vn.name);
-    var textEl = document.getElementById('vn-text');
-    if (textEl) textEl.textContent = '';
-    // 로그 엔트리를 미리 만들어두고 스트리밍 동안 갱신한다.
-    vn.logSeededId = messageId;
-    state.streamingBubble = appendLog('jarvis', '');
+    if (vn.active) vn.active.finishCurrent();
+    var b = new JarvisBubble();
+    b.streaming = true;
+    vn.active = b;
+    state.streamingBubble = b;            // (호환 필드: 이제 버블 컨트롤러)
 };
 
 window.appendToStreaming = function (messageId, chunk) {
     if (state.streamingId !== messageId) return;
     state.streamingBuffer += chunk;
-    // 대사창: 끝에 걸친 감정 태그(부분 포함)를 가린 평문으로 타이핑.
+    var b = state.streamingBubble;
+    if (!b) return;
+    // 끝에 걸친 감정 태그(부분 포함)만 가린 마크다운 원문으로 페이지 재분할.
+    // 평문화/타이핑은 typeCurrent→pagePlain(toPlainTextFast)이 담당(매 청크 전체 marked 파싱 회피).
     var visible = stripPartialEmotionTag(state.streamingBuffer);
-    vn.target = toPlainText(visible);
-    if (!vn.timer && vn.shown < vn.target.length) startTyping();
-    // 로그: 부분 태그만 가린 채 실시간 렌더(완성 태그는 finish 에서 정리)
-    if (state.streamingBubble) {
-        var what = state.streamingBubble.querySelector('.what');
-        if (what) what.innerHTML = formatMessage(visible);
-        var body = document.getElementById('vn-log-body');
-        if (body) body.scrollTop = body.scrollHeight;
+    var oldPage = b.cur;
+    b.setFull(visible, true);   // streaming 중이면 cur 가 마지막 페이지로 점프할 수 있음
+    if (b.cur !== oldPage) {
+        // 페이지가 새로 생겨 점프 → 도는 타이머의 target 클로저가 옛 페이지를
+        //  가리키므로 반드시 멈추고 새 페이지로 재시작한다.
+        b.stopTimer();
+        b.typeCurrent();
+    } else if (!b.timer) {
+        // 같은 페이지에 새 글자가 추가됨 → 타이머가 멈춰 있으면 이어서 가동
+        b.typeCurrent();
     }
 };
 
 window.finishStreaming = function (messageId) {
     if (state.streamingId !== messageId) return;
-    // 감정 태그 분리(완성 태그 제거 + 감정값 확보)
+    var b = state.streamingBubble;
     var ex = extractEmotion(state.streamingBuffer);
-    // 대사창: 남은 글자 즉시 채워 마무리
-    vn.target = toPlainText(ex.text);
-    finishTyping();
-    // 로그: 태그 제거 + 지도 등 최종 렌더
-    if (state.streamingBubble) {
-        var what = state.streamingBubble.querySelector('.what');
-        if (what) {
-            what.innerHTML = formatMessage(ex.text);
-            initMapsInElement(what);
-        }
+    if (b) {
+        b.streaming = false;
+        b.setFull(ex.text, true);   // 마크다운 원문(태그 제거)
+        // 스트리밍 중 따라가던 마지막 페이지를 그대로 마무리 표시(setFull 이 cur 클램프).
+        // 사용자는 '이전' 버튼으로 1페이지부터 다시 볼 수 있다.
+        b.finishCurrent();
+        // 로그엔 전문(태그 제거) 기록
+        appendLog('jarvis', ex.text);
     }
     if (ex.emotion) setEmotion(ex.emotion);
     state.streamingId = null;
     state.streamingBuffer = '';
     state.streamingBubble = null;
-    vn.logSeededId = null;
 };
 
 // 대화 로그 패널 토글 (우측 상단 🗒 LOG 버튼)
@@ -545,38 +657,43 @@ window.setThinking = function (isThinking) {
     state.isThinking = isThinking;
     var indicator = document.getElementById('thinking-indicator');
     var sendBtn = document.getElementById('send-btn');
+    var dot = document.getElementById('status-dot');
+    var statusText = document.getElementById('status-text');
 
     if (isThinking) {
-        indicator.classList.remove('hidden');
-        sendBtn.disabled = true;
+        if (indicator) indicator.classList.remove('hidden');
+        if (sendBtn) sendBtn.disabled = true;
         document.body.classList.add('thinking');
-        document.getElementById('status-dot').className = 'dot-thinking';
-        document.getElementById('status-text').textContent = 'THINKING...';
+        if (dot) dot.className = 'dot-thinking';
+        if (statusText) statusText.textContent = 'THINKING...';
         scrollToBottom();
     } else {
-        indicator.classList.add('hidden');
-        sendBtn.disabled = false;
+        if (indicator) indicator.classList.add('hidden');
+        if (sendBtn) sendBtn.disabled = false;
         document.body.classList.remove('thinking');
         if (!state.isListening) {
-            document.getElementById('status-dot').className = 'dot-online';
-            document.getElementById('status-text').textContent = 'ONLINE';
+            if (dot) dot.className = 'dot-online';
+            if (statusText) statusText.textContent = 'ONLINE';
         }
     }
 };
 
 window.setListening = function (isListening) {
     state.isListening = isListening;
-    var btn = document.getElementById('btn-voice');
+    var btn = document.getElementById('btn-voice');     // 헤더 툴바 버튼
     var label = document.getElementById('voice-label');
+    var mic = document.getElementById('mic-btn');        // 입력바 마이크 버튼
 
     if (isListening) {
-        btn.classList.add('listening');
-        label.textContent = '음성 인식 중지';
+        if (btn) btn.classList.add('listening');
+        if (label) label.textContent = '음성 인식 중지';
+        if (mic) mic.classList.add('listening');
         document.getElementById('status-dot').className = 'dot-listening';
         document.getElementById('status-text').textContent = '음성 인식 중...';
     } else {
-        btn.classList.remove('listening');
-        label.textContent = '음성 인식 시작';
+        if (btn) btn.classList.remove('listening');
+        if (label) label.textContent = '음성 인식 시작';
+        if (mic) mic.classList.remove('listening');
         if (!state.isThinking) {
             document.getElementById('status-dot').className = 'dot-online';
             document.getElementById('status-text').textContent = 'ONLINE';
@@ -585,18 +702,11 @@ window.setListening = function (isListening) {
 };
 
 window.clearConversation = function () {
+    if (vn.active) { vn.active.stopTimer(); vn.active = null; }
     var chatArea = document.getElementById('chat-area');
     if (chatArea) chatArea.innerHTML = '';
-    // 대사창/로그 초기화
-    if (vn.timer) { clearInterval(vn.timer); vn.timer = null; }
-    vn.target = ''; vn.shown = 0; vn.logSeededId = null;
     var logBody = document.getElementById('vn-log-body');
     if (logBody) logBody.innerHTML = '';
-    // 대사창은 숨기지 않고(항상 표시) 본문만 비운다.
-    var dlg = document.getElementById('vn-dialogue');
-    if (dlg) dlg.classList.remove('typing', 'expanded', 'overflowing', 'has-text');
-    var textEl = document.getElementById('vn-text');
-    if (textEl) { textEl.textContent = ''; textEl.classList.remove('typing'); }
     state.streamingId = null;
     state.streamingBuffer = '';
     state.streamingBubble = null;
