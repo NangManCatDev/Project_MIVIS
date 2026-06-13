@@ -255,11 +255,11 @@ function createMessageRow(role, htmlContent, ts) {
     var row = document.createElement('div');
     row.className = 'message-row ' + (isUser ? 'user-row' : 'jarvis-row');
 
-    // 아바타 (JARVIS만)
-    if (!isUser) {
+    // 사용자만 좌/우 아바타. JARVIS 는 버블 내부 헤더(얼굴+이름+상태)로 대체.
+    if (isUser) {
         var avatar = document.createElement('div');
         avatar.className = 'avatar';
-        avatar.textContent = 'J';
+        avatar.textContent = '나';
         row.appendChild(avatar);
     }
 
@@ -279,12 +279,39 @@ function createMessageRow(role, htmlContent, ts) {
     if (isUser) {
         bubble.innerHTML = htmlContent;
     } else {
-        // JARVIS 버블: 본문(.page-body) — 길면 버블 내부에서 스크롤(CSS).
+        // JARVIS 버블 = 캐릭터 대사창: 헤더(얼굴+이름+상태) + 본문(.page-body)
+        var head = document.createElement('div');
+        head.className = 'bubble-head';
+        var face = document.createElement('img');
+        face.className = 'head-face';
+        face.src = 'chars/Yuuka_neutral.png';
+        face.alt = '';
+        var ident = document.createElement('div');
+        ident.className = 'head-ident';
+        var nm = document.createElement('span');
+        nm.className = 'head-name';
+        nm.textContent = (vn.charName || 'YUUKA');
+        var rl = document.createElement('span');
+        rl.className = 'head-role';
+        rl.textContent = 'OPERATOR';
+        ident.appendChild(nm);
+        ident.appendChild(rl);
+        var status = document.createElement('span');
+        status.className = 'head-status';
+        status.textContent = 'SPEAKING';
+        head.appendChild(face);
+        head.appendChild(ident);
+        head.appendChild(status);
+        bubble.appendChild(head);
+
         var body = document.createElement('div');
         body.className = 'page-body';
         body.innerHTML = htmlContent || '';
         bubble.appendChild(body);
+
         result.body = body;
+        result.face = face;
+        result.statusEl = status;
     }
 
     wrap.appendChild(bubble);
@@ -306,27 +333,36 @@ function scrollToBottom() {
 // 전체를 담고, 길어지면 버블이 상한 높이까지 늘어난 뒤 내부 스크롤(CSS)한다.
 
 var vn = {
-    name: 'JARVIS',          // 화자명
+    name: 'JARVIS',          // 로그용 화자명
+    charName: 'YUUKA',       // 대사창 헤더에 표시할 캐릭터명
     speed: 22,               // 타자기 글자당 ms (작을수록 빠름)
     active: null,            // 현재 타이핑 중인 JARVIS 버블 컨트롤러
+    emotion: 'neutral',      // 현재 캐릭터 감정(헤더 얼굴/큰 캐릭터 공유)
 };
+
+// 상태 라벨(헤더 배지)
+var VN_STATUS = { thinking: 'THINKING', speaking: 'SPEAKING', done: 'DONE', idle: 'IDLE' };
 
 // ── 캐릭터 감정 표정 ──────────────────────────────────────────────
 var VN_EMOTIONS = ['neutral','calm','talk','happy','smug','surprised','flustered','unamused','sad'];
 
-// 캐릭터 이미지 교체 (유효한 표정일 때만)
+// 캐릭터 이미지 교체 (유효한 표정일 때만) — 큰 캐릭터 + 활성 버블 헤더 얼굴 동기화
 function setEmotion(name) {
     if (!name || VN_EMOTIONS.indexOf(name) < 0) return;
-    var img = document.getElementById('vn-char');
-    if (!img) return;
+    vn.emotion = name;
     var next = 'chars/Yuuka_' + name + '.png';
-    if (img.getAttribute('src') === next) return;
-    // 살짝 페이드 후 교체
-    img.style.opacity = '0.35';
-    var pre = new Image();
-    pre.onload = function () { img.src = next; img.style.opacity = '1'; };
-    pre.onerror = function () { img.style.opacity = '1'; };
-    pre.src = next;
+    var img = document.getElementById('vn-char');
+    if (img && img.getAttribute('src') !== next) {
+        img.style.opacity = '0.35';
+        var pre = new Image();
+        pre.onload = function () { img.src = next; img.style.opacity = '1'; };
+        pre.onerror = function () { img.style.opacity = '1'; };
+        pre.src = next;
+    }
+    // 활성 버블 헤더의 작은 얼굴도 같은 표정으로
+    if (vn.active && vn.active.face && vn.active.face.getAttribute('src') !== next) {
+        vn.active.face.src = next;
+    }
 }
 
 // 완성된 [emotion:xxx] 태그를 텍스트에서 제거하고 감정값을 반환.
@@ -405,12 +441,24 @@ function JarvisBubble() {
     this.row = made.row;
     this.bubble = made.bubble;
     this.body = made.body;        // .page-body (타이핑/렌더 대상)
+    this.face = made.face;        // 헤더 작은 얼굴
+    this.statusEl = made.statusEl;// 헤더 상태 배지
     this.full = '';               // 전체 마크다운 원문(완료 렌더용)
     this.timer = null;
     this.shown = 0;
     this.streaming = false;
+    // 새 버블은 현재 감정 얼굴로 시작
+    if (this.face) this.face.src = 'chars/Yuuka_' + (vn.emotion || 'neutral') + '.png';
     document.getElementById('chat-area').appendChild(this.row);
 }
+
+// 헤더 상태 배지 변경 (thinking/speaking/done/idle)
+JarvisBubble.prototype.setStatus = function (key) {
+    if (!this.statusEl) return;
+    this.statusEl.textContent = VN_STATUS[key] || key;
+    this.statusEl.className = 'head-status status-' + key;
+    document.body.classList.toggle('speaking', key === 'speaking');
+};
 
 // 전체 마크다운 텍스트를 설정(스트리밍 중간/완료). 렌더는 type()/finish() 가 처리.
 JarvisBubble.prototype.setFull = function (mdText) {
@@ -427,6 +475,7 @@ JarvisBubble.prototype.type = function () {
     var self = this;
     this.stopTimer();
     this.bubble.classList.add('typing');
+    this.setStatus('speaking');
     var target = this.plain();
     if (this.shown > target.length) this.shown = 0;   // 내용이 줄면(드묾) 리셋
     this.timer = setInterval(function () {
@@ -438,10 +487,11 @@ JarvisBubble.prototype.type = function () {
     }, vn.speed);
 };
 
-// 타이핑 즉시 완료 → 마크다운/지도/수식 렌더
+// 타이핑 즉시 완료 → 마크다운/지도/수식 렌더 + 상태 DONE
 JarvisBubble.prototype.finish = function () {
     this.stopTimer();
     this.bubble.classList.remove('typing');
+    this.setStatus('done');
     this.shown = this.plain().length;
     this.body.innerHTML = formatMessage(this.full);
     initMapsInElement(this.body);
@@ -490,6 +540,7 @@ window.startJarvisStreaming = function (messageId) {
     if (vn.active) vn.active.finish();
     var b = new JarvisBubble();
     b.streaming = true;
+    b.setStatus('thinking');   // 첫 청크 전엔 생각 중
     vn.active = b;
     state.streamingBubble = b;            // (호환 필드: 이제 버블 컨트롤러)
 };
