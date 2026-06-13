@@ -26,6 +26,64 @@ def _detect_lang(s: str) -> str:
     return "ko"
 
 
+# 문장 끝 부호(한/영/일/중 공통). 이 부호 뒤에서 문장을 나눈다.
+_SENT_END = ".!?…。！？\n"
+
+
+def _count_words(s: str) -> int:
+    """대략적 단어 수. 공백 토큰 + CJK 글자수(공백이 없는 한/중/일 대비)의 절충.
+    공백으로 나뉜 토큰이 있으면 그 개수, CJK 위주로 공백이 거의 없으면 글자수/2 정도로 본다."""
+    toks = [t for t in s.split() if t.strip()]
+    cjk = sum(1 for c in s if 0x3040 <= ord(c) <= 0x9FFF or 0xAC00 <= ord(c) <= 0xD7A3)
+    # 공백 토큰 수와 'CJK 글자수/3' 중 큰 값 — 둘 다 너무 짧으면 짧은 문장으로 본다.
+    return max(len(toks), cjk // 3)
+
+
+def split_into_chunks(text: str, min_words: int = 6) -> List[str]:
+    """텍스트를 문장 단위로 끊되, 단어가 너무 적은(min_words 미만) 문장은 다음 문장과
+    합쳐 한 덩어리로 만든다. 합성기에 이미 적절히 묶인 덩어리를 넘겨 조각 수를 줄이고
+    조각 사이 빈 텀을 없애기 위함.
+
+    Returns:
+        합성 단위 문자열 리스트(각각 1개 이상의 문장). 빈 입력이면 빈 리스트.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+
+    # 1) 문장 끝 부호를 경계로 분할(부호는 앞 문장에 붙여 유지).
+    sentences: List[str] = []
+    buf = []
+    for ch in text:
+        buf.append(ch)
+        if ch in _SENT_END:
+            s = "".join(buf).strip()
+            if s:
+                sentences.append(s)
+            buf = []
+    tail = "".join(buf).strip()
+    if tail:
+        sentences.append(tail)
+    if not sentences:
+        return []
+
+    # 2) 짧은 문장을 인접 문장과 병합. 누적 덩어리가 min_words 를 넘으면 확정.
+    chunks: List[str] = []
+    cur = ""
+    for s in sentences:
+        cur = (cur + " " + s).strip() if cur else s
+        if _count_words(cur) >= min_words:
+            chunks.append(cur)
+            cur = ""
+    if cur:
+        # 마지막 자투리가 너무 짧으면 직전 덩어리에 흡수(혼자 떨어지면 텀이 생김).
+        if chunks and _count_words(cur) < min_words:
+            chunks[-1] = chunks[-1] + " " + cur
+        else:
+            chunks.append(cur)
+    return chunks
+
+
 def scan_tts_models(base_path: Optional[Path] = None) -> List[Dict[str, str]]:
     """
     TTS_Models 폴더에서 사용 가능한 모델 목록 스캔
@@ -641,42 +699,48 @@ class VoiceSynthesis:
                 
                 logger.debug(f"TTS 생성: text_lang={text_lang}, prompt_lang={prompt_lang}")
                 
-                # TTS 생성 (fragment 모드로 각 문장별로 순차 재생 - 최적화 설정)
-                req = {
-                    "text": text,
-                    "text_lang": text_lang,
-                    "ref_audio_path": self._ref_audio_path,
-                    "prompt_text": self._prompt_text,
-                    "prompt_lang": prompt_lang,
-                    "text_split_method": "cut5",
-                    "batch_size": 1,  # 첫 문장을 만들자마자 재생 → 첫 음성 지연 최소화
-                                      # (return_fragment 와 함께 문장 단위 스트리밍. 5는 첫 소리가 5문장 뒤로 밀림)
-                    "parallel_infer": True,  # 병렬 추론 명시적 활성화
-                    "return_fragment": True,  # 각 문장별로 오디오 반환
-                    "fragment_interval": 0.2,  # fragment 간 간격 감소 (0.3 → 0.2초)
-                    "streaming_mode": False,
-                }
-                
-                tts_generator = self._tts_pipeline.run(req)
+                # 문장 단위로 끊되 너무 짧은 문장은 병합해 덩어리(chunk)를 만든다.
+                # 합성기 내장 분할(cut5)은 짧은 조각을 너무 많이 만들어 조각마다 합성 대기
+                # (= 텀)가 생겼다. 우리가 적절히 묶은 덩어리를 cut0(분할 안 함)로 넘겨
+                # 조각 수를 줄이고, 합성 시간 동안 재생이 끊기지 않게 한다.
+                chunks = split_into_chunks(text, min_words=6) or [text]
+                logger.debug(f"TTS 덩어리 {len(chunks)}개로 분할")
 
-                # 재생 큐 생성 (fragment를 저장)
+                # 재생 큐 생성 (덩어리 오디오를 저장)
                 play_queue = queue.Queue()
 
                 def generate_fragments():
-                    """Generator에서 fragment를 받아서 큐에 넣는 스레드"""
+                    """덩어리를 순서대로 합성해 큐에 넣는 스레드.
+                    각 덩어리는 cut0(추가 분할 없음)로 통째 합성 → 덩어리당 오디오 1개."""
                     try:
                         fragment_count = 0
-                        for frag_sr, audio_fragment in tts_generator:
+                        for chunk in chunks:
                             if self._interrupt.is_set():   # barge-in — 생성 중단
                                 break
-                            fragment_count += 1
-                            logger.debug(f"TTS fragment {fragment_count} 생성 완료 (길이: {len(audio_fragment)/frag_sr:.2f}초)")
-                            play_queue.put((frag_sr, audio_fragment, fragment_count))
+                            req = {
+                                "text": chunk,
+                                "text_lang": _detect_lang(chunk),
+                                "ref_audio_path": self._ref_audio_path,
+                                "prompt_text": self._prompt_text,
+                                "prompt_lang": prompt_lang,
+                                "text_split_method": "cut0",  # 우리가 이미 묶었으므로 더 쪼개지 않음
+                                "batch_size": 1,
+                                "parallel_infer": True,
+                                "return_fragment": False,     # 덩어리 단위로 한 번에 반환
+                                "fragment_interval": 0.2,
+                                "streaming_mode": False,
+                            }
+                            for frag_sr, audio_fragment in self._tts_pipeline.run(req):
+                                if self._interrupt.is_set():
+                                    break
+                                fragment_count += 1
+                                logger.debug(f"TTS 덩어리 {fragment_count} 생성 완료 (길이: {len(audio_fragment)/frag_sr:.2f}초)")
+                                play_queue.put((frag_sr, audio_fragment, fragment_count))
 
                         play_queue.put(None)  # 종료 신호
-                        logger.info(f"TTS fragment 생성 완료 (총 {fragment_count}개)")
+                        logger.info(f"TTS 덩어리 생성 완료 (총 {fragment_count}개)")
                     except Exception as e:
-                        logger.error(f"TTS fragment 생성 오류: {e}")
+                        logger.error(f"TTS 덩어리 생성 오류: {e}")
                         play_queue.put(None)
 
                 def play_fragments():
