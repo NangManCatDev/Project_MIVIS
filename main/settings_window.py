@@ -449,7 +449,51 @@ class SettingsWindow:
             style='Jarvis.TCombobox'
         )
         language_combo.pack(anchor='w', pady=(0, 15))
-        
+
+        # ── 캐릭터 프리셋 선택 (이미지+프롬프트+TTS 묶음) ──
+        from .character_manager import CharacterManager
+        self._char_presets = CharacterManager().scan()
+        char_names = [c["name"] for c in self._char_presets]
+        # character_var 는 항상 생성한다(콤보가 안 보여도 _on_save 가 안전하게 읽도록).
+        ui_cfg = self.current_config.get("ui", {})
+        cur_char = ui_cfg.get("character", "")
+        # 유효한 값만 채택: 스캔된 캐릭터 중 현재값 → 첫 캐릭터 → 빈 문자열
+        if char_names:
+            init_char = cur_char if cur_char in char_names else char_names[0]
+        else:
+            init_char = ""
+        self.character_var = tk.StringVar(value=init_char)
+        if char_names:
+            char_label = tk.Label(
+                inner,
+                text="캐릭터:",
+                bg=COLORS['bg_panel'],
+                fg=COLORS['text_primary'],
+                font=('Consolas', 10),
+                anchor='w'
+            )
+            char_label.pack(anchor='w', pady=(0, 5))
+            char_combo = ttk.Combobox(
+                inner,
+                textvariable=self.character_var,
+                values=char_names,
+                state="readonly",
+                width=20,
+                font=('Consolas', 10),
+                style='Jarvis.TCombobox'
+            )
+            char_combo.pack(anchor='w', pady=(0, 5))
+
+            char_hint = tk.Label(
+                inner,
+                text="(선택 시 화면 캐릭터·시스템 프롬프트·TTS 음성이 함께 바뀝니다)",
+                bg=COLORS['bg_panel'],
+                fg=COLORS['text_secondary'],
+                font=('Consolas', 8),
+                anchor='w'
+            )
+            char_hint.pack(anchor='w', pady=(0, 15))
+
         # TTS 타입 선택
         tts_type_label = tk.Label(
             inner,
@@ -1773,11 +1817,18 @@ class SettingsWindow:
                     "language": self.language_var.get()
                 },
                 "tts": tts_config,
+                # ui 는 기존 키(gui_backend/display_mode 등)를 보존하기 위해 병합한다.
                 "ui": {
+                    **self.current_config.get("ui", {}),
                     "window_width": int(self.width_var.get()),
                     "window_height": int(self.height_var.get()),
                     "main_display": int(self.main_display_combo.current()) if hasattr(self, 'main_display_combo') else 0,
                     "visualize_display": int(self.visualize_display_combo.current()) if hasattr(self, 'visualize_display_combo') else 1,
+                    # 캐릭터 프리셋(이미지+프롬프트+TTS). app 이 이 값으로 프롬프트/TTS 를 동기화.
+                    "character": (
+                        self.character_var.get() if hasattr(self, 'character_var')
+                        else self.current_config.get("ui", {}).get("character", "Yuuka")
+                    ),
                 }
             }
             

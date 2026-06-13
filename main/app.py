@@ -19,6 +19,7 @@ import os
 from .voice import VoiceRecognition, VoiceSynthesis
 from .llm_client import create_llm_client, LLMClient
 from .prompt_manager import PromptManager
+from .character_manager import CharacterManager
 from .conversation_state_tracker import ConversationStateTracker
 from .user_mode import UserModeManager
 from .utterance_decision_engine import UtteranceDecisionEngine, UtteranceRequest
@@ -116,7 +117,10 @@ class JarvisApp:
         else:
             self.config_path = p
         self.config = self._load_config()
-        
+
+        # 캐릭터 프리셋 관리자(이미지+프롬프트+TTS 묶음). config 의 ui.character 가 활성 캐릭터.
+        self.character_manager = CharacterManager()
+
         # 로깅 설정 (이미 설정되어 있으면 건너뛰기)
         if not logging.getLogger().handlers:
             logging.basicConfig(
@@ -209,7 +213,8 @@ class JarvisApp:
             },
             "ui": {
                 "window_width": 1000,
-                "window_height": 700
+                "window_height": 700,
+                "character": "Yuuka"
             },
             "unity": {
                 "enabled": False,
@@ -369,6 +374,10 @@ class JarvisApp:
         _services_ready 를 set 하여 로딩 코디네이터가 무한 대기하지 않도록 한다.
         """
         try:
+            # 활성 캐릭터 프리셋을 config(프롬프트/TTS)에 먼저 반영 — TTS·LLM 초기화가
+            # 캐릭터가 가리키는 system_prompt / model_path 를 쓰도록.
+            self._apply_character_to_config()
+
             # 음성 인식 초기화
             if self.config.get("voice", {}).get("enabled", True):
                 self.voice_recognition = VoiceRecognition()
@@ -420,6 +429,9 @@ class JarvisApp:
             if UNITY_AVAILABLE:
                 self._initialize_unity()
 
+            # 화면 캐릭터 프리셋 전달(준비 전이면 GUI 큐에 쌓였다 플러시됨)
+            self._push_character_to_gui()
+
             self.logger.info("서비스 초기화 완료")
         except Exception as e:
             self.logger.error(f"서비스 초기화 실패: {e}", exc_info=True)
@@ -430,6 +442,51 @@ class JarvisApp:
         """무거운 서비스 초기화 완료 대기. 완료(또는 실패)되면 True."""
         return self._services_ready.wait(timeout)
     
+    def _active_character(self) -> Optional[Dict[str, Any]]:
+        """config 의 ui.character 로 활성 캐릭터 프리셋 로드(없으면 None)."""
+        name = (self.config.get("ui", {}) or {}).get("character", "")
+        if not name:
+            return None
+        return self.character_manager.load(name)
+
+    def _apply_character_to_config(self) -> None:
+        """활성 캐릭터 프리셋을 config 의 llm.system_prompt / tts.model_path 에 반영.
+        캐릭터가 단일 진실원본 — 프리셋이 가리키는 프롬프트/TTS 모델로 동기화한다.
+        (프리셋에 값이 없으면 기존 config 값을 유지하되, 누락을 로그로 알린다.)"""
+        preset = self._active_character()
+        if not preset:
+            return
+        if preset.get("prompt"):
+            self.config.setdefault("llm", {})["system_prompt"] = preset["prompt"]
+        else:
+            self.logger.warning(
+                f"캐릭터 '{preset['name']}' 프리셋에 prompt 가 없어 기존 system_prompt 를 유지합니다."
+            )
+        if preset.get("ttsModel"):
+            # TTS_Models/<ttsModel> 상대경로로 변환
+            self.config.setdefault("tts", {})["model_path"] = f"TTS_Models/{preset['ttsModel']}"
+        else:
+            self.logger.warning(
+                f"캐릭터 '{preset['name']}' 프리셋에 ttsModel 이 없어 기존 tts.model_path 를 유지합니다."
+            )
+
+    def _push_character_to_gui(self) -> None:
+        """화면(JS)에 캐릭터 프리셋 전달 — 이미지 베이스/이름/표정 교체."""
+        preset = self._active_character()
+        if not preset or not self.gui or not hasattr(self.gui, "set_character"):
+            return
+        try:
+            self.gui.set_character({
+                "name": preset["name"],
+                "displayName": preset["displayName"],
+                "role": preset.get("role", "OPERATOR"),
+                "imageBase": preset["imageBase"],
+                "emotions": preset["emotions"],
+                "default": preset["default"],
+            })
+        except Exception as e:
+            self.logger.warning(f"캐릭터 화면 적용 실패: {e}")
+
     def _load_system_prompt(self, prompt_name: str) -> str:
         """시스템 프롬프트 로드"""
         prompt_manager = PromptManager()
@@ -1349,14 +1406,22 @@ class JarvisApp:
     def _on_settings_save(self, new_config: Dict[str, Any]):
         """설정 저장 콜백"""
         try:
-            # 설정 파일 저장
             import json
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                json.dump(new_config, f, indent=4, ensure_ascii=False)
-            
             # 현재 설정 업데이트
             self.config = new_config
-            
+
+            # 활성 캐릭터 프리셋을 config(프롬프트/TTS)에 먼저 반영한 뒤 저장한다.
+            # (설정창이 ui.character 만 바꿔도 프롬프트·TTS 가 따라오고, 그 동기화 결과가
+            #  디스크에도 남아 재시작 시 짝이 어긋나지 않도록.)
+            self._apply_character_to_config()
+
+            # 캐릭터 반영이 끝난 최종 config 를 디스크에 저장
+            with open(self.config_path, 'w', encoding='utf-8') as f:
+                json.dump(self.config, f, indent=4, ensure_ascii=False)
+
+            # 화면 캐릭터 전달
+            self._push_character_to_gui()
+
             # LLM 클라이언트 재초기화
             llm_config = self.config.get("llm", {})
             api_key = llm_config.get("api_key", "")

@@ -103,6 +103,8 @@ ENV/
 *.json
 # 예외: BDI 프롬프트 튜터의 단원 매니페스트는 코드 실행에 필요한 데이터(비밀 아님)
 !BDI_edu/knowledge/_manifest.json
+# 예외: 캐릭터 프리셋 정의(비밀 아님, 캐릭터 로드에 필요)
+!main/static/characters/**/preset.json
 
 *.log
 logs/

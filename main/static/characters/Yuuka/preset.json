@@ -1,0 +1,8 @@
+{
+  "displayName": "YUUKA",
+  "role": "OPERATOR",
+  "prompt": "yuuka",
+  "ttsModel": "Yuuka",
+  "emotions": ["neutral", "calm", "talk", "happy", "smug", "surprised", "flustered", "unamused", "sad"],
+  "default": "neutral"
+}

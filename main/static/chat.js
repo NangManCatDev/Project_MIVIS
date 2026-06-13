@@ -291,7 +291,7 @@ function createMessageRow(role, htmlContent, ts) {
             '<span class="vn-circuit"></span>' +
             '<div class="bubble-head">' +
                 '<span class="head-face-frame">' +
-                    '<img class="head-face" src="chars/Yuuka_neutral.png" alt="">' +
+                    '<img class="head-face" src="' + charImg(vn.emotion) + '" alt="">' +
                 '</span>' +
                 '<div class="head-ident">' +
                     '<span class="head-name">' + escapeHtml(charName) + '</span>' +
@@ -333,7 +333,9 @@ function scrollToBottom() {
 
 var vn = {
     name: 'JARVIS',          // 로그용 화자명
-    charName: 'YUUKA',       // 대사창 헤더에 표시할 캐릭터명
+    charName: 'YUUKA',       // 대사창 헤더에 표시할 캐릭터명(displayName)
+    charDir: 'characters/Yuuka',  // 이미지 베이스 경로(static 기준 상대). setCharacter 가 교체.
+    emotions: ['neutral','calm','talk','happy','smug','surprised','flustered','unamused','sad'],
     speed: 22,               // 타자기 글자당 ms (작을수록 빠름)
     active: null,            // 현재 타이핑 중인 JARVIS 버블 컨트롤러
     emotion: 'neutral',      // 현재 캐릭터 감정(헤더 얼굴/큰 캐릭터 공유)
@@ -342,14 +344,18 @@ var vn = {
 // 상태 라벨(헤더 배지)
 var VN_STATUS = { thinking: 'THINKING', speaking: 'RESPONDING', done: 'DONE', idle: 'IDLE' };
 
-// ── 캐릭터 감정 표정 ──────────────────────────────────────────────
-var VN_EMOTIONS = ['neutral','calm','talk','happy','smug','surprised','flustered','unamused','sad'];
+// 현재 캐릭터의 표정 이미지 경로. 보유 표정이 아니면 default(또는 neutral)로 폴백.
+function charImg(emotion) {
+    var e = (vn.emotions.indexOf(emotion) >= 0) ? emotion
+          : (vn.emotions.indexOf('neutral') >= 0 ? 'neutral' : (vn.emotions[0] || 'neutral'));
+    return vn.charDir + '/' + e + '.png';
+}
 
 // 캐릭터 이미지 교체 (유효한 표정일 때만) — 큰 캐릭터 + 활성 버블 헤더 얼굴 동기화
 function setEmotion(name) {
-    if (!name || VN_EMOTIONS.indexOf(name) < 0) return;
+    if (!name || vn.emotions.indexOf(name) < 0) return;
     vn.emotion = name;
-    var next = 'chars/Yuuka_' + name + '.png';
+    var next = charImg(name);
     var img = document.getElementById('vn-char');
     if (img && img.getAttribute('src') !== next) {
         img.style.opacity = '0.35';
@@ -363,6 +369,26 @@ function setEmotion(name) {
         vn.active.face.src = next;
     }
 }
+
+// 캐릭터 프리셋 전환 (Python set_character → 이미지 베이스/이름/표정 교체).
+// preset: { name, displayName, charDir|imageBase, emotions[], default } 또는 문자열(폴더명).
+window.setCharacter = function (preset) {
+    if (!preset) return;
+    if (typeof preset === 'string') preset = { name: preset, imageBase: 'characters/' + preset };
+    vn.charName = preset.displayName || (preset.name ? preset.name.toUpperCase() : vn.charName);
+    vn.charDir = preset.charDir || preset.imageBase || ('characters/' + (preset.name || ''));
+    if (Array.isArray(preset.emotions) && preset.emotions.length) vn.emotions = preset.emotions;
+    vn.emotion = preset['default'] || (vn.emotions.indexOf('neutral') >= 0 ? 'neutral' : vn.emotions[0]);
+    // 큰 캐릭터 이미지 즉시 교체
+    var img = document.getElementById('vn-char');
+    if (img) img.src = charImg(vn.emotion);
+    // 활성 버블 헤더(있으면)도 갱신
+    if (vn.active) {
+        if (vn.active.face) vn.active.face.src = charImg(vn.emotion);
+        var nm = vn.active.bubble && vn.active.bubble.querySelector('.head-name');
+        if (nm) nm.textContent = vn.charName;
+    }
+};
 
 // 완성된 [emotion:xxx] 태그를 텍스트에서 제거하고 감정값을 반환.
 // 반환: { text: 태그 제거된 본문, emotion: 값|null }
@@ -448,7 +474,7 @@ function JarvisBubble() {
     this.shown = 0;
     this.streaming = false;
     // 새 버블은 현재 감정 얼굴로 시작
-    if (this.face) this.face.src = 'chars/Yuuka_' + (vn.emotion || 'neutral') + '.png';
+    if (this.face) this.face.src = charImg(vn.emotion);
     // '더 읽기' 클릭 → 본문 아래로 한 화면 스크롤
     var self = this;
     if (this.readMore) {

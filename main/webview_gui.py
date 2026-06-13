@@ -592,6 +592,15 @@ class JarvisWebGUI:
         safe = _js_str(message)
         self._call_js(f"addJarvisMessage({safe})")
 
+    def set_character(self, preset: Dict[str, Any]):
+        """화면 캐릭터 프리셋 전환(이미지 베이스/이름/표정). preset 은 dict."""
+        try:
+            payload = json.dumps(preset, ensure_ascii=False)
+        except Exception as e:
+            logger.warning("set_character: preset 직렬화 불가 — 무시: %s", e)
+            return
+        self._call_js(f"setCharacter({payload})")
+
     def start_jarvis_message_streaming(self):
         """스트리밍 JARVIS 메시지 시작"""
         msg_id = str(uuid.uuid4())[:8]

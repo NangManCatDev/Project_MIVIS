@@ -207,6 +207,15 @@ class JarvisWsGUI:
     def add_jarvis_message(self, message: str):
         self._send("addJarvisMessage", message)
 
+    def set_character(self, preset: dict):
+        """화면 캐릭터 프리셋 전환(이미지 베이스/이름/표정). preset 은 JSON 직렬화 가능 dict."""
+        try:
+            json.dumps(preset, ensure_ascii=False)   # 직렬화 가능성 사전 검증
+        except Exception as e:
+            logger.warning("set_character: preset 직렬화 불가 — 무시: %s", e)
+            return
+        self._send("setCharacter", preset)
+
     def start_jarvis_message_streaming(self):
         self._streaming_id = str(uuid.uuid4())[:8]
         self._send("startJarvisStreaming", self._streaming_id)
