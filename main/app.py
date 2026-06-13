@@ -473,7 +473,11 @@ class JarvisApp:
             # 무효이므로 자동(최신)으로 리셋한다. (같은 폴더 + 미명시면 기존 수동 선택 유지.)
             preset_gpt = preset.get("gptFile")
             preset_sovits = preset.get("sovitsFile")
-            folder_changed = tts.get("model_path") != new_mp
+            # 경로 구분자(/ vs \) 차이를 무시하고 비교 — scan_tts_models 는 Windows 에서
+            # 백슬래시(TTS_Models\Yuuka)로 저장하는데 new_mp 는 슬래시라, 단순 != 로 비교하면
+            # 같은 폴더인데도 folder_changed=True 가 되어 사용자가 고른 gpt/sovits 가 리셋된다.
+            cur_mp = tts.get("model_path") or ""
+            folder_changed = os.path.normpath(cur_mp) != os.path.normpath(new_mp) if cur_mp else True
             if preset_gpt is not None or preset_sovits is not None:
                 tts["gpt_file"] = preset_gpt or ""
                 tts["sovits_file"] = preset_sovits or ""
