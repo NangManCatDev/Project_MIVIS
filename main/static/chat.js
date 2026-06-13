@@ -287,60 +287,258 @@ function scrollToBottom() {
     area.scrollTop = area.scrollHeight;
 }
 
+// ═══════════════ 비주얼노벨 대화 UI ═══════════════
+// Python → JS 계약(addUserMessage/addJarvisMessage/스트리밍)은 그대로 두고,
+// 출력만 하단 대사창(타자기 효과) + 우측 상단 대화 로그로 바꾼다.
+
+var vn = {
+    name: 'JARVIS',          // 대사창에 표시할 화자명
+    target: '',              // 타이핑으로 도달할 목표 텍스트(평문)
+    shown: 0,                // 현재까지 표시된 글자 수
+    timer: null,             // 타자기 setInterval 핸들
+    speed: 28,               // 글자당 ms (작을수록 빠름)
+    logSeededId: null,       // 스트리밍 로그 엔트리(완료 시 갱신용)
+};
+
+// ── 캐릭터 감정 표정 ──────────────────────────────────────────────
+var VN_EMOTIONS = ['neutral','calm','talk','happy','smug','surprised','flustered','unamused','sad'];
+
+// 캐릭터 이미지 교체 (유효한 표정일 때만)
+function setEmotion(name) {
+    if (!name || VN_EMOTIONS.indexOf(name) < 0) return;
+    var img = document.getElementById('vn-char');
+    if (!img) return;
+    var next = 'chars/Yuuka_' + name + '.png';
+    if (img.getAttribute('src') === next) return;
+    // 살짝 페이드 후 교체
+    img.style.opacity = '0.35';
+    var pre = new Image();
+    pre.onload = function () { img.src = next; img.style.opacity = '1'; };
+    pre.onerror = function () { img.style.opacity = '1'; };
+    pre.src = next;
+}
+
+// 완성된 [emotion:xxx] 태그를 텍스트에서 제거하고 감정값을 반환.
+// 반환: { text: 태그 제거된 본문, emotion: 값|null }
+function extractEmotion(text) {
+    var emotion = null;
+    var cleaned = (text || '').replace(/\[emotion:\s*([a-zA-Z]+)\s*\]/g, function (m, e) {
+        emotion = e.toLowerCase();
+        return '';
+    });
+    return { text: cleaned, emotion: emotion };
+}
+
+// 스트리밍 중 표시용: 끝에 걸친 '부분 태그'(예: '[', '[emo', '[emotion:hap')를
+// 잘라내 화면에 깜빡이지 않게 한다. 완성 태그는 extractEmotion 이 따로 처리.
+// 태그는 답변 맨 끝에만 오므로, 끝에서 '[emotion:...' 형태로 자라는 중인 조각만 가린다.
+function stripPartialEmotionTag(text) {
+    if (!text) return text;
+    // 완성 태그 먼저 제거
+    text = text.replace(/\[emotion:\s*[a-zA-Z]+\s*\]/g, '');
+    // 끝에서 형성 중인 부분 태그를 가린다. 닫히지 않은 마지막 '[...' 조각이
+    //  '[emotion:' 또는 '[emotion:<글자들>' 의 접두사이면 미완성 태그로 보고 잘라낸다.
+    var m = text.match(/\[[^\]]*$/);   // 마지막 '['부터 끝까지 (']' 없음)
+    if (m) {
+        var frag = m[0].toLowerCase();          // 예: '[', '[emo', '[emotion:hap'
+        var head = '[emotion:';
+        var isPrefix =
+            head.indexOf(frag) === 0 ||         // frag 가 '[emotion:' 의 접두사
+            (frag.indexOf(head) === 0 && /^[a-z]*$/.test(frag.slice(head.length))); // '[emotion:글자'
+        if (isPrefix) text = text.slice(0, m.index);
+    }
+    return text;
+}
+
+// HTML/마크다운을 대사창용 평문으로 변환 (타자기는 글자 단위라 평문 필요)
+function toPlainText(text) {
+    if (!text) return '';
+    var html = formatMessage(text);
+    var tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    return (tmp.textContent || tmp.innerText || '').trim();
+}
+
+// 대화 로그에 한 줄 추가. 반환: 생성된 엔트리 element (스트리밍 갱신용)
+function appendLog(role, rawText) {
+    var body = document.getElementById('vn-log-body');
+    if (!body) return null;
+    var entry = document.createElement('div');
+    entry.className = 'vn-log-entry ' + (role === 'user' ? 'user' : 'jarvis');
+    var who = document.createElement('span');
+    who.className = 'who';
+    who.textContent = (role === 'user' ? '나' : vn.name) + ':';
+    var what = document.createElement('span');
+    what.className = 'what';
+    what.innerHTML = formatMessage(rawText);
+    initMapsInElement(what);
+    entry.appendChild(who);
+    entry.appendChild(what);
+    body.appendChild(entry);
+    body.scrollTop = body.scrollHeight;
+    return entry;
+}
+
+function showDialogue(name) {
+    var box = document.getElementById('vn-dialogue');
+    var nameEl = document.getElementById('vn-name');
+    if (nameEl) nameEl.textContent = name || vn.name;
+    if (box) {
+        box.classList.remove('hidden');
+        // 새 대사는 항상 접힌 상태로 시작
+        box.classList.remove('expanded', 'overflowing', 'has-text');
+        var more = document.getElementById('vn-more');
+        if (more) more.textContent = '▼ 더보기';
+    }
+}
+
+// 접힌 상태에서 내용이 넘치는지 검사 → '더보기' 버튼 노출 여부 갱신.
+// 접혀 있을 때는 항상 최신(아래) 텍스트가 보이도록 스크롤한다.
+function refreshOverflow() {
+    var box = document.getElementById('vn-dialogue');
+    var textEl = document.getElementById('vn-text');
+    if (!box || !textEl) return;
+    var overflowing = textEl.scrollHeight > textEl.clientHeight + 2;
+    box.classList.toggle('overflowing', overflowing);
+    if (!box.classList.contains('expanded')) {
+        // 접힘: 타자기가 진행되는 최신 줄을 항상 보이게
+        textEl.scrollTop = textEl.scrollHeight;
+    }
+}
+
+// '▼ 더보기 / ▲ 접기' 토글
+window.toggleDialogueExpand = function () {
+    var box = document.getElementById('vn-dialogue');
+    var textEl = document.getElementById('vn-text');
+    var more = document.getElementById('vn-more');
+    if (!box) return;
+    var expanded = box.classList.toggle('expanded');
+    if (more) more.textContent = expanded ? '▲ 접기' : '▼ 더보기';
+    if (textEl) textEl.scrollTop = expanded ? 0 : textEl.scrollHeight;
+};
+
+// 타자기: vn.target 까지 한 글자씩 vn-text 에 채운다.
+function startTyping() {
+    var textEl = document.getElementById('vn-text');
+    var box = document.getElementById('vn-dialogue');
+    if (!textEl) return;
+    if (vn.timer) { clearInterval(vn.timer); vn.timer = null; }
+    textEl.classList.add('typing');
+    if (box) box.classList.add('typing', 'has-text');
+    vn.timer = setInterval(function () {
+        if (vn.shown >= vn.target.length) {
+            // 더 채울 글자가 없으면 (스트리밍 진행 중이면 대기) 멈춘다
+            clearInterval(vn.timer);
+            vn.timer = null;
+            return;
+        }
+        vn.shown++;
+        textEl.textContent = vn.target.slice(0, vn.shown);
+        refreshOverflow();
+    }, vn.speed);
+}
+
+// 타이핑 완료 처리 (커서/인디케이터 정리, 전체 즉시 표시)
+function finishTyping() {
+    var textEl = document.getElementById('vn-text');
+    var box = document.getElementById('vn-dialogue');
+    if (vn.timer) { clearInterval(vn.timer); vn.timer = null; }
+    if (textEl) {
+        textEl.textContent = vn.target;
+        textEl.classList.remove('typing');
+    }
+    if (box) box.classList.remove('typing');
+    vn.shown = vn.target.length;
+    refreshOverflow();
+}
+
 // ─── Public API (Python → JS) ────────────────────────────────────────────────
 
 window.addUserMessage = function (htmlText, timestamp) {
-    var ts = timestamp || getTimestamp();
-    var result = createMessageRow('user', htmlText, ts);
-    document.getElementById('chat-area').appendChild(result.row);
-    scrollToBottom();
+    // 사용자 발화는 대사창을 차지하지 않고 로그에만 남긴다.
+    appendLog('user', htmlText);
 };
 
 window.addJarvisMessage = function (htmlText, timestamp) {
-    var ts = timestamp || getTimestamp();
-    var formatted = formatMessage(htmlText);
-    var result = createMessageRow('jarvis', formatted, ts);
-    var chatArea = document.getElementById('chat-area');
-    chatArea.appendChild(result.row);
-    initMapsInElement(result.bubble);
-    scrollToBottom();
+    // 비스트리밍 1회 응답: 감정 태그 분리 후 대사창에 타자기로 출력 + 로그 기록.
+    var ex = extractEmotion(htmlText);
+    finishTyping();
+    vn.target = toPlainText(ex.text);
+    vn.shown = 0;
+    showDialogue(vn.name);
+    var textEl = document.getElementById('vn-text');
+    if (textEl) textEl.textContent = '';
+    startTyping();
+    appendLog('jarvis', ex.text);
+    if (ex.emotion) setEmotion(ex.emotion);
 };
 
 window.startJarvisStreaming = function (messageId) {
     state.streamingId = messageId;
     state.streamingBuffer = '';
 
-    var ts = getTimestamp();
-    var result = createMessageRow('jarvis', '', ts);
-    result.bubble.classList.add('streaming-cursor');
-    result.bubble.setAttribute('data-streaming-id', messageId);
-
-    document.getElementById('chat-area').appendChild(result.row);
-    state.streamingBubble = result.bubble;
-    scrollToBottom();
+    finishTyping();
+    vn.target = '';
+    vn.shown = 0;
+    showDialogue(vn.name);
+    var textEl = document.getElementById('vn-text');
+    if (textEl) textEl.textContent = '';
+    // 로그 엔트리를 미리 만들어두고 스트리밍 동안 갱신한다.
+    vn.logSeededId = messageId;
+    state.streamingBubble = appendLog('jarvis', '');
 };
 
 window.appendToStreaming = function (messageId, chunk) {
     if (state.streamingId !== messageId) return;
     state.streamingBuffer += chunk;
+    // 대사창: 끝에 걸친 감정 태그(부분 포함)를 가린 평문으로 타이핑.
+    var visible = stripPartialEmotionTag(state.streamingBuffer);
+    vn.target = toPlainText(visible);
+    if (!vn.timer && vn.shown < vn.target.length) startTyping();
+    // 로그: 부분 태그만 가린 채 실시간 렌더(완성 태그는 finish 에서 정리)
     if (state.streamingBubble) {
-        state.streamingBubble.innerHTML = formatMessage(state.streamingBuffer);
-        scrollToBottom();
+        var what = state.streamingBubble.querySelector('.what');
+        if (what) what.innerHTML = formatMessage(visible);
+        var body = document.getElementById('vn-log-body');
+        if (body) body.scrollTop = body.scrollHeight;
     }
 };
 
 window.finishStreaming = function (messageId) {
     if (state.streamingId !== messageId) return;
+    // 감정 태그 분리(완성 태그 제거 + 감정값 확보)
+    var ex = extractEmotion(state.streamingBuffer);
+    // 대사창: 남은 글자 즉시 채워 마무리
+    vn.target = toPlainText(ex.text);
+    finishTyping();
+    // 로그: 태그 제거 + 지도 등 최종 렌더
     if (state.streamingBubble) {
-        state.streamingBubble.classList.remove('streaming-cursor');
-        // 최종 렌더링 (지도 포함)
-        state.streamingBubble.innerHTML = formatMessage(state.streamingBuffer);
-        initMapsInElement(state.streamingBubble);
-        scrollToBottom();
+        var what = state.streamingBubble.querySelector('.what');
+        if (what) {
+            what.innerHTML = formatMessage(ex.text);
+            initMapsInElement(what);
+        }
     }
+    if (ex.emotion) setEmotion(ex.emotion);
     state.streamingId = null;
     state.streamingBuffer = '';
     state.streamingBubble = null;
+    vn.logSeededId = null;
+};
+
+// 대화 로그 패널 토글 (우측 상단 🗒 LOG 버튼)
+window.toggleConversationLog = function () {
+    var panel = document.getElementById('vn-log-panel');
+    var toggle = document.getElementById('vn-log-toggle');
+    if (!panel) return;
+    var willShow = panel.classList.contains('hidden');
+    panel.classList.toggle('hidden', !willShow);
+    // 패널이 열리면 토글 버튼은 숨겨 겹침 방지 (패널 안 ✕ 로 닫음)
+    if (toggle) toggle.style.display = willShow ? 'none' : '';
+    if (willShow) {
+        var body = document.getElementById('vn-log-body');
+        if (body) body.scrollTop = body.scrollHeight;
+    }
 };
 
 window.setThinking = function (isThinking) {
@@ -387,7 +585,18 @@ window.setListening = function (isListening) {
 };
 
 window.clearConversation = function () {
-    document.getElementById('chat-area').innerHTML = '';
+    var chatArea = document.getElementById('chat-area');
+    if (chatArea) chatArea.innerHTML = '';
+    // 대사창/로그 초기화
+    if (vn.timer) { clearInterval(vn.timer); vn.timer = null; }
+    vn.target = ''; vn.shown = 0; vn.logSeededId = null;
+    var logBody = document.getElementById('vn-log-body');
+    if (logBody) logBody.innerHTML = '';
+    // 대사창은 숨기지 않고(항상 표시) 본문만 비운다.
+    var dlg = document.getElementById('vn-dialogue');
+    if (dlg) dlg.classList.remove('typing', 'expanded', 'overflowing', 'has-text');
+    var textEl = document.getElementById('vn-text');
+    if (textEl) { textEl.textContent = ''; textEl.classList.remove('typing'); }
     state.streamingId = null;
     state.streamingBuffer = '';
     state.streamingBubble = null;

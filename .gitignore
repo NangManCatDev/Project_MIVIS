@@ -134,3 +134,6 @@ electron/node_modules/
 # 교재 원본/슬라이스 (대용량 PDF — 커밋 금지)
 BDI_edu/textbook_inbox/
 BDI_edu/textbook_book/
+
+# 노출되어 비활성화된 캘린더 토큰(자격증명) — 절대 커밋 금지
+token.json.disabled-leak

@@ -456,6 +456,30 @@ class JarvisApp:
         
         return system_prompt
     
+    def _emotion_tag_instruction(self) -> str:
+        """답변 끝에 캐릭터 감정 태그를 붙이도록 하는 시스템 프롬프트 추가분.
+
+        프론트엔드(chat.js)가 `[emotion:xxx]` 를 파싱해 캐릭터 표정 이미지를 바꾸고
+        화면 표시에서는 제거한다. 사용 가능한 표정은 assets 의 Yuuka_*.png 와 일치.
+        """
+        return (
+            "\n\n[캐릭터 표정 규칙]\n"
+            "너는 화면에 캐릭터(유우카)로 표시된다. 매 답변의 맨 마지막에, 그 답변의 어조에 맞는 "
+            "감정 태그를 정확히 하나 붙여라. 형식은 반드시 `[emotion:값]` 이고, 줄바꿈 없이 답변 끝에 둔다.\n"
+            "사용 가능한 값(이 중 하나만):\n"
+            "- neutral : 평범/사실 전달\n"
+            "- calm : 차분/안내\n"
+            "- talk : 일반 설명·대화\n"
+            "- happy : 기쁨·반가움·칭찬\n"
+            "- smug : 자신감·뿌듯·가벼운 농담\n"
+            "- surprised : 놀람·감탄\n"
+            "- flustered : 당황·민망·사과\n"
+            "- unamused : 시큰둥·못마땅·지적\n"
+            "- sad : 미안함·아쉬움·위로\n"
+            "예: \"네, 처리했어요![emotion:happy]\"\n"
+            "이 태그는 시스템이 사용하므로 절대 설명하거나 언급하지 마라."
+        )
+
     def _initialize_calendar(self):
         """캘린더 서비스 초기화"""
         calendar_config = self.config.get("calendar", {})
@@ -899,7 +923,14 @@ class JarvisApp:
             # 일정 컨텍스트 추가
             if self.calendar_service:
                 system_prompt = self._add_calendar_context_to_prompt(system_prompt)
-            
+
+            # 캐릭터 표정 태그 지시 — 답변 맨 끝에 감정 태그를 붙이게 한다.
+            # 프론트(chat.js)가 이 태그를 파싱해 캐릭터 이미지를 바꾸고 화면에는 숨긴다.
+            # 프롬프트가 이미 [emotion:...] 규칙을 정의했으면(예: yuuka) 중복 추가하지 않는다.
+            system_prompt = system_prompt or ""
+            if "[emotion:" not in system_prompt:
+                system_prompt += self._emotion_tag_instruction()
+
             if system_prompt:
                 self.llm_client.system_prompt = system_prompt
             

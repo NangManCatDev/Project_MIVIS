@@ -127,9 +127,33 @@
 
             <!-- 탭 콘텐츠 영역 -->
             <div id="panes">
-                <!-- MAIN CHAT = 채팅 (DOM 보존, 모드 전환 시 CSS 로 hide) -->
+                <!-- MAIN CHAT = 비주얼노벨식 대화 (DOM 보존, 모드 전환 시 CSS 로 hide) -->
                 <div id="pane-shell" class="pane active">
-                    <div id="chat-area" role="log" aria-live="polite"></div>
+                    <!-- 비주얼노벨 무대: 배경 위 캐릭터 + 하단 대사창 -->
+                    <div id="vn-stage" role="log" aria-live="polite">
+                        <!-- 캐릭터(우측) — 표정은 chat.js 가 감정 태그에 따라 src 교체 -->
+                        <img id="vn-char" src="chars/Yuuka_neutral.png" alt="" draggable="false">
+                        <!-- 우측 상단: 대화 로그 토글 -->
+                        <button id="vn-log-toggle" onclick="toggleConversationLog()" title="대화 로그">🗒 LOG</button>
+                        <div id="vn-log-panel" class="hidden">
+                            <div id="vn-log-head">
+                                <span>대화 로그</span>
+                                <button id="vn-log-close" onclick="toggleConversationLog()" title="닫기">✕</button>
+                            </div>
+                            <div id="vn-log-body"></div>
+                        </div>
+
+                        <!-- 하단 대사창 (항상 표시) -->
+                        <div id="vn-dialogue">
+                            <div id="vn-name">JARVIS</div>
+                            <div id="vn-text"></div>
+                            <button id="vn-more" onclick="toggleDialogueExpand()">▼ 더보기</button>
+                            <div id="vn-indicator">▼</div>
+                        </div>
+                    </div>
+
+                    <!-- 숨김: 호환용 (구 채팅 영역 — 더 이상 표시하지 않음) -->
+                    <div id="chat-area" role="log" aria-live="polite" hidden></div>
 
                     <!-- 생각 중 인디케이터 -->
                     <div id="thinking-indicator" class="hidden">
