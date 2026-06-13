@@ -67,27 +67,49 @@ def scan_tts_models(base_path: Optional[Path] = None) -> List[Dict[str, str]]:
     return sorted(models, key=lambda x: x["name"])
 
 
+import re
+
+# GPT-SoVITS export(추론용) 가중치 폴더. 학습하면 캐릭터별로 epoch 마다 export 가중치가 쌓인다.
+#   GPT:    GPT-SoVITS/GPT_weights_v2Pro/<name>-e<N>.ckpt
+#   SoVITS: GPT-SoVITS/SoVITS_weights_v2Pro/<name>_e<N>_s<M>.pth
+# (학습 중간 체크포인트 logs_s1/s2 와 달리 epoch 별로 여러 개 — 사용자가 고를 대상)
+GPT_EXPORT_DIR = "GPT-SoVITS/GPT_weights_v2Pro"
+SOVITS_EXPORT_DIR = "GPT-SoVITS/SoVITS_weights_v2Pro"
+
+
+def _epoch_of(fname: str) -> int:
+    """export 가중치 파일명에서 epoch 숫자 추출(정렬용). 못 찾으면 -1.
+    예: 'Yuuka-e25.ckpt'→25, 'Yuuka_e20_s1760.pth'→20."""
+    m = re.search(r'[-_]e(\d+)', fname)
+    return int(m.group(1)) if m else -1
+
+
+def _sort_by_epoch(names: List[str]) -> List[str]:
+    """epoch 오름차순 정렬(같으면 파일명). 자동 선택 시 마지막=최신 epoch."""
+    return sorted(names, key=lambda n: (_epoch_of(n), n))
+
+
 def scan_model_files(model_path) -> Dict[str, List[str]]:
-    """모델 폴더 하나의 GPT(ckpt) / SoVITS(pth) 파일 목록을 반환.
+    """캐릭터의 GPT(ckpt) / SoVITS(pth) export 가중치 목록을 반환.
+
+    캐릭터 이름은 model_path(TTS_Models/<name>)의 마지막 폴더명에서 얻고, 그 이름으로
+    export 폴더의 파일을 접두사 필터한다(GPT='<name>-', SoVITS='<name>_').
 
     Args:
-        model_path: TTS_Models/<name> 폴더(상대/절대). 상대면 프로젝트 루트 기준.
+        model_path: TTS_Models/<name> 폴더(상대/절대) 또는 캐릭터 이름. 상대면 루트 기준.
     Returns:
-        {"gpt": [파일명...], "sovits": [파일명...]} — 각 리스트는 전체 경로가 아닌
-        파일명(name)만, 알파벳 정렬. 폴더가 없으면 빈 리스트.
-        (호출부에서 model_path 와 결합해 절대경로를 만든다.)
+        {"gpt": [파일명...], "sovits": [파일명...]} — 전체 경로가 아닌 파일명만,
+        epoch 오름차순(마지막=최신). 해당 캐릭터 export 가 없으면 빈 리스트.
+        (호출부에서 export 폴더와 결합해 절대경로를 만든다.)
     """
-    p = Path(model_path)
-    if not p.is_absolute():
-        p = Path(__file__).parent.parent / model_path
-    try:
-        p = p.resolve()
-    except Exception:
+    name = Path(model_path).name  # 'TTS_Models/Yuuka'→'Yuuka', 'Yuuka'→'Yuuka'
+    if not name:
         return {"gpt": [], "sovits": []}
-    gpt_dir = p / "logs_s1_v2Pro" / "ckpt"
-    sov_dir = p / "logs_s2_v2Pro"
-    gpt = sorted(f.name for f in gpt_dir.glob("*.ckpt")) if gpt_dir.exists() else []
-    sov = sorted(f.name for f in sov_dir.glob("G_*.pth")) if sov_dir.exists() else []
+    root = Path(__file__).parent.parent
+    gpt_dir = root / GPT_EXPORT_DIR
+    sov_dir = root / SOVITS_EXPORT_DIR
+    gpt = _sort_by_epoch([f.name for f in gpt_dir.glob(f"{name}-*.ckpt")]) if gpt_dir.exists() else []
+    sov = _sort_by_epoch([f.name for f in sov_dir.glob(f"{name}_*.pth")]) if sov_dir.exists() else []
     return {"gpt": gpt, "sovits": sov}
 
 
@@ -325,20 +347,26 @@ class VoiceSynthesis:
                 os.chdir(original_cwd)
                 return self._initialize_pyttsx3()
             
-            # GPT 모델 찾기: logs_s1_v2Pro/ckpt/*.ckpt
-            # 지정 파일(self._gpt_file)이 있으면 그것을, 없으면 자동(정렬 마지막=최신 epoch).
+            # export 가중치 폴더(캐릭터별 epoch 여러 개). 지정 파일은 여기서 해석한다.
+            root_dir = Path(__file__).parent.parent
+            gpt_export_dir = root_dir / GPT_EXPORT_DIR
+            sovits_export_dir = root_dir / SOVITS_EXPORT_DIR
+
+            # GPT 모델 찾기
+            #  - 지정 파일(self._gpt_file): export 폴더(GPT_weights_v2Pro)에서 해석.
+            #  - 자동: 기존대로 logs_s1_v2Pro/ckpt 의 최신 ckpt(무회귀).
             gpt_model_ckpt_dir = model_path / "logs_s1_v2Pro" / "ckpt"
             gpt_model = None
-            if gpt_model_ckpt_dir.exists():
+            if self._gpt_file:
+                chosen = gpt_export_dir / self._gpt_file
+                if chosen.exists():
+                    gpt_model = chosen
+                    logger.info(f"GPT 모델 선택(지정/export): {gpt_model.name}")
+                else:
+                    logger.warning(f"지정한 GPT 파일이 없어 자동 선택합니다: {self._gpt_file}")
+            if gpt_model is None and gpt_model_ckpt_dir.exists():
                 ckpt_files = list(gpt_model_ckpt_dir.glob("*.ckpt"))
-                if self._gpt_file:
-                    chosen = gpt_model_ckpt_dir / self._gpt_file
-                    if chosen.exists():
-                        gpt_model = chosen
-                        logger.info(f"GPT 모델 선택(지정): {gpt_model.name}")
-                    else:
-                        logger.warning(f"지정한 GPT 파일이 없어 자동 선택합니다: {self._gpt_file}")
-                if gpt_model is None and ckpt_files:
+                if ckpt_files:
                     gpt_model = sorted(ckpt_files, key=lambda x: x.name)[-1]  # 가장 최신 파일
                     logger.info(f"GPT 모델 발견(자동): {gpt_model.name}")
 
@@ -348,19 +376,21 @@ class VoiceSynthesis:
                 os.chdir(original_cwd)
                 return self._initialize_pyttsx3()
 
-            # SoVITS 모델 찾기: logs_s2_v2Pro/G_*.pth
+            # SoVITS 모델 찾기
+            #  - 지정 파일(self._sovits_file): export 폴더(SoVITS_weights_v2Pro)에서 해석.
+            #  - 자동: 기존대로 logs_s2_v2Pro 의 최신 G_*.pth(무회귀).
             sovits_model_dir = model_path / "logs_s2_v2Pro"
             sovits_model = None
-            if sovits_model_dir.exists():
+            if self._sovits_file:
+                chosen = sovits_export_dir / self._sovits_file
+                if chosen.exists():
+                    sovits_model = chosen
+                    logger.info(f"SoVITS 모델 선택(지정/export): {sovits_model.name}")
+                else:
+                    logger.warning(f"지정한 SoVITS 파일이 없어 자동 선택합니다: {self._sovits_file}")
+            if sovits_model is None and sovits_model_dir.exists():
                 sovits_files = list(sovits_model_dir.glob("G_*.pth"))
-                if self._sovits_file:
-                    chosen = sovits_model_dir / self._sovits_file
-                    if chosen.exists():
-                        sovits_model = chosen
-                        logger.info(f"SoVITS 모델 선택(지정): {sovits_model.name}")
-                    else:
-                        logger.warning(f"지정한 SoVITS 파일이 없어 자동 선택합니다: {self._sovits_file}")
-                if sovits_model is None and sovits_files:
+                if sovits_files:
                     sovits_model = sorted(sovits_files, key=lambda x: x.name)[-1]  # 가장 최신 파일
                     logger.info(f"SoVITS 모델 발견(자동): {sovits_model.name}")
 

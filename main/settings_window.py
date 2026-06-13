@@ -574,12 +574,12 @@ class SettingsWindow:
         self._model_paths_for_files = model_paths
 
         gpt_label = tk.Label(
-            inner, text="GPT 모델(.ckpt):",
+            inner, text="GPT 모델(epoch):",
             bg=COLORS['bg_panel'], fg=COLORS['text_primary'],
             font=('Consolas', 10), anchor='w'
         )
         gpt_label.pack(anchor='w', pady=(0, 5))
-        self.tts_gpt_var = tk.StringVar(value=tts_config.get("gpt_file", "") or "(자동: 최신)")
+        self.tts_gpt_var = tk.StringVar(value=tts_config.get("gpt_file", "") or TTS_FILE_AUTO_SENTINEL)
         self.tts_gpt_combo = ttk.Combobox(
             inner, textvariable=self.tts_gpt_var, values=[],
             state="readonly", width=30, font=('Consolas', 9),
@@ -588,12 +588,12 @@ class SettingsWindow:
         self.tts_gpt_combo.pack(anchor='w', pady=(0, 8))
 
         sovits_label = tk.Label(
-            inner, text="SoVITS 모델(G_*.pth):",
+            inner, text="SoVITS 모델(epoch):",
             bg=COLORS['bg_panel'], fg=COLORS['text_primary'],
             font=('Consolas', 10), anchor='w'
         )
         sovits_label.pack(anchor='w', pady=(0, 5))
-        self.tts_sovits_var = tk.StringVar(value=tts_config.get("sovits_file", "") or "(자동: 최신)")
+        self.tts_sovits_var = tk.StringVar(value=tts_config.get("sovits_file", "") or TTS_FILE_AUTO_SENTINEL)
         self.tts_sovits_combo = ttk.Combobox(
             inner, textvariable=self.tts_sovits_var, values=[],
             state="readonly", width=30, font=('Consolas', 9),
