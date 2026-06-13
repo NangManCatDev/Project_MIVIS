@@ -279,32 +279,12 @@ function createMessageRow(role, htmlContent, ts) {
     if (isUser) {
         bubble.innerHTML = htmlContent;
     } else {
-        // JARVIS 버블: 본문(.page-body) + 페이지 푸터(.bubble-page)
+        // JARVIS 버블: 본문(.page-body) — 길면 버블 내부에서 스크롤(CSS).
         var body = document.createElement('div');
         body.className = 'page-body';
         body.innerHTML = htmlContent || '';
         bubble.appendChild(body);
-
-        var footer = document.createElement('div');
-        footer.className = 'bubble-page is-hidden';
-        var count = document.createElement('span');
-        count.className = 'page-count';
-        var prev = document.createElement('button');
-        prev.type = 'button';
-        prev.textContent = '▲ 이전';
-        var next = document.createElement('button');
-        next.type = 'button';
-        next.textContent = '▼ 계속 보기';
-        footer.appendChild(count);
-        footer.appendChild(prev);
-        footer.appendChild(next);
-        bubble.appendChild(footer);
-
         result.body = body;
-        result.footer = footer;
-        result.countEl = count;
-        result.prevBtn = prev;
-        result.nextBtn = next;
     }
 
     wrap.appendChild(bubble);
@@ -320,15 +300,14 @@ function scrollToBottom() {
     if (area) area.scrollTop = area.scrollHeight;
 }
 
-// ═══════════════ 말풍선 채팅 + 페이지 분할 (BlueArchive) ═══════════════
+// ═══════════════ 말풍선 채팅 + 캐릭터 무대 (BlueArchive) ═══════════════
 // Python → JS 계약(addUserMessage/addJarvisMessage/스트리밍)은 그대로 두고,
-// 출력을 "왼쪽 말풍선 채팅 + 우측 캐릭터"로 바꾼다. 긴 JARVIS 응답은 버블
-// 안에서 페이지로 나누어 보여준다(타자기 효과 + "1/3" + 계속 보기/이전).
+// 출력을 "왼쪽 말풍선 채팅 + 우측 캐릭터"로 바꾼다. JARVIS 응답은 한 버블에
+// 전체를 담고, 길어지면 버블이 상한 높이까지 늘어난 뒤 내부 스크롤(CSS)한다.
 
 var vn = {
     name: 'JARVIS',          // 화자명
     speed: 22,               // 타자기 글자당 ms (작을수록 빠름)
-    pageBudget: 230,         // 한 페이지 최대 평문 글자 수(대략)
     active: null,            // 현재 타이핑 중인 JARVIS 버블 컨트롤러
 };
 
@@ -417,149 +396,67 @@ function appendLog(role, rawText) {
     return entry;
 }
 
-// ── 페이지 분할 ────────────────────────────────────────────────
-// 평문을 문단/문장 경계 기준으로 budget 글자 이하의 페이지 배열로 나눈다.
-// 짧으면 [원문] 한 페이지. 한글 중간 끊김을 피하려고 경계 우선 분할.
-function paginate(plain, budget) {
-    plain = (plain || '').trim();
-    if (!plain) return [''];
-    budget = budget || vn.pageBudget;
-    if (plain.length <= budget) return [plain];
-
-    // 1차: 빈 줄(문단) 단위로 모으되, 한 문단이 budget 초과면 문장/길이로 재분할
-    var paras = plain.split(/\n{2,}/);
-    var units = [];
-    paras.forEach(function (p) {
-        p = p.trim();
-        if (!p) return;
-        if (p.length <= budget) { units.push(p); return; }
-        // 문장 경계(。.!?…\n 뒤 공백/끝)로 자르기
-        var sentences = p.match(/[^.!?。…\n]+[.!?。…]?\s*|\n+/g) || [p];
-        var buf = '';
-        sentences.forEach(function (s) {
-            if ((buf + s).length > budget && buf) { units.push(buf.trim()); buf = ''; }
-            if (s.length > budget) {
-                // 한 문장이 너무 길면 글자 단위로 강제 분할
-                if (buf) { units.push(buf.trim()); buf = ''; }
-                for (var i = 0; i < s.length; i += budget) units.push(s.slice(i, i + budget).trim());
-            } else {
-                buf += s;
-            }
-        });
-        if (buf.trim()) units.push(buf.trim());
-    });
-
-    // 2차: 인접 units 를 budget 안에서 합쳐 페이지 수 최소화
-    var pages = [];
-    var cur = '';
-    units.forEach(function (u) {
-        if (!cur) { cur = u; return; }
-        if ((cur + '\n\n' + u).length <= budget) cur += '\n\n' + u;
-        else { pages.push(cur); cur = u; }
-    });
-    if (cur) pages.push(cur);
-    return pages.length ? pages : [plain];
-}
-
 // ── JARVIS 버블 컨트롤러 ────────────────────────────────────────
-// 하나의 JARVIS 응답 = 하나의 버블. 긴 응답이면 pages[] 를 가지고
-// 현재 페이지만 타자기로 보여주며 하단 푸터(1/3 + 계속/이전)로 넘긴다.
+// 하나의 JARVIS 응답 = 하나의 버블. 페이지 분할 없이 전체 내용을 한 버블에
+// 담는다. 길어지면 CSS(max-height + overflow-y:auto)가 버블 내부 스크롤을
+// 자동 처리한다. 타자기로 평문을 찍고, 완료 시 마크다운으로 렌더한다.
 function JarvisBubble() {
     var made = createMessageRow('jarvis', '', getTimestamp());
     this.row = made.row;
     this.bubble = made.bubble;
-    this.body = made.body;        // .page-body (타이핑 대상)
-    this.footer = made.footer;    // .bubble-page
-    this.countEl = made.countEl;
-    this.prevBtn = made.prevBtn;
-    this.nextBtn = made.nextBtn;
-    this.pages = [''];
-    this.cur = 0;
-    this.full = '';               // 전체 평문(로그/페이지 재계산용)
+    this.body = made.body;        // .page-body (타이핑/렌더 대상)
+    this.full = '';               // 전체 마크다운 원문(완료 렌더용)
     this.timer = null;
     this.shown = 0;
-    this.typedPage = -1;          // 마지막으로 타이핑 시작한 페이지(전환 감지용)
     this.streaming = false;
     document.getElementById('chat-area').appendChild(this.row);
-    var self = this;
-    this.prevBtn.onclick = function () { self.go(self.cur - 1); };
-    this.nextBtn.onclick = function () { self.go(self.cur + 1); };
 }
 
-// 전체 마크다운 텍스트를 설정하고(스트리밍 중간/완료) 페이지 재분할.
-// pages[] 는 '마크다운 원문' 조각을 담는다(완료 시 formatMessage 로 렌더하기 위함).
-// 타자기는 각 페이지의 평문(toPlainTextFast)을 사용한다.
-JarvisBubble.prototype.setFull = function (mdText, repaginate) {
-    this.full = mdText;
-    if (repaginate) {
-        this.pages = paginate(mdText, vn.pageBudget);
-        // 스트리밍 중에는 항상 마지막 페이지를 따라가도록(새 내용이 보이게)
-        if (this.streaming) this.cur = this.pages.length - 1;
-        else if (this.cur >= this.pages.length) this.cur = this.pages.length - 1;
-        if (this.cur < 0) this.cur = 0;
-    }
+// 전체 마크다운 텍스트를 설정(스트리밍 중간/완료). 렌더는 type()/finish() 가 처리.
+JarvisBubble.prototype.setFull = function (mdText) {
+    this.full = mdText || '';
 };
 
-// 현재 페이지의 평문(타자기 대상) — 마크다운 마커 제거.
-JarvisBubble.prototype.pagePlain = function () {
-    return toPlainTextFast(this.pages[this.cur] || '');
+// 타자기 대상 평문(마크다운 마커 제거)
+JarvisBubble.prototype.plain = function () {
+    return toPlainTextFast(this.full);
 };
 
-// 현재 페이지를 타자기로 표시 (평문)
-JarvisBubble.prototype.typeCurrent = function () {
+// 타자기로 평문을 한 글자씩 표시. 스트리밍으로 내용이 길어지면 이어서 찍는다.
+JarvisBubble.prototype.type = function () {
     var self = this;
-    var target = this.pagePlain();
     this.stopTimer();
     this.bubble.classList.add('typing');
-    // 페이지가 바뀌었으면 그 페이지를 처음부터 타이핑(이전 페이지 진행도 무효).
-    // 같은 페이지에서 내용만 늘어난 경우(스트리밍)는 shown 을 이어간다.
-    if (this.typedPage !== this.cur) { this.shown = 0; this.typedPage = this.cur; }
-    if (this.shown > target.length) this.shown = 0;
-    this.updateFooter();
+    var target = this.plain();
+    if (this.shown > target.length) this.shown = 0;   // 내용이 줄면(드묾) 리셋
     this.timer = setInterval(function () {
-        target = self.pagePlain();   // 스트리밍으로 같은 페이지가 길어질 수 있어 매번 갱신
+        target = self.plain();   // 스트리밍으로 늘어날 수 있어 매번 갱신
         if (self.shown >= target.length) { self.stopTimer(); return; }
         self.shown++;
         self.body.textContent = target.slice(0, self.shown);
-        scrollToBottom();
+        self.keepBottom();
     }, vn.speed);
 };
 
-// 타이핑 즉시 완료(현재 페이지 전체 표시) — 마크다운/지도/수식 렌더
-JarvisBubble.prototype.finishCurrent = function () {
+// 타이핑 즉시 완료 → 마크다운/지도/수식 렌더
+JarvisBubble.prototype.finish = function () {
     this.stopTimer();
     this.bubble.classList.remove('typing');
-    this.shown = this.pagePlain().length;
-    this.typedPage = this.cur;
-    // 페이지 마크다운을 HTML 로 렌더(완료 시점)
-    this.body.innerHTML = formatMessage(this.pages[this.cur] || '');
+    this.shown = this.plain().length;
+    this.body.innerHTML = formatMessage(this.full);
     initMapsInElement(this.body);
-    this.updateFooter();
-    scrollToBottom();
+    this.keepBottom();
 };
 
 JarvisBubble.prototype.stopTimer = function () {
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
 };
 
-// 페이지 이동 (경계 검증)
-JarvisBubble.prototype.go = function (n) {
-    if (n < 0 || n >= this.pages.length) return;
-    this.cur = n;
-    this.shown = 0;
-    this.finishCurrent();   // 페이지 전환은 즉시 표시(타이핑 생략)
-};
-
-// 푸터(1/N + 버튼) 갱신
-JarvisBubble.prototype.updateFooter = function () {
-    var total = this.pages.length;
-    if (total <= 1) { this.footer.classList.add('is-hidden'); return; }
-    this.footer.classList.remove('is-hidden');
-    this.countEl.textContent = (this.cur + 1) + ' / ' + total;
-    this.prevBtn.disabled = (this.cur === 0);
-    this.nextBtn.disabled = (this.cur >= total - 1);
-    this.prevBtn.classList.toggle('is-hidden', this.cur === 0);
-    this.nextBtn.textContent = (this.cur >= total - 1) ? '끝' : '▼ 계속 보기';
+// 버블이 내부 스크롤 상태면 버블 안을 맨 아래로, 그리고 채팅 전체도 맨 아래로.
+JarvisBubble.prototype.keepBottom = function () {
+    var b = this.body;
+    if (b && b.scrollHeight > b.clientHeight + 2) b.scrollTop = b.scrollHeight;
+    scrollToBottom();
 };
 
 // ─── Public API (Python → JS) ────────────────────────────────────────────────
@@ -573,16 +470,15 @@ window.addUserMessage = function (htmlText, timestamp) {
 };
 
 window.addJarvisMessage = function (htmlText, timestamp) {
-    // 비스트리밍 1회 응답: 감정 태그 분리 → 새 버블 → 페이지 분할 → 1페이지 타이핑.
+    // 비스트리밍 1회 응답: 감정 태그 분리 → 새 버블 → 타이핑(긴 내용은 버블 내부 스크롤).
     var ex = extractEmotion(htmlText);
-    if (vn.active) vn.active.finishCurrent();   // 진행 중 버블이 있으면 마무리
+    if (vn.active) vn.active.finish();   // 진행 중 버블이 있으면 마무리
     var b = new JarvisBubble();
     vn.active = b;
     b.streaming = false;
-    b.setFull(ex.text, true);   // 마크다운 원문 전달(렌더는 finishCurrent 가 처리)
-    b.cur = 0;
     b.shown = 0;
-    b.typeCurrent();
+    b.setFull(ex.text);   // 마크다운 원문(렌더는 finish 가 처리)
+    b.type();
     appendLog('jarvis', ex.text);
     if (ex.emotion) setEmotion(ex.emotion);
     scrollToBottom();
@@ -591,7 +487,7 @@ window.addJarvisMessage = function (htmlText, timestamp) {
 window.startJarvisStreaming = function (messageId) {
     state.streamingId = messageId;
     state.streamingBuffer = '';
-    if (vn.active) vn.active.finishCurrent();
+    if (vn.active) vn.active.finish();
     var b = new JarvisBubble();
     b.streaming = true;
     vn.active = b;
@@ -603,20 +499,10 @@ window.appendToStreaming = function (messageId, chunk) {
     state.streamingBuffer += chunk;
     var b = state.streamingBubble;
     if (!b) return;
-    // 끝에 걸친 감정 태그(부분 포함)만 가린 마크다운 원문으로 페이지 재분할.
-    // 평문화/타이핑은 typeCurrent→pagePlain(toPlainTextFast)이 담당(매 청크 전체 marked 파싱 회피).
-    var visible = stripPartialEmotionTag(state.streamingBuffer);
-    var oldPage = b.cur;
-    b.setFull(visible, true);   // streaming 중이면 cur 가 마지막 페이지로 점프할 수 있음
-    if (b.cur !== oldPage) {
-        // 페이지가 새로 생겨 점프 → 도는 타이머의 target 클로저가 옛 페이지를
-        //  가리키므로 반드시 멈추고 새 페이지로 재시작한다.
-        b.stopTimer();
-        b.typeCurrent();
-    } else if (!b.timer) {
-        // 같은 페이지에 새 글자가 추가됨 → 타이머가 멈춰 있으면 이어서 가동
-        b.typeCurrent();
-    }
+    // 끝에 걸친 감정 태그(부분 포함)만 가린 마크다운 원문을 버블에 누적.
+    // 평문화/타이핑은 type()→plain(toPlainTextFast)이 담당(매 청크 전체 marked 파싱 회피).
+    b.setFull(stripPartialEmotionTag(state.streamingBuffer));
+    if (!b.timer) b.type();   // 타이머가 멈춰 있으면(따라잡음) 이어서 가동
 };
 
 window.finishStreaming = function (messageId) {
@@ -625,12 +511,9 @@ window.finishStreaming = function (messageId) {
     var ex = extractEmotion(state.streamingBuffer);
     if (b) {
         b.streaming = false;
-        b.setFull(ex.text, true);   // 마크다운 원문(태그 제거)
-        // 스트리밍 중 따라가던 마지막 페이지를 그대로 마무리 표시(setFull 이 cur 클램프).
-        // 사용자는 '이전' 버튼으로 1페이지부터 다시 볼 수 있다.
-        b.finishCurrent();
-        // 로그엔 전문(태그 제거) 기록
-        appendLog('jarvis', ex.text);
+        b.setFull(ex.text);   // 마크다운 원문(태그 제거)
+        b.finish();           // 전체 즉시 표시 + 마크다운 렌더
+        appendLog('jarvis', ex.text);   // 로그엔 전문 기록
     }
     if (ex.emotion) setEmotion(ex.emotion);
     state.streamingId = null;

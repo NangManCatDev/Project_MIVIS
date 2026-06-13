@@ -897,35 +897,18 @@ body.single-on .single-only { display: inline-block; }
     flex: 0 0 auto;
 }
 
-/* ── 긴 응답 페이지 분할: 버블 하단 푸터(1/3 + 계속 보기/이전) ── */
-.bubble-page {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 0.5rem;
-    margin-top: 0.5rem;
-    padding-top: 0.45rem;
-    border-top: 1px solid rgba(57, 197, 187, 0.22);
-    font-size: 0.8rem;
+/* ── 긴 응답: 버블이 상한 높이까지 늘어난 뒤 버블 내부에서 스크롤 ──
+   짧으면 내용만큼, 길어지면 max-height 까지 차오르고 그 이상은 .page-body 내부 스크롤.
+   max-height 는 헤더/입력바/도크/패딩을 고려해 무대 안에 들어오도록 vh 로 제한. */
+.jarvis-bubble .page-body {
+    max-height: 58vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
-.bubble-page .page-count {
-    color: var(--text-body);
-    letter-spacing: 0.04em;
-    margin-right: auto;        /* 좌측에 "1 / 3" */
-}
-.bubble-page button {
-    padding: 0.18rem 0.65rem;
-    font-size: 0.8rem;
-    color: var(--teal);
-    background: rgba(57, 197, 187, 0.1);
-    border: 1px solid var(--teal-dim);
-    border-radius: 5px;
-    cursor: pointer;
-    transition: background 0.12s ease;
-}
-.bubble-page button:hover { background: rgba(57, 197, 187, 0.22); }
-.bubble-page button:disabled { opacity: 0.35; cursor: default; }
-.bubble-page button.is-hidden { display: none; }
+.jarvis-bubble .page-body::-webkit-scrollbar { width: 5px; }
+.jarvis-bubble .page-body::-webkit-scrollbar-track { background: transparent; }
+.jarvis-bubble .page-body::-webkit-scrollbar-thumb { background: var(--teal-dim); border-radius: 3px; }
+.jarvis-bubble .page-body::-webkit-scrollbar-thumb:hover { background: var(--teal); }
 
 /* 타자기 커서 (스트리밍/타이핑 중인 버블 본문 끝) */
 .bubble.typing .page-body::after {
