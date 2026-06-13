@@ -396,7 +396,9 @@ class JarvisApp:
                 self.voice_synthesis = VoiceSynthesis(
                     tts_type=tts_type,
                     model_path=model_path,
-                    api_url=api_url
+                    api_url=api_url,
+                    gpt_file=tts_config.get("gpt_file"),
+                    sovits_file=tts_config.get("sovits_file")
                 )
                 # TTS(특히 GPT-SoVITS) 모델 로딩이 ~10-15초 소요 → 백그라운드로 이동.
                 # 첫 speak() 호출 시 VoiceSynthesis 내부 이벤트로 완료 대기.
@@ -464,7 +466,21 @@ class JarvisApp:
             )
         if preset.get("ttsModel"):
             # TTS_Models/<ttsModel> 상대경로로 변환
-            self.config.setdefault("tts", {})["model_path"] = f"TTS_Models/{preset['ttsModel']}"
+            tts = self.config.setdefault("tts", {})
+            new_mp = f"TTS_Models/{preset['ttsModel']}"
+            # 캐릭터가 단일 진실원본 — 프리셋이 gptFile/sovitsFile 을 명시하면 폴더 변경 여부와
+            # 무관하게 그걸 우선 적용한다. 명시하지 않았는데 폴더가 바뀌면, 옛 폴더의 수동 선택은
+            # 무효이므로 자동(최신)으로 리셋한다. (같은 폴더 + 미명시면 기존 수동 선택 유지.)
+            preset_gpt = preset.get("gptFile")
+            preset_sovits = preset.get("sovitsFile")
+            folder_changed = tts.get("model_path") != new_mp
+            if preset_gpt is not None or preset_sovits is not None:
+                tts["gpt_file"] = preset_gpt or ""
+                tts["sovits_file"] = preset_sovits or ""
+            elif folder_changed:
+                tts["gpt_file"] = ""
+                tts["sovits_file"] = ""
+            tts["model_path"] = new_mp
         else:
             self.logger.warning(
                 f"캐릭터 '{preset['name']}' 프리셋에 ttsModel 이 없어 기존 tts.model_path 를 유지합니다."
@@ -1468,7 +1484,9 @@ class JarvisApp:
             self.voice_synthesis = VoiceSynthesis(
                 tts_type=tts_type,
                 model_path=model_path,
-                api_url=api_url
+                api_url=api_url,
+                gpt_file=tts_config.get("gpt_file"),
+                sovits_file=tts_config.get("sovits_file")
             )
             if self.voice_synthesis.initialize():
                 self.logger.info(f"TTS 재초기화 완료 ({tts_type})")

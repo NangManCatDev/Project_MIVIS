@@ -67,6 +67,30 @@ def scan_tts_models(base_path: Optional[Path] = None) -> List[Dict[str, str]]:
     return sorted(models, key=lambda x: x["name"])
 
 
+def scan_model_files(model_path) -> Dict[str, List[str]]:
+    """모델 폴더 하나의 GPT(ckpt) / SoVITS(pth) 파일 목록을 반환.
+
+    Args:
+        model_path: TTS_Models/<name> 폴더(상대/절대). 상대면 프로젝트 루트 기준.
+    Returns:
+        {"gpt": [파일명...], "sovits": [파일명...]} — 각 리스트는 전체 경로가 아닌
+        파일명(name)만, 알파벳 정렬. 폴더가 없으면 빈 리스트.
+        (호출부에서 model_path 와 결합해 절대경로를 만든다.)
+    """
+    p = Path(model_path)
+    if not p.is_absolute():
+        p = Path(__file__).parent.parent / model_path
+    try:
+        p = p.resolve()
+    except Exception:
+        return {"gpt": [], "sovits": []}
+    gpt_dir = p / "logs_s1_v2Pro" / "ckpt"
+    sov_dir = p / "logs_s2_v2Pro"
+    gpt = sorted(f.name for f in gpt_dir.glob("*.ckpt")) if gpt_dir.exists() else []
+    sov = sorted(f.name for f in sov_dir.glob("G_*.pth")) if sov_dir.exists() else []
+    return {"gpt": gpt, "sovits": sov}
+
+
 class VoiceRecognition:
     """음성 인식 (Speech-to-Text)"""
     
@@ -182,17 +206,25 @@ class VoiceRecognition:
 class VoiceSynthesis:
     """음성 합성 (Text-to-Speech)"""
     
-    def __init__(self, tts_type: str = "pyttsx3", model_path: Optional[str] = None, api_url: Optional[str] = None):
+    def __init__(self, tts_type: str = "pyttsx3", model_path: Optional[str] = None,
+                 api_url: Optional[str] = None,
+                 gpt_file: Optional[str] = None, sovits_file: Optional[str] = None):
         """
         Args:
             tts_type: "pyttsx3" 또는 "gpt-sovits"
-            model_path: GPT-SoVITS 모델 경로 (tts_type이 "gpt-sovits"일 때 필요)
+            model_path: GPT-SoVITS 모델 폴더 경로 (tts_type이 "gpt-sovits"일 때 필요)
             api_url: GPT-SoVITS API 서버 URL (선택사항, 기본값: "http://localhost:9880/tts")
+            gpt_file: 사용할 GPT ckpt 파일명(폴더 기준). None 이면 자동(최신 epoch).
+            sovits_file: 사용할 SoVITS pth 파일명(폴더 기준). None 이면 자동(정렬 마지막).
         """
         self.is_speaking = False
         self._tts_engine = None
         self._tts_type = tts_type
         self._model_path = model_path
+        # 빈 문자열('')은 "명시적 자동" 의도이므로 None 으로 뭉개지 않고 그대로 보존한다.
+        # (auto-선택은 _initialize_gpt_sovits 가 falsy 값으로 동일하게 처리하므로 동작은 동일.)
+        self._gpt_file = gpt_file
+        self._sovits_file = sovits_file
         self._api_url = api_url or "http://localhost:9880/tts"
         self._gpt_sovits_model = None
         self._ref_audio_path = None
@@ -294,29 +326,44 @@ class VoiceSynthesis:
                 return self._initialize_pyttsx3()
             
             # GPT 모델 찾기: logs_s1_v2Pro/ckpt/*.ckpt
+            # 지정 파일(self._gpt_file)이 있으면 그것을, 없으면 자동(정렬 마지막=최신 epoch).
             gpt_model_ckpt_dir = model_path / "logs_s1_v2Pro" / "ckpt"
             gpt_model = None
             if gpt_model_ckpt_dir.exists():
                 ckpt_files = list(gpt_model_ckpt_dir.glob("*.ckpt"))
-                if ckpt_files:
+                if self._gpt_file:
+                    chosen = gpt_model_ckpt_dir / self._gpt_file
+                    if chosen.exists():
+                        gpt_model = chosen
+                        logger.info(f"GPT 모델 선택(지정): {gpt_model.name}")
+                    else:
+                        logger.warning(f"지정한 GPT 파일이 없어 자동 선택합니다: {self._gpt_file}")
+                if gpt_model is None and ckpt_files:
                     gpt_model = sorted(ckpt_files, key=lambda x: x.name)[-1]  # 가장 최신 파일
-                    logger.info(f"GPT 모델 발견: {gpt_model.name}")
-            
+                    logger.info(f"GPT 모델 발견(자동): {gpt_model.name}")
+
             if gpt_model is None:
                 logger.error(f"GPT 모델 파일을 찾을 수 없습니다: {gpt_model_ckpt_dir}")
                 logger.warning("pyttsx3로 폴백합니다.")
                 os.chdir(original_cwd)
                 return self._initialize_pyttsx3()
-            
+
             # SoVITS 모델 찾기: logs_s2_v2Pro/G_*.pth
             sovits_model_dir = model_path / "logs_s2_v2Pro"
             sovits_model = None
             if sovits_model_dir.exists():
                 sovits_files = list(sovits_model_dir.glob("G_*.pth"))
-                if sovits_files:
+                if self._sovits_file:
+                    chosen = sovits_model_dir / self._sovits_file
+                    if chosen.exists():
+                        sovits_model = chosen
+                        logger.info(f"SoVITS 모델 선택(지정): {sovits_model.name}")
+                    else:
+                        logger.warning(f"지정한 SoVITS 파일이 없어 자동 선택합니다: {self._sovits_file}")
+                if sovits_model is None and sovits_files:
                     sovits_model = sorted(sovits_files, key=lambda x: x.name)[-1]  # 가장 최신 파일
-                    logger.info(f"SoVITS 모델 발견: {sovits_model.name}")
-            
+                    logger.info(f"SoVITS 모델 발견(자동): {sovits_model.name}")
+
             if sovits_model is None:
                 logger.error(f"SoVITS 모델 파일을 찾을 수 없습니다: {sovits_model_dir}")
                 logger.warning("pyttsx3로 폴백합니다.")

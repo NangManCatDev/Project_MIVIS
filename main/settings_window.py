@@ -9,6 +9,11 @@ import threading
 
 from .voice_agent import DEFAULT_TTS_SYSTEM_PROMPT
 
+# GPT/SoVITS 파일 콤보의 "자동(최신) 선택" 센티넬.
+# readonly 콤보라 사용자가 직접 입력할 수 없어 정확 일치로 안전하게 비교한다.
+# 저장 시 이 값이면 빈 문자열("")로 변환 → VoiceSynthesis 가 자동(최신 epoch) 선택.
+TTS_FILE_AUTO_SENTINEL = "(자동: 최신)"
+
 # JARVIS 색상 팔레트
 COLORS = {
     'bg_dark': '#0a0a0a',
@@ -561,7 +566,59 @@ class SettingsWindow:
             font=('Consolas', 10),
             style='Jarvis.TCombobox'
         )
-        self.tts_model_combo.pack(anchor='w', pady=(0, 15))
+        self.tts_model_combo.pack(anchor='w', pady=(0, 10))
+
+        # ── GPT(ckpt) / SoVITS(pth) 개별 선택 (선택한 모델 폴더의 파일 목록) ──
+        from .voice import scan_model_files
+        self._scan_model_files = scan_model_files
+        self._model_paths_for_files = model_paths
+
+        gpt_label = tk.Label(
+            inner, text="GPT 모델(.ckpt):",
+            bg=COLORS['bg_panel'], fg=COLORS['text_primary'],
+            font=('Consolas', 10), anchor='w'
+        )
+        gpt_label.pack(anchor='w', pady=(0, 5))
+        self.tts_gpt_var = tk.StringVar(value=tts_config.get("gpt_file", "") or "(자동: 최신)")
+        self.tts_gpt_combo = ttk.Combobox(
+            inner, textvariable=self.tts_gpt_var, values=[],
+            state="readonly", width=30, font=('Consolas', 9),
+            style='Jarvis.TCombobox'
+        )
+        self.tts_gpt_combo.pack(anchor='w', pady=(0, 8))
+
+        sovits_label = tk.Label(
+            inner, text="SoVITS 모델(G_*.pth):",
+            bg=COLORS['bg_panel'], fg=COLORS['text_primary'],
+            font=('Consolas', 10), anchor='w'
+        )
+        sovits_label.pack(anchor='w', pady=(0, 5))
+        self.tts_sovits_var = tk.StringVar(value=tts_config.get("sovits_file", "") or "(자동: 최신)")
+        self.tts_sovits_combo = ttk.Combobox(
+            inner, textvariable=self.tts_sovits_var, values=[],
+            state="readonly", width=30, font=('Consolas', 9),
+            style='Jarvis.TCombobox'
+        )
+        self.tts_sovits_combo.pack(anchor='w', pady=(0, 15))
+
+        # 선택 모델 폴더의 GPT/SoVITS 파일 목록으로 두 콤보 갱신
+        def _refresh_model_files(keep_current=False):
+            name = self.tts_model_var.get()
+            path = self._model_paths_for_files.get(name, "")
+            files = self._scan_model_files(path) if path else {"gpt": [], "sovits": []}
+            gpt_vals = [TTS_FILE_AUTO_SENTINEL] + files["gpt"]
+            sov_vals = [TTS_FILE_AUTO_SENTINEL] + files["sovits"]
+            self.tts_gpt_combo.config(values=gpt_vals)
+            self.tts_sovits_combo.config(values=sov_vals)
+            if not keep_current or self.tts_gpt_var.get() not in gpt_vals:
+                self.tts_gpt_var.set(gpt_vals[0])
+            if not keep_current or self.tts_sovits_var.get() not in sov_vals:
+                self.tts_sovits_var.set(sov_vals[0])
+        self._refresh_model_files = _refresh_model_files
+        # 모델 폴더 변경 시 파일 목록 자동 갱신
+        self.tts_model_combo.bind('<<ComboboxSelected>>', lambda e: _refresh_model_files(keep_current=False))
+        # 초기 1회: 저장된 파일 선택 유지
+        _refresh_model_files(keep_current=True)
 
         # 음성 에이전트 (GPT-SoVITS 전용)
         # 화면에는 한국어 답변을 표시하고, 음성은 별도 '음성 에이전트'가 아래 'TTS 시스템
@@ -609,13 +666,17 @@ class SettingsWindow:
             "1.0", _tts_sp if (isinstance(_tts_sp, str) and _tts_sp.strip()) else DEFAULT_TTS_SYSTEM_PROMPT
         )
 
-        # TTS 타입 변경 시 모델 선택 / 음성 에이전트 활성화·비활성화
+        # TTS 타입 변경 시 모델 선택 / GPT·SoVITS / 음성 에이전트 활성화·비활성화
         def on_tts_type_change(event=None):
             is_sovits = self.tts_type_var.get() == "gpt-sovits"
             if is_sovits:
                 self.tts_model_combo.config(state="readonly" if model_names else "disabled")
             else:
                 self.tts_model_combo.config(state="disabled")
+            # GPT/SoVITS 개별 선택도 gpt-sovits 일 때만
+            file_state = "readonly" if is_sovits else "disabled"
+            self.tts_gpt_combo.config(state=file_state)
+            self.tts_sovits_combo.config(state=file_state)
             # 음성 에이전트(일본어 발화)는 GPT-SoVITS 일 때만 의미가 있다.
             self.tts_voice_agent_check.config(state="normal" if is_sovits else "disabled")
 
@@ -1799,6 +1860,12 @@ class SettingsWindow:
                     tts_config["model_path"] = self._tts_model_paths[model_name]
                 else:
                     tts_config["model_path"] = ""
+                # GPT/SoVITS 개별 선택 — 자동 센티넬은 빈 문자열로 저장(=자동 선택).
+                def _file_or_auto(var):
+                    v = var.get() if var else ""
+                    return "" if (not v or v == TTS_FILE_AUTO_SENTINEL) else v
+                tts_config["gpt_file"] = _file_or_auto(getattr(self, 'tts_gpt_var', None))
+                tts_config["sovits_file"] = _file_or_auto(getattr(self, 'tts_sovits_var', None))
                 # API URL은 기본값 유지 (직접 라이브러리 사용하므로 필요 없음)
                 tts_config["api_url"] = self.current_config.get("tts", {}).get("api_url", "http://localhost:9880")
             
@@ -1913,7 +1980,9 @@ class SettingsWindow:
         # 현재 설정된 TTS 타입과 모델 가져오기
         tts_type = self.tts_type_var.get()
         model_path = None
-        
+        gpt_file = ""
+        sovits_file = ""
+
         if tts_type == "gpt-sovits":
             model_name = self.tts_model_var.get()
             if model_name and model_name in self._tts_model_paths:
@@ -1921,6 +1990,12 @@ class SettingsWindow:
             else:
                 self.test_status_label.config(text="TTS 모델을 선택하세요.", fg=COLORS['warning'])
                 return
+            # 설정창에서 고른 개별 GPT/SoVITS 파일을 테스트에도 그대로 반영(센티넬→자동).
+            def _file_or_auto(var):
+                v = var.get() if var else ""
+                return "" if (not v or v == TTS_FILE_AUTO_SENTINEL) else v
+            gpt_file = _file_or_auto(getattr(self, 'tts_gpt_var', None))
+            sovits_file = _file_or_auto(getattr(self, 'tts_sovits_var', None))
         
         # 테스트용 VoiceSynthesis 생성
         try:
@@ -1936,7 +2011,9 @@ class SettingsWindow:
                     test_tts = VoiceSynthesis(
                         tts_type=tts_type,
                         model_path=model_path,
-                        api_url=None
+                        api_url=None,
+                        gpt_file=gpt_file,
+                        sovits_file=sovits_file
                     )
                     
                     if not test_tts.initialize():
