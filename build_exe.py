@@ -90,7 +90,6 @@ def build_exe(script_name: str = "run.py", exe_name: str = "Javis", console_mode
             # GUI 백엔드 (initialize_gui 에서 lazy import — PyInstaller 가 못 따라가므로 명시)
             "--hidden-import=main.ws_gui",
             "--hidden-import=main.webview_gui",
-            "--hidden-import=main.settings_window",
             "--hidden-import=main.bdi_debug",
             "--hidden-import=main.voice",
             "--hidden-import=main.voice_agent",
@@ -104,7 +103,6 @@ def build_exe(script_name: str = "run.py", exe_name: str = "Javis", console_mode
             "--hidden-import=main.naver_api_client",
             "--hidden-import=main.transport_service",
             "--hidden-import=main.transport_dto",
-            "--hidden-import=main.map_picker",
             "--hidden-import=main.conversation_state_tracker",
             "--hidden-import=main.utterance_decision_engine",
             "--hidden-import=main.utterance_helpers",

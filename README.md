@@ -16,7 +16,6 @@
 | 🧠 BDI 모델 | Belief-Desire-Intention 기반 AI 행동 모델 |
 | 📅 구글 캘린더 | 일정 조회 및 알림 연동 |
 | 🗺️ 교통 정보 | 네이버 Maps API 기반 경로/소요시간 안내 |
-| 🎮 Unity 3D | 3D 캐릭터 감정 애니메이션 및 립싱크 연동 |
 | 🔄 능동적 대화 | 후속 질문 생성, 시간대별 인사, 일정 알림 자동 발화 |
 
 ---
@@ -225,12 +224,10 @@ GPT-SoVITS TTS를 사용하려면:
 
 | 파일 | 설명 |
 |------|------|
-| `default.txt` | 기본 JARVIS 프롬프트 |
-| `assistant.txt` | 비서 스타일 |
-| `casual.txt` | 캐주얼한 말투 |
-| `technical.txt` | 기술 특화 |
-| `emouto.txt` | 감정 표현 강조 |
+| `default.txt` | 기본 JARVIS 프롬프트 (이름 기반 폴백) |
 | `bdi_template.txt` | BDI 래핑 템플릿 (직접 수정 가능) |
+
+> 캐릭터별 시스템 프롬프트 본문은 이제 `main/static/characters/<이름>/preset.json` 의 `systemPrompt` 필드에 인라인으로 둡니다(없으면 위 이름 기반 `.txt` 폴백).
 
 설정 창(⚙️) → 시스템 프롬프트에서 실시간으로 선택 및 미리보기 가능.
 
@@ -278,19 +275,8 @@ Project_Javis/
 │   └── bdi_debug.py                # BDI 디버그 창
 │
 ├── system_prompt/                  # 시스템 프롬프트 파일들
-│   ├── default.txt
-│   ├── assistant.txt
-│   ├── casual.txt
-│   ├── technical.txt
-│   ├── emouto.txt
+│   ├── default.txt                 # 기본/이름기반 폴백
 │   └── bdi_template.txt            # BDI 래핑 템플릿
-│
-├── unity/                          # Unity 3D 캐릭터 통합
-│   ├── python/                     # Python ↔ Unity 통신 모듈
-│   │   ├── communicator.py         # TCP/IP 통신
-│   │   ├── response_analyzer.py    # LLM 응답 감정 분석
-│   │   └── lipsync.py              # 립싱크 처리
-│   └── unity_project/              # Unity 프로젝트
 │
 ├── GPT-SoVITS/                     # GPT-SoVITS TTS 서버
 ├── TTS_Models/                     # TTS 모델 파일 (직접 배치)
@@ -328,33 +314,6 @@ FollowupAnalyzer
   - 목적 달성 여부 판단
   - 후속 발화 가치 있으면 → UtteranceDecisionEngine 큐에 적재
 ```
-
----
-
-## Unity 3D 캐릭터 연동
-
-LLM 응답의 감정을 분석하여 Unity 3D 캐릭터가 반응하도록 연동합니다.
-
-### 활성화
-
-```json
-{
-    "unity": {
-        "enabled": true,
-        "host": "localhost",
-        "port": 8765,
-        "auto_connect": true
-    }
-}
-```
-
-### 기능
-
-- **감정 기반 애니메이션**: 응답 내용에 따라 기쁨/슬픔/놀람 등 감정 표현
-- **키워드 기반 애니메이션**: 특정 키워드 감지 시 지정된 모션 재생
-- **립싱크**: TTS 재생과 동기화된 입 모양 제어
-
-자세한 내용은 [Unity 통합 가이드](unity/README.md) 참조.
 
 ---
 

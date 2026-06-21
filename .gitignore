@@ -55,11 +55,12 @@ backup
 # ============================
 GPT-SoVITS/
 TTS_Models/
-unity/
 TTS_Model_Generator/dataset/
 TTS_Model_Generator/extracted_audio/
 TTS_Model_Generator/raw/
 TTS_Model_Generator/transcripts/
+# BDI_edu 업로드 PDF + 전처리 산출물(벡터/레이아웃/텍스트) — 대용량·사용자 데이터
+BDI_edu/pdfs/
 
 # ============================
 # IDE / OS
