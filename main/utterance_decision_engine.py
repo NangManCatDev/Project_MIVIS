@@ -63,7 +63,8 @@ class UtteranceDecisionEngine:
         config: Dict[str, Any],
         state_tracker: ConversationStateTracker,
         user_mode_manager: UserModeManager,
-        on_utterance_callback: Optional[callable] = None
+        on_utterance_callback: Optional[callable] = None,
+        active_cid_getter: Optional[callable] = None
     ):
         """
         Args:
@@ -71,11 +72,13 @@ class UtteranceDecisionEngine:
             state_tracker: 대화 상태 추적기
             user_mode_manager: 사용자 모드 관리자
             on_utterance_callback: 발화 실행 콜백 함수 (request, message) -> None
+            active_cid_getter: 현재 활성 대화 id 를 주는 콜백(멀티세션; None 이면 글로벌)
         """
         self.config = config
         self.state_tracker = state_tracker
         self.user_mode_manager = user_mode_manager
         self.on_utterance_callback = on_utterance_callback
+        self.active_cid_getter = active_cid_getter
         
         # 발화 큐
         self.request_queue: queue.Queue = queue.Queue()
@@ -367,8 +370,13 @@ class UtteranceDecisionEngine:
             # 쿨다운 시작
             self.last_utterance_time = datetime.now()
             
-            # 상태 추적기에 AI 발화 기록
-            self.state_tracker.track_ai_message(message)
+            # 상태 추적기에 AI 발화 기록 — 활성 세션에 귀속(멀티세션)
+            try:
+                _cid = self.active_cid_getter() if self.active_cid_getter else None
+            except Exception:
+                _cid = None
+            if _cid:
+                self.state_tracker.track_ai_message(_cid, message)
             
             logger.info(f"발화 실행 완료: {request.dedupe_key}")
             

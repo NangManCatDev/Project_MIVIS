@@ -21,6 +21,71 @@ const state = {
     pendingMaps: {},   // mapId → {lat, lng, zoom, title}
 };
 
+// ─── 멀티탭: 활성 pane 추적 + 요소 리졸버 ─────────────────────────────────────
+// 채팅 렌더가 단일 #chat-area 에 박혀 있던 것을 '활성 pane 의 영역'으로 추상화한다.
+// 단일 탭(기본 pane-shell)일 땐 정적 #chat-area 를 그대로 반환 → 동작 무변경(P2 Step1 de-risk).
+// 복제 pane 은 id 충돌을 피해 클래스(.chat-area/.vn-log-body 등)를 쓰고, 정적 pane 은 id 유지.
+var _activePaneId = 'pane-shell';
+function activePane() {
+    return document.getElementById(_activePaneId) || document.getElementById('pane-shell');
+}
+function activeChatArea() {
+    var p = activePane();
+    return (p && p.querySelector('.chat-area, #chat-area')) || document.getElementById('chat-area');
+}
+function activeChatScroll() {
+    var p = activePane();
+    return (p && p.querySelector('.chat-scroll, #chat-scroll'))
+        || document.getElementById('chat-scroll') || activeChatArea();
+}
+function activeLogBody() {
+    var p = activePane();
+    return (p && p.querySelector('.vn-log-body, #vn-log-body')) || document.getElementById('vn-log-body');
+}
+function activeLogPanel() {
+    var p = activePane();
+    return (p && p.querySelector('.vn-log-panel, #vn-log-panel')) || document.getElementById('vn-log-panel');
+}
+// 활성 pane 의 큰 캐릭터 이미지. 복제 pane 은 .vn-char(클래스), 정적 pane 은 #vn-char(id).
+function activeCharImg() {
+    var p = activePane();
+    return (p && p.querySelector('.vn-char, #vn-char')) || document.getElementById('vn-char');
+}
+
+// ─── 세션별 스트리밍/활성버블 상태 ─────────────────────────────────────────────
+// 전역 vn.active/state.streaming* 를 세션(cid)별로 분리 → 두 탭이 동시에 흘러도 안 섞임.
+// 'main' = 기본 pane-shell 세션. pane-chat-<cid> → cid.
+var MAIN_CID = 'main';
+window.MAIN_CID = MAIN_CID;          // chat_tab.js 등에서 공유
+var _sessions = {};                  // cid → { activeBubble, streamingId, streamingBuffer, pane }
+
+function cidOfPane(paneId) {
+    if (!paneId || paneId === 'pane-shell') return MAIN_CID;
+    return (paneId.indexOf('pane-chat-') === 0) ? paneId.slice('pane-chat-'.length) : MAIN_CID;
+}
+function activeCid() { return cidOfPane(_activePaneId); }
+
+function sess(cid) {
+    cid = cid || activeCid();
+    return _sessions[cid] || (_sessions[cid] = {
+        activeBubble: null, streamingId: null, streamingBuffer: '', pane: null,
+    });
+}
+// 세션의 chat-area(없으면 활성). 버블이 자기 pane 에 머물도록.
+function chatAreaOf(cid) {
+    var s = _sessions[cid];
+    if (s && s.pane) {
+        var a = s.pane.querySelector('.chat-area, #chat-area');
+        if (a) return a;
+    }
+    return activeChatArea();
+}
+
+// chat_tab.js 가 쓰는 브리지 헬퍼(IIFE 내부 _sessions/_activePaneId 접근용).
+window._registerChatPane = function (cid, pane) { sess(cid).pane = pane; };
+window._dropChatSession = function (cid) { delete _sessions[cid]; };
+window._setActivePaneId = function (pid) { _activePaneId = pid || 'pane-shell'; };
+
 // MAP 마커 패턴: [[MAP:lat,lng,zoom,title]]
 const MAP_PATTERN = /\[\[MAP:([-\d.]+),([-\d.]+),(\d+),([^\]]*)\]\]/g;
 
@@ -43,6 +108,38 @@ document.addEventListener('DOMContentLoaded', function () {
                 }
             }).catch(function () { /* noop */ });
         } catch (e) { /* noop */ }
+    });
+});
+
+// ─── 창 포커스 복귀 시 채팅 입력 되살리기 ─────────────────────────────────────
+// 증상: Alt+Tab 으로 돌아오거나 <webview>/iframe(브라우저·EDU) 안을 클릭했다가 메인 창으로
+// 복귀하면 #chat-input 이 '죽어' 타이핑이 씹히고, 다시 Alt+Tab 해야 풀린다. main.js 의
+// win.webContents.focus() 가 포커스를 페이지로 내려주고, 여기서 그 포커스를 채팅 입력으로
+// 되돌린다. 단, 채팅 페인이 활성일 때만 — 비채팅 페인/EDU 의 입력 포커스는 빼앗지 않는다.
+window.addEventListener('focus', function () {
+    // 채팅 입력이 숨겨지는 모드면(터미널/탐색기/브라우저/설정/BDI = pane-no-input, EDU = mode-edu)
+    // 관여하지 않는다 — 그 페인의 입력(#term-input 등)에서 포커스를 뺏지 않기 위함.
+    if (document.body.classList.contains('pane-no-input')) return;
+    if (document.body.classList.contains('mode-edu')) return;
+
+    var input = document.getElementById('chat-input');
+    if (!input || input.disabled) return;
+    if (document.activeElement === input) return;   // 이미 채팅 입력이면 그대로 둔다
+
+    // 포커스가 '새거나 떨어진' 경우에만 회수: 활성 요소 없음 / body / documentElement /
+    // 자식 프레임(IFRAME·WEBVIEW). 사용자가 의도적으로 둔 컨트롤(전송 버튼 등)은 건드리지 않는다.
+    var ae = document.activeElement;
+    var tag = (ae && ae.tagName) ? ae.tagName.toUpperCase() : '';
+    var lost = (!ae || ae === document.body || ae === document.documentElement
+                || tag === 'IFRAME' || tag === 'WEBVIEW');
+    if (!lost) return;
+
+    // Chromium 이 focus 이벤트 시점엔 activeElement 를 아직 확정 못 해 한 프레임 뒤 재확인.
+    requestAnimationFrame(function () {
+        if (document.body.classList.contains('pane-no-input')) return;
+        if (document.body.classList.contains('mode-edu')) return;
+        if (input.disabled || document.activeElement === input) return;
+        try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); }
     });
 });
 
@@ -322,7 +419,7 @@ function createMessageRow(role, htmlContent, ts) {
 
 function scrollToBottom() {
     // 스크롤 컨테이너는 #chat-scroll (버블 무대). 구버전 호환으로 #chat-area 도 시도.
-    var area = document.getElementById('chat-scroll') || document.getElementById('chat-area');
+    var area = activeChatScroll();
     if (area) area.scrollTop = area.scrollHeight;
 }
 
@@ -356,7 +453,7 @@ function setEmotion(name) {
     if (!name || vn.emotions.indexOf(name) < 0) return;
     vn.emotion = name;
     var next = charImg(name);
-    var img = document.getElementById('vn-char');
+    var img = activeCharImg();
     if (img && img.getAttribute('src') !== next) {
         img.style.opacity = '0.35';
         var pre = new Image();
@@ -364,9 +461,10 @@ function setEmotion(name) {
         pre.onerror = function () { img.style.opacity = '1'; };
         pre.src = next;
     }
-    // 활성 버블 헤더의 작은 얼굴도 같은 표정으로
-    if (vn.active && vn.active.face && vn.active.face.getAttribute('src') !== next) {
-        vn.active.face.src = next;
+    // 활성 세션 버블 헤더의 작은 얼굴도 같은 표정으로
+    var _ab = sess().activeBubble;
+    if (_ab && _ab.face && _ab.face.getAttribute('src') !== next) {
+        _ab.face.src = next;
     }
 }
 
@@ -379,13 +477,14 @@ window.setCharacter = function (preset) {
     vn.charDir = preset.charDir || preset.imageBase || ('characters/' + (preset.name || ''));
     if (Array.isArray(preset.emotions) && preset.emotions.length) vn.emotions = preset.emotions;
     vn.emotion = preset['default'] || (vn.emotions.indexOf('neutral') >= 0 ? 'neutral' : vn.emotions[0]);
-    // 큰 캐릭터 이미지 즉시 교체
-    var img = document.getElementById('vn-char');
+    // 큰 캐릭터 이미지 즉시 교체(활성 pane — 복제 pane 은 .vn-char)
+    var img = activeCharImg();
     if (img) img.src = charImg(vn.emotion);
-    // 활성 버블 헤더(있으면)도 갱신
-    if (vn.active) {
-        if (vn.active.face) vn.active.face.src = charImg(vn.emotion);
-        var nm = vn.active.bubble && vn.active.bubble.querySelector('.head-name');
+    // 활성 세션 버블 헤더(있으면)도 갱신
+    var _ab = sess().activeBubble;
+    if (_ab) {
+        if (_ab.face) _ab.face.src = charImg(vn.emotion);
+        var nm = _ab.bubble && _ab.bubble.querySelector('.head-name');
         if (nm) nm.textContent = vn.charName;
     }
 };
@@ -439,7 +538,7 @@ function toPlainTextFast(text) {
 
 // 대화 로그에 한 줄 추가. 반환: 생성된 엔트리 element (스트리밍 갱신용)
 function appendLog(role, rawText) {
-    var body = document.getElementById('vn-log-body');
+    var body = activeLogBody();
     if (!body) return null;
     var entry = document.createElement('div');
     entry.className = 'vn-log-entry ' + (role === 'user' ? 'user' : 'jarvis');
@@ -461,9 +560,10 @@ function appendLog(role, rawText) {
 // 하나의 JARVIS 응답 = 하나의 버블. 페이지 분할 없이 전체 내용을 한 버블에
 // 담는다. 길어지면 CSS(max-height + overflow-y:auto)가 버블 내부 스크롤을
 // 자동 처리한다. 타자기로 평문을 찍고, 완료 시 마크다운으로 렌더한다.
-function JarvisBubble() {
+function JarvisBubble(targetArea) {
     var made = createMessageRow('jarvis', '', getTimestamp());
     this.row = made.row;
+    this._area = targetArea || null;   // 소유 세션의 chat-area(없으면 활성)
     this.bubble = made.bubble;
     this.body = made.body;        // .page-body (타이핑/렌더 대상)
     this.face = made.face;        // 헤더 작은 얼굴
@@ -488,7 +588,7 @@ function JarvisBubble() {
         });
         this.body.addEventListener('scroll', function () { self.updateReadMore(); });
     }
-    document.getElementById('chat-area').appendChild(this.row);
+    (this._area || activeChatArea()).appendChild(this.row);
 }
 
 // 정리: 타이머 중단 + speaking 상태 해제 (대화 초기화/교체 시)
@@ -568,20 +668,33 @@ JarvisBubble.prototype.updateReadMore = function () {
 
 // ─── Public API (Python → JS) ────────────────────────────────────────────────
 
-window.addUserMessage = function (htmlText, timestamp) {
-    // 사용자 발화는 우측 정렬 말풍선으로 추가하고 로그에도 남긴다.
+// 모든 Python→JS 렌더 함수는 trailing optional cid 를 받는다(생략 시 활성 세션).
+// 버블/스트리밍 상태는 sess(cid)에 격리 → 두 탭이 동시에 흘러도 안 섞임.
+window.addUserMessage = function (htmlText, timestamp, cid) {
+    var area = chatAreaOf(cid || activeCid());
     var made = createMessageRow('user', htmlText, timestamp);
-    document.getElementById('chat-area').appendChild(made.row);
+    area.appendChild(made.row);
     appendLog('user', htmlText);
     scrollToBottom();
 };
 
-window.addJarvisMessage = function (htmlText, timestamp) {
+// 복원용 사용자 버블: addUserMessage 와 동일하되 '.history'(흐리게) + 복원 시각.
+window.addUserMessageInstant = function (htmlText, timestamp, cid) {
+    var area = chatAreaOf(cid || activeCid());
+    var made = createMessageRow('user', htmlText, timestamp);
+    made.row.classList.add('history');
+    area.appendChild(made.row);
+    appendLog('user', htmlText);
+    scrollToBottom();
+};
+
+window.addJarvisMessage = function (htmlText, timestamp, cid) {
     // 비스트리밍 1회 응답: 감정 태그 분리 → 새 버블 → 타이핑(긴 내용은 버블 내부 스크롤).
+    var s = sess(cid);
     var ex = extractEmotion(htmlText);
-    if (vn.active) vn.active.finish();   // 진행 중 버블이 있으면 마무리
-    var b = new JarvisBubble();
-    vn.active = b;
+    if (s.activeBubble) s.activeBubble.finish();   // 이 세션의 진행 버블 마무리
+    var b = new JarvisBubble(chatAreaOf(cid || activeCid()));
+    s.activeBubble = b;
     b.streaming = false;
     b.shown = 0;
     b.setFull(ex.text);   // 마크다운 원문(렌더는 finish 가 처리)
@@ -591,32 +704,77 @@ window.addJarvisMessage = function (htmlText, timestamp) {
     scrollToBottom();
 };
 
-window.startJarvisStreaming = function (messageId) {
-    state.streamingId = messageId;
-    state.streamingBuffer = '';
-    if (vn.active) vn.active.finish();
-    var b = new JarvisBubble();
-    b.streaming = true;
-    b.setStatus('thinking');   // 첫 청크 전엔 생각 중
-    vn.active = b;
-    state.streamingBubble = b;            // (호환 필드: 이제 버블 컨트롤러)
+// 복원용: 직전 세션 JARVIS 답변을 타이핑 없이 즉시 렌더(라이브와 동일 마크다운/지도 렌더 = finish()).
+window.addJarvisMessageInstant = function (htmlText, timestamp, cid) {
+    var ex = extractEmotion(htmlText);
+    var b = new JarvisBubble(chatAreaOf(cid || activeCid()));
+    b.streaming = false;
+    b.setFull(ex.text);
+    b.finish();              // 타이핑 생략, 즉시 마크다운/지도 렌더 + DONE
+    b.row.classList.add('history');
+    if (timestamp) {
+        var tsEl = b.row.querySelector('.timestamp');
+        if (tsEl) tsEl.textContent = timestamp;
+    }
+    sess(cid).activeBubble = null;   // 복원 버블은 활성 버블로 두지 않음
+    appendLog('jarvis', ex.text);
+    scrollToBottom();
 };
 
-window.appendToStreaming = function (messageId, chunk) {
-    if (state.streamingId !== messageId) return;
-    state.streamingBuffer += chunk;
-    var b = state.streamingBubble;
+// 보관소에서 다시 연 대화를 그 pane 에 즉시 렌더. messages=[{role,content,ts}].
+// openChatTab 으로 pane 이 만들어진 뒤(=cid 로 chatAreaOf 가 그 pane 을 찾음) 호출해야 한다.
+// 멱등: 대상 area 에 이미 내용이 있으면(이미 렌더됨/이미 열린 탭) 중복 렌더하지 않는다.
+window.renderRestoredMessages = function (cid, messages) {
+    if (!cid || !messages || !messages.length) return;
+    var area = chatAreaOf(cid);
+    if (area && area.children.length > 0) return;   // 이미 채워진 pane → 중복 방지
+    window.addHistoryDivider('── 이전 대화 ──', cid);
+    messages.forEach(function (m) {
+        if (m.role === 'user') {
+            window.addUserMessageInstant(m.content, m.ts || '', cid);
+        } else {
+            window.addJarvisMessageInstant(m.content, m.ts || '', cid);
+        }
+    });
+};
+
+// 복원 블록 위에 '── 이전 대화 ──' 구분선.
+window.addHistoryDivider = function (label, cid) {
+    var area = chatAreaOf(cid || activeCid());
+    if (!area) return;
+    var d = document.createElement('div');
+    d.className = 'history-divider';
+    d.textContent = label || '── 이전 대화 ──';
+    area.appendChild(d);
+};
+
+window.startJarvisStreaming = function (messageId, cid) {
+    var s = sess(cid);
+    s.streamingId = messageId;
+    s.streamingBuffer = '';
+    if (s.activeBubble) s.activeBubble.finish();
+    var b = new JarvisBubble(chatAreaOf(cid || activeCid()));
+    b.streaming = true;
+    b.setStatus('thinking');   // 첫 청크 전엔 생각 중
+    s.activeBubble = b;
+};
+
+window.appendToStreaming = function (messageId, chunk, cid) {
+    var s = sess(cid);
+    if (s.streamingId !== messageId) return;
+    s.streamingBuffer += chunk;
+    var b = s.activeBubble;
     if (!b) return;
     // 끝에 걸친 감정 태그(부분 포함)만 가린 마크다운 원문을 버블에 누적.
-    // 평문화/타이핑은 type()→plain(toPlainTextFast)이 담당(매 청크 전체 marked 파싱 회피).
-    b.setFull(stripPartialEmotionTag(state.streamingBuffer));
+    b.setFull(stripPartialEmotionTag(s.streamingBuffer));
     if (!b.timer) b.type();   // 타이머가 멈춰 있으면(따라잡음) 이어서 가동
 };
 
-window.finishStreaming = function (messageId) {
-    if (state.streamingId !== messageId) return;
-    var b = state.streamingBubble;
-    var ex = extractEmotion(state.streamingBuffer);
+window.finishStreaming = function (messageId, cid) {
+    var s = sess(cid);
+    if (s.streamingId !== messageId) return;
+    var b = s.activeBubble;
+    var ex = extractEmotion(s.streamingBuffer);
     if (b) {
         b.streaming = false;
         b.setFull(ex.text);   // 마크다운 원문(태그 제거)
@@ -624,14 +782,14 @@ window.finishStreaming = function (messageId) {
         appendLog('jarvis', ex.text);   // 로그엔 전문 기록
     }
     if (ex.emotion) setEmotion(ex.emotion);
-    state.streamingId = null;
-    state.streamingBuffer = '';
-    state.streamingBubble = null;
+    s.streamingId = null;
+    s.streamingBuffer = '';
+    s.activeBubble = null;
 };
 
 // 대화 로그 패널 토글 (우측 상단 🗒 LOG 버튼)
 window.toggleConversationLog = function () {
-    var panel = document.getElementById('vn-log-panel');
+    var panel = activeLogPanel();
     var toggle = document.getElementById('vn-log-toggle');
     if (!panel) return;
     var willShow = panel.classList.contains('hidden');
@@ -639,7 +797,7 @@ window.toggleConversationLog = function () {
     // 패널이 열리면 토글 버튼은 숨겨 겹침 방지 (패널 안 ✕ 로 닫음)
     if (toggle) toggle.style.display = willShow ? 'none' : '';
     if (willShow) {
-        var body = document.getElementById('vn-log-body');
+        var body = activeLogBody();
         if (body) body.scrollTop = body.scrollHeight;
     }
 };
@@ -673,18 +831,15 @@ window.setListening = function (isListening) {
     state.isListening = isListening;
     var btn = document.getElementById('btn-voice');     // 헤더 툴바 버튼
     var label = document.getElementById('voice-label');
-    var mic = document.getElementById('mic-btn');        // 입력바 마이크 버튼
 
     if (isListening) {
         if (btn) btn.classList.add('listening');
         if (label) label.textContent = '음성 인식 중지';
-        if (mic) mic.classList.add('listening');
         document.getElementById('status-dot').className = 'dot-listening';
         document.getElementById('status-text').textContent = '음성 인식 중...';
     } else {
         if (btn) btn.classList.remove('listening');
         if (label) label.textContent = '음성 인식 시작';
-        if (mic) mic.classList.remove('listening');
         if (!state.isThinking) {
             document.getElementById('status-dot').className = 'dot-online';
             document.getElementById('status-text').textContent = 'ONLINE';
@@ -692,19 +847,18 @@ window.setListening = function (isListening) {
     }
 };
 
-window.clearConversation = function () {
-    // 진행 중 버블(활성/스트리밍) 타이머·speaking 상태 정리 후 DOM 제거.
-    if (state.streamingBubble) state.streamingBubble.dispose();
-    if (vn.active) vn.active.dispose();
-    vn.active = null;
+window.clearConversation = function (cid) {
+    // 해당(없으면 활성) 세션의 진행 버블 타이머·speaking 정리 후 그 세션 영역만 비운다.
+    var s = sess(cid);
+    if (s.activeBubble) s.activeBubble.dispose();
+    s.activeBubble = null;
+    s.streamingId = null;
+    s.streamingBuffer = '';
     document.body.classList.remove('speaking');
-    var chatArea = document.getElementById('chat-area');
-    if (chatArea) chatArea.innerHTML = '';
-    var logBody = document.getElementById('vn-log-body');
+    var area = chatAreaOf(cid || activeCid());
+    if (area) area.innerHTML = '';
+    var logBody = activeLogBody();
     if (logBody) logBody.innerHTML = '';
-    state.streamingId = null;
-    state.streamingBuffer = '';
-    state.streamingBubble = null;
 };
 
 // 로딩 화면 종료 — Main UI / Second UI 가 모두 준비되면 Python(run.py 코디네이터)이 호출.
@@ -741,10 +895,15 @@ window.handleSend = function () {
     input.value = '';
     autoResize(input);
 
-    window.pywebview.api.on_send_message(text);
+    // 활성 세션(탭)에 메시지를 귀속 — 백엔드가 그 세션 belief/history 로 라우팅.
+    var cid = activeCid();
+    window.pywebview.api.on_send_message(text, cid === MAIN_CID ? null : cid);
 };
 
 window.handleInputKeydown = function (event) {
+    // 한글 IME 조합 중 Enter 는 '글자 확정'용 — 이때 전송하면 조합이 깨지고 입력이 씹힌다.
+    // isComposing / keyCode 229(조합중 표준값) 면 전송하지 않고 IME 에 양보.
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
         handleSend();
@@ -774,11 +933,30 @@ window.handleReset = function () {
 };
 
 window.handleBdi = function () {
-    window.pywebview.api.on_open_bdi_debug();
+    // 툴바 🧠 — 활성 세션 기준 BDI 탭(=현재 포그라운드 탭). 무대 버튼과 동일하게 cid 전달.
+    handleStageBdi();
+};
+
+// 무대(채팅 화면) 우측 상단 🧠 BDI 버튼 — 이 탭(세션)의 BDI 를 연다.
+// 복제 pane 에서도 인라인 onclick 으로 그대로 호출되며, activeCid()가 그 pane 을 가리킨다.
+// MAIN_CID('main')는 백엔드 기본 cid 와 다르므로 null 로 보내 활성 세션을 쓰게 한다(handleSend 와 동일 규약).
+window.handleStageBdi = function () {
+    if (!window.openBdiTab) {
+        try { console.warn('[bdi] BDI 탭 미준비 — bdi_tab.js 로드 확인'); } catch (e) { /* noop */ }
+        return;
+    }
+    var cid = activeCid();
+    window.openBdiTab(cid === MAIN_CID ? null : cid);
 };
 
 window.handleSettings = function () {
-    window.pywebview.api.on_open_settings();
+    // 설정은 메인 UI 의 HTML 탭으로 연다(settings_tab.js). 레거시 Tkinter 창은 완전 대체됨.
+    // 탭 인프라가 없으면(로드 실패 등) Tkinter 창을 띄우지 않고 경고만 남긴다.
+    if (window.openSettingsTab) {
+        window.openSettingsTab();
+    } else {
+        try { console.warn('[settings] 설정 탭 미준비 — settings_tab.js 로드 확인'); } catch (e) { /* noop */ }
+    }
 };
 
 window.handleExit = function () {

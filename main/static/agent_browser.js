@@ -194,7 +194,7 @@
         bar.className = 'browser-bar';
         var badge = document.createElement('span');
         badge.className = 'agent-badge';
-        badge.textContent = '🤖 AGENT';
+        badge.textContent = 'AGENT';
         var addr = document.createElement('input');
         addr.className = 'browser-addr';
         addr.type = 'text';

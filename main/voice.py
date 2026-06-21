@@ -3,7 +3,8 @@
 """
 import threading
 import queue
-from typing import Optional, Callable, List, Dict
+import random
+from typing import Optional, Callable, List, Dict, Tuple
 import logging
 from pathlib import Path
 
@@ -288,7 +289,8 @@ class VoiceSynthesis:
     
     def __init__(self, tts_type: str = "pyttsx3", model_path: Optional[str] = None,
                  api_url: Optional[str] = None,
-                 gpt_file: Optional[str] = None, sovits_file: Optional[str] = None):
+                 gpt_file: Optional[str] = None, sovits_file: Optional[str] = None,
+                 ref_audio_dir: Optional[str] = None):
         """
         Args:
             tts_type: "pyttsx3" 또는 "gpt-sovits"
@@ -296,11 +298,22 @@ class VoiceSynthesis:
             api_url: GPT-SoVITS API 서버 URL (선택사항, 기본값: "http://localhost:9880/tts")
             gpt_file: 사용할 GPT ckpt 파일명(폴더 기준). None 이면 자동(최신 epoch).
             sovits_file: 사용할 SoVITS pth 파일명(폴더 기준). None 이면 자동(정렬 마지막).
+            ref_audio_dir: 캐릭터별 감정 참조오디오 루트(.../static/characters/<Name>/ref_audio).
+                None 이면 감정별 선택을 끄고 기존 5-wav32k 자동선택(_ref_audio_path)만 쓴다.
         """
         self.is_speaking = False
         self._tts_engine = None
         self._tts_type = tts_type
         self._model_path = model_path
+        # 캐릭터별 감정 참조 오디오 루트: .../static/characters/<Name>/ref_audio/<emotion>/*.wav
+        self._ref_audio_dir = Path(ref_audio_dir) if ref_audio_dir else None
+        # 감정별 후보 캐시: {emotion: [(abs_path, duration, prompt_text), ...]} (지연 빌드)
+        self._emotion_ref_cache: Dict[str, List[Tuple[str, float, str]]] = {}
+        self._emotion_cache_lock = threading.Lock()
+        self._REF_MIN_SEC = 3.0
+        self._REF_MAX_SEC = 10.0
+        self._VALID_EMOTIONS = {"neutral", "calm", "talk", "happy", "smug",
+                                "surprised", "flustered", "unamused", "sad"}
         # 빈 문자열('')은 "명시적 자동" 의도이므로 None 으로 뭉개지 않고 그대로 보존한다.
         # (auto-선택은 _initialize_gpt_sovits 가 falsy 값으로 동일하게 처리하므로 동작은 동일.)
         self._gpt_file = gpt_file
@@ -616,8 +629,147 @@ class VoiceSynthesis:
         except Exception as e:
             logger.debug(f"TTS 워밍업 스킵: {e}")
 
-    def speak(self, text: str, async_mode: bool = True):
-        """텍스트를 음성으로 변환하여 재생"""
+    # ─── 감정별 참조 오디오 선택 ────────────────────────────────────────────────
+    def _prompt_text_for_wav(self, wav: Path) -> str:
+        """<wav>.txt 형제 파일을 우선 읽고, 없으면 기본 프롬프트."""
+        sidecar = wav.with_suffix(".txt")
+        try:
+            if sidecar.exists():
+                t = sidecar.read_text(encoding="utf-8").strip()
+                if t:
+                    return t
+        except Exception as e:
+            logger.debug(f"prompt_text 사이드카 로드 실패({sidecar.name}): {e}")
+        return self._prompt_text or "안녕하세요"
+
+    def _build_emotion_candidates(self, emotion: str) -> List[Tuple[str, float, str]]:
+        """한 감정 폴더를 1회 스캔해 (절대경로, 길이, prompt_text) 후보 리스트를 만들어 캐시.
+        3~10초 밖이거나 길이측정 실패한 파일은 제외(디버그 로그). 길이는 soundfile 헤더(sf.info)만
+        읽어 마이크로초 수준 — librosa.load 로 전체 디코드하면 첫 발화가 _tts_lock 잡은 채 폴더
+        전체를 디코드하느라 멈춘다(그래서 헤더만 읽음)."""
+        cached = self._emotion_ref_cache.get(emotion)
+        if cached is not None:
+            return cached
+        candidates: List[Tuple[str, float, str]] = []
+        if self._ref_audio_dir is not None:
+            folder = self._ref_audio_dir / emotion
+            if folder.is_dir():
+                try:
+                    import soundfile as sf
+                except Exception as e:
+                    logger.debug(f"soundfile 미로드 — 감정 참조 스캔 스킵: {e}")
+                    sf = None
+                if sf is not None:
+                    n_kept = 0
+                    for wav in sorted(folder.glob("*.wav")):
+                        try:
+                            info = sf.info(str(wav))          # 헤더만 — 디코드 안 함
+                            duration = info.frames / float(info.samplerate or 1)
+                        except Exception as e:
+                            logger.debug(f"{wav.name} 길이측정 실패 — 제외: {e}")
+                            continue
+                        if self._REF_MIN_SEC <= duration <= self._REF_MAX_SEC:
+                            candidates.append((str(wav.resolve()), duration,
+                                               self._prompt_text_for_wav(wav)))
+                            n_kept += 1
+                        else:
+                            logger.debug(f"{wav.name} {duration:.2f}s 범위 밖 — 제외")
+                    logger.info(f"감정 참조 스캔[{emotion}]: 채택 {n_kept}개")
+        with self._emotion_cache_lock:
+            # 다른 스레드가 먼저 넣었으면 그걸 쓴다(중복 스캔 무해, 결과 동일)
+            if emotion not in self._emotion_ref_cache:
+                self._emotion_ref_cache[emotion] = candidates
+            return self._emotion_ref_cache[emotion]
+
+    def _resolve_ref_for_emotion(self, emotion: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        """감정 → (ref_audio_path, prompt_text). 폴백: <emotion> → neutral → legacy(self._ref_audio_path).
+        매 발화 random.choice 로 폴더 안에서 다른 톤을 고른다(같은 감정도 톤 다양)."""
+        order: List[str] = []
+        if emotion and emotion in self._VALID_EMOTIONS:
+            order.append(emotion)
+        if "neutral" not in order:
+            order.append("neutral")
+        for emo in order:
+            cands = self._build_emotion_candidates(emo)
+            if cands:
+                path, _dur, ptext = random.choice(cands)
+                logger.debug(f"감정 참조 선택: emotion={emotion}->{emo}, {Path(path).name}")
+                return path, ptext
+        # 최종 폴백: 기존 5-wav32k 자동선택 ref
+        return self._ref_audio_path, self._prompt_text
+
+    def clear_emotion_cache(self):
+        """감정 참조 캐시 비우기 — 폴더에 wav 를 추가한 뒤 재스캔하고 싶을 때(설정 저장 등)."""
+        with self._emotion_cache_lock:
+            self._emotion_ref_cache.clear()
+
+    # ─── 런타임 가중치 교체 / VRAM teardown (TTS 학습 탭 연동) ──────────────────
+    def is_pipeline_loaded(self) -> bool:
+        """GPT-SoVITS 추론 파이프라인이 메모리(VRAM)에 올라와 있는가."""
+        return self._tts_pipeline is not None
+
+    def swap_weights(self, gpt_abs: Optional[str] = None,
+                     sovits_abs: Optional[str] = None) -> bool:
+        """학습으로 새로 만든 가중치를 앱 재시작 없이 적용(hot-swap).
+
+        GPT-SoVITS TTS 객체의 set_gpt_weights/set_sovits_weights 를 _tts_lock 으로
+        직렬화해 호출한다(진행 중 합성과 충돌 방지). 무거운 full initialize() 회피.
+        파이프라인이 안 떠 있으면(teardown 상태/pyttsx3) False — 호출부가 config 영속 +
+        재구축/재시작 안내로 폴백한다.
+
+        Args:
+            gpt_abs: GPT(.ckpt) 절대경로. None/빈값이면 GPT 는 교체 안 함.
+            sovits_abs: SoVITS(.pth) 절대경로. None/빈값이면 SoVITS 는 교체 안 함.
+        """
+        if self._tts_pipeline is None:
+            logger.info("swap_weights: 파이프라인 미로드 — config 영속/재구축 폴백 필요")
+            return False
+        with self._tts_lock:                       # 합성 중이면 끝날 때까지 대기 후 교체
+            self._interrupt.set()                  # 진행 중 발화가 있으면 중단
+            try:
+                if gpt_abs and Path(gpt_abs).exists():
+                    self._tts_pipeline.set_gpt_weights(str(Path(gpt_abs).resolve()))
+                    self._gpt_file = Path(gpt_abs).name
+                    logger.info(f"GPT 가중치 교체: {Path(gpt_abs).name}")
+                if sovits_abs and Path(sovits_abs).exists():
+                    self._tts_pipeline.set_sovits_weights(str(Path(sovits_abs).resolve()))
+                    self._sovits_file = Path(sovits_abs).name
+                    logger.info(f"SoVITS 가중치 교체: {Path(sovits_abs).name}")
+            except Exception as e:
+                logger.error(f"swap_weights 실패: {e}")
+                return False
+            finally:
+                self._interrupt.clear()
+        return True
+
+    def teardown_pipeline(self):
+        """추론 파이프라인을 내려 VRAM 을 비운다(학습 시작 전 호출용).
+        이후 speak() 가 lazy 재초기화하거나 rebuild_pipeline() 으로 명시 재구축."""
+        with self._tts_lock:
+            self._interrupt.set()
+            try:
+                self._tts_pipeline = None
+                self._ready_event.clear()
+                self._ready_result = None
+                self._init_started = False
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                logger.info("TTS 파이프라인 teardown — VRAM 반환")
+            finally:
+                self._interrupt.clear()
+
+    def rebuild_pipeline(self) -> bool:
+        """teardown 후 추론 파이프라인을 다시 올린다(학습/적용 종료 후 호출용)."""
+        if self._tts_pipeline is not None:
+            return True
+        return self.initialize()
+
+    def speak(self, text: str, async_mode: bool = True, emotion: Optional[str] = None):
+        """텍스트를 음성으로 변환하여 재생. emotion: 한국어 답변의 [emotion:xxx] 값(참조오디오 선택용)."""
         # 백그라운드에서 initialize 가 진행 중이면 완료 대기 (lazy loading 호환)
         if self._init_started and not self._ready_event.is_set():
             logger.info("TTS 초기화 완료 대기 중...")
@@ -631,11 +783,11 @@ class VoiceSynthesis:
 
         if async_mode:
             # 비동기로 재생
-            thread = threading.Thread(target=self._speak_sync, args=(text,), daemon=True)
+            thread = threading.Thread(target=self._speak_sync, args=(text, emotion), daemon=True)
             thread.start()
         else:
-            self._speak_sync(text)
-        
+            self._speak_sync(text, emotion)
+
         return True
     
     def interrupt(self):
@@ -648,7 +800,7 @@ class VoiceSynthesis:
         except Exception:
             pass
 
-    def _speak_sync(self, text: str):
+    def _speak_sync(self, text: str, emotion: Optional[str] = None):
         """동기 음성 재생 — lock 으로 직렬화(동시 발화 음성 섞임 방지)."""
         try:
             self.is_speaking = True
@@ -657,7 +809,7 @@ class VoiceSynthesis:
             with self._tts_lock:          # 한 번에 하나만 합성/재생
                 self._interrupt.clear()   # 이 발화가 현재 활성 발화
                 if self._tts_type == "gpt-sovits":
-                    self._speak_gpt_sovits(text)
+                    self._speak_gpt_sovits(text, emotion)
                 else:
                     self._speak_pyttsx3(text)
 
@@ -674,14 +826,14 @@ class VoiceSynthesis:
         self._tts_engine.say(text)
         self._tts_engine.runAndWait()
     
-    def _speak_gpt_sovits(self, text: str):
+    def _speak_gpt_sovits(self, text: str, emotion: Optional[str] = None):
         """GPT-SoVITS로 음성 재생 (직접 라이브러리 사용)"""
         try:
             # 직접 라이브러리 사용 모드
             if hasattr(self, '_tts_pipeline') and self._tts_pipeline:
                 import os
                 import soundfile as sf
-                
+
                 try:
                     import pygame
                     # 사전 초기화가 안 됐으면 여기서 init
@@ -693,11 +845,14 @@ class VoiceSynthesis:
                     pygame_available = False
                     logger.warning("pygame이 설치되지 않았습니다. Windows 기본 오디오를 사용합니다.")
 
+                # 감정별 참조 오디오/프롬프트 선택(폴백: emotion→neutral→legacy). _tts_lock 보유 중이라 직렬화됨.
+                req_ref_path, req_prompt_text = self._resolve_ref_for_emotion(emotion)
+
                 # 텍스트/프롬프트 언어 감지 (모듈 함수 _detect_lang 공유 — 워밍업과 동일 로직)
                 text_lang = _detect_lang(text)
-                prompt_lang = _detect_lang(self._prompt_text) if self._prompt_text else "ko"
-                
-                logger.debug(f"TTS 생성: text_lang={text_lang}, prompt_lang={prompt_lang}")
+                prompt_lang = _detect_lang(req_prompt_text) if req_prompt_text else "ko"
+
+                logger.debug(f"TTS 생성: text_lang={text_lang}, prompt_lang={prompt_lang}, emotion={emotion}")
                 
                 # 문장 단위로 끊되 너무 짧은 문장은 병합해 덩어리(chunk)를 만든다.
                 # 합성기 내장 분할(cut5)은 짧은 조각을 너무 많이 만들어 조각마다 합성 대기
@@ -720,8 +875,8 @@ class VoiceSynthesis:
                             req = {
                                 "text": chunk,
                                 "text_lang": _detect_lang(chunk),
-                                "ref_audio_path": self._ref_audio_path,
-                                "prompt_text": self._prompt_text,
+                                "ref_audio_path": req_ref_path,
+                                "prompt_text": req_prompt_text,
                                 "prompt_lang": prompt_lang,
                                 "text_split_method": "cut0",  # 우리가 이미 묶었으므로 더 쪼개지 않음
                                 "batch_size": 1,

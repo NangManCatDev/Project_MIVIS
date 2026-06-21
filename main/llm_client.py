@@ -20,6 +20,10 @@ class LLMClient:
         self.api_key = api_key
         self.model = model
         self.conversation_history: List[Dict[str, str]] = []
+        # 고정 few-shot 예시. 캐릭터의 examples.json 에서 로드한 user/assistant 쌍을
+        # system 다음·실제 대화 history 앞에 항상 끼워넣어 첫 응답부터 말투를 고정한다.
+        # conversation_history 와 분리해 둬서 [-10:] 트림에 밀려나지 않는다.
+        self.few_shot: List[Dict[str, str]] = []
         self.system_prompt = """당신은 JARVIS입니다. 아이언맨의 AI 어시스턴트처럼 행동하세요.
 친절하고 전문적이며, 때로는 유머러스하게 대답하세요.
 한국어로 대화하세요."""
@@ -35,12 +39,14 @@ class LLMClient:
         raise NotImplementedError("하위 클래스에서 구현해야 합니다.")
     
     def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
-                    system_suffix: Optional[str] = None) -> Optional[str]:
+                    system_suffix: Optional[str] = None,
+                    history: Optional[list] = None) -> Optional[str]:
         """스트리밍 모드로 LLM과 대화
 
         system_suffix: 이번 호출에 한해 시스템 프롬프트 뒤에 덧붙일 지시문
             (예: '일본어 발음' 모드의 한국어/일본어 동시 출력 형식). 저장된
             self.system_prompt 는 바꾸지 않는다.
+        history: 이 세션의 대화 기록 리스트(멀티세션). None 이면 전역 history 사용.
         """
         raise NotImplementedError("하위 클래스에서 구현해야 합니다.")
 
@@ -75,10 +81,16 @@ class LLMClient:
 
     def _remember(self, role: str, content):
         """대화 기록에 추가하고 상한(_MAX_HISTORY_MESSAGES)을 넘으면 오래된 것부터 버린다."""
-        self.conversation_history.append({"role": role, "content": content})
-        overflow = len(self.conversation_history) - _MAX_HISTORY_MESSAGES
+        self._remember_into(self.conversation_history, role, content)
+
+    @staticmethod
+    def _remember_into(hist: list, role: str, content):
+        """지정한 history 리스트에 추가 + 상한 트림(멀티세션: 세션별 history 에 직접 기록).
+        세션 history 를 인자로 받으면 self.conversation_history(전역)를 건드리지 않아 동시성 안전."""
+        hist.append({"role": role, "content": content})
+        overflow = len(hist) - _MAX_HISTORY_MESSAGES
         if overflow > 0:
-            del self.conversation_history[:overflow]
+            del hist[:overflow]
     
     def add_system_message(self, message: str):
         """시스템 메시지 추가"""
@@ -189,12 +201,13 @@ class OpenAILLMClient(LLMClient):
             
             # API 호출
             messages = [{"role": "system", "content": self.system_prompt}]
+            messages.extend(self.few_shot)                     # 고정 few-shot(말투 샘플)
             messages.extend(self.conversation_history[-10:])  # 최근 10개만 사용
-            
+
             # Function Calling 지원
             tools = None
             if self.function_definitions:
-                tools = [{"type": "function", "function": func_def} 
+                tools = [{"type": "function", "function": func_def}
                         for func_def in self.function_definitions]
             
             response = self.client.chat.completions.create(
@@ -243,15 +256,20 @@ class OpenAILLMClient(LLMClient):
             return None
     
     def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
-                    system_suffix: Optional[str] = None) -> Optional[str]:
-        """스트리밍 모드로 OpenAI와 대화"""
+                    system_suffix: Optional[str] = None,
+                    history: Optional[list] = None) -> Optional[str]:
+        """스트리밍 모드로 OpenAI와 대화.
+        history 가 주어지면 그 세션 history 리스트에 기록·참조(멀티세션 격리, 동시성 안전).
+        없으면 전역 self.conversation_history 사용(하위호환)."""
+        hist = history if history is not None else self.conversation_history
         try:
-            # 대화 기록에 사용자 메시지 추가
-            self._remember("user", message)
+            # 대화 기록에 사용자 메시지 추가(해당 세션)
+            self._remember_into(hist, "user", message)
 
             # API 호출
             messages = [{"role": "system", "content": self._effective_system_prompt(system_suffix)}]
-            messages.extend(self.conversation_history[-10:])  # 최근 10개만 사용
+            messages.extend(self.few_shot)                     # 고정 few-shot(말투 샘플)
+            messages.extend(hist[-10:])                        # 이 세션 최근 10개만 사용
 
             # Function Calling 지원
             tools = None
@@ -339,8 +357,8 @@ class OpenAILLMClient(LLMClient):
                     except Exception as e:
                         logger.warning("최종 답변 강제 호출 실패: %s", e)
 
-            # 대화 기록에 추가
-            self._remember("assistant", final_text)
+            # 대화 기록에 추가(해당 세션)
+            self._remember_into(hist, "assistant", final_text)
 
             logger.info(f"LLM 스트리밍 응답 완료: {final_text[:50]}...")
             return final_text
@@ -378,14 +396,14 @@ class AnthropicLLMClient(LLMClient):
             # 대화 기록에 사용자 메시지 추가
             self._remember("user", message)
             
-            # 메시지 포맷 변환
-            messages = []
+            # 메시지 포맷 변환 (고정 few-shot 을 실제 대화 앞에 둔다)
+            messages = list(self.few_shot)
             for msg in self.conversation_history[-10:]:  # 최근 10개만 사용
                 messages.append({
                     "role": msg["role"],
                     "content": msg["content"]
                 })
-            
+
             # Function Calling 지원 (tools)
             tools = None
             if self.function_definitions:
@@ -396,7 +414,7 @@ class AnthropicLLMClient(LLMClient):
                         "description": func_def["description"],
                         "input_schema": func_def["parameters"]
                     })
-            
+
             response = self.client.messages.create(
                 model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
                 max_tokens=500,
@@ -448,21 +466,23 @@ class AnthropicLLMClient(LLMClient):
             return None
     
     def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
-                    system_suffix: Optional[str] = None) -> Optional[str]:
-        """스트리밍 모드로 Anthropic과 대화"""
+                    system_suffix: Optional[str] = None,
+                    history: Optional[list] = None) -> Optional[str]:
+        """스트리밍 모드로 Anthropic과 대화. history 주어지면 그 세션 history 사용(멀티세션)."""
+        hist = history if history is not None else self.conversation_history
         try:
             effective_system = self._effective_system_prompt(system_suffix)
-            # 대화 기록에 사용자 메시지 추가
-            self._remember("user", message)
-            
-            # 메시지 포맷 변환
-            messages = []
-            for msg in self.conversation_history[-10:]:  # 최근 10개만 사용
+            # 대화 기록에 사용자 메시지 추가(해당 세션)
+            self._remember_into(hist, "user", message)
+
+            # 메시지 포맷 변환 (고정 few-shot 을 실제 대화 앞에 둔다)
+            messages = list(self.few_shot)
+            for msg in hist[-10:]:  # 이 세션 최근 10개만 사용
                 messages.append({
                     "role": msg["role"],
                     "content": msg["content"]
                 })
-            
+
             # Function Calling 지원 (tools)
             tools = None
             if self.function_definitions:
@@ -473,7 +493,7 @@ class AnthropicLLMClient(LLMClient):
                         "description": func_def["description"],
                         "input_schema": func_def["parameters"]
                     })
-            
+
             # Anthropic은 스트리밍 지원
             with self.client.messages.stream(
                 model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
@@ -541,9 +561,9 @@ class AnthropicLLMClient(LLMClient):
                             if on_chunk:
                                 on_chunk(text)
             
-            # 대화 기록에 추가
-            self._remember("assistant", full_response)
-            
+            # 대화 기록에 추가(해당 세션)
+            self._remember_into(hist, "assistant", full_response)
+
             logger.info(f"LLM 스트리밍 응답 완료: {full_response[:50]}...")
             return full_response
             

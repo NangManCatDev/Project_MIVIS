@@ -7,7 +7,7 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta
 
 from .transport_dto import (
-    TransportResultDTO, LocationDTO, RouteCandidateDTO,
+    TransportResultDTO, LocationDTO,
     TransportMode, ConfidenceLevel, LocationSource
 )
 from .naver_api_client import NaverAPIClient

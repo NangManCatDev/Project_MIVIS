@@ -77,6 +77,17 @@ function createWindow() {
   });
   mainWin = win;
   win.loadFile(path.join(STATIC, 'index.html'));
+
+  // 창이 OS 포커스를 다시 받았는데(Alt+Tab 복귀·작업표시줄 클릭·<webview>/iframe 자식에서
+  // 빠져나옴) Chromium 이 그 포커스를 페이지 web contents 로 내려주지 않아 채팅 textarea 가
+  // '죽은' 채로 남고, 한 번 더 Alt+Tab 해야 풀리는 문제 — 포커스를 최상위 web contents 로
+  // 직접 내려보내 근원에서 해결한다. (electron/electron 공인 워크어라운드: webContents.focus())
+  win.on('focus', () => {
+    try {
+      if (!win.webContents.isDevToolsFocused()) win.webContents.focus();
+    } catch (e) { /* noop */ }
+  });
+
   if (PROBE) {
     win.webContents.once('did-finish-load', () => {
       // 채팅 메시지 전송 → Python WS → 스트리밍 에코가 채팅에 표시되는지 검증

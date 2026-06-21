@@ -1,0 +1,423 @@
+/* bdi_tab.js — BDI 상태를 메인 UI 의 HTML 탭으로 연다(레거시 Tkinter BDI 창 대체).
+ *
+ * 보여주는 것:
+ *   · Belief   — 대화에서 추출·영속한 '사용자 사실'(state_tracker.beliefs)
+ *   · Desire   — 현재 사용자 모드(UserModeManager)
+ *   · Intention— 가장 최근 발화 결정(UtteranceDecisionEngine 요청)
+ *   · 처리 흐름 — 내가 보낸 메시지가 거친 단계(흐름도 시각화는 추후, 지금은 단계 리스트)
+ *   · 실효 시스템 프롬프트 — 실제 LLM 에 가는 프롬프트(캐릭터 본문+belief 블록까지)
+ *
+ * 데이터:
+ *   · 초기 로드 = bdi_get_state / bdi_get_last_trace (요청-응답 브리지)
+ *   · 라이브 갱신 = Py→JS 푸시 window.bdiUpdate(state) (belief 추출/발화 결정 시 백엔드가 호출)
+ *
+ * 처리 흐름도: bdi_get_last_trace 의 단계 리스트를 위→아래 노드-화살표(renderTrace)로 렌더.
+ *   DOM 박스로 그린다(WebGL 비활성, 메모 electron-webgl-disabled). 아코디언 숨김 중에도 크기 0
+ *   버그가 없어 expand-redraw 훅이 불필요. 노드는 STAGES 순서 고정, 발생 단계만 활성 표시.
+ *
+ * settings_tab.js 의 탭 인프라(shell-tabs/activatePane)와 동일 패턴.
+ */
+(function () {
+    'use strict';
+
+    var BDI_PANE = 'pane-bdi';
+    var TAB_LABEL = 'BDI';
+    var _tabCreated = false;
+    var _cid = null;          // 현재 BDI 탭이 보고 있는 세션(null=활성). 무대 🧠 버튼이 pane 별로 넘긴다.
+    var _returnPane = 'pane-shell';   // BDI 를 연 직전의 채팅 pane — '← 채팅' 으로 여기로 복귀.
+
+    // 처리 흐름 다이어그램용 — app.py TRACE_STAGES 와 같은 순서/이름.
+    // 노드는 항상 이 순서로 그리고, 이번 턴에 실제 발생한 단계만 활성 표시(나머지는 흐릿).
+    var STAGES = ['receive', 'belief_load', 'llm_call', 'stream',
+                  'state_update_ai', 'belief_extract', 'belief_persist', 'proactive_eval'];
+    var LABELS = {
+        receive: '메시지 수신',
+        belief_load: '신념 불러오기',
+        llm_call: 'LLM 호출',
+        stream: '응답 스트리밍',
+        state_update_ai: '상태 기록',
+        belief_extract: '신념 추출',
+        belief_persist: '신념 저장',
+        proactive_eval: '능동발화 판단',
+    };
+    var ASYNC = { belief_extract: true, belief_persist: true };   // 데몬 스레드(비동기) 단계
+
+    // 흐름도 줌 — SVG 컨테이너 폭(px)을 배율로 조절(viewBox 고정이라 비율 유지하며 확대/축소).
+    var FLOW_MIN = 240, FLOW_MAX = 900, FLOW_STEP = 80;
+    var _flowZoom = 420;   // 기본 폭(px). '맞춤' 누르면 컨테이너 폭에 맞춤.
+
+    function $(id) { return document.getElementById(id); }
+    function api() { return (window.pywebview && window.pywebview.api) ? window.pywebview.api : null; }
+
+    // pywebview 는 메서드가 늦게 붙을 수 있어(풀스크린) 함수로 붙을 때까지 폴링.
+    function whenApiMethodReady(methodName, cb, tries) {
+        tries = (tries == null) ? 50 : tries;   // 최대 5초
+        var a = api();
+        if (a && typeof a[methodName] === 'function') { cb(a); return; }
+        if (tries <= 0) { setStatus('BDI API 못 불러옴', 'err'); return; }
+        setTimeout(function () { whenApiMethodReady(methodName, cb, tries - 1); }, 100);
+    }
+
+    function setStatus(msg, kind) {
+        var el = $('bdi-status');
+        if (!el) return;
+        el.textContent = msg || '';
+        el.className = 'ed-status' + (kind ? ' ' + kind : '');
+    }
+
+    // ─── 탭 생성/활성화 (settings_tab.js 와 동일) ─────────────────────────────
+    function ensureTab() {
+        if (_tabCreated) return;
+        var tabbar = $('shell-tabs');
+        if (!tabbar) return;
+
+        var tab = document.createElement('button');
+        tab.className = 'shell-tab';
+        tab.setAttribute('role', 'tab');
+        tab.dataset.pane = BDI_PANE;
+        tab.id = 'shell-tab-bdi';
+
+        var label = document.createElement('span');
+        label.className = 'tab-label';
+        label.textContent = TAB_LABEL;
+        var close = document.createElement('span');
+        close.className = 'tab-close';
+        close.textContent = '×';
+        close.title = '닫기';
+        tab.appendChild(label);
+        tab.appendChild(close);
+        tabbar.appendChild(tab);
+
+        tab.addEventListener('click', function (ev) {
+            if (ev.target === close) return;
+            activate();
+        });
+        close.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            closeTab();
+        });
+        _tabCreated = true;
+    }
+
+    function activate() {
+        if (window.activatePane) window.activatePane(BDI_PANE);
+    }
+
+    function closeTab() {
+        var tab = $('shell-tab-bdi');
+        var wasActive = tab && tab.classList.contains('active');
+        if (tab && tab.parentNode) tab.parentNode.removeChild(tab);
+        _tabCreated = false;
+        // 닫을 때도 BDI 를 연 채팅 pane 으로 복귀(없으면 MAIN CHAT) — 입력창이 다시 보이게.
+        if (wasActive && window.activatePane) {
+            window.activatePane($(_returnPane) ? _returnPane : 'pane-shell');
+        }
+    }
+
+    // ─── 렌더링 ──────────────────────────────────────────────────────────────
+    function renderState(state) {
+        state = state || {};
+        // Belief
+        var ul = $('bdi-beliefs');
+        if (ul) {
+            ul.innerHTML = '';
+            var beliefs = state.beliefs || {};
+            var facts = beliefs.facts || [];
+            if (!facts.length) {
+                var li = document.createElement('li');
+                li.className = 'bdi-empty';
+                li.textContent = '아직 파악한 사실이 없습니다. 대화를 나누면 채워집니다.';
+                ul.appendChild(li);
+            } else {
+                facts.forEach(function (f) {
+                    var li = document.createElement('li');
+                    li.textContent = f;
+                    ul.appendChild(li);
+                });
+            }
+            var meta = $('bdi-beliefs-meta');
+            if (meta) {
+                meta.textContent = beliefs.updated_at
+                    ? ('갱신: ' + beliefs.updated_at + (beliefs.turn ? ' · ' + beliefs.turn + '턴' : ''))
+                    : '';
+            }
+        }
+        // Desire (mode)
+        if ($('bdi-mode')) $('bdi-mode').textContent = state.mode || '(미설정)';
+        // Intention (last decision)
+        var dec = $('bdi-decision');
+        if (dec) {
+            var d = state.last_decision;
+            if (!d) {
+                dec.textContent = '(아직 발화 결정 없음)';
+            } else {
+                var parts = [];
+                if (d.trigger_type) parts.push('유형: ' + d.trigger_type);
+                if (d.priority) parts.push('우선도: ' + d.priority);
+                if (d.result) parts.push('결과: ' + d.result);
+                dec.textContent = parts.join(' · ') + (d.content ? '\n“' + d.content + '”' : '');
+            }
+        }
+        // 실효 프롬프트
+        if ($('bdi-effective-prompt')) $('bdi-effective-prompt').value = state.effective_prompt || '';
+    }
+
+    var SVGNS = 'http://www.w3.org/2000/svg';
+
+    // 흐름 레이아웃 — 세로 중앙 본선 + 비동기 belief 옆가지(우측). proactive_eval 은 분기 판단=마름모.
+    // {stage, x, y, shape, branch}  좌표는 viewBox 단위. col 0=본선(중앙), col 1=우측 가지.
+    var NODE_W = 116, NODE_H = 34, DIA = 42;
+    var COL_MAIN = 100, COL_BRANCH = 250, ROW_H = 58, TOP = 18;
+    function _row(i) { return TOP + i * ROW_H + NODE_H / 2; }
+    var LAYOUT = [
+        { stage: 'receive',         cx: COL_MAIN,   cy: _row(0), shape: 'box' },
+        { stage: 'belief_load',     cx: COL_MAIN,   cy: _row(1), shape: 'box' },
+        { stage: 'llm_call',        cx: COL_MAIN,   cy: _row(2), shape: 'box' },
+        { stage: 'stream',          cx: COL_MAIN,   cy: _row(3), shape: 'box' },
+        { stage: 'state_update_ai', cx: COL_MAIN,   cy: _row(4), shape: 'box' },
+        { stage: 'belief_extract',  cx: COL_BRANCH, cy: _row(4), shape: 'box' },
+        { stage: 'belief_persist',  cx: COL_BRANCH, cy: _row(5), shape: 'box' },
+        { stage: 'proactive_eval',  cx: COL_MAIN,   cy: _row(5), shape: 'diamond' },
+    ];
+    // 화살표(엣지): from→to stage. branch=true 면 옆가지(점선·곡선).
+    var EDGES = [
+        { from: 'receive', to: 'belief_load' },
+        { from: 'belief_load', to: 'llm_call' },
+        { from: 'llm_call', to: 'stream' },
+        { from: 'stream', to: 'state_update_ai' },
+        { from: 'state_update_ai', to: 'proactive_eval' },
+        { from: 'state_update_ai', to: 'belief_extract', branch: true },
+        { from: 'belief_extract', to: 'belief_persist', branch: true },
+    ];
+    var VIEW_W = 320, VIEW_H = TOP + 6 * ROW_H + 8;
+
+    function _el(name, attrs) {
+        var e = document.createElementNS(SVGNS, name);
+        for (var k in attrs) if (attrs.hasOwnProperty(k)) e.setAttribute(k, attrs[k]);
+        return e;
+    }
+    function _nodeBox(n) {
+        // 노드 중심에서 반-크기. 마름모는 별도.
+        if (n.shape === 'diamond') return { cx: n.cx, cy: n.cy, hw: DIA / 2, hh: DIA / 2 };
+        return { cx: n.cx, cy: n.cy, hw: NODE_W / 2, hh: NODE_H / 2 };
+    }
+
+    // 내가 보낸 메시지가 거친 처리 흐름을 SVG 플로우차트로 그린다(세로 본선+비동기 옆가지).
+    // 발생한 단계만 활성색, 미발생은 흐릿. Canvas/WebGL 금지(메모)라 SVG.
+    function renderTrace(trace) {
+        var host = $('bdi-flow');
+        if (!host) return;
+        host.innerHTML = '';
+        var steps = (trace && trace.steps) || [];
+        if (!steps.length) {
+            var empty = document.createElement('div');
+            empty.className = 'bdi-empty';
+            empty.textContent = '아직 처리된 턴이 없습니다.';
+            host.appendChild(empty);
+            return;
+        }
+        var byStage = {}, maxMs = 0;
+        steps.forEach(function (s) {
+            byStage[s.stage] = s;
+            if (typeof s.ms === 'number' && s.ms > maxMs) maxMs = s.ms;
+        });
+
+        // 헤더(메시지 + 총 소요)
+        var head = document.createElement('div');
+        head.className = 'bdi-flow-head';
+        var msg = (trace && trace.message) ? ('“' + trace.message + '”') : '';
+        head.textContent = (msg ? msg + '  ·  ' : '') + '총 ' + maxMs + 'ms';
+        host.appendChild(head);
+
+        var byNode = {};
+        LAYOUT.forEach(function (n) { byNode[n.stage] = n; });
+
+        var svg = _el('svg', {
+            'class': 'bdi-svg',
+            viewBox: '0 0 ' + VIEW_W + ' ' + VIEW_H,
+            preserveAspectRatio: 'xMidYMin meet',
+        });
+        // 화살촉 정의(활성/흐림 2종)
+        var defs = _el('defs', {});
+        defs.appendChild(_arrowMarker('bdi-arrow', 'var(--teal)'));
+        defs.appendChild(_arrowMarker('bdi-arrow-dim', 'var(--text-dim)'));
+        svg.appendChild(defs);
+
+        // 1) 엣지 먼저(노드 아래 깔리게)
+        EDGES.forEach(function (e) {
+            var a = byNode[e.from], b = byNode[e.to];
+            if (!a || !b) return;
+            var active = !!(byStage[e.from] && byStage[e.to]);
+            svg.appendChild(_edgePath(a, b, e.branch, active));
+        });
+        // 2) 노드
+        LAYOUT.forEach(function (n) {
+            var s = byStage[n.stage];
+            svg.appendChild(_nodeGroup(n, s));
+        });
+
+        host.appendChild(svg);
+        applyFlowZoom();   // 현재 줌 배율로 폭 적용
+    }
+
+    // 줌: SVG 컨테이너 폭을 _flowZoom(px)로. SVG 는 width:100%·height:auto 라 비율 유지하며 확대/축소.
+    function applyFlowZoom() {
+        var host = $('bdi-flow');
+        if (host) host.style.width = _flowZoom + 'px';
+        var lvl = $('bdi-zoom-level');
+        if (lvl) lvl.textContent = Math.round(_flowZoom / VIEW_W * 100) + '%';
+    }
+    function flowZoomBy(delta) {
+        _flowZoom = Math.max(FLOW_MIN, Math.min(FLOW_MAX, _flowZoom + delta));
+        applyFlowZoom();
+    }
+    function flowZoomFit() {
+        var sc = $('bdi-flow-scroll');
+        if (sc && sc.clientWidth > 0) {
+            _flowZoom = Math.max(FLOW_MIN, Math.min(FLOW_MAX, sc.clientWidth - 8));
+        }
+        applyFlowZoom();
+    }
+
+    function _arrowMarker(id, color) {
+        var m = _el('marker', {
+            id: id, markerWidth: 8, markerHeight: 8, refX: 6, refY: 3,
+            orient: 'auto', markerUnits: 'userSpaceOnUse',
+        });
+        m.appendChild(_el('path', { d: 'M0,0 L6,3 L0,6 Z', fill: color }));
+        return m;
+    }
+
+    // a→b 경로. branch=직각 엘보(옆으로 빠졌다 내려감), 아니면 수직 직선.
+    function _edgePath(a, b, branch, active) {
+        var ab = _nodeBox(a), bb = _nodeBox(b);
+        var cls = 'bdi-edge' + (active ? '' : ' is-dim') + (branch ? ' is-branch' : '');
+        var marker = active ? 'url(#bdi-arrow)' : 'url(#bdi-arrow-dim)';
+        var d;
+        if (branch && a.cy === b.cy) {
+            // 같은 행에서 우측으로(엘보 아닌 직선): state_update_ai → belief_extract
+            d = 'M ' + (ab.cx + ab.hw) + ',' + a.cy + ' L ' + (bb.cx - bb.hw - 2) + ',' + b.cy;
+        } else {
+            // 수직 본선 또는 가지 세로: 위 노드 아래 → 아래 노드 위
+            d = 'M ' + a.cx + ',' + (ab.cy + ab.hh) + ' L ' + b.cx + ',' + (bb.cy - bb.hh - 2);
+        }
+        return _el('path', { 'class': cls, d: d, fill: 'none', 'marker-end': marker });
+    }
+
+    function _nodeGroup(n, s) {
+        var active = !!s;
+        var g = _el('g', {
+            'class': 'bdi-gnode' + (active ? ' is-active' : ' is-skipped')
+                     + (ASYNC[n.stage] ? ' is-async' : ''),
+        });
+        var t = document.createElementNS(SVGNS, 'title');
+        t.textContent = s ? (s.summary || '') : '이 턴에서는 실행되지 않음';
+        g.appendChild(t);
+
+        if (n.shape === 'diamond') {
+            var h = DIA / 2;
+            g.appendChild(_el('polygon', {
+                'class': 'bdi-shape',
+                points: [n.cx, n.cy - h, n.cx + h, n.cy, n.cx, n.cy + h, n.cx - h, n.cy].join(' '),
+            }));
+        } else {
+            g.appendChild(_el('rect', {
+                'class': 'bdi-shape',
+                x: n.cx - NODE_W / 2, y: n.cy - NODE_H / 2, width: NODE_W, height: NODE_H, rx: 5,
+            }));
+        }
+        // 라벨(한국어) — 마름모는 박스보다 좁아 폰트 작게(전용 클래스)
+        var lbl = _el('text', {
+            'class': 'bdi-shape-label' + (n.shape === 'diamond' ? ' is-diamond' : ''),
+            x: n.cx, y: n.cy - (n.shape === 'diamond' ? 0 : 3.5),
+            'text-anchor': 'middle', 'dominant-baseline': 'middle',
+        });
+        lbl.textContent = LABELS[n.stage] || n.stage;
+        g.appendChild(lbl);
+        // ms(박스만, 라벨 아래)
+        if (n.shape !== 'diamond') {
+            var ms = _el('text', {
+                'class': 'bdi-shape-ms', x: n.cx, y: n.cy + 8,
+                'text-anchor': 'middle', 'dominant-baseline': 'middle',
+            });
+            ms.textContent = (s && typeof s.ms === 'number') ? (s.ms + 'ms') : '';
+            g.appendChild(ms);
+        }
+        return g;
+    }
+
+    // ─── 로드 ────────────────────────────────────────────────────────────────
+    // _cid 세션 기준으로 로드(null=백엔드 활성 세션). 무대 🧠 버튼이 그 탭의 cid 를 넘겨 둔다.
+    function loadInitial() {
+        setStatus('불러오는 중…', '');
+        whenApiMethodReady('bdi_get_state', function (a) {
+            a.bdi_get_state(_cid).then(function (res) {
+                if (res && res.ok) { renderState(res.state); setStatus('', ''); }
+                else setStatus('BDI 상태 로드 실패', 'err');
+            }).catch(function () { setStatus('BDI 상태 로드 오류', 'err'); });
+            if (a.bdi_get_last_trace) {
+                a.bdi_get_last_trace(_cid).then(function (res) {
+                    if (res && res.ok) renderTrace(res.trace);
+                }).catch(function () { /* noop */ });
+            }
+        });
+    }
+
+    // Py→JS 푸시: 백엔드가 belief 추출/발화 결정 시 호출 → 라이브 갱신.
+    // 백엔드는 활성 세션 변경만 푸시하고(_push_bdi_update), state.conversation_id 로 어느 세션인지 알린다.
+    // BDI 탭이 보고 있는 세션(_cid)과 다르면 무시(다른 세션 BDI 를 이 탭에 덮어쓰지 않게).
+    //   · _cid===null  → 활성/기본 세션을 보는 탭이라 어떤 푸시든 받는다(백엔드가 활성만 푸시).
+    //   · _cid 지정    → 푸시 cid 와 일치할 때만 반영.
+    window.bdiUpdate = function (state) {
+        var pane = $(BDI_PANE);
+        if (!pane || !pane.classList.contains('active')) return;   // 안 보이면 갱신 불필요(열 때 새로 로드)
+        if (_cid != null && state && state.conversation_id && state.conversation_id !== _cid) return;
+        try { renderState(state); } catch (e) { /* noop */ }
+    };
+
+    // ─── 외부 진입점 ─────────────────────────────────────────────────────────
+    // cid: 이 BDI 탭이 볼 세션(null=활성). 무대 🧠 버튼이 그 탭의 cid 를 넘긴다.
+    function openBdiTab(cid) {
+        _cid = (cid == null) ? null : cid;
+        // 돌아갈 채팅 pane = BDI 를 연 그 대화의 pane(없으면/기본은 MAIN CHAT).
+        _returnPane = _cid ? ('pane-chat-' + _cid) : 'pane-shell';
+        if (!$(_returnPane)) _returnPane = 'pane-shell';   // 그 탭이 닫혔으면 MAIN CHAT 으로
+        ensureTab();
+        updateTabLabel();
+        activate();
+        loadInitial();
+    }
+    window.openBdiTab = openBdiTab;
+
+    // '← 채팅' — BDI 를 연 채팅 pane 으로 복귀(입력창도 다시 보임). 그 pane 이 사라졌으면 MAIN CHAT.
+    function goBackToChat() {
+        var target = $(_returnPane) ? _returnPane : 'pane-shell';
+        if (window.activatePane) window.activatePane(target);
+    }
+    window.goBackToChat = goBackToChat;
+
+    // 탭 라벨 — 어느 대화의 BDI 인지 표시(활성/기본은 그냥 'BDI').
+    function updateTabLabel() {
+        var lbl = document.querySelector('#shell-tab-bdi .tab-label');
+        if (!lbl) return;
+        // pane-chat-<cid> 탭의 라벨에서 대화 제목을 빌려 'BDI · 제목' 으로(없으면 'BDI').
+        var title = '';
+        if (_cid) {
+            var srcTab = document.querySelector('.shell-tab[data-pane="pane-chat-' + _cid + '"] .tab-label');
+            if (srcTab) title = srcTab.textContent || '';
+        }
+        lbl.textContent = title ? (TAB_LABEL + ' · ' + title) : TAB_LABEL;
+    }
+
+    // ─── 이벤트 바인딩 ─────────────────────────────────────────────────────────
+    document.addEventListener('DOMContentLoaded', function () {
+        if ($('bdi-refresh-btn')) $('bdi-refresh-btn').addEventListener('click', loadInitial);
+        if ($('bdi-back-btn')) $('bdi-back-btn').addEventListener('click', goBackToChat);
+        // 흐름도 확대/축소 버튼
+        if ($('bdi-zoom-in')) $('bdi-zoom-in').addEventListener('click', function () { flowZoomBy(FLOW_STEP); });
+        if ($('bdi-zoom-out')) $('bdi-zoom-out').addEventListener('click', function () { flowZoomBy(-FLOW_STEP); });
+        if ($('bdi-zoom-fit')) $('bdi-zoom-fit').addEventListener('click', flowZoomFit);
+        // 아코디언 토글은 settings_tab.js 가 document 전역(.settings-acc-head)으로 이미 바인딩하므로
+        // 여기서 또 붙이지 않는다. (붙이면 같은 헤더에 두 핸들러가 발화해 서로 상쇄→안 펼쳐짐.)
+    });
+})();

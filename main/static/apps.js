@@ -9,12 +9,18 @@
 'use strict';
 
 // type:'browser' → 인앱 브라우저 탭(<webview>). type:'terminal' → 인앱 터미널 탭.
-// 그 외 → 외부 앱 실행(open_app).
+// type:'action' → 내부 동작(window[action]() 호출, 외부 실행 아님). 그 외 → 외부 앱 실행(open_app).
 window.JARVIS_APPS = [
     { id: 'chrome', label: 'Chrome', icon: '🌐', type: 'browser', url: 'https://www.google.com' },
     { id: 'terminal', label: 'Terminal', icon: '🖥', type: 'terminal' },
     // Discord 웹앱 — 인앱 브라우저 탭(persist 세션이라 로그인 유지). 데스크톱 앱 대신 웹 클라이언트.
     { id: 'discord', label: 'Discord', icon: '💬', type: 'browser', url: 'https://discord.com/app' },
+    // 설정 — 상단 툴바에서 PANEL 로 이동. 클릭 시 설정 탭(settings_tab.js) 열기.
+    { id: 'settings', label: 'Settings', icon: '⚙', type: 'action', action: 'handleSettings' },
+    // 대화 보관소 — 보관(닫은)·활성 대화 목록. 다시 열기/삭제. (archive_panel.js)
+    { id: 'archive', label: '보관소', icon: '🗂', type: 'action', action: 'openArchive' },
+    // 캐릭터 생성/편집 — 기본정보·감정이미지·TTS학습·참조오디오 마법사. (char_create_tab.js)
+    { id: 'char_create', label: '캐릭터 생성/편집', icon: '👤', type: 'action', action: 'handleCharacterCreate' },
     // 예) { id: 'code', label: 'VS Code', icon: '🧩' },               // 외부 실행
     // 예) { id: 'yt', label: 'YouTube', icon: '▶', type: 'browser', url: 'https://www.youtube.com' },
 ];
@@ -55,6 +61,13 @@ window.JARVIS_APPS = [
     window.launchApp = function (id, el) {
         var a = api();
         var app = appById(id);
+
+        // 내부 동작 → 외부 실행이 아니라 지정된 window 함수 호출(예: 설정 탭 열기 handleSettings)
+        if (app && app.type === 'action') {
+            var fn = app.action && window[app.action];
+            if (typeof fn === 'function') { try { fn(); } catch (e) { /* noop */ } }
+            return;
+        }
 
         // 브라우저 앱 → 중앙 셸에 인앱 브라우저 탭 (Electron <webview>)
         if (app && app.type === 'browser' && typeof window.openBrowserTab === 'function') {

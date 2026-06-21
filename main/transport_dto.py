@@ -89,15 +89,3 @@ class TransportResultDTO:
         return self.route_info.distance_meters / 1000.0
 
 
-@dataclass
-class RouteCandidateDTO:
-    """auto 모드 비교용 DTO"""
-    candidates: List[TransportResultDTO]  # 교통편별 결과 리스트
-    recommended: Optional[TransportResultDTO] = None  # 추천 교통편
-    recommendation_reason: Optional[str] = None  # 추천 이유
-    
-    def get_best_candidate(self) -> Optional[TransportResultDTO]:
-        """가장 좋은 후보 반환 (recommended가 없으면 첫 번째)"""
-        return self.recommended or (self.candidates[0] if self.candidates else None)
-
-

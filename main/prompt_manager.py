@@ -156,24 +156,6 @@ In each response, you will:
         
         return wrapped_prompt
     
-    def load_response_prompt(self, prompt_name: str) -> Optional[str]:
-        """
-        RESPONSE_PROMPT 로드 (사용자 질문 응답용)
-        
-        Args:
-            prompt_name: 프롬프트 이름
-        
-        Returns:
-            프롬프트 내용
-        """
-        # 먼저 _response.txt 파일 시도
-        response_file = self.prompt_dir / f"{prompt_name}_response.txt"
-        if response_file.exists():
-            return self.load_prompt(f"{prompt_name}_response")
-        
-        # 없으면 기본 프롬프트 사용
-        return self.load_prompt(prompt_name)
-    
     def load_followup_prompt(self, prompt_name: str) -> Optional[str]:
         """
         FOLLOWUP_PROMPT 로드 (후속 질문 생성용)
@@ -194,25 +176,6 @@ In each response, you will:
 한 문장, 최대 20자 이내로 작성하세요.
 "대화 연장"이 아닌 "진행 촉진" 목적입니다.
 질문보다는 제안 형태로 작성하세요."""
-    
-    def load_proactive_prompt(self, prompt_name: str) -> Optional[str]:
-        """
-        PROACTIVE_PROMPT 로드 (이벤트/제안 발화용)
-        
-        Args:
-            prompt_name: 프롬프트 이름
-        
-        Returns:
-            프롬프트 내용
-        """
-        # 먼저 _proactive.txt 파일 시도
-        proactive_file = self.prompt_dir / f"{prompt_name}_proactive.txt"
-        if proactive_file.exists():
-            return self.load_prompt(f"{prompt_name}_proactive")
-        
-        # 기본 PROACTIVE_PROMPT 반환
-        return """당신은 AI 비서입니다. 이벤트 알림이나 제안을 간결하게 전달하세요.
-비질문 기본, 1문장 가능, 간결하게 작성하세요."""
 
 
 

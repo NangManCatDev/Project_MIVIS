@@ -4,6 +4,7 @@ SQLite 기반 대화 이벤트 및 상태 추적
 """
 import logging
 import sqlite3
+import uuid
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -36,19 +37,34 @@ class ConversationStateTracker:
             
             # 테이블 생성
             cursor = self.conn.cursor()
-            
-            # 대화 이벤트 테이블
+
+            # 대화 이벤트 테이블 (멀티세션: conversation_id 로 세션 구분)
+            # user_message/ai_message 는 cid 를 가지며, 사용자 존재 핑(user_activity)은
+            # 사람 단위 글로벌 신호라 cid=NULL 로 둔다(is_user_active 가 전체 스캔).
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS conversation_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT,
                     event_type TEXT NOT NULL,
                     content TEXT,
                     timestamp DATETIME NOT NULL,
                     metadata TEXT
                 )
             """)
-            
-            # 세션 상태 테이블
+
+            # 대화(세션) 목록 테이블 — 탭/보관소의 단위
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id          TEXT PRIMARY KEY,
+                    title       TEXT,
+                    created_at  DATETIME NOT NULL,
+                    updated_at  DATETIME NOT NULL,
+                    archived    INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+
+            # 세션 상태 테이블 (belief 는 'beliefs:<cid>' 네임스페이스 키로 세션별 저장.
+            # user_mode 키는 글로벌 — user_mode.py 가 같은 테이블을 공유하므로 PK 형태는 유지.)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS session_state (
                     key TEXT PRIMARY KEY,
@@ -56,66 +72,85 @@ class ConversationStateTracker:
                     updated_at DATETIME NOT NULL
                 )
             """)
-            
-            # 인덱스 생성 (성능 향상)
+
+            # 기존 DB 마이그레이션: conversation_events 에 conversation_id 컬럼이 없으면 추가.
+            # (CREATE TABLE IF NOT EXISTS 는 기존 테이블 스키마를 바꾸지 않으므로 ALTER 필요.)
+            cursor.execute("PRAGMA table_info(conversation_events)")
+            cols = {row[1] for row in cursor.fetchall()}
+            if "conversation_id" not in cols:
+                cursor.execute("ALTER TABLE conversation_events ADD COLUMN conversation_id TEXT")
+                logger.info("conversation_events 에 conversation_id 컬럼 추가(마이그레이션)")
+
+            # 인덱스 — 세션 스코프 조회용 복합 + 글로벌 스캔(is_user_active)용 단일 유지
             cursor.execute("""
-                CREATE INDEX IF NOT EXISTS idx_events_timestamp 
+                CREATE INDEX IF NOT EXISTS idx_events_conv_ts
+                ON conversation_events(conversation_id, timestamp)
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_events_conv_type
+                ON conversation_events(conversation_id, event_type)
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_events_timestamp
                 ON conversation_events(timestamp)
             """)
-            
             cursor.execute("""
-                CREATE INDEX IF NOT EXISTS idx_events_type 
-                ON conversation_events(event_type)
+                CREATE INDEX IF NOT EXISTS idx_conv_updated
+                ON conversations(archived, updated_at)
             """)
-            
+
             self.conn.commit()
             logger.info(f"대화 상태 추적기 초기화 완료: {self.db_path}")
         except Exception as e:
             logger.error(f"데이터베이스 초기화 실패: {e}")
             raise
     
-    def track_user_message(self, message: str, timestamp: Optional[datetime] = None):
-        """사용자 메시지 추적"""
+    def track_user_message(self, conversation_id: str, message: str,
+                            timestamp: Optional[datetime] = None):
+        """사용자 메시지 추적(세션별)"""
         if timestamp is None:
             timestamp = datetime.now()
-        
         try:
             cursor = self.conn.cursor()
             cursor.execute("""
-                INSERT INTO conversation_events (event_type, content, timestamp, metadata)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO conversation_events (conversation_id, event_type, content, timestamp, metadata)
+                VALUES (?, ?, ?, ?, ?)
             """, (
+                conversation_id,
                 "user_message",
                 message,
                 timestamp.isoformat(),
                 json.dumps({"length": len(message)}, ensure_ascii=False)
             ))
             self.conn.commit()
-            logger.debug(f"사용자 메시지 추적: {message[:50]}...")
+            self.touch_conversation(conversation_id)
+            logger.debug(f"사용자 메시지 추적[{conversation_id}]: {message[:50]}...")
         except Exception as e:
             logger.error(f"사용자 메시지 추적 실패: {e}")
-    
-    def track_ai_message(self, message: str, timestamp: Optional[datetime] = None):
-        """AI 메시지 추적"""
+
+    def track_ai_message(self, conversation_id: str, message: str,
+                         timestamp: Optional[datetime] = None):
+        """AI 메시지 추적(세션별)"""
         if timestamp is None:
             timestamp = datetime.now()
-        
         try:
             cursor = self.conn.cursor()
             cursor.execute("""
-                INSERT INTO conversation_events (event_type, content, timestamp, metadata)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO conversation_events (conversation_id, event_type, content, timestamp, metadata)
+                VALUES (?, ?, ?, ?, ?)
             """, (
+                conversation_id,
                 "ai_message",
                 message,
                 timestamp.isoformat(),
                 json.dumps({"length": len(message)}, ensure_ascii=False)
             ))
             self.conn.commit()
-            logger.debug(f"AI 메시지 추적: {message[:50]}...")
+            self.touch_conversation(conversation_id)
+            logger.debug(f"AI 메시지 추적[{conversation_id}]: {message[:50]}...")
         except Exception as e:
             logger.error(f"AI 메시지 추적 실패: {e}")
-    
+
     def track_user_activity(self, activity_type: str, metadata: Optional[Dict[str, Any]] = None):
         """사용자 활동 추적 (GUI 상호작용, 음성 인식 활성화 등)"""
         timestamp = datetime.now()
@@ -136,17 +171,26 @@ class ConversationStateTracker:
         except Exception as e:
             logger.error(f"사용자 활동 추적 실패: {e}")
     
-    def get_recent_activity(self, minutes: int = 10) -> List[Dict[str, Any]]:
-        """최근 활동 정보 조회"""
+    def get_recent_activity(self, conversation_id: Optional[str] = None,
+                            minutes: int = 10) -> List[Dict[str, Any]]:
+        """최근 활동 조회. conversation_id 지정 시 그 세션만, None 이면 전체(글로벌 리듬용)."""
         try:
             cutoff_time = datetime.now() - timedelta(minutes=minutes)
             cursor = self.conn.cursor()
-            cursor.execute("""
-                SELECT event_type, content, timestamp, metadata
-                FROM conversation_events
-                WHERE timestamp >= ?
-                ORDER BY timestamp DESC
-            """, (cutoff_time.isoformat(),))
+            if conversation_id is None:
+                cursor.execute("""
+                    SELECT event_type, content, timestamp, metadata
+                    FROM conversation_events
+                    WHERE timestamp >= ?
+                    ORDER BY timestamp DESC
+                """, (cutoff_time.isoformat(),))
+            else:
+                cursor.execute("""
+                    SELECT event_type, content, timestamp, metadata
+                    FROM conversation_events
+                    WHERE conversation_id = ? AND timestamp >= ?
+                    ORDER BY timestamp DESC
+                """, (conversation_id, cutoff_time.isoformat(),))
             
             results = []
             for row in cursor.fetchall():
@@ -161,17 +205,69 @@ class ConversationStateTracker:
             logger.error(f"최근 활동 조회 실패: {e}")
             return []
     
-    def get_conversation_turn_count(self, minutes: int = 10) -> int:
-        """최근 대화 턴 수 조회"""
+    def get_recent_messages(self, conversation_id: str, limit: int = 30) -> List[Dict[str, Any]]:
+        """복원용: 해당 세션의 user/ai 메시지를 시간순(오래된→최신)으로 최대 limit개 조회.
+        반환 항목: {"role": "user"/"assistant", "content": str, "timestamp": ISO str}."""
+        try:
+            cursor = self.conn.cursor()
+            # 최신 limit개를 id DESC 로 뽑은 뒤 뒤집어 오래된→최신으로(=대화 순서).
+            cursor.execute("""
+                SELECT event_type, content, timestamp
+                FROM conversation_events
+                WHERE conversation_id = ? AND event_type IN ('user_message', 'ai_message')
+                ORDER BY id DESC
+                LIMIT ?
+            """, (conversation_id, limit,))
+            rows = cursor.fetchall()
+            out = []
+            for row in reversed(rows):
+                out.append({
+                    "role": "user" if row["event_type"] == "user_message" else "assistant",
+                    "content": row["content"] or "",
+                    "timestamp": row["timestamp"],
+                })
+            return out
+        except Exception as e:
+            logger.error(f"최근 메시지 조회 실패: {e}")
+            return []
+
+    def clear_conversation_events(self, conversation_id: str):
+        """해당 세션의 대화 이벤트만 삭제. belief/세션상태는 건드리지 않음."""
+        try:
+            self.conn.execute(
+                "DELETE FROM conversation_events WHERE conversation_id = ?",
+                (conversation_id,))
+            self.conn.commit()
+        except Exception as e:
+            logger.error(f"대화 이벤트 삭제 실패: {e}")
+
+    def clear_beliefs(self, conversation_id: str):
+        """해당 세션의 belief 삭제."""
+        try:
+            self.conn.execute(
+                "DELETE FROM session_state WHERE key = ?",
+                (f"beliefs:{conversation_id}",))
+            self.conn.commit()
+        except Exception as e:
+            logger.error(f"belief 삭제 실패: {e}")
+
+    def get_conversation_turn_count(self, conversation_id: Optional[str] = None,
+                                    minutes: int = 10) -> int:
+        """최근 대화 턴 수. conversation_id 지정 시 그 세션만, None 이면 전체."""
         try:
             cutoff_time = datetime.now() - timedelta(minutes=minutes)
             cursor = self.conn.cursor()
-            cursor.execute("""
-                SELECT COUNT(*) as count
-                FROM conversation_events
-                WHERE timestamp >= ?
-                AND event_type IN ('user_message', 'ai_message')
-            """, (cutoff_time.isoformat(),))
+            if conversation_id is None:
+                cursor.execute("""
+                    SELECT COUNT(*) as count FROM conversation_events
+                    WHERE timestamp >= ? AND event_type IN ('user_message', 'ai_message')
+                """, (cutoff_time.isoformat(),))
+            else:
+                cursor.execute("""
+                    SELECT COUNT(*) as count FROM conversation_events
+                    WHERE conversation_id = ? AND timestamp >= ?
+                    AND event_type IN ('user_message', 'ai_message')
+                """, (conversation_id, cutoff_time.isoformat(),))
             
             row = cursor.fetchone()
             return row["count"] if row else 0
@@ -179,17 +275,21 @@ class ConversationStateTracker:
             logger.error(f"대화 턴 수 조회 실패: {e}")
             return 0
     
-    def get_last_user_utterance_time(self) -> Optional[datetime]:
-        """마지막 사용자 발화 시간"""
+    def get_last_user_utterance_time(self, conversation_id: Optional[str] = None) -> Optional[datetime]:
+        """마지막 사용자 발화 시간. cid 지정 시 그 세션, None 이면 전체(글로벌 리듬용)."""
         try:
             cursor = self.conn.cursor()
-            cursor.execute("""
-                SELECT timestamp
-                FROM conversation_events
-                WHERE event_type = 'user_message'
-                ORDER BY timestamp DESC
-                LIMIT 1
-            """)
+            if conversation_id is None:
+                cursor.execute("""
+                    SELECT timestamp FROM conversation_events
+                    WHERE event_type = 'user_message' ORDER BY timestamp DESC LIMIT 1
+                """)
+            else:
+                cursor.execute("""
+                    SELECT timestamp FROM conversation_events
+                    WHERE conversation_id = ? AND event_type = 'user_message'
+                    ORDER BY timestamp DESC LIMIT 1
+                """, (conversation_id,))
             
             row = cursor.fetchone()
             if row:
@@ -199,17 +299,21 @@ class ConversationStateTracker:
             logger.error(f"마지막 사용자 발화 시간 조회 실패: {e}")
             return None
     
-    def get_last_ai_utterance_time(self) -> Optional[datetime]:
-        """마지막 AI 발화 시간"""
+    def get_last_ai_utterance_time(self, conversation_id: Optional[str] = None) -> Optional[datetime]:
+        """마지막 AI 발화 시간. cid 지정 시 그 세션, None 이면 전체."""
         try:
             cursor = self.conn.cursor()
-            cursor.execute("""
-                SELECT timestamp
-                FROM conversation_events
-                WHERE event_type = 'ai_message'
-                ORDER BY timestamp DESC
-                LIMIT 1
-            """)
+            if conversation_id is None:
+                cursor.execute("""
+                    SELECT timestamp FROM conversation_events
+                    WHERE event_type = 'ai_message' ORDER BY timestamp DESC LIMIT 1
+                """)
+            else:
+                cursor.execute("""
+                    SELECT timestamp FROM conversation_events
+                    WHERE conversation_id = ? AND event_type = 'ai_message'
+                    ORDER BY timestamp DESC LIMIT 1
+                """, (conversation_id,))
             
             row = cursor.fetchone()
             if row:
@@ -251,16 +355,21 @@ class ConversationStateTracker:
             # 오류 시 안전하게 비활성으로 간주
             return False
     
-    def get_session_start_time(self) -> Optional[datetime]:
-        """세션 시작 시간 조회"""
+    def get_session_start_time(self, conversation_id: Optional[str] = None) -> Optional[datetime]:
+        """세션 시작 시간. cid 지정 시 그 세션('session_start_time:<cid>'),
+        None 이면 가장 최근 세션 시작 시각(글로벌 인사 1회 판정용)."""
         try:
             cursor = self.conn.cursor()
-            cursor.execute("""
-                SELECT value, updated_at
-                FROM session_state
-                WHERE key = 'session_start_time'
-            """)
-            
+            if conversation_id is None:
+                cursor.execute("""
+                    SELECT updated_at FROM session_state
+                    WHERE key LIKE 'session_start_time:%'
+                    ORDER BY updated_at DESC LIMIT 1
+                """)
+            else:
+                cursor.execute(
+                    "SELECT value, updated_at FROM session_state WHERE key = ?",
+                    (f"session_start_time:{conversation_id}",))
             row = cursor.fetchone()
             if row:
                 return datetime.fromisoformat(row["updated_at"])
@@ -268,26 +377,195 @@ class ConversationStateTracker:
         except Exception as e:
             logger.error(f"세션 시작 시간 조회 실패: {e}")
             return None
-    
-    def set_session_start_time(self, timestamp: Optional[datetime] = None):
-        """세션 시작 시간 설정"""
+
+    def set_session_start_time(self, conversation_id: str,
+                               timestamp: Optional[datetime] = None):
+        """해당 세션의 시작 시간 설정"""
         if timestamp is None:
             timestamp = datetime.now()
-        
         try:
             cursor = self.conn.cursor()
             cursor.execute("""
                 INSERT OR REPLACE INTO session_state (key, value, updated_at)
                 VALUES (?, ?, ?)
             """, (
-                "session_start_time",
+                f"session_start_time:{conversation_id}",
                 timestamp.isoformat(),
                 timestamp.isoformat()
             ))
             self.conn.commit()
         except Exception as e:
             logger.error(f"세션 시작 시간 설정 실패: {e}")
-    
+
+    # ─── Belief 영속 (BDI Belief 층, 세션별) ──────────────────────────────────
+    # 'beliefs:<cid>' 네임스페이스 키로 세션별 저장 → A 세션 belief 가 B 로 새지 않음(격리).
+    # 매 턴 system_suffix 로 다음 턴 프롬프트에 되먹임(app._format_belief_block).
+    def get_beliefs(self, conversation_id: str) -> Dict[str, Any]:
+        """해당 세션의 belief 딕셔너리 반환. 없으면 {}. 형식: {"facts":[...], "updated_at":..., "turn":N}"""
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT value FROM session_state WHERE key = ?",
+                           (f"beliefs:{conversation_id}",))
+            row = cursor.fetchone()
+            if row and row["value"]:
+                return json.loads(row["value"]) or {}
+            return {}
+        except Exception as e:
+            logger.error(f"belief 조회 실패: {e}")
+            return {}
+
+    def set_beliefs(self, conversation_id: str, beliefs: Dict[str, Any]):
+        """해당 세션의 belief 를 JSON 으로 저장(INSERT OR REPLACE)."""
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO session_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+            """, (
+                f"beliefs:{conversation_id}",
+                json.dumps(beliefs, ensure_ascii=False),
+                datetime.now().isoformat(),
+            ))
+            self.conn.commit()
+        except Exception as e:
+            logger.error(f"belief 저장 실패: {e}")
+
+    def summarize_conversation(self, conversation_id: str,
+                               max_facts: int = 3, preview_len: int = 60) -> Dict[str, Any]:
+        """보관소 미리보기용 DB-즉시 요약(LLM 없음). 반환:
+        {turn_count, preview(첫 사용자 메시지 일부), belief_facts(상위 N개), belief_count}."""
+        out = {"turn_count": 0, "preview": "", "belief_facts": [], "belief_count": 0}
+        try:
+            cursor = self.conn.cursor()
+            # 사용자 메시지 수 = 대략의 '턴 수'(질문 횟수).
+            cursor.execute("""
+                SELECT COUNT(*) AS n FROM conversation_events
+                WHERE conversation_id = ? AND event_type = 'user_message'
+            """, (conversation_id,))
+            r = cursor.fetchone()
+            out["turn_count"] = int(r["n"]) if r and r["n"] is not None else 0
+
+            # 첫 사용자 메시지(주제 단서) — 가장 오래된 것 1개.
+            cursor.execute("""
+                SELECT content FROM conversation_events
+                WHERE conversation_id = ? AND event_type = 'user_message'
+                ORDER BY id ASC LIMIT 1
+            """, (conversation_id,))
+            r = cursor.fetchone()
+            if r and r["content"]:
+                txt = " ".join(str(r["content"]).split())   # 개행/공백 정리
+                out["preview"] = txt[:preview_len] + ("…" if len(txt) > preview_len else "")
+        except Exception as e:
+            logger.error(f"대화 요약(이벤트) 실패: {e}")
+
+        # belief 사실 상위 N개 + 총 개수.
+        try:
+            beliefs = self.get_beliefs(conversation_id) or {}
+            facts = beliefs.get("facts") or []
+            if isinstance(facts, list):
+                out["belief_count"] = len(facts)
+                out["belief_facts"] = [str(f) for f in facts[:max_facts]]
+        except Exception as e:
+            logger.debug(f"대화 요약(belief) 실패(무시): {e}")
+        return out
+
+    # ─── 대화(세션) CRUD ──────────────────────────────────────────────────────
+    def create_conversation(self, title: Optional[str] = None) -> str:
+        """새 대화 생성 → conversation_id(uuid hex) 반환."""
+        cid = uuid.uuid4().hex
+        now = datetime.now().isoformat()
+        try:
+            self.conn.execute("""
+                INSERT INTO conversations (id, title, created_at, updated_at, archived)
+                VALUES (?, ?, ?, ?, 0)
+            """, (cid, title or "새 대화", now, now))
+            self.conn.commit()
+        except Exception as e:
+            logger.error(f"대화 생성 실패: {e}")
+        return cid
+
+    def list_conversations(self, include_archived: bool = False) -> List[Dict[str, Any]]:
+        """대화 목록(최근 갱신순). include_archived=False 면 활성만."""
+        try:
+            cursor = self.conn.cursor()
+            if include_archived:
+                cursor.execute("""
+                    SELECT id, title, created_at, updated_at, archived
+                    FROM conversations ORDER BY updated_at DESC
+                """)
+            else:
+                cursor.execute("""
+                    SELECT id, title, created_at, updated_at, archived
+                    FROM conversations WHERE archived = 0 ORDER BY updated_at DESC
+                """)
+            return [{
+                "id": r["id"], "title": r["title"],
+                "created_at": r["created_at"], "updated_at": r["updated_at"],
+                "archived": bool(r["archived"]),
+            } for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"대화 목록 조회 실패: {e}")
+            return []
+
+    def get_conversation(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        """단일 대화 메타 조회(없으면 None)."""
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute("""
+                SELECT id, title, created_at, updated_at, archived
+                FROM conversations WHERE id = ?
+            """, (conversation_id,))
+            r = cursor.fetchone()
+            if not r:
+                return None
+            return {"id": r["id"], "title": r["title"], "created_at": r["created_at"],
+                    "updated_at": r["updated_at"], "archived": bool(r["archived"])}
+        except Exception as e:
+            logger.error(f"대화 조회 실패: {e}")
+            return None
+
+    def rename_conversation(self, conversation_id: str, title: str):
+        """대화 제목 변경."""
+        try:
+            self.conn.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                (title, datetime.now().isoformat(), conversation_id))
+            self.conn.commit()
+        except Exception as e:
+            logger.error(f"대화 이름변경 실패: {e}")
+
+    def set_archived(self, conversation_id: str, archived: bool):
+        """대화 보관(닫기)/복원 — 삭제가 아님(이벤트·belief 보존)."""
+        try:
+            self.conn.execute(
+                "UPDATE conversations SET archived = ?, updated_at = ? WHERE id = ?",
+                (1 if archived else 0, datetime.now().isoformat(), conversation_id))
+            self.conn.commit()
+        except Exception as e:
+            logger.error(f"대화 보관상태 변경 실패: {e}")
+
+    def touch_conversation(self, conversation_id: str):
+        """대화 updated_at 갱신(메시지 발생 시 — 목록 정렬용)."""
+        try:
+            self.conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (datetime.now().isoformat(), conversation_id))
+            self.conn.commit()
+        except Exception as e:
+            logger.debug(f"touch_conversation 실패(무시): {e}")
+
+    def delete_conversation(self, conversation_id: str):
+        """대화 완전 삭제 — conversations 행 + 그 세션의 이벤트 + belief/세션시작 키까지."""
+        try:
+            self.conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+            self.conn.execute("DELETE FROM conversation_events WHERE conversation_id = ?",
+                              (conversation_id,))
+            self.conn.execute("DELETE FROM session_state WHERE key = ? OR key = ?",
+                              (f"beliefs:{conversation_id}", f"session_start_time:{conversation_id}"))
+            self.conn.commit()
+        except Exception as e:
+            logger.error(f"대화 삭제 실패: {e}")
+
     def close(self):
         """데이터베이스 연결 종료"""
         if self.conn:
