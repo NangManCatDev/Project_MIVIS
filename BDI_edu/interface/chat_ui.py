@@ -1309,7 +1309,8 @@ def _get_prompt_orchestrator():
 
 
 def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
-                            selected_pdf_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+                            selected_pdf_ids: Optional[List[str]] = None,
+                            force_unit_id: Optional[int] = None) -> Dict[str, Any]:
     """프롬프트 기반 BDI 경로. 기존 /ask 응답 키와 호환되도록 결과를 매핑한다.
     PDF 참조 토글 ON 으로 선택 PDF가 오면 build_multi_pdf_context 로 검색해 1차 근거로 주입한다."""
     from prompt_bdi.state import BeliefState
@@ -1351,8 +1352,21 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
         except Exception as e:
             logger.warning(f"[PROMPT_BDI] PDF 참조 컨텍스트 생성 실패: {e}")
 
+    # 단원 집중 모드(/unit/{id}): 선택 PDF가 없고 그 단원에 교재 슬라이스가 연결돼 있으면
+    # 그 슬라이스를 RAG로 검색해 1차 근거로 주입(에이전트가 교재를 실제로 참고하게 한다).
+    if not pdf_context and force_unit_id:
+        try:
+            from . import textbook_book_routes as TB
+            book_n = TB.book_unit_for(int(force_unit_id))
+            if book_n:
+                pdf_context, pdf_citations = TB.build_slice_context(book_n, question)
+                if pdf_context:
+                    logger.info(f"[PROMPT_BDI] 교재 슬라이스 주입: tutor_unit={force_unit_id} book_unit={book_n} hits={len(pdf_citations)}")
+        except Exception as e:
+            logger.warning(f"[PROMPT_BDI] 교재 슬라이스 컨텍스트 생성 실패: {e}")
+
     history = get_conversation_context(user_id)
-    res = orch.process(question, history=history, belief=belief, pdf_context=(pdf_context or None))
+    res = orch.process(question, history=history, belief=belief, pdf_context=(pdf_context or None), force_unit_id=force_unit_id)
 
     answer = res.get("final_answer", "")
     # 참고 PDF 출처 푸터 (QA 답변에만)
@@ -1422,7 +1436,8 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
 
 
 def run_bdi_pipeline(question: str, user_id: str = "default",
-                     selected_pdf_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+                     selected_pdf_ids: Optional[List[str]] = None,
+                     force_unit_id: Optional[int] = None) -> Dict[str, Any]:
     """BDI 플로우차트 기반 파이프라인 실행 (NEO Query RAG 통합).
 
     selected_pdf_ids: 튜터 사이드바에서 체크한 PDF id 목록. 있으면 해당 PDF를
@@ -1446,7 +1461,7 @@ def run_bdi_pipeline(question: str, user_id: str = "default",
         if _prompt_bdi_enabled():
             logger.info("[BDI] PROMPT_BDI 활성 — 프롬프트 기반 오케스트레이터로 처리")
             try:
-                return run_prompt_bdi_pipeline(question, user_id, selected_pdf_ids=selected_pdf_ids)
+                return run_prompt_bdi_pipeline(question, user_id, selected_pdf_ids=selected_pdf_ids, force_unit_id=force_unit_id)
             except Exception as e:
                 logger.error(f"[BDI] PROMPT_BDI 처리 실패, 기존 경로로 폴백: {e}", exc_info=True)
 
@@ -1770,6 +1785,7 @@ class QueryInput(BaseModel):
     text: str
     user_id: Optional[str] = "default"
     selected_pdf_ids: Optional[List[str]] = None  # 튜터가 참조할 PDF (사이드바 체크박스)
+    unit_id: Optional[int] = None  # 단원 집중 모드(/unit/{id})에서 강제 단원 컨텍스트(라우터 우회)
 
     @field_validator('text')
     @classmethod
@@ -1930,7 +1946,7 @@ def ask_question(data: QueryInput, authorization: Optional[str] = Header(None)):
             email = get_email_from_token(token)
             if email:
                 user_id = email
-        result = run_bdi_pipeline(data.text, user_id, selected_pdf_ids=data.selected_pdf_ids)
+        result = run_bdi_pipeline(data.text, user_id, selected_pdf_ids=data.selected_pdf_ids, force_unit_id=data.unit_id)
         
         if "error" in result and not result.get("success"):
             return QueryResponse(
@@ -2572,14 +2588,22 @@ _UNIT_PAGE_HTML = r"""<!DOCTYPE html>
 .u-modal-head button{border:none;background:transparent;font-size:18px;cursor:pointer;color:#94a3b8;}
 .u-modal-body{padding:16px 18px;overflow:auto;}
 .u-modal-loading{padding:46px 10px;text-align:center;color:#94a3b8;font-size:13.5px;}
-.u-hint{font-size:12px;color:#94a3b8;margin-bottom:10px;}
-.u-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:12px;}
-.u-card{perspective:900px;height:128px;cursor:pointer;}
-.u-card-inner{position:relative;width:100%;height:100%;transition:transform .5s;transform-style:preserve-3d;}
+.u-hint{font-size:12px;color:#64748b;margin-bottom:14px;display:flex;align-items:center;gap:6px;}
+.u-hint::before{content:'💡';font-size:14px;}
+.u-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:16px;padding:2px;}
+.u-card{perspective:1200px;height:152px;cursor:pointer;transition:transform .22s ease-out;}
+.u-card:hover{transform:translateY(-3px);}
+.u-card-inner{position:relative;width:100%;height:100%;transition:transform .7s cubic-bezier(.25,.85,.35,1);transform-style:preserve-3d;}
 .u-card.flip .u-card-inner{transform:rotateY(180deg);}
-.u-face{position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden;border-radius:12px;padding:12px;display:flex;align-items:center;justify-content:center;text-align:center;border:1px solid #e8ecf3;overflow:auto;}
-.u-face.front{background:#fff;font-weight:800;font-size:15px;color:#1f2937;}
-.u-face.back{background:#f7f8ff;transform:rotateY(180deg);font-size:12.5px;color:#334155;line-height:1.55;}
+.u-face{position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden;border-radius:14px;display:flex;flex-direction:column;text-align:center;overflow:hidden;box-shadow:0 6px 18px rgba(79,70,229,.13),0 2px 5px rgba(0,0,0,.04);}
+.u-face.front{background:linear-gradient(135deg,#6366f1 0%,#8b5cf6 55%,#a855f7 100%);color:#fff;align-items:center;justify-content:center;padding:18px 14px;position:relative;}
+.u-face.front::before{content:'';position:absolute;inset:0;background:radial-gradient(circle at 16% 12%,rgba(255,255,255,.28) 0%,transparent 42%),radial-gradient(circle at 86% 92%,rgba(0,0,0,.10) 0%,transparent 38%);pointer-events:none;}
+.u-card-no{position:absolute;top:10px;left:13px;font-size:10.5px;font-weight:800;color:rgba(255,255,255,.75);letter-spacing:1.2px;font-variant-numeric:tabular-nums;}
+.u-card-flip-hint{position:absolute;bottom:9px;right:12px;font-size:10px;color:rgba(255,255,255,.6);letter-spacing:.5px;}
+.u-card-front-text{font-weight:800;font-size:17px;letter-spacing:.4px;line-height:1.3;text-shadow:0 1px 3px rgba(0,0,0,.18);position:relative;z-index:1;word-break:keep-all;}
+.u-face.back{background:linear-gradient(180deg,#fdfcf7 0%,#f6f2e8 100%);transform:rotateY(180deg);border:1px solid #ece4d2;color:#3f3a2e;align-items:stretch;justify-content:flex-start;padding:13px 15px 14px;text-align:left;line-height:1.62;font-size:13px;overflow:auto;}
+.u-card-back-title{font-size:10px;font-weight:800;color:#a16207;letter-spacing:1.6px;text-transform:uppercase;margin-bottom:7px;padding-bottom:5px;border-bottom:1px solid rgba(161,98,7,.18);flex-shrink:0;}
+.u-card-back-text{flex:1;}
 /* 마인드맵 — 곡선으로 가지가 뻗는 트리형 */
 .mm-canvas{position:relative;padding:10px 6px;min-width:max-content;}
 .mm-lines{position:absolute;top:0;left:0;pointer-events:none;z-index:0;overflow:visible;}
@@ -2688,10 +2712,21 @@ async function openCards(){
 }
 function renderCards(cards){
   if(!cards.length){ uModalErr('카드를 만들지 못했습니다.'); return; }
-  var html='<div class="u-hint">카드를 클릭하면 뒤집혀요. (앞: 용어 · 뒤: 설명)</div><div class="u-cards">'+
-    cards.map(function(c){ return '<div class="u-card"><div class="u-card-inner">'+
-      '<div class="u-face front">'+esc(c.front)+'</div>'+
-      '<div class="u-face back">'+esc(c.back||'')+'</div></div></div>'; }).join('')+'</div>';
+  var html='<div class="u-hint">카드를 클릭하면 뒤집혀요 — 앞면은 용어, 뒷면은 설명입니다.</div>'+
+    '<div class="u-cards">'+
+    cards.map(function(c,i){
+      var no=(i+1<10?'0':'')+(i+1);
+      return '<div class="u-card"><div class="u-card-inner">'+
+        '<div class="u-face front">'+
+          '<span class="u-card-no">'+no+'</span>'+
+          '<span class="u-card-front-text">'+esc(c.front)+'</span>'+
+          '<span class="u-card-flip-hint">TAP ↻</span>'+
+        '</div>'+
+        '<div class="u-face back">'+
+          '<div class="u-card-back-title">설명</div>'+
+          '<div class="u-card-back-text">'+esc(c.back||'')+'</div>'+
+        '</div></div></div>';
+    }).join('')+'</div>';
   document.getElementById('u-modal-body').innerHTML=html;
 }
 async function openMindmap(){
@@ -2774,7 +2809,7 @@ function gradeQuiz(wrap, ans, type, btn){
 function uSendInput(){ var i=document.getElementById('u-in'); var t=i.value.trim(); if(!t)return; i.value=''; uSend(t); }
 function uSend(text){
   addMsg(text,'user');
-  fetch('/ask',{method:'POST',headers:H(),body:JSON.stringify({text:text,user_id:EMAIL||'web_user',selected_pdf_ids:[]})})
+  fetch('/ask',{method:'POST',headers:H(),body:JSON.stringify({text:text,user_id:EMAIL||'web_user',selected_pdf_ids:[],unit_id:parseInt(UID,10)})})
    .then(function(r){return r.json();}).then(function(res){
      var d=res.data||{}; var ql=(d.result&&d.result.quiz_list)||d.quiz_list||[];
      if (d.result && d.result.type==='quiz'){ addQuiz(ql.length?ql:[d.quiz_data]); refreshStatus(); }

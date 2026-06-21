@@ -65,7 +65,8 @@ class PromptBDIOrchestrator:
     # ── 메인 턴 ─────────────────────────────────────────────────
     def process(self, user_input: str, history: str = "",
                 belief: Optional[BeliefState] = None,
-                pdf_context: Optional[str] = None) -> Dict[str, Any]:
+                pdf_context: Optional[str] = None,
+                force_unit_id: Optional[int] = None) -> Dict[str, Any]:
         belief = belief or BeliefState()
         debug: Dict[str, Any] = {}
 
@@ -82,10 +83,12 @@ class PromptBDIOrchestrator:
         refined = (r.get("refine_text") or user_input).strip()
         debug["refined"] = refined
 
-        # PDF 참조 토글 ON: 선택 PDF를 1차 근거로 QA. 한국사 무관 게이트 우회.
+        # PDF 참조 토글 ON: 선택 PDF/교재 슬라이스를 1차 근거로 QA. 한국사 무관 게이트 우회.
+        # PDF 청크는 qa.txt 의 엄격한 '단원 범위' 룰과 안 맞아 거부 답변이 잘 나오므로
+        # PDF 전용 프롬프트(qa_pdf.txt) 를 사용한다.
         if use_pdf:
             q = refined if refined != "Unrelated input." else user_input
-            a = self.nodes.run("qa", fallback={"answer": "답변을 생성하지 못했습니다."},
+            a = self.nodes.run("qa_pdf", fallback={"answer": "답변을 생성하지 못했습니다."},
                                KNOWLEDGE=pdf_context, HISTORY=history, QUESTION=q)
             debug["pdf"] = True
             return self._final(a.get("answer", ""), belief, DESIRE_STUDY, debug)
@@ -112,8 +115,11 @@ class PromptBDIOrchestrator:
         if desire == DESIRE_PROGRESS:
             return self._final(self._progress_text(belief), belief, desire, debug)
 
-        # 5. 단원 라우팅(하이브리드) → 지식 주입
-        unit_id, need_prev = self._route_unit(refined, history, belief)
+        # 5. 단원 라우팅: /unit/{id} 같은 강제 컨텍스트가 있으면 라우터 우회.
+        if force_unit_id and force_unit_id in self.knowledge.units:
+            unit_id, need_prev = force_unit_id, []
+        else:
+            unit_id, need_prev = self._route_unit(refined, history, belief)
         debug["unit_id"] = unit_id
         debug["need_prev"] = need_prev
         knowledge = self.knowledge.build_context(unit_id, need_prev)

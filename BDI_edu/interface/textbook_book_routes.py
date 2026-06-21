@@ -14,7 +14,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
@@ -61,6 +61,80 @@ def _load_manifest() -> Dict[str, Any]:
         return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return {}
+
+
+# ── 슬라이스 RAG: 단원 페이지 채팅이 교재 PDF에서 답하도록 인덱스/컨텍스트 빌드 ──
+_TB_BOOK_NS = "tb_book"
+
+
+def _slice_pdf_id(book_n: int) -> str:
+    return f"unit_{int(book_n)}"
+
+
+def _slice_pdf_path(book_n: int) -> Path:
+    return BOOK_DIR / f"unit_{int(book_n)}.pdf"
+
+
+def book_unit_for(tutor_unit: int) -> Optional[int]:
+    """튜터 단원(/unit/{id}) → 연결된 교재 단원 n.
+    map 명시 우선. 명시 없으면 n==tutor_unit 슬라이스가 있을 때 기본 매핑으로 본다
+    (프런트 loadTextbook 의 기본 선택과 동일 — 사용자가 화면에서 보고 있는 슬라이스 그대로)."""
+    tu = int(tutor_unit)
+    mf = _load_manifest()
+    raw = (mf.get("map") or {}).get(str(tu))
+    try:
+        explicit = int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        explicit = 0
+    if explicit > 0 and _slice_pdf_path(explicit).exists():
+        return explicit
+    # 기본 매핑: 같은 번호 슬라이스가 분할돼 있으면 그것
+    if _slice_pdf_path(tu).exists() and any(int(u.get("n", 0)) == tu for u in (mf.get("units") or [])):
+        return tu
+    return None
+
+
+def ensure_slice_indexed(book_n: int) -> bool:
+    """슬라이스의 RAG 벡터 스토어(없으면 빌드). 슬라이스 파일이 없으면 False."""
+    pid = _slice_pdf_id(book_n)
+    if P._load_vector_store(_TB_BOOK_NS, pid):
+        return True
+    fp = _slice_pdf_path(book_n)
+    if not fp.exists():
+        return False
+    try:
+        text, _ = P._extract_pdf_text(fp)
+    except Exception as e:
+        logger.warning(f"[교재 RAG] 텍스트 추출 실패 unit_{book_n}: {e}")
+        return False
+    if P._content_chars(text) < 50:
+        logger.warning(f"[교재 RAG] 본문 텍스트 부족 unit_{book_n} → 스킵(스캔 PDF면 OCR 필요)")
+        return False
+    P._build_vector_store(_TB_BOOK_NS, pid, text)
+    logger.info(f"[교재 RAG] 인덱스 빌드 완료 unit_{book_n}")
+    return True
+
+
+def build_slice_context(book_n: int, question: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """단원 슬라이스에서 질문에 맞는 청크를 검색해 (context, citations) 반환.
+    citations: [{title, page, score, snippet}] — chat_ui 의 답변 푸터가 그대로 씀."""
+    if not ensure_slice_indexed(book_n):
+        return "", []
+    pid = _slice_pdf_id(book_n)
+    hits = P._rag_search(_TB_BOOK_NS, pid, question, top_k=P.RAG_TOP_K)
+    if not hits:
+        return "", []
+    store = P._load_vector_store(_TB_BOOK_NS, pid) or {}
+    emb = bool(store.get("has_embeddings"))
+    relevant = [h for h in hits if (h.get("score", 0) >= P.RAG_MIN_SCORE if emb else h.get("score", 0) > 0)]
+    if not relevant:
+        return "", []
+    context = P._format_rag_context(relevant)
+    title = f"교재 {book_n}단원"
+    citations = [{"title": title, "page": h.get("page"), "score": h.get("score", 0),
+                  "snippet": (h.get("text") or "").strip().replace("\n", " ")[:90]}
+                 for h in relevant]
+    return context, citations
 
 
 def _save_manifest(data: Dict[str, Any]) -> None:

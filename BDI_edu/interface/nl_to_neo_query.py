@@ -288,7 +288,7 @@ def main():
     print(f"📊 사용 가능한 predicate: {', '.join(stats['predicates'])}")
     
     # 대화형 테스트
-    print("\n🤖 자연어 질문을 입력하세요 (종료: 'quit'):")
+    print("\n 자연어 질문을 입력하세요 (종료: 'quit'):")
     
     while True:
         try:
