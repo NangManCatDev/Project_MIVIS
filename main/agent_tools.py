@@ -4,26 +4,114 @@ main/agent_tools.py — Main Chat AI 에이전트의 '행동 권한' 도구.
 보안 설계 원칙 (요구사항):
   1. 능력은 *여기서 register 한 도구만* 존재한다. 미등록 = 능력 부재.
      → 제한은 프롬프트가 아니라 "코드에 함수가 없다"로 강제된다.
-  2. 파일은 **읽기 전용** + 단 하나의 허용 루트(AGENT_FS_ROOT = agent_workspace) **하위만**.
-     resolve() 후 루트 하위인지 검사해 '..'/심볼릭링크 우회를 막는다. 홈 루트·자격증명
-     폴더(.ssh/.aws/.azure/.config 등)는 루트 밖이라 자동 차단된다.
+  2. 파일은 **읽기 전용** + 허용 루트 화이트리스트(allowed_roots) **하위만**.
+     기본 루트는 agent_workspace 이고, config 의 agent_fs.allowed_roots 로 폴더를 추가할 수
+     있다(설정창에서 사람이 선택). resolve() 후 '어느 한 루트의 하위라도' 되는지 검사해
+     '..'/심볼릭링크 우회를 막는다. 화이트리스트에 없는 경로(홈 루트·자격증명 폴더
+     .ssh/.aws/.azure/.config 등)는 루트 밖이라 자동 차단된다.
+  2-b. 화이트리스트와 **독립인 거부 목록(deny-list)** 을 코드에 고정한다(_is_denied).
+     화이트리스트 안이어도 자격증명·키(config.json/.env/*.key/*.pem/id_rsa/.ssh 등)는
+     읽기·목록 둘 다 거부한다. 사용자가 실수로 민감 폴더를 화이트리스트에 넣어도 키가
+     새지 않게 하는 '절대 금지선'. config/프롬프트로 풀 수 없게 의도적으로 하드코딩한다.
   3. 쓰기/삭제/이동, 셸/subprocess/os.system/eval/exec/importlib 동적실행, 브라우저
      클릭·폼·다운로드·로그인·결제, 캘린더 삭제·공유 등은 **이 파일에 구현하지 않는다.**
      (그런 도구가 없으므로 에이전트는 호출조차 할 수 없다.)
+     → 화이트리스트 확장은 읽기 *범위*만 넓힐 뿐, 쓰기·실행 *능력*은 절대 늘리지 않는다.
 
 register_agent_tools(llm_client, app) 가 허용된 도구만 등록하고 그 이름 목록을 돌려준다.
 """
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
-# 에이전트가 읽을 수 있는 단 하나의 허용 루트(화이트리스트). 이 폴더 '하위'만 읽기 가능.
+# 기본 허용 루트(화이트리스트). config.agent_fs.allowed_roots 가 비어 있으면 이것만 쓴다.
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 AGENT_FS_ROOT = (_PROJECT_ROOT / "agent_workspace").resolve()
+
+# ── 자격증명·키 거부 목록(deny-list) — 코드 고정, 수정 불가 ──────────────────────
+# 화이트리스트 안에 있어도, 파일/경로가 아래 패턴에 걸리면 읽기·목록 둘 다 거부한다.
+# 이건 화이트리스트(범위 허용)와 독립인 '절대 금지선'이다: 사용자가 실수로 민감 파일이
+# 든 폴더를 화이트리스트에 넣어도(또는 LLM 이 그쪽을 노려도) API 키·SSH 키 등이 새지 않게
+# 한다. config/프롬프트로 풀 수 없도록 의도적으로 코드에 하드코딩한다(보안 불변식).
+#
+# 범위(요구사항): 자격증명·키 중심. 정당한 일반 파일을 오차단하지 않도록 '확실히 위험한'
+# 파일명/확장자/디렉터리만 막는다(이름에 우연히 secret 이 든 메모 등은 막지 않는다).
+_DENY_FILENAMES = {
+    "config.json", "token.json", "credentials.json", "client_secret.json",
+    "service-account.json", "serviceaccount.json", ".env", ".netrc", ".pgpass",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".htpasswd", "secrets.yaml",
+    "secrets.yml",
+}
+# 확장자(소문자) — 비밀키/인증서/키스토어류.
+_DENY_SUFFIXES = {
+    ".key", ".pem", ".crt", ".cer", ".der", ".p12", ".pfx", ".keystore",
+    ".jks", ".ppk", ".asc", ".gpg", ".kdbx",
+}
+# 파일명 정규식(부분일치) — id_rsa 파생(.pub 제외), *.env 변형(.env.local 등).
+_DENY_NAME_RE = re.compile(
+    r"(^id_(rsa|dsa|ecdsa|ed25519))|(\.env(\.|$))",
+    re.IGNORECASE,
+)
+# 경로 어딘가에 이 디렉터리명이 한 세그먼트로 들어가면 그 하위 전체 거부(자격증명 폴더).
+_DENY_DIR_SEGMENTS = {
+    ".ssh", ".aws", ".azure", ".gnupg", ".gcloud", ".config/gcloud",
+    ".kube", ".docker", ".password-store",
+}
+
+
+def _is_denied(rp: Path) -> bool:
+    """rp(화이트리스트는 이미 통과한 절대경로)가 자격증명·키 deny-list 에 걸리면 True.
+    파일명/확장자/이름패턴/상위 디렉터리 세그먼트를 모두 본다."""
+    name = rp.name
+    lower = name.lower()
+    if lower in {n.lower() for n in _DENY_FILENAMES}:
+        return True
+    if rp.suffix.lower() in _DENY_SUFFIXES:
+        return True
+    if _DENY_NAME_RE.search(name):
+        # id_rsa.pub(공개키)은 허용 — 비밀키만 막는다.
+        if not lower.endswith(".pub"):
+            return True
+    # 경로 세그먼트 검사: 자격증명 폴더 하위면 전부 거부(.ssh/config 등 포함).
+    parts = {seg.lower() for seg in rp.parts}
+    for seg in _DENY_DIR_SEGMENTS:
+        if "/" in seg:                      # 'a/b' 형태는 연속 세그먼트로 검사
+            a, b = seg.split("/", 1)
+            sp = [p.lower() for p in rp.parts]
+            for i in range(len(sp) - 1):
+                if sp[i] == a and sp[i + 1] == b:
+                    return True
+        elif seg.lower() in parts:
+            return True
+    return False
+
+
+def _allowed_roots(app=None) -> List[Path]:
+    """현재 허용된 읽기 루트 목록(resolve 된 절대경로). 항상 기본 루트(agent_workspace)를
+    포함하고, config.agent_fs.allowed_roots 의 폴더들을 더한다. **매 호출 시 config 를 다시
+    읽어** 설정 변경(폴더 추가/삭제)이 재시작 없이 반영되게 한다.
+
+    잘못된 경로(존재하지 않거나 resolve 실패)는 조용히 건너뛴다 — 화이트리스트는 '읽기 허용
+    후보'일 뿐, 실제 접근 가부는 _safe_resolve 가 파일 단위로 다시 검사한다."""
+    roots: List[Path] = [AGENT_FS_ROOT]
+    try:
+        cfg = getattr(app, "config", None) if app is not None else None
+        raw = (cfg or {}).get("agent_fs", {}).get("allowed_roots", []) or []
+    except Exception:
+        raw = []
+    for item in raw:
+        try:
+            p = Path(str(item)).resolve()
+        except Exception:
+            continue
+        if p not in roots:
+            roots.append(p)
+    return roots
 
 _MAX_READ_BYTES = 1 * 1024 * 1024   # 단일 파일 읽기 상한 (1MB)
 _MAX_LIST = 500                     # 디렉터리당 표시 항목 상한
@@ -35,57 +123,126 @@ _MAX_READ_WEB_CHARS = 6000
 _MIN_RAG_CHARS = 3000
 
 
-def _safe_resolve(path: str) -> Optional[Path]:
-    """path 를 AGENT_FS_ROOT 기준 절대경로로 해석하고, resolve 후 루트 하위인지 검증.
-    루트 밖(상위 탈출/심볼릭링크 타깃 포함)이면 None — 즉 접근 거부."""
+def _under_any_root(rp: Path, roots: List[Path]) -> bool:
+    """resolve 된 절대경로 rp 가 roots 중 '하나라도'의 하위(또는 그 자신)이면 True."""
+    for root in roots:
+        try:
+            rp.relative_to(root)              # 루트 하위가 아니면 ValueError
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _safe_resolve(path: str, roots: List[Path]) -> Optional[Path]:
+    """path 를 절대경로로 해석하고, resolve 후 허용 루트 중 하나의 하위인지 검증.
+    상대경로면 각 루트 기준으로 시도해 실재하는 첫 후보를 고른다(없으면 첫 루트 기준).
+    어느 루트의 하위도 아니면(상위 탈출/심볼릭링크 타깃 포함) None — 즉 접근 거부."""
+    if not roots:
+        return None
     try:
         p = Path(str(path))
-        if not p.is_absolute():
-            p = AGENT_FS_ROOT / p
-        rp = p.resolve()                      # '..' 정규화 + 심볼릭링크 타깃까지 해석
     except Exception:
         return None
-    try:
-        rp.relative_to(AGENT_FS_ROOT)         # 루트 하위가 아니면 ValueError → 거부
-    except ValueError:
-        return None
-    return rp
+
+    if p.is_absolute():
+        try:
+            rp = p.resolve()                  # '..' 정규화 + 심볼릭링크 타깃까지 해석
+        except Exception:
+            return None
+        return rp if _under_any_root(rp, roots) else None
+
+    # 상대경로: 루트가 여럿이므로 각 루트 기준으로 해석해 본다. 실재하는 첫 후보 우선,
+    # 없으면 첫 루트 기준 후보(파일 없음 메시지를 내기 위해). 어느 쪽이든 루트 하위 검사는 통과해야.
+    fallback: Optional[Path] = None
+    for root in roots:
+        try:
+            rp = (root / p).resolve()
+        except Exception:
+            continue
+        if not _under_any_root(rp, roots):    # '..' 로 루트를 탈출한 경우 거부
+            continue
+        if rp.exists():
+            return rp
+        if fallback is None:
+            fallback = rp
+    return fallback
 
 
-def list_directory(path: str = ".") -> str:
-    """에이전트 작업 폴더(agent_workspace) 안 디렉터리 목록. 폴더 밖은 접근 불가."""
-    rp = _safe_resolve(path)
+def _root_label(rp: Path, roots: List[Path]) -> str:
+    """rp 를 사용자에게 보여줄 라벨('<루트이름>/<상대경로>')로. 어느 루트 하위인지 표시."""
+    for root in roots:
+        try:
+            rel = rp.relative_to(root)
+        except ValueError:
+            continue
+        base = root.name or str(root)
+        return f"{base}/" if str(rel) == "." else f"{base}/{rel.as_posix()}"
+    return str(rp)
+
+
+def _list_roots(roots: List[Path]) -> str:
+    """허용 루트 목록을 안내(인자 없는 list_directory 또는 루트 모호성 해소용)."""
+    lines = ["[읽기 허용 폴더 목록] — 아래 폴더와 그 하위만 읽을 수 있습니다."]
+    for root in roots:
+        mark = "(없음)" if not root.exists() else ""
+        lines.append(f"- {root.name or str(root)}  →  {root} {mark}".rstrip())
+    lines.append("\n특정 폴더 안을 보려면 list_directory(path='<폴더명 또는 절대경로>') 로 호출하세요.")
+    return "\n".join(lines)
+
+
+def list_directory(path: str = "", app=None) -> str:
+    """허용된 읽기 폴더(화이트리스트) 안 디렉터리 목록. 화이트리스트 밖은 접근 불가.
+    path 가 비면 허용 루트 목록을 보여준다(루트가 여럿일 수 있으므로)."""
+    roots = _allowed_roots(app)
+    if not str(path).strip() or str(path).strip() in (".", "/"):
+        return _list_roots(roots)
+    rp = _safe_resolve(path, roots)
     if rp is None:
-        return "거부됨: 허용된 작업 폴더(agent_workspace) 바깥은 접근할 수 없습니다."
+        return ("거부됨: 허용된 읽기 폴더(화이트리스트) 바깥은 접근할 수 없습니다. "
+                "list_directory() 를 인자 없이 호출하면 허용 폴더 목록을 볼 수 있습니다.")
+    if _is_denied(rp):                       # 자격증명 폴더(.ssh 등) 자체를 list 하려는 경우
+        return "거부됨: 자격증명·키 폴더는 목록을 볼 수 없습니다(코드로 고정된 금지선)."
     if not rp.exists():
         return f"경로가 없습니다: {path}"
     if not rp.is_dir():
         return f"디렉터리가 아닙니다: {path}"
     try:
         rows: List[str] = []
+        hidden = 0                           # deny-list 로 숨긴 항목 수(투명성: 끝에 알림)
         for child in sorted(rp.iterdir(), key=lambda c: (c.is_file(), c.name.lower())):
             if len(rows) >= _MAX_LIST:
                 rows.append(f"… (상한 {_MAX_LIST}개 초과 생략)")
                 break
             try:
+                if _is_denied(child):        # 민감 파일/폴더는 목록에서도 숨긴다
+                    hidden += 1
+                    continue
                 if child.is_dir():
                     rows.append(f"[DIR]  {child.name}/")
                 else:
                     rows.append(f"[FILE] {child.name} ({child.stat().st_size} bytes)")
             except OSError:
                 continue
-        rel = rp.relative_to(AGENT_FS_ROOT)
-        header = f"agent_workspace/{rel}" if str(rel) != "." else "agent_workspace/"
-        return header + "\n" + ("\n".join(rows) if rows else "(빈 폴더)")
+        header = _root_label(rp, roots)
+        body = "\n".join(rows) if rows else "(빈 폴더)"
+        if hidden:
+            body += f"\n(자격증명·키로 분류된 항목 {hidden}개는 숨겨짐 — 읽을 수 없음)"
+        return header + "\n" + body
     except Exception as e:
         return f"오류: {e}"
 
 
-def read_file(path: str) -> str:
-    """에이전트 작업 폴더(agent_workspace) 안 텍스트 파일 읽기(읽기 전용). 폴더 밖은 접근 불가."""
-    rp = _safe_resolve(path)
+def read_file(path: str, app=None) -> str:
+    """허용된 읽기 폴더(화이트리스트) 안 텍스트 파일 읽기(읽기 전용). 화이트리스트 밖은 접근 불가."""
+    roots = _allowed_roots(app)
+    rp = _safe_resolve(path, roots)
     if rp is None:
-        return "거부됨: 허용된 작업 폴더(agent_workspace) 바깥은 접근할 수 없습니다."
+        return ("거부됨: 허용된 읽기 폴더(화이트리스트) 바깥은 접근할 수 없습니다. "
+                "list_directory() 를 인자 없이 호출하면 허용 폴더 목록을 볼 수 있습니다.")
+    if _is_denied(rp):
+        return ("거부됨: 자격증명·키로 분류되는 파일(API 키·인증서·SSH 키 등)은 "
+                "화이트리스트 안이라도 읽을 수 없습니다(코드로 고정된 금지선).")
     if not rp.exists():
         return f"파일이 없습니다: {path}"
     if not rp.is_file():
@@ -111,37 +268,49 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
     except Exception as e:
         logger.warning("agent_workspace 생성 실패: %s", e)
 
+    # LLM 은 app 인자를 모르므로 app 을 바인딩한 클로저로 등록한다(허용 루트는 호출 시점에
+    # config 에서 다시 읽힌다 → 설정창에서 폴더를 추가/삭제하면 재시작 없이 반영).
+    def _list_directory(path: str = "") -> str:
+        return list_directory(path, app=app)
+
+    def _read_file(path: str) -> str:
+        return read_file(path, app=app)
+
     llm_client.register_function(
         name="list_directory",
         description=(
-            "AI 에이전트 전용 작업 폴더(agent_workspace) 안의 파일/하위폴더 목록을 본다. "
-            "이 폴더 바깥(시스템 전체·홈 디렉터리 등)은 접근할 수 없다."
+            "AI 가 읽도록 허용된 폴더(화이트리스트) 안의 파일/하위폴더 목록을 본다. "
+            "허용 폴더는 여러 개일 수 있다(기본 작업폴더 + 설정에서 사용자가 추가한 폴더). "
+            "인자 없이 호출하면 허용 폴더 목록을 먼저 보여준다. 화이트리스트 밖은 접근 불가."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "path": {"type": "string",
-                         "description": "agent_workspace 기준 상대경로. 루트는 '.' (기본값)."}
+                         "description": "볼 폴더(허용 루트명 기준 상대경로 또는 절대경로). "
+                                        "비우면 허용 폴더 목록을 보여준다."}
             },
             "required": [],
         },
-        func=list_directory,
+        func=_list_directory,
     )
     llm_client.register_function(
         name="read_file",
         description=(
-            "AI 에이전트 전용 작업 폴더(agent_workspace) 안의 텍스트 파일 내용을 읽는다(읽기 전용). "
-            "이 폴더 바깥은 접근할 수 없고, 파일을 쓰거나 수정/삭제할 수는 없다."
+            "AI 가 읽도록 허용된 폴더(화이트리스트) 안의 텍스트 파일 내용을 읽는다(읽기 전용). "
+            "허용 폴더는 여러 개일 수 있다. 화이트리스트 밖은 접근할 수 없고, "
+            "파일을 쓰거나 수정/삭제할 수는 없다(그런 능력 자체가 없다)."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "path": {"type": "string",
-                         "description": "agent_workspace 기준 상대경로의 텍스트 파일."}
+                         "description": "읽을 텍스트 파일(허용 루트명 기준 상대경로 또는 절대경로). "
+                                        "어느 폴더가 허용되는지는 list_directory() 로 확인한다."}
             },
             "required": ["path"],
         },
-        func=read_file,
+        func=_read_file,
     )
 
     # ── 브라우저(격리 프로필) — 열기/이동/읽기만. 클릭·폼·다운로드·로그인·결제 도구는 없음 ──
@@ -334,5 +503,6 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
     registered = ["list_directory", "read_file",
                   "open_web_page", "navigate_web_page", "read_web_page",
                   "highlight_evidence", "play_youtube"]
-    logger.info("에이전트 도구 등록(파일 읽기전용 루트=%s + 격리 브라우저): %s", AGENT_FS_ROOT, registered)
+    logger.info("에이전트 도구 등록(읽기전용 화이트리스트 루트=%s + 격리 브라우저): %s",
+                [str(r) for r in _allowed_roots(app)], registered)
     return registered

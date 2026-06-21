@@ -3,13 +3,14 @@ JARVIS 메인 애플리케이션
 LLM 기반 대화형 음성 인터페이스
 """
 import logging
+import re
 import sys
 import threading
+import time
 from typing import Optional, Dict, Any, Callable
 from pathlib import Path
 import json
-import tkinter as tk
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import os
 
@@ -26,6 +27,20 @@ from .utterance_decision_engine import UtteranceDecisionEngine, UtteranceRequest
 from .followup_analyzer import FollowupAnalyzer
 from .voice_agent import VoiceAgent, DEFAULT_TTS_SYSTEM_PROMPT
 from .event_based_trigger import EventBasedTrigger
+
+# BDI Belief 추출용 프롬프트(별도 cheap 호출). 캐릭터 말투 금지 — 건조한 사실만, JSON 으로.
+BELIEF_EXTRACT_PROMPT = (
+    "너는 대화에서 '사용자(선생님)에 대한 지속적 사실'만 뽑는 추출기다.\n"
+    "기존 사실 목록과 이번 대화 1턴을 보고, 갱신된 사실 목록을 JSON 으로만 출력하라.\n"
+    "규칙:\n"
+    "(1) 일시적 잡담이 아니라 다음 대화에도 유효한 사실만 남긴다.\n"
+    "(2) 최대 4개.\n"
+    "(3) 캐릭터 말투 금지 — 건조한 사실 문장.\n"
+    '(4) 출력은 {{"facts": ["...", "..."]}} 형태의 JSON 만. 다른 텍스트 금지.\n\n'
+    "기존 사실: {prev_facts}\n"
+    "사용자: {user_message}\n"
+    "AI: {ai_response}"
+)
 
 # 캘린더 서비스 모듈
 try:
@@ -46,21 +61,6 @@ except ImportError:
     NaverAPIClient = None
     LocationService = None
     TransportService = None
-
-# Unity 통신 모듈
-try:
-    from unity.python import (
-        UnityCommunicator, 
-        ResponseAnalyzer, 
-        AnimationPolicy,
-        LipSyncHandler
-    )
-    from unity.python.communicator import MessageType
-    UNITY_AVAILABLE = True
-except ImportError:
-    UNITY_AVAILABLE = False
-    MessageType = None
-
 
 # 에이전트가 웹 문서를 다룰 때의 '읽기 과정 가시화' 지침. _register_agent_tools 가
 # 에이전트 도구 등록에 성공하면 시스템 프롬프트 뒤에 덧붙인다(도구가 있어야 의미가 있으므로).
@@ -139,6 +139,9 @@ class JarvisApp:
         # 음성 인식/합성
         self.voice_recognition: Optional[VoiceRecognition] = None
         self.voice_synthesis: Optional[VoiceSynthesis] = None
+        # TTS 학습 오케스트레이터(탭). 지연 생성(첫 호출 시).
+        self.tts_trainer: Optional[Any] = None
+        self._tts_was_enabled: Optional[bool] = None  # 학습 중 TTS 일시정지 복원용
         
         # LLM 클라이언트
         self.llm_client: Optional[LLMClient] = None
@@ -153,18 +156,18 @@ class JarvisApp:
         self._tts_gen = 0
         self._tts_gen_lock = threading.Lock()
 
-        # Unity 통신
-        self.unity_communicator: Optional[UnityCommunicator] = None
-        self.response_analyzer: Optional[ResponseAnalyzer] = None
-        self.animation_policy: Optional[AnimationPolicy] = None
-        self.lipsync_handler: Optional[LipSyncHandler] = None
-        
         # 능동적 대화 컴포넌트
         self.state_tracker: Optional[ConversationStateTracker] = None
         self.user_mode_manager: Optional[UserModeManager] = None
         self.utterance_engine: Optional[UtteranceDecisionEngine] = None
         self.followup_analyzer: Optional[FollowupAnalyzer] = None
         self.event_trigger: Optional[EventBasedTrigger] = None
+
+        # 멀티세션: 활성 대화 id + 세션별 런타임 상태(history/trace/decision).
+        # _default_cid = MAIN CHAT(pane-shell)이 가리키는 기본 세션(탭에서 null 로 오면 이걸로 복귀).
+        self._active_cid: Optional[str] = None
+        self._default_cid: Optional[str] = None
+        self._sessions: Dict[str, Dict[str, Any]] = {}
 
         # 음성(TTS) 전용 에이전트 — 화면=한국어 답변, 음성=캐릭터 일본어 대사(별도 생성).
         # getter 로 현재 LLM 클라이언트/프롬프트를 보므로 재설정으로 교체돼도 항상 최신을 쓴다.
@@ -195,7 +198,7 @@ class JarvisApp:
             "llm": {
                 "provider": "openai",
                 "api_key": "",
-                "model": "gpt-3.5-turbo",
+                "model": "gpt-4o",
                 "system_prompt": "default",
                 "bdi_enabled": True
             },
@@ -215,12 +218,6 @@ class JarvisApp:
                 "window_width": 1000,
                 "window_height": 700,
                 "character": "Yuuka"
-            },
-            "unity": {
-                "enabled": False,
-                "host": "localhost",
-                "port": 8765,
-                "auto_connect": True
             },
             "calendar": {
                 "enabled": False,
@@ -301,9 +298,15 @@ class JarvisApp:
                 "client_id": "",
                 "client_secret": "",
                 "enabled": True
+            },
+            "agent_fs": {
+                # AI 가 읽도록 허용된 폴더 화이트리스트(절대경로 배열). 기본 작업폴더
+                # (agent_workspace)는 코드에서 항상 포함되므로 여기엔 사용자가 설정창에서
+                # 추가한 폴더만 들어간다. 읽기 전용 — 쓰기/실행 능력은 코드에 없다.
+                "allowed_roots": []
             }
         }
-        
+
         def deep_merge(base: dict, override: dict) -> dict:
             """기본값(base)에 저장된 값(override)을 재귀적으로 병합"""
             result = base.copy()
@@ -357,18 +360,41 @@ class JarvisApp:
             self.gui.register_callback("toggle_listening", self._toggle_listening)
             self.gui.register_callback("reset_conversation", self._reset_conversation)
             self.gui.register_callback("open_settings", self._open_settings)
+            # HTML 설정 탭이 저장 시 직접 호출(완전한 config dict 를 받아 기존 저장 경로 재사용).
+            self.gui.register_callback("save_settings", self._on_settings_save)
             self.gui.register_callback("open_bdi_debug", self._open_bdi_debug)
+            # HTML BDI 탭이 상태/흐름을 조회(요청-응답).
+            self.gui.register_callback("bdi_get_state", self.get_bdi_state)
+            self.gui.register_callback("bdi_get_last_trace", self.get_last_turn_trace)
             self.gui.register_callback("send_chat_message", self._on_chat_message)
+            # 멀티세션: 대화 생성/활성전환/보관 + 목록
+            self.gui.register_callback("create_conversation", self._create_conversation)
+            self.gui.register_callback("set_active_conversation", self._set_active_conversation)
+            self.gui.register_callback("archive_conversation", self._archive_conversation)
+            self.gui.register_callback("list_conversations", self._list_conversations)
+            self.gui.register_callback("reopen_conversation", self._reopen_conversation)
+            self.gui.register_callback("delete_conversation", self._delete_conversation)
+            self.gui.register_callback("rename_conversation", self._rename_conversation)
             self.gui.register_callback("request_exit", self._request_exit)
             # 싱글모니터: 채팅 → 대시보드 전환
             self.gui.register_callback("toggle_view", self._toggle_view)
+            # TTS 학습 탭
+            self.gui.register_callback("tts_train_validate", self._tts_train_validate)
+            self.gui.register_callback("tts_train_check_env", self._tts_train_check_env)
+            self.gui.register_callback("tts_train_defaults", self._tts_train_defaults)
+            self.gui.register_callback("tts_train_start", self._tts_train_start)
+            self.gui.register_callback("tts_train_stop", self._tts_train_stop)
+            self.gui.register_callback("tts_train_status", self._tts_train_status)
+            self.gui.register_callback("tts_train_apply", self._tts_train_apply)
+            # 캐릭터 생성 탭 — 활성화(이미지+프롬프트+TTS 전환)
+            self.gui.register_callback("char_activate", self._char_activate)
             return True
         except Exception as e:
             self.logger.error(f"GUI 초기화 실패: {e}")
             return False
 
     def initialize_services(self) -> None:
-        """무거운 서비스 초기화 (음성/캘린더/교통/LLM/능동대화/Unity).
+        """무거운 서비스 초기화 (음성/캘린더/교통/LLM/능동대화).
 
         로딩 화면을 먼저 띄운 뒤 백그라운드 스레드에서 호출한다. 완료/실패와 무관하게
         _services_ready 를 set 하여 로딩 코디네이터가 무한 대기하지 않도록 한다.
@@ -378,7 +404,7 @@ class JarvisApp:
             # 캐릭터가 가리키는 system_prompt / model_path 를 쓰도록.
             self._apply_character_to_config()
 
-            # 음성 인식 초기화
+            # 음성 인식(STT) 초기화 — voice.enabled 기준.
             if self.config.get("voice", {}).get("enabled", True):
                 self.voice_recognition = VoiceRecognition()
                 self.voice_recognition.set_callback(self._on_voice_recognized)
@@ -387,7 +413,10 @@ class JarvisApp:
                 else:
                     self.logger.warning("음성 인식 초기화 실패")
 
-                # TTS 설정 로드
+            # 음성 합성(TTS) 초기화 — tts.enabled 기준(STT 와 독립!).
+            # 주의: 예전엔 이 블록이 voice(STT) if 안에 들여쓰기돼 있어, STT 를 끄면 TTS 도 같이
+            # 죽어 무음이 됐다. STT 와 TTS 는 서로 독립적으로 켜고 꺼야 한다.
+            if self.config.get("tts", {}).get("enabled", True):
                 tts_config = self.config.get("tts", {})
                 tts_type = tts_config.get("type", "pyttsx3")
                 model_path = tts_config.get("model_path")
@@ -398,7 +427,8 @@ class JarvisApp:
                     model_path=model_path,
                     api_url=api_url,
                     gpt_file=tts_config.get("gpt_file"),
-                    sovits_file=tts_config.get("sovits_file")
+                    sovits_file=tts_config.get("sovits_file"),
+                    ref_audio_dir=self._character_ref_audio_dir(),
                 )
                 # TTS(특히 GPT-SoVITS) 모델 로딩이 ~10-15초 소요 → 백그라운드로 이동.
                 # 첫 speak() 호출 시 VoiceSynthesis 내부 이벤트로 완료 대기.
@@ -424,12 +454,11 @@ class JarvisApp:
             # LLM 클라이언트 초기화
             self._initialize_llm()
 
-            # 능동적 대화 컴포넌트 초기화
+            # 능동적 대화 컴포넌트 초기화 (self.state_tracker 생성)
             self._initialize_proactive_conversation()
 
-            # Unity 통신 초기화
-            if UNITY_AVAILABLE:
-                self._initialize_unity()
+            # 직전 세션 대화 복원 (화면 버블 + LLM 컨텍스트 시드) — state_tracker 생성 후.
+            self._restore_previous_conversation()
 
             # 화면 캐릭터 프리셋 전달(준비 전이면 GUI 큐에 쌓였다 플러시됨)
             self._push_character_to_gui()
@@ -451,44 +480,84 @@ class JarvisApp:
             return None
         return self.character_manager.load(name)
 
+    def _character_ref_audio_dir(self) -> Optional[str]:
+        """활성 캐릭터의 감정 참조오디오 루트(.../characters/<Name>/ref_audio). 없으면 None
+        (그러면 VoiceSynthesis 가 감정선택을 끄고 기존 5-wav32k 자동선택만 쓴다)."""
+        preset = self._active_character()
+        if not (preset and preset.get("name")):
+            return None
+        try:
+            return str(self.character_manager.characters_dir / preset["name"] / "ref_audio")
+        except Exception:
+            return None
+
     def _apply_character_to_config(self) -> None:
-        """활성 캐릭터 프리셋을 config 의 llm.system_prompt / tts.model_path 에 반영.
-        캐릭터가 단일 진실원본 — 프리셋이 가리키는 프롬프트/TTS 모델로 동기화한다.
-        (프리셋에 값이 없으면 기존 config 값을 유지하되, 누락을 로그로 알린다.)"""
+        """활성 캐릭터 프리셋을 config 의 llm.system_prompt / tts.model_path / tts.system_prompt 에 반영.
+
+        동작(B, '채워주되 가두지 않음'): 캐릭터는 세부 칸을 '채워주는' 프리셋이지 매번 덮어쓰는
+        단일 진실원본이 아니다. 직전 적용 캐릭터(ui.character_applied)와 현재 캐릭터(ui.character)가
+        다를 때만 프리셋 값으로 채운다. 같으면(= 사용자가 고급설정에서 프롬프트/TTS프롬프트를 직접
+        바꾼 경우) 그 오버라이드를 그대로 유지한다.
+
+        (설정창은 캐릭터를 바꾸는 즉시 칸을 채우므로 저장 config 에 이미 올바른 값이 있다. 이 가드는
+         설정창을 거치지 않는 경로 — 직접 config 편집·첫 실행·캐릭터만 교체 — 의 안전망이다.)"""
         preset = self._active_character()
         if not preset:
             return
-        if preset.get("prompt"):
-            self.config.setdefault("llm", {})["system_prompt"] = preset["prompt"]
-        else:
-            self.logger.warning(
-                f"캐릭터 '{preset['name']}' 프리셋에 prompt 가 없어 기존 system_prompt 를 유지합니다."
-            )
+        ui = self.config.setdefault("ui", {})
+        character_changed = ui.get("character_applied") != preset["name"]
+
+        # 캐릭터가 바뀐 경우에만 프리셋 프롬프트로 채운다(같은 캐릭터면 사용자 선택 유지).
+        if character_changed:
+            llm_cfg = self.config.setdefault("llm", {})
+            if preset.get("systemPrompt"):
+                # 인라인 본문 우선 — 이름 해석을 건너뛰고 본문을 그대로 쓴다(파일 의존 제거).
+                llm_cfg["system_prompt_text"] = preset["systemPrompt"]
+            elif preset.get("prompt"):
+                # 본문이 없으면 기존 규약(이름 → system_prompt/<prompt>.txt)으로 폴백.
+                llm_cfg["system_prompt"] = preset["prompt"]
+                llm_cfg.pop("system_prompt_text", None)   # 옛 인라인 잔재 제거(캐릭터 전환 시 누수 방지)
+            else:
+                self.logger.warning(
+                    f"캐릭터 '{preset['name']}' 프리셋에 systemPrompt/prompt 가 없어 "
+                    "기존 system_prompt 를 유지합니다."
+                )
+
+        # TTS 시스템 프롬프트(음성 에이전트용) — 캐릭터가 바뀌었고 프리셋이 값을 명시했을 때만 채운다.
+        if character_changed and preset.get("ttsSystemPrompt"):
+            self.config.setdefault("tts", {})["system_prompt"] = preset["ttsSystemPrompt"]
+
         if preset.get("ttsModel"):
             # TTS_Models/<ttsModel> 상대경로로 변환
             tts = self.config.setdefault("tts", {})
             new_mp = f"TTS_Models/{preset['ttsModel']}"
-            # 캐릭터가 단일 진실원본 — 프리셋이 gptFile/sovitsFile 을 명시하면 폴더 변경 여부와
-            # 무관하게 그걸 우선 적용한다. 명시하지 않았는데 폴더가 바뀌면, 옛 폴더의 수동 선택은
-            # 무효이므로 자동(최신)으로 리셋한다. (같은 폴더 + 미명시면 기존 수동 선택 유지.)
-            preset_gpt = preset.get("gptFile")
-            preset_sovits = preset.get("sovitsFile")
-            # 경로 구분자(/ vs \) 차이를 무시하고 비교 — scan_tts_models 는 Windows 에서
-            # 백슬래시(TTS_Models\Yuuka)로 저장하는데 new_mp 는 슬래시라, 단순 != 로 비교하면
-            # 같은 폴더인데도 folder_changed=True 가 되어 사용자가 고른 gpt/sovits 가 리셋된다.
-            cur_mp = tts.get("model_path") or ""
-            folder_changed = os.path.normpath(cur_mp) != os.path.normpath(new_mp) if cur_mp else True
-            if preset_gpt is not None or preset_sovits is not None:
-                tts["gpt_file"] = preset_gpt or ""
-                tts["sovits_file"] = preset_sovits or ""
-            elif folder_changed:
-                tts["gpt_file"] = ""
-                tts["sovits_file"] = ""
-            tts["model_path"] = new_mp
+            # (B) 같은 캐릭터를 재적용할 때는 사용자가 고급설정에서 고른 TTS 모델/gpt/sovits 를 건드리지
+            # 않는다. 캐릭터가 바뀐 경우에만 프리셋의 TTS 모델로 채운다.
+            if character_changed:
+                # 프리셋이 gptFile/sovitsFile 을 명시하면 폴더 변경 여부와 무관하게 그걸 우선 적용한다.
+                # 명시하지 않았는데 폴더가 바뀌면, 옛 폴더의 수동 선택은 무효이므로 자동(최신)으로 리셋한다.
+                # (같은 폴더 + 미명시면 기존 수동 선택 유지.)
+                preset_gpt = preset.get("gptFile")
+                preset_sovits = preset.get("sovitsFile")
+                # 경로 구분자(/ vs \) 차이를 무시하고 비교 — scan_tts_models 는 Windows 에서
+                # 백슬래시(TTS_Models\Yuuka)로 저장하는데 new_mp 는 슬래시라, 단순 != 로 비교하면
+                # 같은 폴더인데도 folder_changed=True 가 되어 사용자가 고른 gpt/sovits 가 리셋된다.
+                cur_mp = tts.get("model_path") or ""
+                folder_changed = os.path.normpath(cur_mp) != os.path.normpath(new_mp) if cur_mp else True
+                if preset_gpt is not None or preset_sovits is not None:
+                    tts["gpt_file"] = preset_gpt or ""
+                    tts["sovits_file"] = preset_sovits or ""
+                elif folder_changed:
+                    tts["gpt_file"] = ""
+                    tts["sovits_file"] = ""
+                tts["model_path"] = new_mp
         else:
             self.logger.warning(
                 f"캐릭터 '{preset['name']}' 프리셋에 ttsModel 이 없어 기존 tts.model_path 를 유지합니다."
             )
+
+        # 이번에 적용한 캐릭터를 기록 → 다음 호출에서 '같은 캐릭터=오버라이드 유지' 판정에 쓴다.
+        ui["character_applied"] = preset["name"]
 
     def _push_character_to_gui(self) -> None:
         """화면(JS)에 캐릭터 프리셋 전달 — 이미지 베이스/이름/표정 교체."""
@@ -507,30 +576,72 @@ class JarvisApp:
         except Exception as e:
             self.logger.warning(f"캐릭터 화면 적용 실패: {e}")
 
+    def _load_character_few_shot(self) -> list:
+        """활성 캐릭터 폴더의 examples.json 을 OpenAI/Anthropic messages 형식으로 로드.
+
+        examples.json 형식(둘 다 허용):
+          1) [{"user": "...", "assistant": "..."}, ...]
+          2) [{"role": "user", "content": "..."}, {"role": "assistant", ...}, ...]
+
+        반환: [{"role": "user"/"assistant", "content": "..."}, ...] (없으면 빈 리스트).
+        이 쌍들은 system 다음·실제 대화 history 앞에 고정 주입되어 첫 응답부터 말투를
+        잡아준다(말투 샘플). 캐릭터에 파일이 없으면 조용히 건너뛴다."""
+        preset = self._active_character()
+        if not preset:
+            return []
+        path = self.character_manager.characters_dir / preset["name"] / "examples.json"
+        if not path.exists():
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f) or []
+        except Exception as e:
+            self.logger.warning(f"캐릭터 '{preset['name']}' examples.json 로드 실패: {e}")
+            return []
+
+        out = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            if "role" in item and "content" in item:
+                if item["role"] in ("user", "assistant") and item["content"]:
+                    out.append({"role": item["role"], "content": str(item["content"])})
+            else:
+                # {user, assistant} 쌍 → 두 메시지로 전개
+                u, a = item.get("user"), item.get("assistant")
+                if u:
+                    out.append({"role": "user", "content": str(u)})
+                if a:
+                    out.append({"role": "assistant", "content": str(a)})
+        if out:
+            self.logger.info(f"캐릭터 '{preset['name']}' few-shot {len(out)}개 메시지 로드")
+        return out
+
     def _load_system_prompt(self, prompt_name: str) -> str:
-        """시스템 프롬프트 로드"""
+        """프롬프트 이름(system_prompt/<name>.txt)을 텍스트로 로드한 뒤 BDI 래핑까지 적용."""
         prompt_manager = PromptManager()
         system_prompt = prompt_manager.load_prompt(prompt_name)
         if not system_prompt:
             system_prompt = prompt_manager.get_default_prompt()
             self.logger.warning(f"프롬프트 '{prompt_name}'을 찾을 수 없어 기본 프롬프트를 사용합니다.")
-        
-        # BDI 모드 확인 및 적용
+        return self._wrap_system_prompt(system_prompt)
+
+    def _wrap_system_prompt(self, system_prompt: str) -> str:
+        """이미 텍스트인 시스템 프롬프트에 BDI 래핑(설정 시)을 적용한다.
+        파일 기반(_load_system_prompt)과 캐릭터 인라인 본문이 동일한 래핑을 거치도록 공유."""
         llm_config = self.config.get("llm", {})
         bdi_enabled = llm_config.get("bdi_enabled", True)  # 기본값: True
-        
-        if bdi_enabled:
-            original_length = len(system_prompt)
-            system_prompt = prompt_manager.wrap_with_bdi(system_prompt)
-            new_length = len(system_prompt)
-            self.logger.info(f"BDI 모드 활성화: 프롬프트 래핑 완료 (원본: {original_length}자 → 래핑: {new_length}자)")
-            
-            # BDI 템플릿이 제대로 로드되었는지 확인
-            if "[BDI 모델" not in system_prompt:
-                self.logger.warning("BDI 템플릿이 제대로 적용되지 않았습니다. 템플릿 파일을 확인하세요.")
-        else:
+        if not bdi_enabled:
             self.logger.info("BDI 모드 비활성화: 원본 프롬프트 사용")
-        
+            return system_prompt
+
+        prompt_manager = PromptManager()
+        original_length = len(system_prompt)
+        system_prompt = prompt_manager.wrap_with_bdi(system_prompt)
+        new_length = len(system_prompt)
+        self.logger.info(f"BDI 모드 활성화: 프롬프트 래핑 완료 (원본: {original_length}자 → 래핑: {new_length}자)")
+        if "[BDI 모델" not in system_prompt:
+            self.logger.warning("BDI 템플릿이 제대로 적용되지 않았습니다. 템플릿 파일을 확인하세요.")
         return system_prompt
     
     def _emotion_tag_instruction(self) -> str:
@@ -556,6 +667,23 @@ class JarvisApp:
             "예: \"네, 처리했어요![emotion:happy]\"\n"
             "이 태그는 시스템이 사용하므로 절대 설명하거나 언급하지 마라."
         )
+
+    # 한국어 답변의 [emotion:xxx] 태그(프론트 chat.js extractEmotion 과 동일 형식).
+    _EMOTION_RE = re.compile(r"\[emotion:\s*([a-zA-Z]+)\s*\]")
+
+    def _extract_emotion(self, text: str) -> Optional[str]:
+        """답변의 [emotion:xxx] 에서 감정값 추출(마지막 태그, 소문자). 없으면 None.
+        TTS 가 감정에 맞는 참조오디오를 고를 때 쓴다."""
+        if not text:
+            return None
+        m = self._EMOTION_RE.findall(text)
+        return m[-1].lower() if m else None
+
+    def _strip_emotion(self, text: str) -> str:
+        """[emotion:xxx] 태그 제거(레거시 낭독 경로에서 태그를 소리내지 않게)."""
+        if not text:
+            return text
+        return self._EMOTION_RE.sub("", text).strip()
 
     def _initialize_calendar(self):
         """캘린더 서비스 초기화"""
@@ -984,11 +1112,17 @@ class JarvisApp:
             return
         
         provider = llm_config.get("provider", "openai")
-        model = llm_config.get("model", "gpt-3.5-turbo")
+        model = llm_config.get("model", "gpt-4o")
         prompt_name = llm_config.get("system_prompt", "default")
-        
-        # 시스템 프롬프트 로드
-        system_prompt = self._load_system_prompt(prompt_name)
+        prompt_text = llm_config.get("system_prompt_text")   # 캐릭터 인라인 본문(있으면 우선)
+
+        # 시스템 프롬프트 로드 — 인라인 본문이 있으면 파일 로드를 건너뛰고 그대로 쓴다.
+        # (둘 다 동일한 BDI 래핑을 거치도록 _wrap_system_prompt 공유.)
+        if prompt_text:
+            self.logger.info("시스템 프롬프트: 캐릭터 인라인 본문 사용(system_prompt_text)")
+            system_prompt = self._wrap_system_prompt(prompt_text)
+        else:
+            system_prompt = self._load_system_prompt(prompt_name)
         
         # BDI 적용 여부 확인 (디버깅용)
         bdi_applied = "[BDI 모델" in system_prompt
@@ -1010,7 +1144,13 @@ class JarvisApp:
 
             if system_prompt:
                 self.llm_client.system_prompt = system_prompt
-            
+
+            # 캐릭터 few-shot(말투 샘플)을 고정 주입 — 첫 응답부터 캐릭터 말투를 잡는다.
+            try:
+                self.llm_client.few_shot = self._load_character_few_shot()
+            except Exception as e:
+                self.logger.warning(f"few-shot 주입 실패(무시): {e}")
+
             if self.llm_client.initialize():
                 # 캘린더 조회 함수 등록
                 self._register_calendar_functions()
@@ -1027,35 +1167,39 @@ class JarvisApp:
             self.logger.error(f"LLM 클라이언트 초기화 오류: {e}")
     
     def _on_voice_recognized(self, text: str):
-        """음성 인식 결과 처리"""
+        """음성 인식 결과 처리 — 활성 세션에 귀속"""
         self.logger.info(f"음성 인식: {text}")
-        
+        cid = self._active_cid
+
         if self.gui:
             self.gui.add_user_message(text)
             self.gui.set_listening(False)
-        
-        # 상태 추적기에 사용자 메시지 추적
-        if self.state_tracker:
-            self.state_tracker.track_user_message(text)
-        
+
+        # 상태 추적기에 사용자 메시지 추적(세션별)
+        if self.state_tracker and cid:
+            self.state_tracker.track_user_message(cid, text)
+
         # LLM에 전달
         if self.llm_client:
-            self._process_user_message(text)
+            self._process_user_message(text, cid)
         else:
             if self.gui:
                 self.gui.add_jarvis_message("LLM이 초기화되지 않았습니다.")
-    
-    def _process_user_message(self, message: str):
+
+    def _process_user_message(self, message: str, conversation_id: str = None):
         """사용자 메시지 처리"""
         if not self.llm_client:
             return
-        
+
         # 생각 중 표시
         if self.gui:
             self.gui.set_thinking(True)
-        
-        # 별도 스레드에서 LLM 호출
-        thread = threading.Thread(target=self._llm_chat_thread, args=(message,), daemon=True)
+
+        # 별도 스레드에서 LLM 호출(세션 cid 전달)
+        thread = threading.Thread(
+            target=self._llm_chat_thread,
+            args=(message, conversation_id or self._active_cid),
+            daemon=True)
         thread.start()
     
     def _push_visualize(self, msg_type: str, data: dict | None = None) -> None:
@@ -1071,8 +1215,8 @@ class JarvisApp:
         except Exception:
             pass
 
-    def _llm_chat_thread(self, message: str):
-        """LLM 대화 스레드 (스트리밍 모드)
+    def _llm_chat_thread(self, message: str, conversation_id: str = None):
+        """LLM 대화 스레드 (스트리밍 모드, 세션별)
 
         화면에는 메인 LLM 의 한국어 답변을 그대로 스트리밍 표시한다. 음성은 tts.voice_agent
         가 켜진 GPT-SoVITS 환경에서 '음성 에이전트'가 그 답변을 바탕으로 캐릭터 일본어 대사를
@@ -1083,8 +1227,18 @@ class JarvisApp:
         이전 응답의 발화 스레드는 자기 세대가 더 이상 활성이 아님을 보고 멈춘다
         (그래서 두 응답의 합성이 겹쳐 음성이 섞이지 않는다).
         """
+        cid = conversation_id or self._active_cid
+        sess = self._session(cid) if cid else None
+
         # 에이전트 RAG 가 query 없이 read_web_page 를 호출할 때 쓸 기본 질의(사용자 질문).
         self._current_user_message = message
+        if sess is not None:
+            sess["current_user_message"] = message
+
+        # 이번 턴의 처리 흐름 추적 시작(흐름도 시각화용 — 세션별).
+        if cid:
+            self._trace_begin(cid, message)
+            self._trace(cid, "receive", "사용자 메시지 수신")
 
         with self._tts_gen_lock:
             self._tts_gen += 1
@@ -1119,52 +1273,90 @@ class JarvisApp:
             full_response = [""]  # 클로저용 누적 버퍼
 
             def on_chunk(chunk: str):
-                """스트리밍 청크 처리 — 화면에 한국어 답변을 그대로 표시."""
+                """스트리밍 청크 처리 — 이 세션 pane 에 한국어 답변을 표시."""
                 full_response[0] += chunk
                 if self.gui:
                     if len(full_response[0]) == len(chunk):   # 첫 청크
-                        self.gui.start_jarvis_message_streaming()
+                        self.gui.start_jarvis_message_streaming(cid)
                         if not streaming_started[0]:
                             self._push_visualize("llm_streaming", {"phase": "start"})
                             streaming_started[0] = True
-                    self.gui.append_to_last_message(chunk)
+                    self.gui.append_to_last_message(chunk, cid)
                     if hasattr(self.gui, "_send"):
                         try:
                             self.gui._send("agentWrite", chunk)   # 활동 패널 실시간 작성
                         except Exception:
                             pass
 
-            # 스트리밍 모드로 LLM 호출 (화면 표시는 한국어)
-            response = self.llm_client.chat_stream(message, on_chunk=on_chunk)
+            # BDI Belief 주입: 이 세션이 직전 턴까지 파악한 사실만 system_suffix 로 덧붙인다(격리).
+            belief_block = self._format_belief_block(cid) if cid else ""
+            beliefs_now = (self.state_tracker.get_beliefs(cid) if (self.state_tracker and cid) else {})
+            if cid:
+                self._trace(cid, "belief_load",
+                            "belief %d개 주입" % len(beliefs_now.get("facts", [])) if belief_block else "belief 없음")
+
+            # 스트리밍 모드로 LLM 호출 — 이 세션의 history 를 인자로 전달(세션별 격리, 동시성 안전).
+            if cid:
+                self._trace(cid, "llm_call", "LLM 스트리밍 호출")
+            sess_history = sess["history"] if sess is not None else None
+            response = self.llm_client.chat_stream(message, on_chunk=on_chunk,
+                                                   system_suffix=belief_block or None,
+                                                   history=sess_history)
+            if cid:
+                self._trace(cid, "stream", "응답 스트리밍 완료")
 
             display_text = (response or "").strip()
 
             # 스트리밍 완료 후 처리
             if response and self.gui:
                 if streaming_started[0]:
-                    self.gui.finish_last_message()
+                    self.gui.finish_last_message(cid)
                 self.gui.set_thinking(False)
 
                 if display_text:
-                    # 상태 추적기에 AI 메시지 추적
-                    if self.state_tracker:
-                        self.state_tracker.track_ai_message(display_text)
+                    # 상태 추적기에 AI 메시지 추적(세션별)
+                    if self.state_tracker and cid:
+                        self.state_tracker.track_ai_message(cid, display_text)
+                    if cid:
+                        self._trace(cid, "state_update_ai", "AI 메시지 상태 기록")
 
-                    # 후속 질문 분석 (능동적 대화)
+                    # BDI Belief 추출(이 세션 belief 만 갱신) — 별도 스레드, 턴 비차단.
+                    if cid:
+                        self._extract_beliefs_async(cid, message, display_text)
+
+                    # 후속 질문 분석 (능동적 대화 — BDI Desire/Intention)
                     if self.followup_analyzer and self.utterance_engine:
                         followup_request = self.followup_analyzer.should_generate_followup(
                             user_message=message,
                             ai_response=display_text,
-                            conversation_history=self.llm_client.conversation_history if self.llm_client else []
+                            conversation_history=(sess["history"] if sess is not None else [])
                         )
+                        if cid:
+                            self._trace(cid, "proactive_eval",
+                                        "후속발화 요청" if followup_request else "후속발화 없음")
                         if followup_request:
                             self.utterance_engine.request_utterance(followup_request)
-
-                    # Unity에 응답 분석 및 애니메이션 전송
-                    if self.unity_communicator and self.response_analyzer:
-                        self._send_unity_response(display_text)
+                            # BDI Intention 가시화: 마지막 발화 결정을 이 세션에 기록.
+                            _ctx = getattr(followup_request, "context", {}) or {}
+                            decision = {
+                                "trigger_type": getattr(followup_request, "trigger_type", "followup"),
+                                "priority": getattr(followup_request, "priority", None),
+                                "result": "REQUESTED",
+                                "dedupe_key": getattr(followup_request, "dedupe_key", ""),
+                                "content": str(_ctx.get("text") or _ctx.get("content") or "")[:80],
+                            }
+                            if sess is not None:
+                                sess["last_bdi_decision"] = decision
+                            self._push_bdi_update(cid)
 
                 # ── TTS ──
+                # 진단: 어느 발화 경로로 가는지/왜 무음인지 추적(무음 버그 조사용).
+                self.logger.info(
+                    "TTS 분기: voice_agent_on=%s tts_enabled=%s voice_synthesis=%s "
+                    "voice_agent=%s display_text_len=%d gen=%s",
+                    voice_agent_on, self.tts_enabled, self.voice_synthesis is not None,
+                    self.voice_agent is not None, len(display_text), my_gen,
+                )
                 if voice_agent_on:
                     # 음성 에이전트가 한국어 답변을 바탕으로 캐릭터 일본어 대사를 생성·발화
                     threading.Thread(
@@ -1192,6 +1384,192 @@ class JarvisApp:
             # start 를 발행했으면 반드시 end 를 균형있게 발행 (예외/실패 경로 포함).
             if streaming_started[0]:
                 self._push_visualize("llm_streaming", {"phase": "end"})
+            if cid:
+                self._trace_end(cid)
+
+    # ─── BDI Belief 층 + 흐름 추적 ────────────────────────────────────────────
+    # Belief: 대화에서 '사용자에 대한 지속적 사실'을 추출(별도 cheap LLM 호출)→ state_tracker 에
+    # 영속 → 다음 턴 system_suffix 로 주입. proactive(Desire/Intention) 위에 얹는 Belief 층.
+    # 흐름 추적: 한 턴의 처리 단계를 _last_turn_trace 로 남겨 BDI 탭/흐름도 시각화에 노출.
+
+    # 사용자 메시지 한 턴이 거치는 표준 단계명(흐름도와 trace 가 공유). BDI 탭이 이 순서로 그린다.
+    TRACE_STAGES = [
+        "receive", "belief_load", "llm_call", "stream",
+        "state_update_ai", "belief_extract", "belief_persist", "proactive_eval",
+    ]
+
+    def _trace_begin(self, conversation_id: str, message: str):
+        """이번 턴 추적 시작(해당 세션) — 단계 로그를 새로 연다."""
+        self._session(conversation_id)["turn_trace"] = {
+            "message": (message or "")[:120],
+            "t0": time.monotonic(),
+            "steps": [],
+        }
+
+    def _trace_into(self, tr, stage: str, summary: str = ""):
+        """지정한 turn dict 에 단계 1건 추가(스레드 안전: list.append 는 CPython 원자적).
+        belief 추출 데몬이 _trace_end 이후 도착해도 '자기가 태어난 turn dict'(=last_turn_trace 와
+        동일 객체)에 직접 append 하므로 올바른 턴에 들어가고 다른 세션/턴으로 새지 않는다."""
+        if not tr:
+            return
+        tr["steps"].append({
+            "stage": stage,
+            "ms": int((time.monotonic() - tr["t0"]) * 1000),
+            "summary": summary,
+        })
+
+    def _trace(self, conversation_id: str, stage: str, summary: str = ""):
+        """해당 세션의 열린 턴 추적에 단계 1건 추가."""
+        self._trace_into(self._session(conversation_id).get("turn_trace"), stage, summary)
+
+    def _trace_end(self, conversation_id: str):
+        """해당 세션의 턴 추적 마감 → last_turn_trace 로 참조 이동(BDI 탭이 읽음)."""
+        s = self._session(conversation_id)
+        tr = s.get("turn_trace")
+        if tr is not None:
+            s["last_turn_trace"] = tr
+            s["turn_trace"] = None
+
+    def get_last_turn_trace(self, conversation_id: str = None) -> Dict[str, Any]:
+        """해당(없으면 활성) 세션의 최근 턴 흐름. 내부값 t0 는 노출하지 않는다."""
+        cid = conversation_id or self._active_cid
+        tr = (self._sessions.get(cid, {}) if cid else {}).get("last_turn_trace") or {}
+        return {"message": tr.get("message", ""), "steps": list(tr.get("steps", []))}
+
+    # ─── 멀티세션 런타임 ──────────────────────────────────────────────────────
+    def _session(self, cid: str) -> Dict[str, Any]:
+        """세션 런타임 상태(없으면 생성). history/trace/decision 을 cid 로 격리."""
+        s = self._sessions.get(cid)
+        if s is None:
+            s = {
+                "history": [],            # 이 세션의 LLM 대화 기록
+                "last_turn_trace": None,
+                "turn_trace": None,
+                "last_bdi_decision": None,
+                "current_user_message": "",
+            }
+            self._sessions[cid] = s
+        return s
+
+    def _format_belief_block(self, conversation_id: str) -> str:
+        """다음 턴 system_suffix 로 붙일 belief 블록(해당 세션). 사실만, 말투 지시 없음."""
+        if not self.state_tracker:
+            return ""
+        facts = (self.state_tracker.get_beliefs(conversation_id) or {}).get("facts") or []
+        facts = [f for f in facts if isinstance(f, str) and f.strip()]
+        if not facts:
+            return ""
+        lines = "\n".join("- " + f.strip() for f in facts)
+        return ("\n\n[현재 파악한 선생님 상황]\n" + lines +
+                "\n(위 정보는 사실 참고용입니다. 말투·성격은 당신의 캐릭터를 유지하세요.)")
+
+    def _extract_beliefs_async(self, conversation_id: str, user_message: str, ai_response: str):
+        """belief 추출을 별도 데몬 스레드에서(턴 비차단). 해당 세션 belief 에만 쓴다(격리)."""
+        if not (self.state_tracker and self.llm_client):
+            return
+        bcfg = (self.config.get("proactive", {}) or {}).get("belief", {}) or {}
+        if not bcfg.get("enabled", True):
+            return
+        # 이번 턴의 trace dict 를 캡처해 데몬에 넘긴다 — _trace_end 이후 늦게 와도
+        # 같은 dict(=last_turn_trace)에 belief_extract/persist 단계가 들어가게.
+        tr = self._session(conversation_id).get("turn_trace")
+        threading.Thread(
+            target=self._extract_and_persist_beliefs,
+            args=(conversation_id, user_message, ai_response, tr),
+            daemon=True,
+        ).start()
+
+    def _extract_and_persist_beliefs(self, conversation_id: str, user_message: str,
+                                     ai_response: str, tr=None):
+        """이번 턴 대화에서 지속적 사용자 사실을 뽑아 해당 세션 belief 를 갱신·영속(최대 4개).
+        history/few-shot/도구 없는 cheap complete() 호출이라 페르소나/대화기록을 오염시키지 않는다.
+        belief 는 conversation_id 키로만 읽고 써서 다른 세션으로 새지 않는다(격리)."""
+        try:
+            prev = self.state_tracker.get_beliefs(conversation_id) or {}
+            prev_facts = prev.get("facts") or []
+            self._trace_into(tr, "belief_extract", "사실 추출 호출")
+            prompt = BELIEF_EXTRACT_PROMPT.format(
+                prev_facts=json.dumps(prev_facts, ensure_ascii=False),
+                user_message=(user_message or "")[:1000],
+                ai_response=(ai_response or "")[:1000],
+            )
+            raw = self.llm_client.complete(
+                system_prompt=prompt,
+                user_content="갱신된 사실 목록을 JSON 으로만 출력하세요.",
+                max_tokens=160,
+                temperature=0.2,
+            )
+            facts = self._parse_belief_facts(raw)
+            if facts is None:
+                return   # 파싱 실패 → 기존 belief 유지(덮어쓰지 않음)
+            turn = int(prev.get("turn", 0)) + 1
+            beliefs = {"facts": facts[:4], "updated_at": datetime.now().isoformat(), "turn": turn}
+            self.state_tracker.set_beliefs(conversation_id, beliefs)
+            self._trace_into(tr, "belief_persist", "belief %d개 저장" % len(beliefs["facts"]))
+            # BDI 탭 라이브 갱신 푸시(해당 세션이 활성일 때만 의미 있음).
+            self._push_bdi_update(conversation_id)
+        except Exception as e:
+            self.logger.debug("belief 추출 실패(무시): %s", e)
+
+    @staticmethod
+    def _parse_belief_facts(raw: Optional[str]):
+        """LLM 출력에서 {"facts":[...]} 를 파싱. 실패 시 None(=기존 유지)."""
+        if not raw:
+            return None
+        text = raw.strip()
+        # 코드펜스/잡텍스트 방어 — 첫 { 부터 마지막 } 까지만 파싱 시도.
+        s, e = text.find("{"), text.rfind("}")
+        if s != -1 and e != -1 and e > s:
+            text = text[s:e + 1]
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        facts = data.get("facts") if isinstance(data, dict) else None
+        if not isinstance(facts, list):
+            return None
+        return [str(f).strip() for f in facts if str(f).strip()]
+
+    def _push_bdi_update(self, conversation_id: str = None):
+        """BDI 상태 변경을 렌더러로 푸시(BDI 탭 라이브 갱신). 활성 세션 변경만 푸시한다
+        (백그라운드 세션 belief 가 바뀌어도 보고 있는 탭과 다르면 굳이 안 보냄)."""
+        cid = conversation_id or self._active_cid
+        if not cid:
+            return
+        # 활성 탭이 보는 세션이 아니면 푸시 생략(다른 세션 BDI 를 덮어쓰지 않게).
+        if conversation_id and self._active_cid and conversation_id != self._active_cid:
+            return
+        if self.gui is not None and hasattr(self.gui, "bdi_update"):
+            try:
+                self.gui.bdi_update(self.get_bdi_state(cid))
+            except Exception:
+                pass
+
+    def get_bdi_state(self, conversation_id: str = None) -> Dict[str, Any]:
+        """해당(없으면 활성) 세션의 BDI 상태(Belief/Desire/Intention + 실효 프롬프트)."""
+        cid = conversation_id or self._active_cid
+        beliefs = (self.state_tracker.get_beliefs(cid) if (self.state_tracker and cid) else {})
+        mode = ""
+        try:
+            if getattr(self, "user_mode_manager", None):
+                mode = str(self.user_mode_manager.get_current_mode())
+        except Exception:
+            pass
+        # 실효 system 프롬프트 = 캐릭터 본문(+emotion 등) + 이 세션의 belief 블록.
+        effective = ""
+        try:
+            if cid and self.llm_client and hasattr(self.llm_client, "_effective_system_prompt"):
+                effective = self.llm_client._effective_system_prompt(self._format_belief_block(cid))
+        except Exception:
+            pass
+        last_decision = (self._sessions.get(cid, {}) if cid else {}).get("last_bdi_decision")
+        return {
+            "conversation_id": cid,   # 어느 세션의 BDI 인지(라이브 푸시 시 탭이 맞는지 검사용)
+            "beliefs": beliefs or {},
+            "mode": mode,
+            "last_decision": last_decision,
+            "effective_prompt": effective,
+        }
 
     def _tts_system_prompt(self) -> str:
         """음성 에이전트가 쓸 TTS 시스템 프롬프트(설정 값 또는 기본값)."""
@@ -1208,12 +1586,20 @@ class JarvisApp:
         → LLM 이 뒷문장을 생성하는 동안 앞문장이 합성·재생되어 첫 발화까지 지연이 준다.
         gen 세대가 바뀌면(새 메시지) 생산·소비 모두 즉시 멈춘다(barge-in)."""
         if gen is not None and self._tts_gen != gen:
+            self.logger.info("음성 에이전트 진입 후 세대 무효(gen=%s, cur=%s) → 중단", gen, self._tts_gen)
             return
         if not self.tts_enabled or not self.voice_synthesis or self.voice_agent is None:
+            self.logger.warning(
+                "음성 에이전트 가드 탈출: tts_enabled=%s voice_synthesis=%s voice_agent=%s",
+                self.tts_enabled, self.voice_synthesis is not None, self.voice_agent is not None)
             return
+        self.logger.info("음성 에이전트 발화 시작 (gen=%s, answer_len=%d)", gen, len(answer or ""))
+        # 감정은 한국어 'answer'의 [emotion:xxx] 에서 뽑는다(합성 text 는 태그 없는 일본어라 여기서 추출).
+        emotion = self._extract_emotion(answer)
 
         import queue as _q
         jp_queue: "_q.Queue" = _q.Queue()
+        _sentence_count = [0]
 
         def consumer():
             started = False
@@ -1246,9 +1632,7 @@ class JarvisApp:
                         self._push_visualize("tts_playback", {"phase": "start", "text": text})
                         started = True
                     try:
-                        self.voice_synthesis.speak(text, async_mode=False)
-                        if self.lipsync_handler:
-                            self._handle_lipsync(text)
+                        self.voice_synthesis.speak(text, async_mode=False, emotion=emotion)
                     except Exception as e:
                         self.logger.error(f"음성 에이전트 TTS 재생 오류: {e}")
             finally:
@@ -1261,13 +1645,15 @@ class JarvisApp:
         def on_sentence(sentence: str):
             if gen is not None and self._tts_gen != gen:   # 생성 도중 새 메시지면 버림
                 return
+            _sentence_count[0] += 1
             jp_queue.put(sentence)
 
         try:
             self.voice_agent.generate_stream(user_message, answer, on_sentence=on_sentence)
         except Exception as e:
-            self.logger.error(f"음성 에이전트 생성 오류: {e}")
+            self.logger.error(f"음성 에이전트 생성 오류: {e}", exc_info=True)
         finally:
+            self.logger.info("음성 에이전트 일본어 문장 생성 수=%d", _sentence_count[0])
             jp_queue.put(None)   # 소비자 종료 신호(정상/예외 모두) — 미전송 시 영구 대기
 
     def _speak_with_lipsync(self, text: str, gen=None):
@@ -1279,36 +1665,37 @@ class JarvisApp:
             return
         if gen is not None and self._tts_gen != gen:   # 이미 새 메시지로 대체됨 → 발화 스킵
             return
+        # 감정 추출 후 태그는 제거해 낭독(태그를 소리내지 않게). emotion 으로 참조오디오 선택.
+        emotion = self._extract_emotion(text)
+        clean = self._strip_emotion(text)
         # 이 함수 자체가 daemon 스레드에서 호출되므로 speak 를 sync 모드로 돌려야
         # TTS 재생이 끝난 정확한 시점에 "end" 이벤트를 발행할 수 있다.
-        self._push_visualize("tts_playback", {"phase": "start", "text": text})
+        self._push_visualize("tts_playback", {"phase": "start", "text": clean})
         try:
-            self.voice_synthesis.speak(text, async_mode=False)
-            # 립싱크 처리
-            if self.lipsync_handler:
-                self._handle_lipsync(text)
+            self.voice_synthesis.speak(clean, async_mode=False, emotion=emotion)
         except Exception as e:
-            self.logger.error(f"TTS/립싱크 처리 오류: {e}")
+            self.logger.error(f"TTS 재생 오류: {e}")
         finally:
             self._push_visualize("tts_playback", {"phase": "end"})
 
-    def _on_chat_message(self, text: str):
-        """채팅 입력창으로 전달된 메시지 처리"""
+    def _on_chat_message(self, text: str, conversation_id: str = None):
+        """채팅 입력창으로 전달된 메시지 처리 — conversation_id 가 그 메시지가 속한 세션."""
         text = text.strip()
         if not text:
             return
 
-        self.logger.info(f"채팅 입력: {text}")
+        cid = conversation_id or self._active_cid
+        self.logger.info(f"채팅 입력[{cid}]: {text}")
 
         if self.gui:
             self.gui.add_user_message(text)
 
-        # 상태 추적기에 사용자 메시지 기록
-        if self.state_tracker:
-            self.state_tracker.track_user_message(text)
+        # 상태 추적기에 사용자 메시지 기록(세션별)
+        if self.state_tracker and cid:
+            self.state_tracker.track_user_message(cid, text)
 
         if self.llm_client:
-            self._process_user_message(text)
+            self._process_user_message(text, cid)
         else:
             if self.gui:
                 self.gui.add_jarvis_message("LLM이 초기화되지 않았습니다.")
@@ -1346,82 +1733,178 @@ class JarvisApp:
         return self.voice_recognition.is_listening if self.voice_recognition else False
     
     def _reset_conversation(self):
-        """대화 초기화"""
+        """활성 세션 대화 초기화 — 그 세션의 메모리 history + 화면 + DB 이벤트를 비운다.
+        (DB 도 비워야 다음 실행 시 복원으로 지운 대화가 되살아나지 않는다.)
+        belief 는 장기 연속성이라 기본 유지 — 전체 초기화가 필요하면 clear_beliefs(cid) 도 호출.
+        (P2 부터 '새 대화'는 비파괴적 새 탭이 되고, 이 reset 은 '현재 대화 비우기'로 남는다.)"""
+        cid = self._active_cid
+
         if self.llm_client:
             self.llm_client.reset_conversation()
-        
+        if cid and cid in self._sessions:
+            self._sessions[cid]["history"] = []   # 세션 메모리 history 도 비움
+
         if self.gui:
-            self.gui.clear_conversation()
-        
-        self.logger.info("대화 초기화")
+            self.gui.clear_conversation(cid)
+
+        if self.state_tracker and cid:
+            self.state_tracker.clear_conversation_events(cid)
+            # self.state_tracker.clear_beliefs(cid)   # 전체 초기화 원하면 주석 해제
+
+        self.logger.info(f"대화 초기화[{cid}] (history + 화면 + DB 이벤트)")
     
     def _open_settings(self):
-        """설정 창 열기"""
-        if self.gui:
-            self.gui.open_settings_window(self.config, self._on_settings_save)
+        """레거시 Tkinter 설정 창은 HTML 설정 탭(settings_tab.js)으로 완전 대체됨 — 더 이상 열지 않는다.
+        (SettingsWindow 클래스/open_settings_window 메서드는 삭제됨. 이 콜백은 안전상 no-op 으로 유지.)"""
+        self.logger.info("레거시 설정 창 요청 무시 — HTML 설정 탭 사용")
     
     def _open_bdi_debug(self):
-        """BDI 디버그 창 열기"""
+        """레거시 Tkinter BDI 디버그 창은 HTML BDI 탭(bdi_tab.js)으로 대체됨 — 더 이상 열지 않는다.
+        (bdi_debug.py 는 deletion-protocol 상 보존하되 호출만 차단. 이 콜백은 안전상 no-op.)"""
+        self.logger.info("레거시 BDI 디버그 창 요청 무시 — HTML BDI 탭 사용")
+
+    # ─── TTS 학습 탭 콜백 ──────────────────────────────────────────────────────
+    def _ensure_trainer(self):
+        """TtsTrainer 를 지연 생성하고 on_event 를 GUI push 로 포워딩하도록 연결."""
+        if self.tts_trainer is None:
+            from .tts_trainer import TtsTrainer
+            self.tts_trainer = TtsTrainer(on_event=self._tts_train_event, config=self.config)
+        return self.tts_trainer
+
+    def _tts_train_event(self, kind: str, payload):
+        """TtsTrainer → 렌더러 push. kind: stage/log/progress/done/error.
+        done/stopped/error 시 학습 중 내렸던 TTS 를 복원한다."""
+        # 단계명 → 렌더러 window 핸들러 매핑
+        fn = {"stage": "ttsTrainStage", "progress": "ttsTrainProgress",
+              "log": "ttsTrainLog", "done": "ttsTrainDone", "error": "ttsTrainError"}.get(kind)
+        if fn and self.gui is not None and hasattr(self.gui, "push_js"):
+            try:
+                self.gui.push_js(fn, payload)
+            except Exception as e:
+                self.logger.debug(f"tts_train push 실패: {e}")
+        # 작업 종료 신호에서 TTS 복원
+        if kind in ("done", "error"):
+            self._tts_resume_after_training()
+
+    def _tts_pause_for_training(self, free_vram: bool):
+        """학습 시작 전: 메인 TTS 출력 중단(+선택적 VRAM teardown). 복원값 저장."""
+        self._tts_was_enabled = self.tts_enabled
+        self.tts_enabled = False
+        if self.voice_synthesis:
+            try:
+                self.voice_synthesis.interrupt()
+                if free_vram:
+                    self.voice_synthesis.teardown_pipeline()
+            except Exception as e:
+                self.logger.debug(f"TTS 일시정지 오류: {e}")
+
+    def _tts_resume_after_training(self):
+        """학습 종료 후: TTS 출력 복원(+teardown 했으면 lazy 재초기화에 맡김)."""
+        if self._tts_was_enabled is not None:
+            self.tts_enabled = self._tts_was_enabled
+            self._tts_was_enabled = None
+        # 파이프라인을 내렸다면 다음 speak() 가 lazy 재초기화한다(즉시 재구축 안 해 VRAM 절약).
+
+    def _tts_train_validate(self, char: str, wav_dir: str, list_path: str) -> dict:
+        return self._ensure_trainer().validate_dataset(char, wav_dir, list_path)
+
+    def _tts_train_check_env(self) -> dict:
+        return self._ensure_trainer().check_env()
+
+    def _tts_train_defaults(self) -> dict:
+        return self._ensure_trainer().defaults()
+
+    def _tts_train_start(self, payload: dict) -> dict:
+        trainer = self._ensure_trainer()
+        if trainer.is_running():
+            return {"ok": False, "error": "이미 학습 작업이 진행 중입니다."}
+        adv = dict(trainer.defaults())
+        adv.update((payload or {}).get("advanced") or {})
+        free_vram = bool(adv.get("free_vram_during_train", True))
+        self._tts_pause_for_training(free_vram)
+        res = trainer.start(payload or {})
+        if not res.get("ok"):
+            # 시작 실패 시 즉시 TTS 복원(이벤트가 안 올 수 있음)
+            self._tts_resume_after_training()
+        return res
+
+    def _tts_train_stop(self) -> dict:
+        if self.tts_trainer is None:
+            return {"ok": True}
+        res = self.tts_trainer.stop()
+        # stop 은 stage 'stopped' + done(ok=False) 이벤트를 내므로 복원은 거기서.
+        return res
+
+    def _tts_train_status(self) -> dict:
+        if self.tts_trainer is None:
+            return {"ok": True, "stage": "idle", "running": False,
+                    "loss_points": [], "last_log": ""}
+        return self.tts_trainer.status()
+
+    def _tts_train_apply(self, char: str, model_path: str,
+                         gpt_file: str = "", sovits_file: str = "") -> dict:
+        """학습 결과를 캐릭터에 적용 — 가능하면 hot-swap, 안 되면 config 영속 후 재시작 안내.
+        gpt_file/sovits_file 이 ''(자동)이면 export 폴더에서 최신 epoch 를 고른다."""
+        if self.tts_trainer is not None and self.tts_trainer.is_running():
+            return {"ok": False, "error": "학습 진행 중에는 적용할 수 없습니다."}
         try:
-            # 이미 열려있는지 확인
-            if hasattr(self, '_bdi_debug_window') and self._bdi_debug_window:
-                try:
-                    if self._bdi_debug_window.root and self._bdi_debug_window.root.winfo_exists():
-                        self._bdi_debug_window.root.lift()
-                        self._bdi_debug_window.root.focus_force()
-                        if self.gui:
-                            self.gui.add_jarvis_message("BDI 디버그 창이 이미 열려있습니다.")
-                        return
-                except:
-                    pass  # 윈도우가 닫혔으면 새로 열기
-            
-            from .bdi_debug import BDIDebugWindow
-            
-            # 메인 GUI의 루트를 부모로 전달
-            parent_root = self.gui.root if self.gui else None
-            
-            # BDI 디버그 창 생성
-            bdi_debug_window = BDIDebugWindow(
-                parent_window=parent_root,
-                config=self.config,
-                llm_client=self.llm_client
-            )
-            
-            if bdi_debug_window.initialize():
-                # 참조 저장
-                self._bdi_debug_window = bdi_debug_window
-                
-                # 윈도우 닫기 이벤트 처리
-                if bdi_debug_window.root:
-                    def on_close():
-                        try:
-                            if isinstance(bdi_debug_window.root, tk.Toplevel):
-                                bdi_debug_window.root.destroy()
-                            else:
-                                bdi_debug_window.close()
-                        except Exception as e:
-                            self.logger.debug(f"BDI 디버그 창 닫기 오류: {e}")
-                        finally:
-                            # 참조 정리
-                            if hasattr(self, '_bdi_debug_window'):
-                                self._bdi_debug_window = None
-                    
-                    bdi_debug_window.root.protocol("WM_DELETE_WINDOW", on_close)
-                
-                self.logger.info("BDI 디버그 창 열림")
-                if self.gui:
-                    self.gui.add_jarvis_message("BDI 디버그 창이 열렸습니다.")
-            else:
-                if self.gui:
-                    self.gui.add_jarvis_message("BDI 디버그 창 열기에 실패했습니다.")
-        except ImportError as e:
-            self.logger.error(f"BDI 디버그 창 import 실패: {e}")
-            if self.gui:
-                self.gui.add_jarvis_message("BDI 디버그 창을 불러올 수 없습니다.")
+            from .voice import scan_model_files, GPT_EXPORT_DIR, SOVITS_EXPORT_DIR
+            root = Path(__file__).parent.parent
+            files = scan_model_files(model_path or char)
+            gpt_name = gpt_file or (files["gpt"][-1] if files.get("gpt") else "")
+            sov_name = sovits_file or (files["sovits"][-1] if files.get("sovits") else "")
+            if not gpt_name and not sov_name:
+                return {"ok": False, "error": "적용할 export 가중치가 없습니다(학습 먼저)."}
+            gpt_abs = str(root / GPT_EXPORT_DIR / gpt_name) if gpt_name else ""
+            sov_abs = str(root / SOVITS_EXPORT_DIR / sov_name) if sov_name else ""
+
+            # config 영속(재시작 후에도 유지) — 기존 tts.* 경로 재사용
+            tts_cfg = self.config.setdefault("tts", {})
+            tts_cfg["model_path"] = f"TTS_Models/{char}"
+            tts_cfg["gpt_file"] = gpt_name
+            tts_cfg["sovits_file"] = sov_name
+            import json
+            with open(self.config_path, 'w', encoding='utf-8') as f:
+                json.dump(self.config, f, indent=4, ensure_ascii=False)
+
+            # 런타임 hot-swap(파이프라인이 떠 있을 때만). 없으면 다음 speak 가 새 config 로 lazy 로드.
+            swapped = False
+            if self.voice_synthesis and self.voice_synthesis.is_pipeline_loaded():
+                swapped = self.voice_synthesis.swap_weights(gpt_abs, sov_abs)
+            msg = "적용 완료(즉시 반영)" if swapped else "적용 완료(다음 발화부터 반영)"
+            return {"ok": True, "swapped": swapped, "message": msg,
+                    "gpt_file": gpt_name, "sovits_file": sov_name}
         except Exception as e:
-            self.logger.error(f"BDI 디버그 창 열기 실패: {e}")
-            if self.gui:
-                self.gui.add_jarvis_message(f"BDI 디버그 창 열기 오류: {e}")
+            self.logger.error(f"tts_train_apply 오류: {e}")
+            return {"ok": False, "error": str(e)}
+
+    # ─── 캐릭터 생성 탭 — 활성화 ───────────────────────────────────────────────
+    def _char_activate(self, name) -> dict:
+        """캐릭터를 활성 페르소나로 전환(이미지+시스템프롬프트+TTS). 생성 탭의 '적용' 버튼.
+        TTS 가중치가 아직 없어도 성공(이미지+프롬프트 적용, TTS 는 폴백/지연로드)."""
+        try:
+            name = (name or "").strip()
+            if not name:
+                return {"ok": False, "error": "캐릭터 이름이 비었습니다."}
+            from .character_manager import CharacterManager
+            if not CharacterManager().load(name):
+                return {"ok": False, "error": f"캐릭터 '{name}' 를 찾을 수 없습니다(이미지가 있어야 인식)."}
+            ui = self.config.setdefault("ui", {})
+            ui["character"] = name
+            ui["character_applied"] = ""          # 프리셋이 llm/tts 를 확실히 채우도록 강제
+            self._apply_character_to_config()
+            import json
+            with open(self.config_path, 'w', encoding='utf-8') as f:
+                json.dump(self.config, f, indent=4, ensure_ascii=False)
+            self._push_character_to_gui()
+            # 새 시스템 프롬프트 즉시 반영 위해 LLM 재init(_on_settings_save 꼬리와 동일 패턴)
+            if self.config.get("llm", {}).get("api_key"):
+                self._initialize_llm(show_message=False)
+            self.logger.info(f"캐릭터 활성화: {name}")
+            return {"ok": True}
+        except Exception as e:
+            self.logger.error(f"_char_activate 오류: {e}")
+            return {"ok": False, "error": str(e)}
 
     def _on_settings_save(self, new_config: Dict[str, Any]):
         """설정 저장 콜백"""
@@ -1490,7 +1973,8 @@ class JarvisApp:
                 model_path=model_path,
                 api_url=api_url,
                 gpt_file=tts_config.get("gpt_file"),
-                sovits_file=tts_config.get("sovits_file")
+                sovits_file=tts_config.get("sovits_file"),
+                ref_audio_dir=self._character_ref_audio_dir(),
             )
             if self.voice_synthesis.initialize():
                 self.logger.info(f"TTS 재초기화 완료 ({tts_type})")
@@ -1527,23 +2011,6 @@ class JarvisApp:
                     # 교통 정보 서비스 비활성화
                     self.transport_service = None
             
-            # Unity 설정 업데이트
-            if UNITY_AVAILABLE:
-                unity_config = new_config.get("unity", {})
-                if unity_config.get("enabled", False):
-                    # Unity 재초기화
-                    if self.unity_communicator:
-                        self.unity_communicator.disconnect()
-                    self._initialize_unity()
-                else:
-                    # Unity 비활성화
-                    if self.unity_communicator:
-                        self.unity_communicator.disconnect()
-                    self.unity_communicator = None
-                    self.response_analyzer = None
-                    self.animation_policy = None
-                    self.lipsync_handler = None
-            
             self.logger.info("설정 저장 완료")
         except Exception as e:
             self.logger.error(f"설정 저장 실패: {e}")
@@ -1572,158 +2039,6 @@ class JarvisApp:
         if self.gui:
             self.gui.run()   # webview.start() — 메인 스레드 블로킹, 로딩 화면 즉시 표시
     
-    def _initialize_unity(self):
-        """Unity 통신 초기화"""
-        if not UNITY_AVAILABLE:
-            return
-        
-        unity_config = self.config.get("unity", {})
-        if not unity_config.get("enabled", False):
-            self.logger.debug("Unity 통신이 비활성화되어 있습니다.")
-            return
-        
-        try:
-            host = unity_config.get("host", "localhost")
-            port = unity_config.get("port", 8765)
-            auto_connect = unity_config.get("auto_connect", True)
-            
-            # Unity 통신자 생성
-            self.unity_communicator = UnityCommunicator(host, port)
-            
-            # 연결 상태 콜백 설정
-            def on_connection_changed(connected: bool):
-                if connected:
-                    self.logger.info("Unity 서버에 연결됨")
-                else:
-                    self.logger.warning("Unity 서버 연결 해제됨")
-            
-            self.unity_communicator.set_status_callback(on_connection_changed)
-            
-            # 응답 분석기 생성
-            self.response_analyzer = ResponseAnalyzer()
-            
-            # 애니메이션 정책 생성
-            self.animation_policy = AnimationPolicy()
-            
-            # 립싱크 핸들러 생성
-            self.lipsync_handler = LipSyncHandler()
-            
-            # 립싱크 콜백 설정
-            def on_visemes(visemes):
-                if self.unity_communicator and self.unity_communicator.is_connected:
-                    viseme_list = []
-                    for v in visemes:
-                        viseme_list.append({
-                            "viseme": v.get("viseme", "silence"),
-                            "weight": v.get("weight", 0.8),
-                            "time": v.get("time", 0.0)
-                        })
-                    
-                    # Unity로 전송
-                    if viseme_list:
-                        viseme_names = [v["viseme"] for v in viseme_list]
-                        weights = [v["weight"] for v in viseme_list]
-                        times = [v["time"] for v in viseme_list]
-                        
-                        # MessageContentData 형식으로 변환
-                        data = {
-                            "visemes": viseme_names,
-                            "weights": weights,
-                            "times": times
-                        }
-                        self.unity_communicator.send_message(
-                            MessageType.LIPSYNC,
-                            data
-                        )
-            
-            self.lipsync_handler.set_callback(on_visemes)
-            
-            # 자동 연결
-            if auto_connect:
-                if self.unity_communicator.connect():
-                    self.logger.info("Unity 통신 초기화 완료")
-                else:
-                    self.logger.warning("Unity 서버 연결 실패 (자동 재연결 시도 중)")
-            
-        except Exception as e:
-            self.logger.error(f"Unity 통신 초기화 실패: {e}")
-            self.unity_communicator = None
-            self.response_analyzer = None
-            self.animation_policy = None
-            self.lipsync_handler = None
-    
-    def _send_unity_response(self, response: str):
-        """
-        Unity에 LLM 응답 전송
-        구조: ResponseAnalyzer (분석) -> AnimationPolicy (결정) -> UnityCommunicator (전송)
-        """
-        if not self.unity_communicator or not self.response_analyzer or not self.animation_policy:
-            return
-        
-        if not self.unity_communicator.is_connected:
-            return
-        
-        try:
-            # 1. 응답 분석 (ResponseAnalyzer)
-            analysis = self.response_analyzer.analyze(response)
-            
-            # 2. 애니메이션 결정 (AnimationPolicy)
-            decision = self.animation_policy.decide(analysis)
-            
-            # 3. Unity로 전송 (UnityCommunicator)
-            # 감정 전송
-            if decision.emotion:
-                self.unity_communicator.send_emotion(
-                    decision.emotion.value, 
-                    decision.intensity
-                )
-            
-            # 애니메이션 전송
-            self.unity_communicator.send_animation(
-                decision.animation,
-                decision.intensity,
-                duration=decision.duration
-            )
-            
-            self.logger.debug(
-                f"Unity에 응답 전송: {decision.animation} "
-                f"(감정: {decision.emotion.value if decision.emotion else 'N/A'}, "
-                f"강도: {decision.intensity}, 지속: {decision.duration}초)"
-            )
-            
-        except Exception as e:
-            self.logger.error(f"Unity 응답 전송 오류: {e}")
-    
-    def _handle_lipsync(self, text: str):
-        """립싱크 처리"""
-        if not self.lipsync_handler:
-            return
-        
-        try:
-            # 간단한 립싱크: 텍스트를 Viseme으로 변환
-            # 실제로는 음성 합성 중 오디오를 캡처해야 하지만,
-            # 여기서는 텍스트 기반 간단한 Viseme 생성
-            duration = len(text) * 0.1  # 대략적인 지속 시간
-            visemes = self.lipsync_handler.process_text_to_visemes(text, duration)
-            
-            # Unity로 전송
-            if self.unity_communicator and self.unity_communicator.is_connected:
-                viseme_names = [v["viseme"] for v in visemes]
-                weights = [v["weight"] for v in visemes]
-                times = [v["time"] for v in visemes]
-                
-                data = {
-                    "visemes": viseme_names,
-                    "weights": weights,
-                    "times": times
-                }
-                self.unity_communicator.send_message(
-                    MessageType.LIPSYNC,
-                    data
-                )
-        except Exception as e:
-            self.logger.debug(f"립싱크 처리 오류: {e}")
-    
     def _initialize_proactive_conversation(self):
         """능동적 대화 컴포넌트 초기화"""
         proactive_config = self.config.get("proactive", {})
@@ -1734,17 +2049,28 @@ class JarvisApp:
         try:
             # 1. 대화 상태 추적기 초기화
             self.state_tracker = ConversationStateTracker()
-            self.state_tracker.set_session_start_time()
-            
+
+            # 1b. 활성 대화(세션) 확정 — 가장 최근 활성 대화를 잇거나, 없으면 새로 만든다.
+            convs = self.state_tracker.list_conversations(include_archived=False)
+            if convs:
+                self._active_cid = convs[0]["id"]    # updated_at DESC 정렬 → 가장 최근
+            else:
+                self._active_cid = self.state_tracker.create_conversation("새 대화")
+            self._default_cid = self._active_cid     # MAIN CHAT(pane-shell)이 가리키는 기본 세션
+            self._session(self._active_cid)          # 런타임 세션 dict 생성
+            self.state_tracker.set_session_start_time(self._active_cid)
+            self.logger.info(f"활성 대화 세션(기본): {self._active_cid}")
+
             # 2. 사용자 모드 관리자 초기화
             self.user_mode_manager = UserModeManager()
-            
-            # 3. 발화 결정 엔진 초기화
+
+            # 3. 발화 결정 엔진 초기화 (활성 세션 getter 주입 → 능동발화를 활성 탭에 귀속)
             self.utterance_engine = UtteranceDecisionEngine(
                 config=self.config,
                 state_tracker=self.state_tracker,
                 user_mode_manager=self.user_mode_manager,
-                on_utterance_callback=self._handle_utterance_request
+                on_utterance_callback=self._handle_utterance_request,
+                active_cid_getter=lambda: self._active_cid,
             )
             self.utterance_engine.start()
             
@@ -1767,7 +2093,153 @@ class JarvisApp:
             self.logger.info("능동적 대화 컴포넌트 초기화 완료")
         except Exception as e:
             self.logger.error(f"능동적 대화 컴포넌트 초기화 실패: {e}", exc_info=True)
-    
+
+    # ─── 멀티세션 대화 CRUD (브리지 콜백) ─────────────────────────────────────
+    def _create_conversation(self, title: str = None):
+        """새 대화 생성 → {id}. 새 탭이 이 id 로 세션을 연다."""
+        if not self.state_tracker:
+            return {"ok": False, "error": "state_tracker 미초기화"}
+        cid = self.state_tracker.create_conversation(title or "새 대화")
+        self.state_tracker.set_session_start_time(cid)
+        self._session(cid)
+        return {"ok": True, "id": cid, "title": title or "새 대화"}
+
+    def _set_active_conversation(self, conversation_id: str = None):
+        """포그라운드 탭이 바뀌면 활성 세션을 따라가게 — belief/trace/proactive 타겟.
+        None(=MAIN CHAT pane-shell) 이면 기본 세션으로 복귀."""
+        cid = conversation_id or self._default_cid
+        if cid:
+            self._active_cid = cid
+            self._session(cid)
+        return {"ok": True}
+
+    def _archive_conversation(self, conversation_id: str):
+        """탭 닫기 = 보관(삭제 아님). 이벤트·belief 는 보존."""
+        if self.state_tracker and conversation_id:
+            self.state_tracker.set_archived(conversation_id, True)
+        self._sessions.pop(conversation_id, None)
+        return {"ok": True}
+
+    def _list_conversations(self, include_archived: bool = False):
+        """대화 목록(보관소 UI 용). default_cid 는 MAIN CHAT(pane-shell)에 묶인 대화 —
+        보관소에서 이 대화는 새 탭을 만들지 말고 MAIN CHAT 으로 전환해야 한다.
+        각 대화에 DB-즉시 요약(turn_count/preview/belief_facts)을 붙여 보관소에서 주제를 미리 본다."""
+        if not self.state_tracker:
+            return {"ok": True, "conversations": [], "default_cid": self._default_cid}
+        convs = self.state_tracker.list_conversations(bool(include_archived))
+        for c in convs:
+            try:
+                c.update(self.state_tracker.summarize_conversation(c["id"]))
+            except Exception:
+                pass
+        return {"ok": True, "default_cid": self._default_cid, "conversations": convs}
+
+    def _reopen_conversation(self, conversation_id: str):
+        """보관소에서 대화 다시 열기 = 보관 해제 + 세션 복구.
+
+        DB 의 이벤트/belief 는 보존돼 있으므로(삭제가 아니라 archived=1 였을 뿐) 보관을 풀고,
+        세션 history 를 재시드한 뒤 화면 렌더용 메시지 목록을 함께 돌려준다. 프론트는 받은 cid 로
+        탭을 열고(=그 pane 활성화) 메시지를 그 pane 에 즉시 버블로 그린다(addUserMessageInstant 등)."""
+        if not (self.state_tracker and conversation_id):
+            return {"ok": False, "error": "state_tracker/cid 없음"}
+        meta = self.state_tracker.get_conversation(conversation_id)
+        if not meta:
+            return {"ok": False, "error": "대화 없음"}
+
+        # 보관 해제(이미 활성이면 무해) — 목록 갱신·다음 시작 시 복원 후보로 다시 보이게.
+        self.state_tracker.set_archived(conversation_id, False)
+
+        DISPLAY_N, CONTEXT_N = 30, 10
+        msgs = self.state_tracker.get_recent_messages(conversation_id, limit=DISPLAY_N)
+
+        # 세션 복구(있으면 그대로) + LLM 컨텍스트 재시드. 화면 history(흐림) 와 별개로 모델 컨텍스트.
+        sess = self._session(conversation_id)
+        sess["history"] = []
+        for m in msgs[-CONTEXT_N:]:
+            sess["history"].append({"role": m["role"], "content": m["content"]})
+
+        return {
+            "ok": True,
+            "id": conversation_id,
+            "title": meta.get("title") or "대화",
+            "messages": [
+                {"role": m["role"], "content": m["content"],
+                 "ts": self._fmt_restore_ts(m.get("timestamp", ""))}
+                for m in msgs
+            ],
+        }
+
+    def _delete_conversation(self, conversation_id: str):
+        """보관소에서 대화 완전 삭제 — conversations 행 + 이벤트 + belief 키까지 제거(복구 불가)."""
+        if not (self.state_tracker and conversation_id):
+            return {"ok": False, "error": "state_tracker/cid 없음"}
+        # 기본/활성 세션은 삭제 거부(빈 화면 방지) — 보관 후 삭제하거나 다른 세션으로 전환 먼저.
+        if conversation_id in (self._default_cid, self._active_cid):
+            return {"ok": False, "error": "활성/기본 대화는 삭제할 수 없습니다"}
+        self.state_tracker.delete_conversation(conversation_id)
+        self._sessions.pop(conversation_id, None)
+        return {"ok": True, "id": conversation_id}
+
+    def _rename_conversation(self, conversation_id: str, title: str):
+        """대화 이름 변경. 기본 대화(MAIN)도 허용 — UI 에서 MAIN 배지로 식별하므로 이름은 자유.
+        보관소/탭 라벨에서 쓴다."""
+        if not (self.state_tracker and conversation_id):
+            return {"ok": False, "error": "state_tracker/cid 없음"}
+        title = (title or "").strip()
+        if not title:
+            return {"ok": False, "error": "이름이 비어 있습니다"}
+        self.state_tracker.rename_conversation(conversation_id, title[:80])
+        return {"ok": True, "id": conversation_id, "title": title[:80]}
+
+    # ─── 대화 복원(직전 세션) ─────────────────────────────────────────────────
+    @staticmethod
+    def _fmt_restore_ts(iso_str: str) -> str:
+        """복원 메시지의 ISO 타임스탬프를 'HH:MM' 로. 실패 시 빈 문자열."""
+        try:
+            return datetime.fromisoformat(iso_str).strftime("%H:%M")
+        except Exception:
+            return ""
+
+    def _restore_previous_conversation(self):
+        """직전 세션 대화를 화면 버블로 복원하고 LLM 컨텍스트를 시드한다.
+        데이터는 ConversationStateTracker SQLite(jarvis_state.db)에 영속 — 재시작해도 남아있다.
+        화면 표시 DISPLAY_N개, 그중 마지막 CONTEXT_N개만 LLM history 에 시드(모델은 [-10:]만 사용).
+        복원 버블은 타이핑 없이 즉시 렌더되고 '.history'로 흐리게 표시(라이브 답변과 구분)."""
+        cid = self._active_cid
+        if not (self.state_tracker and self.gui and cid):
+            return
+        try:
+            DISPLAY_N, CONTEXT_N = 30, 10
+            msgs = self.state_tracker.get_recent_messages(cid, limit=DISPLAY_N)
+            if not msgs:
+                return   # 첫 실행/초기화 후: 복원할 것 없음 → 디바이더도 안 띄움
+
+            # 렌더러가 뜬 뒤에 밀어넣어야 버블이 유실되지 않는다(백그라운드 스레드라 대기 OK).
+            try:
+                self.gui.wait_ready(timeout=5.0)
+            except Exception:
+                pass
+
+            self.gui.add_history_divider()
+            for m in msgs:   # 이미 오래된→최신 정렬
+                ts = self._fmt_restore_ts(m.get("timestamp", ""))
+                if m["role"] == "user":
+                    self.gui.add_user_message_instant(m["content"], ts)
+                else:
+                    self.gui.add_jarvis_message_instant(m["content"], ts)
+
+            # LLM 컨텍스트 시드 — 이 세션의 history 에 마지막 CONTEXT_N개(모델이 실제 보는 범위).
+            sess = self._session(cid)
+            for m in msgs[-CONTEXT_N:]:
+                sess["history"].append({"role": m["role"], "content": m["content"]})
+
+            self.logger.info(
+                "이전 대화 복원[%s]: 표시 %d개 / 컨텍스트 %d개",
+                cid, len(msgs), min(len(msgs), CONTEXT_N)
+            )
+        except Exception as e:
+            self.logger.error(f"대화 복원 실패: {e}", exc_info=True)
+
     def _handle_utterance_request(self, request: UtteranceRequest, message: str):
         """
         발화 요청 처리 (UtteranceDecisionEngine 콜백)
@@ -1793,11 +2265,7 @@ class JarvisApp:
                     daemon=True
                 )
                 tts_thread.start()
-            
-            # Unity 처리 (필요시)
-            if self.unity_communicator and self.response_analyzer:
-                self._send_unity_response(final_message)
-            
+
             self.logger.info(f"능동 발화 완료: {request.dedupe_key}")
         except Exception as e:
             self.logger.error(f"발화 요청 처리 오류: {e}", exc_info=True)
@@ -1850,13 +2318,6 @@ class JarvisApp:
         # 캘린더 자동 업데이트 중지
         if self.calendar_service:
             self.calendar_service.stop_auto_update()
-        
-        # Unity 연결 해제
-        if self.unity_communicator:
-            self.unity_communicator.disconnect()
-        
-        if self.lipsync_handler:
-            self.lipsync_handler.stop_capture()
 
         if self.gui:
             self.gui.close()

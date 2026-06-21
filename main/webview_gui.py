@@ -14,8 +14,6 @@ from typing import Optional, Callable, Dict, Any
 
 import webview
 
-from .settings_window import SettingsWindow
-
 logger = logging.getLogger(__name__)
 
 # 정적 파일 경로
@@ -78,10 +76,10 @@ class JsApi:
         """JS 로드 완료 → 큐에 쌓인 JS 호출 플러시"""
         self._gui._on_webview_ready()
 
-    def on_send_message(self, text: str):
+    def on_send_message(self, text: str, conversation_id: str = None):
         cb = self._gui.callbacks.get("send_chat_message")
         if cb:
-            threading.Thread(target=cb, args=(text,), daemon=True).start()
+            threading.Thread(target=cb, args=(text, conversation_id), daemon=True).start()
 
     def on_voice_toggle(self):
         cb = self._gui.callbacks.get("toggle_listening")
@@ -102,6 +100,356 @@ class JsApi:
         cb = self._gui.callbacks.get("open_bdi_debug")
         if cb:
             self._gui.run_on_tk_thread(cb)
+
+    # ─── 설정 HTML 탭 브리지 ──────────────────────────────────────────────────
+    # 설정창(Tkinter)을 별도 OS 창 대신 메인 UI 의 HTML 탭으로 옮기기 위한 요청-응답 API.
+    # JS(settings_tab.js)가 호출하며 pywebview 가 dict 를 Promise 로 전달한다.
+
+    def settings_get_config(self) -> dict:
+        """현재 config 전체를 반환(설정 탭이 폼을 채우는 데 사용).
+        값을 그대로 돌려주되, 절대 로그에 찍지 않는다(api_key 등 민감값 포함)."""
+        try:
+            return {"ok": True, "config": self._gui.config}
+        except Exception as e:
+            logger.error("settings_get_config 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def settings_list_prompts(self) -> dict:
+        """system_prompt/*.txt 프롬프트 목록(설정 탭 콤보용)."""
+        try:
+            from .prompt_manager import PromptManager
+            prompts = PromptManager().list_prompts() or []
+            return {"ok": True, "prompts": [
+                {"name": p.get("name"), "display_name": p.get("display_name", p.get("name"))}
+                for p in prompts
+            ]}
+        except Exception as e:
+            logger.error("settings_list_prompts 오류: %s", e)
+            return {"ok": False, "error": str(e), "prompts": []}
+
+    def settings_get_prompt(self, name: str) -> dict:
+        """프롬프트 본문(미리보기용)."""
+        try:
+            from .prompt_manager import PromptManager
+            return {"ok": True, "content": PromptManager().load_prompt(name) or ""}
+        except Exception as e:
+            logger.debug("settings_get_prompt 오류: %s", e)
+            return {"ok": False, "error": str(e), "content": ""}
+
+    def settings_list_characters(self) -> dict:
+        """캐릭터 프리셋 목록(대분류 콤보용). 묶음(prompt/ttsModel/ttsSystemPrompt) 포함."""
+        try:
+            from .character_manager import CharacterManager
+            presets = CharacterManager().scan() or []
+            return {"ok": True, "characters": [
+                {
+                    "name": c["name"],
+                    "displayName": c.get("displayName", c["name"]),
+                    "role": c.get("role", "OPERATOR"),
+                    "prompt": c.get("prompt", ""),
+                    "systemPrompt": c.get("systemPrompt", ""),
+                    "ttsModel": c.get("ttsModel", ""),
+                    "ttsSystemPrompt": c.get("ttsSystemPrompt", ""),
+                }
+                for c in presets
+            ]}
+        except Exception as e:
+            logger.error("settings_list_characters 오류: %s", e)
+            return {"ok": False, "error": str(e), "characters": []}
+
+    def pick_folder(self, title: str = "AI 가 읽을 폴더 선택") -> dict:
+        """OS 네이티브 폴더 선택창을 띄워 선택한 절대경로를 반환(설정창의 'AI 파일 접근'용).
+        선택을 취소하면 path=''. 이 메서드는 폴더 '경로 문자열'만 돌려줄 뿐 파일을 읽지 않는다 —
+        실제 읽기는 LLM 의 read_file 이 화이트리스트 검사(agent_tools._safe_resolve) 후에만 한다.
+
+        Tk 다이얼로그는 GUI(Tk) 스레드에서만 안전하므로 run_on_tk_thread 로 보내고
+        Event 로 결과를 동기 수신한다(webview/ws 백엔드 공통 — 둘 다 self._gui.root 가 Tk)."""
+        from tkinter import filedialog
+        result: Dict[str, Any] = {}
+        done = threading.Event()
+
+        def _ask():
+            try:
+                # parent 를 self._gui.root 로 줘 다이얼로그가 메인 창 위에 뜨고 모달이 되게 한다.
+                path = filedialog.askdirectory(title=title, parent=self._gui.root) or ""
+                result["path"] = path
+            except Exception as e:
+                result["error"] = str(e)
+            finally:
+                done.set()
+
+        try:
+            self._gui.run_on_tk_thread(_ask)
+        except Exception as e:
+            return {"ok": False, "error": f"폴더 선택창을 열 수 없습니다: {e}", "path": ""}
+        # 사용자가 다이얼로그와 상호작용하는 동안 대기(상한 5분). 그 안에 안 고르면 취소로 본다.
+        if not done.wait(timeout=300):
+            return {"ok": False, "error": "폴더 선택 시간 초과", "path": ""}
+        if result.get("error"):
+            return {"ok": False, "error": result["error"], "path": ""}
+        return {"ok": True, "path": result.get("path", "")}
+
+    # ─── BDI 탭 브리지 ────────────────────────────────────────────────────────
+    def bdi_get_state(self, conversation_id: str = None) -> dict:
+        """BDI 탭 초기 로드용 — 해당(없으면 활성) 세션의 Belief/Desire/Intention + 실효 프롬프트.
+        탭별 BDI: 프론트가 그 pane 의 cid 를 넘기면 그 세션 상태를 돌려준다(None=활성)."""
+        try:
+            cb = self._gui.callbacks.get("bdi_get_state")
+            return {"ok": True, "state": cb(conversation_id) if cb else {}}
+        except Exception as e:
+            logger.error("bdi_get_state 오류: %s", e)
+            return {"ok": False, "error": str(e), "state": {}}
+
+    def bdi_get_last_trace(self, conversation_id: str = None) -> dict:
+        """가장 최근 턴의 처리 흐름(흐름도 시각화용 단계 리스트). cid 별(None=활성)."""
+        try:
+            cb = self._gui.callbacks.get("bdi_get_last_trace")
+            return {"ok": True, "trace": cb(conversation_id) if cb else {}}
+        except Exception as e:
+            logger.error("bdi_get_last_trace 오류: %s", e)
+            return {"ok": False, "error": str(e), "trace": {}}
+
+    # ─── 멀티세션 대화 브리지 ─────────────────────────────────────────────────
+    def create_conversation(self, title: str = None) -> dict:
+        """새 대화 생성 → {ok, id, title}. 새 탭이 이 id 로 세션을 연다."""
+        try:
+            cb = self._gui.callbacks.get("create_conversation")
+            return cb(title) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("create_conversation 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def set_active_conversation(self, conversation_id: str) -> dict:
+        """포그라운드 탭의 세션을 활성으로 — belief/trace/proactive 타겟 전환."""
+        try:
+            cb = self._gui.callbacks.get("set_active_conversation")
+            return cb(conversation_id) if cb else {"ok": False}
+        except Exception as e:
+            logger.error("set_active_conversation 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def archive_conversation(self, conversation_id: str) -> dict:
+        """탭 닫기 = 보관(삭제 아님)."""
+        try:
+            cb = self._gui.callbacks.get("archive_conversation")
+            return cb(conversation_id) if cb else {"ok": False}
+        except Exception as e:
+            logger.error("archive_conversation 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def list_conversations(self, include_archived: bool = False) -> dict:
+        """대화 목록(보관소 UI)."""
+        try:
+            cb = self._gui.callbacks.get("list_conversations")
+            return cb(include_archived) if cb else {"ok": True, "conversations": []}
+        except Exception as e:
+            logger.error("list_conversations 오류: %s", e)
+            return {"ok": False, "error": str(e), "conversations": []}
+
+    def reopen_conversation(self, conversation_id: str) -> dict:
+        """보관소에서 다시 열기 = 보관 해제 + 세션 복구 → {ok, id, title, messages}."""
+        try:
+            cb = self._gui.callbacks.get("reopen_conversation")
+            return cb(conversation_id) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("reopen_conversation 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def delete_conversation(self, conversation_id: str) -> dict:
+        """보관소에서 완전 삭제(복구 불가) → {ok, id}."""
+        try:
+            cb = self._gui.callbacks.get("delete_conversation")
+            return cb(conversation_id) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("delete_conversation 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def rename_conversation(self, conversation_id: str, title: str) -> dict:
+        """대화 이름 변경(MAIN CHAT 제외) → {ok, id, title}."""
+        try:
+            cb = self._gui.callbacks.get("rename_conversation")
+            return cb(conversation_id, title) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("rename_conversation 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def settings_list_tts_models(self) -> dict:
+        """TTS_Models 폴더 스캔 → 설정 탭 'TTS 모델' 콤보용. name→path 매핑 포함.
+        (HTML 설정 탭이 Tkinter 의 scan_tts_models() 결과를 그대로 받아 콤보를 채운다.)"""
+        try:
+            from .voice import scan_tts_models
+            models = scan_tts_models() or []   # [{"name","path"}, ...] 이름순 정렬
+            return {"ok": True, "models": models}
+        except Exception as e:
+            logger.error("settings_list_tts_models 오류: %s", e)
+            return {"ok": False, "error": str(e), "models": []}
+
+    def settings_list_tts_files(self, model_path: str = "") -> dict:
+        """선택된 TTS 모델의 GPT(ckpt)/SoVITS(pth) export epoch 파일 목록(콤보 재구성용).
+        model_path 는 'TTS_Models/<name>'(또는 캐릭터 이름). 파일명만, epoch 오름차순(마지막=최신).
+        호출부(JS)가 맨 앞에 '(자동: 최신)' 센티넬을 붙인다."""
+        try:
+            from .voice import scan_model_files
+            files = scan_model_files(model_path or "")
+            return {"ok": True, "gpt": files.get("gpt", []), "sovits": files.get("sovits", [])}
+        except Exception as e:
+            logger.error("settings_list_tts_files 오류: %s", e)
+            return {"ok": False, "error": str(e), "gpt": [], "sovits": []}
+
+    # ─── TTS 학습 탭 브리지 ────────────────────────────────────────────────────
+    # 데이터셋 검증 → 전처리/학습(subprocess) → 적용(hot-swap). 진행은 push 이벤트
+    # (ttsTrainStage/Progress/Log/Done)로 흐른다(반환 메서드는 아래 7개, allowlist 3곳 등록).
+    def tts_train_validate_dataset(self, char: str, wav_dir: str, list_path: str) -> dict:
+        try:
+            cb = self._gui.callbacks.get("tts_train_validate")
+            return cb(char, wav_dir, list_path) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_train_validate_dataset 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def tts_train_check_env(self) -> dict:
+        try:
+            cb = self._gui.callbacks.get("tts_train_check_env")
+            return cb() if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_train_check_env 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def tts_train_defaults(self) -> dict:
+        try:
+            cb = self._gui.callbacks.get("tts_train_defaults")
+            return {"ok": True, "defaults": cb() if cb else {}}
+        except Exception as e:
+            logger.error("tts_train_defaults 오류: %s", e)
+            return {"ok": False, "error": str(e), "defaults": {}}
+
+    def tts_train_start(self, payload: dict) -> dict:
+        try:
+            cb = self._gui.callbacks.get("tts_train_start")
+            return cb(payload) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_train_start 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def tts_train_stop(self) -> dict:
+        try:
+            cb = self._gui.callbacks.get("tts_train_stop")
+            return cb() if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_train_stop 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def tts_train_status(self) -> dict:
+        try:
+            cb = self._gui.callbacks.get("tts_train_status")
+            return cb() if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_train_status 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def tts_train_apply(self, char: str, model_path: str,
+                        gpt_file: str = "", sovits_file: str = "") -> dict:
+        try:
+            cb = self._gui.callbacks.get("tts_train_apply")
+            return cb(char, model_path, gpt_file, sovits_file) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_train_apply 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    # ─── 캐릭터 생성 탭 브리지 ──────────────────────────────────────────────────
+    # 생성/편집 마법사. 검증·이미지/오디오 임포트·preset 저장은 CharacterManager 직접 호출,
+    # 활성화만 콜백(JarvisApp 의 _apply_character_to_config 필요).
+    def char_create_validate(self, name: str) -> dict:
+        try:
+            from .character_manager import CharacterManager, validate_char_name
+            err = validate_char_name(name)
+            if err:
+                return {"ok": False, "error": err}
+            d = CharacterManager().characters_dir / name
+            return {"ok": True, "exists": (d / "preset.json").exists()}
+        except Exception as e:
+            logger.error("char_create_validate 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def char_import_images(self, name: str, src_folder: str) -> dict:
+        try:
+            from .character_manager import CharacterManager
+            return CharacterManager().import_emotion_images(name, src_folder)
+        except Exception as e:
+            logger.error("char_import_images 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def char_import_ref_audio(self, name: str, src_folder: str) -> dict:
+        try:
+            from .character_manager import CharacterManager
+            return CharacterManager().import_ref_audio(name, src_folder)
+        except Exception as e:
+            logger.error("char_import_ref_audio 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def char_create_save(self, name: str, fields: dict,
+                         emotions: list = None, default: str = None) -> dict:
+        try:
+            from .character_manager import CharacterManager
+            return CharacterManager().create_preset(name, fields or {}, emotions, default)
+        except Exception as e:
+            logger.error("char_create_save 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def char_activate(self, name: str) -> dict:
+        try:
+            cb = self._gui.callbacks.get("char_activate")
+            return cb(name) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("char_activate 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def char_load_examples(self, name: str) -> dict:
+        """편집 모드 진입 시 기존 few-shot 예시를 폼에 채우기 위해 로드."""
+        try:
+            from .character_manager import CharacterManager
+            return CharacterManager().load_examples(name)
+        except Exception as e:
+            logger.error("char_load_examples 오류: %s", e)
+            return {"ok": False, "error": str(e), "examples": []}
+
+    def char_save_examples(self, name: str, examples: list) -> dict:
+        """few-shot 예시({user,assistant} 쌍 리스트)를 examples.json 으로 저장.
+        빈 입력은 기존 파일 보존(allow_delete 기본 False — 실수 삭제 방지)."""
+        try:
+            from .character_manager import CharacterManager
+            return CharacterManager().save_examples(name, examples or [])
+        except Exception as e:
+            logger.error("char_save_examples 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def settings_save(self, new_config: dict) -> dict:
+        """설정 탭의 '저장' — 완전한 config dict 를 받아 기존 저장 경로(_on_settings_save)로 넘긴다.
+        JS 가 settings_get_config 로 받은 전체 config 에 변경분을 머지해 보내므로 부분 누락이 없다.
+
+        저장 콜백은 TTS/LLM 재초기화(수 초~십수 초)를 포함하므로 백그라운드 스레드에서 돌리고
+        즉시 반환한다 — JS 의 settings_save().then() 이 그동안 멈추지 않게(브리지 블로킹 방지).
+        완료/실패는 콜백 내부가 채팅 메시지로 알린다."""
+        cb = self._gui.callbacks.get("save_settings")
+        if not cb:
+            return {"ok": False, "error": "저장 콜백이 등록되지 않았습니다."}
+        try:
+            threading.Thread(target=cb, args=(new_config,), daemon=True).start()
+            return {"ok": True}
+        except Exception as e:
+            logger.error("settings_save 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def settings_save_character(self, name: str, fields: dict) -> dict:
+        """캐릭터 preset.json 의 편집 메타 저장(설정 탭의 인라인 캐릭터 편집).
+        편집 가능한 키만 머지하고 이미지/감정 등은 보존(CharacterManager.save_preset)."""
+        try:
+            from .character_manager import CharacterManager
+            ok = CharacterManager().save_preset(name, fields or {})
+            return {"ok": bool(ok)} if ok else {"ok": False, "error": "preset 저장 실패"}
+        except Exception as e:
+            logger.error("settings_save_character 오류: %s", e)
+            return {"ok": False, "error": str(e)}
 
     def on_exit(self):
         """EXIT 버튼 — JARVIS 전체 종료 요청"""
@@ -582,15 +930,23 @@ class JarvisWebGUI:
 
     # ─── 메시지 API ───────────────────────────────────────────────────────────
 
-    def add_user_message(self, message: str):
-        """사용자 메시지 추가"""
-        safe = _js_str(message)
-        self._call_js(f"addUserMessage({safe})")
+    def add_user_message(self, message: str, conversation_id: str = None):
+        """사용자 메시지 추가(세션 cid 지정 시 그 pane 으로 라우팅, 없으면 활성)"""
+        self._call_js(f"addUserMessage({_js_str(message)}, null, {_js_str(conversation_id)})")
 
-    def add_jarvis_message(self, message: str):
+    def add_jarvis_message(self, message: str, conversation_id: str = None):
         """JARVIS 메시지 추가"""
-        safe = _js_str(message)
-        self._call_js(f"addJarvisMessage({safe})")
+        self._call_js(f"addJarvisMessage({_js_str(message)}, null, {_js_str(conversation_id)})")
+
+    # ─── 대화 복원(직전 세션) — 타이핑 없이 즉시 렌더 + 흐린 표시 ──────────────
+    def add_user_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
+        self._call_js(f"addUserMessageInstant({_js_str(message)}, {_js_str(timestamp)}, {_js_str(conversation_id)})")
+
+    def add_jarvis_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
+        self._call_js(f"addJarvisMessageInstant({_js_str(message)}, {_js_str(timestamp)}, {_js_str(conversation_id)})")
+
+    def add_history_divider(self, label: str = "", conversation_id: str = None):
+        self._call_js(f"addHistoryDivider({_js_str(label)}, {_js_str(conversation_id)})")
 
     def set_character(self, preset: Dict[str, Any]):
         """화면 캐릭터 프리셋 전환(이미지 베이스/이름/표정). preset 은 dict."""
@@ -601,27 +957,50 @@ class JarvisWebGUI:
             return
         self._call_js(f"setCharacter({payload})")
 
-    def start_jarvis_message_streaming(self):
-        """스트리밍 JARVIS 메시지 시작"""
+    def bdi_update(self, state: Dict[str, Any]):
+        """BDI 상태 변경을 렌더러로 푸시(BDI 탭 라이브 갱신)."""
+        try:
+            payload = json.dumps(state, ensure_ascii=False)
+        except Exception as e:
+            logger.warning("bdi_update: state 직렬화 불가 — 무시: %s", e)
+            return
+        self._call_js(f"bdiUpdate({payload})")
+
+    def push_js(self, fn: str, *args):
+        """임의의 JS 전역 함수(window[fn])를 인자와 함께 호출(Py→JS 단방향 푸시).
+        ws_gui.JarvisWsGUI.push_js 와 동일 시그니처 — 학습 진행 이벤트 등 공용 푸시용.
+        (allowlist 불필요: 렌더러에 window[fn] 핸들러만 있으면 됨. 선례 bdiUpdate.)"""
+        try:
+            argstr = ", ".join(json.dumps(a, ensure_ascii=False) for a in args)
+        except Exception as e:
+            logger.warning("push_js(%s): 인자 직렬화 불가 — 무시: %s", fn, e)
+            return
+        self._call_js(f"{fn}({argstr})")
+
+    def start_jarvis_message_streaming(self, conversation_id: str = None):
+        """스트리밍 JARVIS 메시지 시작(세션별 streaming id)"""
+        if not hasattr(self, "_streaming_ids"):
+            self._streaming_ids = {}
         msg_id = str(uuid.uuid4())[:8]
-        self._streaming_id = msg_id
-        safe_id = _js_str(msg_id)
-        self._call_js(f"startJarvisStreaming({safe_id})")
+        self._streaming_ids[conversation_id] = msg_id
+        self._streaming_id = msg_id   # 하위호환(단일 세션 폴백)
+        self._call_js(f"startJarvisStreaming({_js_str(msg_id)}, {_js_str(conversation_id)})")
 
-    def append_to_last_message(self, text: str):
+    def append_to_last_message(self, text: str, conversation_id: str = None):
         """스트리밍 청크 추가"""
-        if self._streaming_id is None:
+        mid = getattr(self, "_streaming_ids", {}).get(conversation_id) or self._streaming_id
+        if mid is None:
             return
-        safe_id = _js_str(self._streaming_id)
-        safe_chunk = _js_str(text)
-        self._call_js(f"appendToStreaming({safe_id}, {safe_chunk})")
+        self._call_js(f"appendToStreaming({_js_str(mid)}, {_js_str(text)}, {_js_str(conversation_id)})")
 
-    def finish_last_message(self):
+    def finish_last_message(self, conversation_id: str = None):
         """스트리밍 완료"""
-        if self._streaming_id is None:
+        mid = getattr(self, "_streaming_ids", {}).get(conversation_id) or self._streaming_id
+        if mid is None:
             return
-        safe_id = _js_str(self._streaming_id)
-        self._call_js(f"finishStreaming({safe_id})")
+        self._call_js(f"finishStreaming({_js_str(mid)}, {_js_str(conversation_id)})")
+        if hasattr(self, "_streaming_ids"):
+            self._streaming_ids.pop(conversation_id, None)
         self._streaming_id = None
 
     # ─── 상태 API ─────────────────────────────────────────────────────────────
@@ -638,23 +1017,11 @@ class JarvisWebGUI:
         val = "true" if is_listening else "false"
         self._call_js(f"setListening({val})")
 
-    def clear_conversation(self):
-        """대화 초기화"""
-        self._call_js("clearConversation()")
-        # 초기화 안내 메시지
-        self.add_jarvis_message("대화가 초기화되었습니다. 무엇을 도와드릴까요?")
-
-    # ─── 설정 창 ──────────────────────────────────────────────────────────────
-
-    def open_settings_window(self, current_config: Dict[str, Any],
-                             on_save: Callable[[Dict[str, Any]], None]):
-        """설정 창 열기 (기존 Tkinter SettingsWindow 재사용)"""
-        def _open():
-            try:
-                SettingsWindow(self.root, current_config, on_save)
-            except Exception as e:
-                logger.error(f"설정 창 오류: {e}")
-        self.run_on_tk_thread(_open)
+    def clear_conversation(self, conversation_id: str = None):
+        """해당(없으면 활성) 세션 대화 초기화"""
+        self._call_js(f"clearConversation({_js_str(conversation_id)})")
+        # 초기화 안내 메시지(그 세션에)
+        self.add_jarvis_message("대화가 초기화되었습니다. 무엇을 도와드릴까요?", conversation_id)
 
     # ─── 콜백 등록 ────────────────────────────────────────────────────────────
 
@@ -665,8 +1032,11 @@ class JarvisWebGUI:
 
 # ─── 유틸 ──────────────────────────────────────────────────────────────────────
 
-def _js_str(value: str) -> str:
-    """Python 문자열을 안전한 JS 문자열 리터럴로 변환 (json.dumps 활용)"""
+def _js_str(value) -> str:
+    """Python 값을 안전한 JS 리터럴로. None → null(JS), 그 외 → 문자열 리터럴.
+    (멀티세션: conversation_id 가 None 이면 JS 에서 null 로 받아 활성 세션 폴백.)"""
+    if value is None:
+        return "null"
     return json.dumps(str(value), ensure_ascii=False)
 
 

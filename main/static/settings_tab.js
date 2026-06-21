@@ -1,0 +1,757 @@
+/* settings_tab.js — 설정을 별도 OS 창 대신 메인 UI 의 HTML 탭으로 연다.
+ *
+ * 1단계 범위: 캐릭터(대분류) · LLM · 시스템 프롬프트. 나머지 섹션(TTS/캘린더/네이버/위치)은
+ * 아직 기존 Tkinter 설정 창에서 변경한다('고급 설정 창 열기' 버튼).
+ *
+ * 동작:
+ *  - handleSettings() → openSettingsTab(): 탭이 없으면 만들고, config 를 불러 폼을 채운 뒤 활성화.
+ *  - 캐릭터 선택(B '채워주되 가두지 않음'): 프롬프트/TTS프롬프트 칸을 그 캐릭터 값으로 채운다.
+ *  - 저장: settings_get_config 로 받아둔 '전체 config' 에 폼 변경분을 머지해 settings_save 로 보낸다
+ *    (기존 _on_settings_save 가 완전한 config 를 기대하므로 부분 누락이 없다).
+ *
+ * pywebview api 는 메서드가 늦게 붙을 수 있어(풀스크린) 호출을 항상 try/catch 로 감싼다.
+ */
+(function () {
+    'use strict';
+
+    var SETTINGS_PANE = 'pane-settings';
+    var TAB_LABEL = 'SETTINGS';
+
+    // settings_get_config 로 받아둔 최신 전체 config 스냅샷. 저장 시 이 위에 변경분을 머지.
+    var _fullConfig = null;
+    // 캐릭터 프리셋 목록(name → 묶음). 캐릭터 선택 시 칸 채우기에 사용.
+    var _characters = [];
+    var _tabCreated = false;
+    // 현재 선택 캐릭터의 '디스크 기준' 편집 메타(변경 감지용). onCharacterChange 에서 채운다.
+    // { name, displayName, role, systemPrompt, ttsSystemPrompt, ttsModel } — 저장 시 폼과 비교해
+    // 바뀐 경우에만 preset.json 을 다시 쓴다.
+    var _charBaseline = null;
+
+    // TTS 모델 목록/매핑(고급 음성 섹션). settings_list_tts_models 로 채운다.
+    var _ttsModels = [];        // [{name, path}]
+    var _ttsModelPaths = {};    // name → path  (Tkinter self._tts_model_paths 대응)
+    // GPT/SoVITS 파일 콤보의 "자동(최신)" 센티넬 — 저장 시 "" 로 변환(자동=최신 epoch).
+    var TTS_FILE_AUTO_SENTINEL = '(자동: 최신)';
+
+    // AI 파일 접근(읽기 화이트리스트) — 사용자가 추가한 허용 폴더 절대경로 배열.
+    // 저장 시 config.agent_fs.allowed_roots 로 머지된다(기본 agent_workspace 는 백엔드가 항상 포함).
+    var _agentRoots = [];
+
+    function $(id) { return document.getElementById(id); }
+
+    function api() {
+        return (window.pywebview && window.pywebview.api) ? window.pywebview.api : null;
+    }
+
+    // pywebview 는 api 객체가 먼저 뜨고 메서드(settings_get_config 등)는 잠깐 뒤 함수로 붙는다
+    // (특히 풀스크린). api 객체 유무가 아니라 '그 메서드가 함수인지'를 폴링해야 빈손 로드를 막는다.
+    function whenApiMethodReady(methodName, cb, tries) {
+        tries = (tries == null) ? 50 : tries;   // 50 × 100ms = 최대 5초 대기
+        var a = api();
+        if (a && typeof a[methodName] === 'function') { cb(a); return; }
+        if (tries <= 0) {
+            // 진단: api 객체에 실제로 노출된 키를 상태바에 띄워 원인을 눈으로 본다.
+            var keys = a ? Object.keys(a).filter(function (k) { return typeof a[k] === 'function'; }) : null;
+            var diag = !a ? 'api 객체 없음'
+                : ('api 메서드: ' + (keys && keys.length ? keys.join(', ') : '(0개)'));
+            setStatus('설정 API 못 불러옴 — ' + diag, 'err');
+            try { console.warn('[settings_tab] api keys =', keys); } catch (e) {}
+            return;
+        }
+        setTimeout(function () { whenApiMethodReady(methodName, cb, tries - 1); }, 100);
+    }
+
+    function setStatus(msg, kind) {
+        var el = $('settings-status');
+        if (!el) return;
+        el.textContent = msg || '';
+        el.className = 'ed-status' + (kind ? ' ' + kind : '');
+    }
+
+    // ─── 탭 생성/활성화 ──────────────────────────────────────────────────────
+    // 파일 탭(fs_browser.js)과 같은 방식: #shell-tabs 에 버튼을 추가하고 activatePane 으로 전환.
+    function ensureTab() {
+        if (_tabCreated) return;
+        var tabbar = $('shell-tabs');
+        if (!tabbar) return;
+
+        var tab = document.createElement('button');
+        tab.className = 'shell-tab';
+        tab.setAttribute('role', 'tab');
+        tab.dataset.pane = SETTINGS_PANE;
+        tab.id = 'shell-tab-settings';
+
+        var label = document.createElement('span');
+        label.className = 'tab-label';
+        label.textContent = TAB_LABEL;
+        var close = document.createElement('span');
+        close.className = 'tab-close';
+        close.textContent = '×';
+        close.title = '닫기';
+        tab.appendChild(label);
+        tab.appendChild(close);
+        tabbar.appendChild(tab);
+
+        tab.addEventListener('click', function (ev) {
+            if (ev.target === close) return;
+            activate();
+        });
+        close.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            closeTab();
+        });
+
+        _tabCreated = true;
+    }
+
+    function activate() {
+        if (window.activatePane) window.activatePane(SETTINGS_PANE);
+    }
+
+    function closeTab() {
+        var tab = $('shell-tab-settings');
+        var wasActive = tab && tab.classList.contains('active');
+        if (tab && tab.parentNode) tab.parentNode.removeChild(tab);
+        _tabCreated = false;
+        // 활성 탭이었으면 메인 채팅으로 복귀
+        if (wasActive && window.activatePane) window.activatePane('pane-shell');
+    }
+
+    // ─── config 로드 → 폼 채우기 ─────────────────────────────────────────────
+    function loadAndFill() {
+        setStatus('불러오는 중…', '');
+        // 메서드가 함수로 붙을 때까지 기다린 뒤 실제 로드(빈손 로드 방지).
+        whenApiMethodReady('settings_get_config', function () { doLoad(); });
+    }
+
+    function doLoad() {
+        var a = api();
+        if (!a) { setStatus('설정 API 준비 중…', 'warn'); return; }
+
+        // TTS 모델 콤보는 config(model_path 선택용)와 모델 목록 둘 다 있어야 올바로 채워진다.
+        // 두 비동기 호출은 순서 보장이 없으므로(풀스크린 등), 둘 다 도착했을 때만 채운다.
+        // 그러지 않으면 모델 목록이 먼저 오면 첫 모델로 잘못 선택되고 저장된 gpt/sovits 가
+        // 센티넬로 날아가, 그대로 저장 시 config 가 오염된다.
+        var _gotConfig = false, _gotTtsModels = false;
+        function _maybeFillTts() {
+            if (_gotConfig && _gotTtsModels) fillTtsModelOptions(_fullConfig || {});
+        }
+
+        // 1) 전체 config
+        a.settings_get_config().then(function (res) {
+            if (!res || !res.ok) { setStatus('config 로드 실패', 'err'); return; }
+            _fullConfig = res.config || {};
+            fillLlm(_fullConfig);
+            fillVoice(_fullConfig);
+            fillCalendar(_fullConfig);
+            fillNaver(_fullConfig);
+            fillLocation(_fullConfig);
+            fillUi(_fullConfig);
+            fillAgentFs(_fullConfig);
+            setStatus('', '');
+            _gotConfig = true;
+            _maybeFillTts();
+        }).catch(function () { setStatus('config 로드 오류', 'err'); });
+
+        // 2) 캐릭터 목록
+        if (a.settings_list_characters) {
+            a.settings_list_characters().then(function (res) {
+                _characters = (res && res.ok && res.characters) ? res.characters : [];
+                fillCharacterOptions();
+            }).catch(function () { /* noop */ });
+        }
+
+        // 3) 프롬프트 목록
+        if (a.settings_list_prompts) {
+            a.settings_list_prompts().then(function (res) {
+                var prompts = (res && res.ok && res.prompts) ? res.prompts : [];
+                fillPromptOptions(prompts);
+            }).catch(function () { /* noop */ });
+        }
+
+        // 4) TTS 모델 목록(고급 음성 섹션). 채우기는 config 도착 후 _maybeFillTts 에서.
+        if (a.settings_list_tts_models) {
+            a.settings_list_tts_models().then(function (res) {
+                _ttsModels = (res && res.ok && res.models) ? res.models : [];
+                _ttsModelPaths = {};
+                _ttsModels.forEach(function (m) { _ttsModelPaths[m.name] = m.path; });
+                _gotTtsModels = true;
+                _maybeFillTts();
+            }).catch(function () { _gotTtsModels = true; _maybeFillTts(); });
+        } else {
+            // 브리지 메서드 부재 시에도 콤보를 결정적으로(빈 목록+센티넬) 채워 stale 방지.
+            _gotTtsModels = true;
+        }
+    }
+
+    function fillLlm(cfg) {
+        var llm = cfg.llm || {};
+        if ($('set-provider')) $('set-provider').value = llm.provider || 'openai';
+        if ($('set-model')) $('set-model').value = llm.model || '';
+        if ($('set-apikey')) $('set-apikey').value = llm.api_key || '';
+        if ($('set-prompt')) $('set-prompt').value = llm.system_prompt || '';
+        refreshPromptPreview();
+    }
+
+    function fillCharacterOptions() {
+        var sel = $('set-character');
+        if (!sel) return;
+        var cur = (_fullConfig && _fullConfig.ui && _fullConfig.ui.character) || '';
+        sel.innerHTML = '';
+        _characters.forEach(function (c) {
+            var opt = document.createElement('option');
+            opt.value = c.name;
+            opt.textContent = c.displayName || c.name;
+            sel.appendChild(opt);
+        });
+        if (cur) sel.value = cur;
+        // select 값 설정은 'change' 를 발화하지 않으므로, 현재 캐릭터의 편집칸(표시이름/역할/
+        // 본문/TTS프롬프트)을 채우고 _charBaseline 을 시드한다. 이게 없으면 로드 직후 드롭다운을
+        // 다시 안 누르고 편집·저장 시 collectCharFields 가 null 이라 preset 저장이 누락된다.
+        // (1500ms 리로드 후에도 같은 경로를 타 baseline 이 디스크 기준으로 갱신된다.)
+        // onCharacterChange 가 아니라 helper 만 호출 → 로드 시 TTS gpt/sovits 가 리셋되지 않게.
+        fillCharMetaAndBaseline(_findPreset(sel.value));
+    }
+
+    function fillPromptOptions(prompts) {
+        var sel = $('set-prompt');
+        if (!sel) return;
+        var cur = sel.value || (_fullConfig && _fullConfig.llm && _fullConfig.llm.system_prompt) || '';
+        sel.innerHTML = '';
+        (prompts.length ? prompts : [{ name: 'default', display_name: 'Default' }]).forEach(function (p) {
+            var opt = document.createElement('option');
+            opt.value = p.name;
+            opt.textContent = p.display_name || p.name;
+            sel.appendChild(opt);
+        });
+        if (cur) sel.value = cur;
+        refreshPromptPreview();
+    }
+
+    function refreshPromptPreview() {
+        var a = api();
+        var name = $('set-prompt') ? $('set-prompt').value : '';
+        var prev = $('set-prompt-preview');
+        if (!prev) return;
+        if (!a || !a.settings_get_prompt || !name) { prev.value = ''; return; }
+        a.settings_get_prompt(name).then(function (res) {
+            prev.value = (res && res.ok) ? (res.content || '') : '';
+        }).catch(function () { prev.value = ''; });
+    }
+
+    // ─── 고급 섹션 폼 채우기(음성/TTS · 캘린더 · 네이버 · 위치 · UI) ────────────
+    // config 점경로: tts.*, voice.*, calendar.*, naver.*, naver_search.*, location.*, ui.*
+    // (TTS 는 voice 하위가 아니라 최상위 tts. 저장 변환 규칙은 _on_settings_save 와 일치.)
+
+    function _setChecked(id, val) { var el = $(id); if (el) el.checked = !!val; }
+    function _setVal(id, val) { var el = $(id); if (el) el.value = (val == null ? '' : val); }
+
+    function fillVoice(cfg) {
+        var tts = cfg.tts || {};
+        var voice = cfg.voice || {};
+        _setChecked('set-tts-enabled', tts.enabled !== false);      // 기본 true
+        _setChecked('set-voice-enabled', voice.enabled !== false);  // 기본 true
+        _setVal('set-voice-lang', voice.language || 'ko-KR');
+        _setVal('set-tts-type', tts.type || 'pyttsx3');
+        // voice_agent → 없으면 레거시 speak_in_japanese, 그것도 없으면 false
+        var va = (tts.voice_agent != null) ? tts.voice_agent
+               : (tts.speak_in_japanese != null ? tts.speak_in_japanese : false);
+        _setChecked('set-tts-voice-agent', va);
+        _setVal('set-tts-prompt', tts.system_prompt || '');         // 빈 값이면 백엔드가 기본 사용
+        applyTtsTypeGate();
+        // gpt/sovits 파일 콤보는 모델 목록 로드 후 fillTtsModelOptions 에서 채운다.
+    }
+
+    // TTS 모델 콤보 채우기 → 선택값 결정 → gpt/sovits 파일 콤보 재구성(저장값 유지).
+    function fillTtsModelOptions(cfg) {
+        var sel = $('set-tts-model');
+        if (!sel) return;
+        var tts = cfg.tts || {};
+        sel.innerHTML = '';
+        _ttsModels.forEach(function (m) {
+            var opt = document.createElement('option');
+            opt.value = m.name;
+            opt.textContent = m.name;
+            sel.appendChild(opt);
+        });
+        // 저장된 model_path("TTS_Models/Yuuka" 또는 "TTS_Models\\Yuuka")에서 모델명 추출
+        var name = _modelNameFromPath(tts.model_path || '');
+        if (name && _ttsModelPaths[name] != null) sel.value = name;
+        else if (_ttsModels.length) sel.value = _ttsModels[0].name;
+        refreshTtsFiles(tts, true);   // keepCurrent=true: 저장된 gpt/sovits 유지
+    }
+
+    // "TTS_Models/Yuuka" | "TTS_Models\\Yuuka" | "Yuuka" → "Yuuka"
+    function _modelNameFromPath(p) {
+        if (!p) return '';
+        var parts = String(p).split(/[\\/]/).filter(Boolean);
+        return parts.length ? parts[parts.length - 1] : '';
+    }
+
+    // 선택 모델의 GPT/SoVITS 파일 목록을 백엔드에서 받아 두 콤보 재구성.
+    // keepCurrent=false 면 (모델/캐릭터 변경) gpt/sovits 를 센티넬(자동)로 리셋.
+    function refreshTtsFiles(ttsCfg, keepCurrent) {
+        ttsCfg = ttsCfg || {};
+        var a = api();
+        var name = $('set-tts-model') ? $('set-tts-model').value : '';
+        var path = _ttsModelPaths[name] || name;
+        var wantGpt = keepCurrent ? (ttsCfg.gpt_file || '') : '';
+        var wantSov = keepCurrent ? (ttsCfg.sovits_file || '') : '';
+        if (!a || !a.settings_list_tts_files || !name) {
+            setTtsFileOptions([], [], '', ''); return;
+        }
+        a.settings_list_tts_files(path).then(function (res) {
+            var gpt = (res && res.ok && res.gpt) ? res.gpt : [];
+            var sov = (res && res.ok && res.sovits) ? res.sovits : [];
+            setTtsFileOptions(gpt, sov, wantGpt, wantSov);
+        }).catch(function () { setTtsFileOptions([], [], '', ''); });
+    }
+
+    // 콤보를 [센티넬] + 목록 으로 채우고, 원하는 파일이 목록에 있으면 선택, 없으면 센티넬.
+    function setTtsFileOptions(gptList, sovList, wantGpt, wantSov) {
+        _fillFileSelect('set-tts-gpt', gptList, wantGpt);
+        _fillFileSelect('set-tts-sovits', sovList, wantSov);
+    }
+    function _fillFileSelect(id, list, want) {
+        var sel = $(id);
+        if (!sel) return;
+        sel.innerHTML = '';
+        var vals = [TTS_FILE_AUTO_SENTINEL].concat(list || []);
+        vals.forEach(function (v) {
+            var opt = document.createElement('option');
+            opt.value = v;
+            opt.textContent = v;
+            sel.appendChild(opt);
+        });
+        sel.value = (want && vals.indexOf(want) !== -1) ? want : TTS_FILE_AUTO_SENTINEL;
+    }
+
+    // TTS 엔진=gpt-sovits 일 때만 모델/파일/음성에이전트 행 활성화(아니면 비활성).
+    function applyTtsTypeGate() {
+        var isSovits = $('set-tts-type') && $('set-tts-type').value === 'gpt-sovits';
+        var ids = ['set-tts-model', 'set-tts-gpt', 'set-tts-sovits', 'set-tts-voice-agent'];
+        ids.forEach(function (id) {
+            var el = $(id);
+            if (!el) return;
+            el.disabled = !isSovits;
+            var row = el.closest ? el.closest('.settings-field') : null;
+            if (row) row.classList.toggle('gsv-disabled', !isSovits);
+        });
+    }
+
+    function fillCalendar(cfg) {
+        var c = cfg.calendar || {};
+        _setChecked('set-cal-enabled', !!c.enabled);
+        _setVal('set-cal-credentials', c.credentials_file || 'credentials.json');
+        _setVal('set-cal-token', c.token_file || 'token.json');
+        _setVal('set-cal-interval', (c.update_interval_minutes != null) ? c.update_interval_minutes : 5);
+    }
+
+    function fillNaver(cfg) {
+        var n = cfg.naver || {};
+        var s = cfg.naver_search || {};
+        _setChecked('set-naver-enabled', !!n.enabled);
+        _setVal('set-naver-id', n.client_id || '');
+        _setVal('set-naver-secret', n.client_secret || '');
+        _setChecked('set-search-enabled', s.enabled !== false);  // 기본 true
+        _setVal('set-search-id', s.client_id || '');
+        _setVal('set-search-secret', s.client_secret || '');
+    }
+
+    function fillLocation(cfg) {
+        var l = cfg.location || {};
+        _setChecked('set-loc-enabled', l.enabled !== false);  // 기본 true
+        _setChecked('set-loc-gps', l.use_gps !== false);      // 기본 true
+        _setVal('set-loc-default', l.default_location || '');
+        _setVal('set-loc-home', l.home_location || '');
+        _setVal('set-loc-work', l.work_location || '');
+        // lat/lng 는 폼에 없음 — 저장 시 클론으로 보존.
+    }
+
+    function fillUi(cfg) {
+        var u = cfg.ui || {};
+        var main = (u.main_display != null) ? u.main_display : 0;
+        var vis = (u.visualize_display != null) ? u.visualize_display : 1;
+        var n = Math.max(main + 1, vis + 1, 2);
+        ['set-ui-main-display', 'set-ui-vis-display'].forEach(function (id) {
+            var sel = $(id);
+            if (!sel) return;
+            sel.innerHTML = '';
+            for (var i = 0; i < n; i++) {
+                var opt = document.createElement('option');
+                opt.value = String(i);
+                opt.textContent = '디스플레이 ' + (i + 1);
+                sel.appendChild(opt);
+            }
+        });
+        _setVal('set-ui-main-display', String(main));
+        _setVal('set-ui-vis-display', String(vis));
+        _setVal('set-ui-width', (u.window_width != null) ? u.window_width : 1000);
+        _setVal('set-ui-height', (u.window_height != null) ? u.window_height : 700);
+    }
+
+    // ─── AI 파일 접근(읽기 화이트리스트) ──────────────────────────────────────
+    function fillAgentFs(cfg) {
+        var af = cfg.agent_fs || {};
+        var roots = af.allowed_roots;
+        _agentRoots = Array.isArray(roots) ? roots.slice() : [];
+        renderAgentRoots();
+    }
+
+    function renderAgentRoots() {
+        var box = $('set-agentfs-list');
+        if (!box) return;
+        box.innerHTML = '';
+        if (!_agentRoots.length) {
+            var empty = document.createElement('p');
+            empty.className = 'settings-hint';
+            empty.textContent = '추가된 폴더가 없습니다. (기본 작업 폴더만 읽습니다)';
+            box.appendChild(empty);
+            return;
+        }
+        _agentRoots.forEach(function (path, idx) {
+            var row = document.createElement('div');
+            row.className = 'agentfs-row';
+
+            var pathEl = document.createElement('span');
+            pathEl.className = 'agentfs-path';
+            pathEl.textContent = path;
+            pathEl.title = path;
+
+            var del = document.createElement('button');
+            del.type = 'button';
+            del.className = 'toolbar-btn agentfs-del';
+            del.textContent = '삭제';
+            del.addEventListener('click', function () { removeAgentRoot(idx); });
+
+            row.appendChild(pathEl);
+            row.appendChild(del);
+            box.appendChild(row);
+        });
+    }
+
+    function removeAgentRoot(idx) {
+        _agentRoots.splice(idx, 1);
+        renderAgentRoots();
+    }
+
+    function addAgentRoot() {
+        var a = api();
+        if (!a || !a.pick_folder) { setStatus('폴더 선택 API 준비 중…', 'warn'); return; }
+        a.pick_folder('AI 가 읽을 폴더 선택').then(function (res) {
+            if (!res || !res.ok) {
+                if (res && res.error) setStatus('폴더 선택 실패: ' + res.error, 'err');
+                return;   // 취소(path 빈문자열)면 조용히 무시
+            }
+            var path = (res.path || '').trim();
+            if (!path) return;                                   // 취소
+            if (_agentRoots.indexOf(path) !== -1) {              // 중복 방지
+                setStatus('이미 추가된 폴더입니다', 'warn');
+                return;
+            }
+            _agentRoots.push(path);
+            renderAgentRoots();
+            setStatus('폴더 추가됨 — 저장을 눌러 적용하세요', 'ok');
+        }).catch(function (e) { setStatus('폴더 선택 오류: ' + e, 'err'); });
+    }
+
+    // ─── 캐릭터 선택: 묶음 칸 채우기 (B '채워주되 가두지 않음') ────────────────
+    function _findPreset(name) {
+        for (var i = 0; i < _characters.length; i++) {
+            if (_characters[i].name === name) return _characters[i];
+        }
+        return null;
+    }
+
+    // 현재 선택 캐릭터의 편집칸(표시이름/역할/본문/TTS프롬프트)을 채우고 _charBaseline 시드.
+    // TTS 모델 콤보/파일 리셋은 건드리지 않는다 → 로드 시 호출해도 저장된 gpt/sovits 선택이 안전.
+    function fillCharMetaAndBaseline(preset) {
+        if (!preset) return;
+        if ($('set-char-displayname')) $('set-char-displayname').value = preset.displayName || '';
+        if ($('set-char-role')) $('set-char-role').value = preset.role || '';
+        if ($('set-char-systemprompt')) $('set-char-systemprompt').value = preset.systemPrompt || '';
+        // 프롬프트(파일) 이름 콤보 + 읽기전용 미리보기 — 본문 없을 때의 폴백 경로.
+        if (!preset.systemPrompt && preset.prompt && $('set-prompt')) {
+            $('set-prompt').value = preset.prompt;
+            refreshPromptPreview();
+        } else if (preset.systemPrompt && $('set-prompt-preview')) {
+            $('set-prompt-preview').value = '';   // 본문 캐릭터면 읽기전용 미리보기는 비움
+        }
+        if (preset.ttsSystemPrompt != null && $('set-tts-prompt')) {
+            $('set-tts-prompt').value = preset.ttsSystemPrompt;
+        }
+        // 저장 시 '바뀐 것만 preset.json 에 쓰기' 위해 디스크 기준값을 기록.
+        _charBaseline = {
+            name: preset.name,
+            displayName: preset.displayName || '',
+            role: preset.role || '',
+            systemPrompt: preset.systemPrompt || '',
+            ttsSystemPrompt: preset.ttsSystemPrompt || '',
+            ttsModel: preset.ttsModel || '',
+        };
+    }
+
+    function onCharacterChange() {
+        var sel = $('set-character');
+        if (!sel) return;
+        var preset = _findPreset(sel.value);
+        if (!preset) return;
+        // 편집칸 채우기 + baseline 시드(로드/선택 공통).
+        fillCharMetaAndBaseline(preset);
+        // 사용자가 '직접 캐릭터를 바꿨을 때'만: TTS 모델을 그 캐릭터 것으로 맞추고
+        // gpt/sovits 를 자동(센티넬)으로 리셋(폴더가 바뀌었으니 파일 선택 초기화).
+        var mSel = $('set-tts-model');
+        if (preset.ttsModel && mSel) {
+            var has = false;
+            for (var j = 0; j < mSel.options.length; j++) {
+                if (mSel.options[j].value === preset.ttsModel) { has = true; break; }
+            }
+            if (has) {
+                mSel.value = preset.ttsModel;
+                refreshTtsFiles({}, false);   // keepCurrent=false → 자동(최신)
+            }
+        }
+    }
+
+    // ─── 고급 섹션 → next config 머지(모든 변환은 Tkinter _on_save 와 동일) ────
+    function _num(v, dflt) { var n = parseInt(v, 10); return isNaN(n) ? dflt : n; }
+    function _checked(id) { var el = $(id); return el ? !!el.checked : undefined; }
+    function _value(id) { var el = $(id); return el ? el.value : undefined; }
+
+    function mergeAdvanced(next) {
+        // voice + tts
+        next.voice = next.voice || {};
+        if ($('set-voice-enabled')) next.voice.enabled = _checked('set-voice-enabled');
+        if ($('set-voice-lang')) next.voice.language = _value('set-voice-lang');
+
+        next.tts = next.tts || {};
+        var ttsType = _value('set-tts-type');
+        if (ttsType != null) next.tts.type = ttsType;
+        if ($('set-tts-enabled')) next.tts.enabled = _checked('set-tts-enabled');
+        // voice_agent: gpt-sovits 일 때만 체크값, 아니면 강제 false
+        next.tts.voice_agent = (ttsType === 'gpt-sovits') ? _checked('set-tts-voice-agent') : false;
+        if ($('set-tts-prompt')) next.tts.system_prompt = (_value('set-tts-prompt') || '').trim();
+        if (ttsType === 'gpt-sovits') {
+            // model_path: 선택 모델명 → _ttsModelPaths, 없으면 ""
+            var mName = _value('set-tts-model');
+            next.tts.model_path = (mName && _ttsModelPaths[mName]) ? _ttsModelPaths[mName] : '';
+            // 센티넬/빈값 → "" (자동 최신).
+            next.tts.gpt_file = _fileOrAuto(_value('set-tts-gpt'));
+            next.tts.sovits_file = _fileOrAuto(_value('set-tts-sovits'));
+            if (!next.tts.api_url) next.tts.api_url = 'http://localhost:9880';   // 1919
+        }
+        // pyttsx3 면 model_path/gpt_file/sovits_file 를 건드리지 않음 — Tkinter 도 동일(클론값 보존).
+
+        // calendar
+        next.calendar = next.calendar || {};
+        if ($('set-cal-enabled')) next.calendar.enabled = _checked('set-cal-enabled');
+        if ($('set-cal-credentials')) next.calendar.credentials_file = _value('set-cal-credentials') || 'credentials.json';
+        if ($('set-cal-token')) next.calendar.token_file = _value('set-cal-token') || 'token.json';
+        if ($('set-cal-interval')) next.calendar.update_interval_minutes = _num(_value('set-cal-interval'), 5);
+
+        // naver / naver_search
+        next.naver = next.naver || {};
+        if ($('set-naver-enabled')) next.naver.enabled = _checked('set-naver-enabled');
+        if ($('set-naver-id')) next.naver.client_id = _value('set-naver-id');
+        if ($('set-naver-secret')) next.naver.client_secret = _value('set-naver-secret');
+        // 고정 상수 보강(없을 때만; 클론에 있으면 유지)
+        if (next.naver.timeout_sec == null) next.naver.timeout_sec = 10;
+        if (next.naver.retry == null) next.naver.retry = 3;
+        if (next.naver.cache_ttl_sec == null) next.naver.cache_ttl_sec = 300;
+        if (next.naver.route_time_bucket_minutes == null) next.naver.route_time_bucket_minutes = 5;
+
+        next.naver_search = next.naver_search || {};
+        if ($('set-search-enabled')) next.naver_search.enabled = _checked('set-search-enabled');
+        if ($('set-search-id')) next.naver_search.client_id = _value('set-search-id');
+        if ($('set-search-secret')) next.naver_search.client_secret = _value('set-search-secret');
+
+        // location (lat/lng 는 클론에 그대로 보존)
+        next.location = next.location || {};
+        if ($('set-loc-enabled')) next.location.enabled = _checked('set-loc-enabled');
+        if ($('set-loc-gps')) next.location.use_gps = _checked('set-loc-gps');
+        if ($('set-loc-default')) next.location.default_location = _value('set-loc-default');
+        if ($('set-loc-home')) next.location.home_location = _value('set-loc-home');
+        if ($('set-loc-work')) next.location.work_location = _value('set-loc-work');
+
+        // ui (gui_backend/display_mode/character* 는 클론 보존)
+        next.ui = next.ui || {};
+        if ($('set-ui-width')) next.ui.window_width = _num(_value('set-ui-width'), 1000);
+        if ($('set-ui-height')) next.ui.window_height = _num(_value('set-ui-height'), 700);
+        if ($('set-ui-main-display')) next.ui.main_display = _num(_value('set-ui-main-display'), 0);
+        if ($('set-ui-vis-display')) next.ui.visualize_display = _num(_value('set-ui-vis-display'), 1);
+
+        // agent_fs (AI 읽기 화이트리스트) — UI 에서 편집한 폴더 목록을 그대로 반영.
+        next.agent_fs = next.agent_fs || {};
+        next.agent_fs.allowed_roots = _agentRoots.slice();
+    }
+
+    function _fileOrAuto(v) { return (!v || v === TTS_FILE_AUTO_SENTINEL) ? '' : v; }
+
+    // ─── 현재 캐릭터의 편집 메타 수집 + 변경 여부 판정 ─────────────────────────
+    // 반환: { name, fields, changed } | null. preset.json 저장 + 즉시 적용에 쓴다.
+    function collectCharFields() {
+        var name = ($('set-character') && $('set-character').value) || '';
+        // baseline 이 현재 캐릭터 것이 아니면(아직 선택 이벤트 전 등) 편집으로 보지 않는다.
+        if (!name || !_charBaseline || _charBaseline.name !== name) return null;
+
+        var body = _value('set-char-systemprompt') || '';   // 본문은 trim 금지(서식 보존)
+        var fields = {
+            displayName: (_value('set-char-displayname') || '').trim(),
+            role: (_value('set-char-role') || '').trim(),
+            systemPrompt: body,
+            ttsSystemPrompt: (_value('set-tts-prompt') || '').trim(),
+        };
+        // 본문이 있으면 prompt(이름)는 비워 본문 우선; 없으면 선택된 이름을 유지.
+        fields.prompt = body ? '' : (_value('set-prompt') || '');
+        // ttsModel 은 gpt-sovits 일 때만 의미 — 아니면 preset 의 기존 ttsModel 을 건드리지 않는다.
+        var isSovits = _value('set-tts-type') === 'gpt-sovits';
+        if (isSovits && _value('set-tts-model')) fields.ttsModel = _value('set-tts-model');
+
+        var b = _charBaseline;
+        var changed =
+            fields.displayName !== b.displayName ||
+            fields.role !== b.role ||
+            fields.systemPrompt !== b.systemPrompt ||
+            fields.ttsSystemPrompt !== b.ttsSystemPrompt ||
+            (fields.ttsModel != null && fields.ttsModel !== b.ttsModel);
+        return { name: name, fields: fields, changed: changed };
+    }
+
+    // ─── 저장: 전체 config 에 변경분 머지 → settings_save ────────────────────
+    function save() {
+        var a = api();
+        if (!a || !a.settings_save) { setStatus('저장 API 준비 중…', 'warn'); return; }
+        if (!_fullConfig) { setStatus('먼저 설정을 불러오세요', 'warn'); return; }
+
+        // 받아둔 전체 config 를 복제해 변경분만 덮어쓴다(다른 섹션 보존).
+        var next = JSON.parse(JSON.stringify(_fullConfig));
+        next.llm = next.llm || {};
+        if ($('set-provider')) next.llm.provider = $('set-provider').value;
+        if ($('set-model')) next.llm.model = $('set-model').value.trim();
+        if ($('set-apikey')) next.llm.api_key = $('set-apikey').value;
+        if ($('set-prompt')) next.llm.system_prompt = $('set-prompt').value;
+
+        // 현재 캐릭터의 편집 메타 수집(변경 여부 포함). preset.json 저장 + 즉시 적용에 쓴다.
+        var charEdit = collectCharFields();   // {name, fields, changed} | null
+
+        // 캐릭터(대분류) — ui.character 갱신. 백엔드가 character_applied 와 비교해 묶음을 채운다.
+        var charSel = $('set-character');
+        if (charSel && charSel.value) {
+            next.ui = next.ui || {};
+            var prevChar = next.ui.character;
+            next.ui.character = charSel.value;
+            // 캐릭터를 실제로 바꿨으면 백엔드가 프리셋 값으로 채우도록 character_applied 를 비운다.
+            // (안 바꿨으면 그대로 둬서 사용자 오버라이드 유지. 같은 캐릭터의 프리셋 편집은
+            //  아래 Option A 로 직접 반영하므로 여기서 비우지 않는다 — TTS 수동 선택 보존.)
+            if (prevChar !== charSel.value) next.ui.character_applied = '';
+        }
+
+        // ── 고급 섹션 머지(음성/TTS · 캘린더 · 네이버 · 위치 · UI) ──────────────
+        // next 는 전체 클론이라, 손대지 않는 키(tts.api_url, location.*_lat/_lng,
+        // calendar.default_range_days, naver 상수, ui.gui_backend/display_mode 등)는
+        // 자동 보존된다(Tkinter 의 '나머지 전부 보존' 로직 대체). 모든 변환은 _on_save 와 동일.
+        mergeAdvanced(next);
+
+        // ── Option A: 현재 캐릭터 프리셋을 편집했으면 본문을 config 에 직접 반영 ──────
+        // character_applied 를 비워 재적용시키면 TTS gpt/sovits 수동 선택까지 리셋되므로,
+        // 대신 편집한 시스템 프롬프트 본문을 곧장 llm.system_prompt_text 로 써서 이번 저장의
+        // _initialize_llm 에 바로 먹게 한다(=즉시 적용). preset.json 영속은 아래에서 따로 한다.
+        if (charEdit && charEdit.changed) {
+            next.llm = next.llm || {};
+            if (charEdit.fields.systemPrompt) {
+                next.llm.system_prompt_text = charEdit.fields.systemPrompt;
+            } else {
+                // 본문을 비웠으면 인라인 오버라이드는 항상 제거하고 이름 폴백으로 복귀.
+                // (이름까지 비어 있으면 백엔드가 기본 프롬프트로 폴백 — stale 본문 잔존 방지.)
+                delete next.llm.system_prompt_text;
+                if (charEdit.fields.prompt) next.llm.system_prompt = charEdit.fields.prompt;
+            }
+            // tts.system_prompt 는 mergeAdvanced 가 이미 set-tts-prompt 에서 반영함.
+        }
+
+        // 낙관적으로 로컬 스냅샷을 먼저 갱신 — 저장은 백엔드에서 비동기로 진행되므로(아래),
+        // 곧바로 재조회하면 옛 config 를 읽는 경쟁이 생긴다. 스냅샷을 next 로 두면 재조회 없이도
+        // 다음 저장이 올바른 베이스에서 머지된다.
+        _fullConfig = next;
+
+        setStatus('저장 중…', '');
+
+        function doConfigSave() {
+            return a.settings_save(next).then(function (res) {
+                if (!res || !res.ok) {
+                    setStatus('저장 실패: ' + ((res && res.error) || '알 수 없음'), 'err');
+                    return;
+                }
+                // 백엔드 저장(_on_settings_save)은 TTS/LLM 재초기화를 포함해 수 초 걸릴 수 있고
+                // 백그라운드 스레드에서 돈다. 캐릭터 묶음 반영 결과를 폼에 되비추기 위해
+                // 잠깐 뒤 한 번 재조회한다(경쟁 회피용 지연).
+                setStatus('저장됨 ✓ (적용 중…)', 'ok');
+                setTimeout(function () {
+                    loadAndFill();
+                    setStatus('저장됨 ✓', 'ok');
+                }, 1500);
+            });
+        }
+
+        // 캐릭터 프리셋을 편집했으면 preset.json 을 먼저 디스크에 쓰고, 그 다음 config 저장.
+        // (preset 저장이 실패해도 config 저장은 진행 — 부분 성공 허용, 상태로 경고.)
+        if (charEdit && charEdit.changed && a.settings_save_character) {
+            a.settings_save_character(charEdit.name, charEdit.fields).then(function (r) {
+                if (!r || !r.ok) {
+                    setStatus('캐릭터 프리셋 저장 실패' + ((r && r.error) ? ': ' + r.error : '')
+                              + ' — 설정만 저장합니다', 'warn');
+                } else {
+                    // 디스크 기준값 갱신 → 같은 저장을 또 눌러도 중복 쓰기 안 함.
+                    _charBaseline = {
+                        name: charEdit.name,
+                        displayName: charEdit.fields.displayName,
+                        role: charEdit.fields.role,
+                        systemPrompt: charEdit.fields.systemPrompt,
+                        ttsSystemPrompt: charEdit.fields.ttsSystemPrompt,
+                        ttsModel: (charEdit.fields.ttsModel != null) ? charEdit.fields.ttsModel : _charBaseline.ttsModel,
+                    };
+                }
+                return doConfigSave();
+            }).catch(function () {
+                setStatus('캐릭터 프리셋 저장 오류 — 설정만 저장합니다', 'warn');
+                return doConfigSave();
+            });
+        } else {
+            doConfigSave().catch(function () { setStatus('저장 오류', 'err'); });
+        }
+    }
+
+    // ─── 외부 진입점 ─────────────────────────────────────────────────────────
+    function openSettingsTab() {
+        ensureTab();
+        activate();
+        loadAndFill();
+    }
+    window.openSettingsTab = openSettingsTab;
+
+    // ─── 이벤트 바인딩(패널은 정적이라 DOM 로드 후 한 번) ─────────────────────
+    document.addEventListener('DOMContentLoaded', function () {
+        if ($('settings-save-btn')) $('settings-save-btn').addEventListener('click', save);
+        if ($('set-character')) $('set-character').addEventListener('change', onCharacterChange);
+        if ($('set-prompt')) $('set-prompt').addEventListener('change', refreshPromptPreview);
+        if ($('set-agentfs-add')) $('set-agentfs-add').addEventListener('click', addAgentRoot);
+
+        // 아코디언 헤더: 클릭 시 펼침/접힘(aria-expanded + body[hidden] 토글).
+        var heads = document.querySelectorAll('.settings-acc-head');
+        for (var i = 0; i < heads.length; i++) {
+            heads[i].addEventListener('click', function () {
+                var open = this.getAttribute('aria-expanded') === 'true';
+                this.setAttribute('aria-expanded', open ? 'false' : 'true');
+                var body = $(this.dataset.acc);
+                if (body) body.hidden = open;
+            });
+        }
+
+        // TTS 엔진 변경 → gpt-sovits 전용 행 활성/비활성
+        if ($('set-tts-type')) $('set-tts-type').addEventListener('change', applyTtsTypeGate);
+        // TTS 모델 변경 → gpt/sovits 파일 콤보 재구성(자동/센티넬로 리셋)
+        if ($('set-tts-model')) {
+            $('set-tts-model').addEventListener('change', function () { refreshTtsFiles({}, false); });
+        }
+    });
+})();

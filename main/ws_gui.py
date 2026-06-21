@@ -27,7 +27,6 @@ from typing import Any, Callable, Dict, Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 import uvicorn
 
-from .settings_window import SettingsWindow
 from .webview_gui import JsApi
 
 logger = logging.getLogger(__name__)
@@ -35,10 +34,33 @@ logger = logging.getLogger(__name__)
 WS_HOST = "127.0.0.1"
 WS_PORT = 8137
 
-# WS 로 받는(JS→Py) 메서드 — 나머지(fs/term/open_app/get_map_client_id)는 Node 가 처리.
+# WS 로 받는(JS→Py) fire-and-forget 메서드 — 나머지(fs/term/open_app/get_map_client_id)는 Node 가 처리.
 _WS_INBOUND = {
     "on_ready", "on_send_message", "on_voice_toggle", "on_reset",
     "on_open_bdi_debug", "on_open_settings", "on_exit", "on_toggle_view",
+    # 멀티세션 fire-and-forget(반환 불필요)
+    "set_active_conversation", "archive_conversation",
+}
+
+# 반환값이 필요한 JS→Py 메서드(요청-응답). 설정 탭이 config/캐릭터/프롬프트를 Py 에서
+# 읽어오고 저장한다. reqId 가 붙어 오며, 결과를 {method:'__resp',reqId,result} 로 돌려준다.
+# (Node IPC 로는 처리 불가 — gui.config/CharacterManager/PromptManager/save 콜백이 Py 에 있음.)
+_WS_RETURN = {
+    "settings_get_config", "settings_save", "settings_save_character",
+    "settings_list_characters", "settings_list_prompts", "settings_get_prompt",
+    "settings_list_tts_models", "settings_list_tts_files",
+    # 설정창 'AI 파일 접근' — OS 폴더 선택창(경로 문자열만 반환).
+    "pick_folder",
+    # TTS 학습 탭(요청-응답). 진행은 push(_send)라 여기 없음.
+    "tts_train_validate_dataset", "tts_train_check_env", "tts_train_defaults",
+    "tts_train_start", "tts_train_stop", "tts_train_status", "tts_train_apply",
+    # 캐릭터 생성 탭(요청-응답). 활성화는 콜백, 진행 push 없음.
+    "char_create_validate", "char_import_images", "char_import_ref_audio",
+    "char_create_save", "char_activate",
+    "char_load_examples", "char_save_examples",
+    "bdi_get_state", "bdi_get_last_trace",
+    "create_conversation", "list_conversations",
+    "reopen_conversation", "delete_conversation", "rename_conversation",
 }
 
 
@@ -92,8 +114,11 @@ class JarvisWsGUI:
                 try:
                     while True:
                         msg = await websocket.receive_json()
-                        if msg.get("method") == "__resp":      # JS→Py 요청 응답
+                        if msg.get("method") == "__resp":      # Py→JS 요청에 대한 JS 응답
                             gui._resolve_response(msg.get("reqId"), msg.get("result"))
+                        elif msg.get("reqId") is not None:     # JS→Py 요청(반환값 필요: settings_*)
+                            gui._dispatch_return(
+                                msg.get("method"), msg.get("args", []) or [], msg.get("reqId"))
                         else:
                             gui._dispatch(msg.get("method"), msg.get("args", []) or [])
                 except WebSocketDisconnect:
@@ -134,6 +159,29 @@ class JarvisWsGUI:
         except Exception as e:
             logger.debug("dispatch %s 오류: %s", method, e)
 
+    def _dispatch_return(self, method: Optional[str], args: list, req_id):
+        """반환값이 필요한 JS→Py 요청(settings_*). JsApi 의 해당 메서드를 호출하고
+        결과를 {method:'__resp', reqId, result} 로 렌더러에 돌려준다. JsApi 호출은
+        파일 스캔/저장 콜백을 포함할 수 있어 asyncio 루프를 막지 않도록 스레드에서 실행한다."""
+        def _run():
+            if method not in _WS_RETURN:
+                self._send_payload({"method": "__resp", "reqId": req_id,
+                                    "result": None, "error": "허용되지 않은 메서드: %s" % method})
+                return
+            fn = getattr(self._jsapi, method, None)
+            if fn is None:
+                self._send_payload({"method": "__resp", "reqId": req_id,
+                                    "result": None, "error": "없는 메서드: %s" % method})
+                return
+            try:
+                result = fn(*args)
+                self._send_payload({"method": "__resp", "reqId": req_id, "result": result})
+            except Exception as e:
+                logger.error("dispatch_return %s 오류: %s", method, e)
+                self._send_payload({"method": "__resp", "reqId": req_id,
+                                    "result": None, "error": str(e)})
+        threading.Thread(target=_run, daemon=True).start()
+
     # JsApi 가 기대하는 hook 들
     def _on_webview_ready(self):
         already = self._webview_ready.is_set()
@@ -147,6 +195,10 @@ class JarvisWsGUI:
     # ─── Py→JS 전송 (스레드 안전) ─────────────────────────────────────────────
     def _send(self, fn: str, *args):
         self._send_payload({"fn": fn, "args": list(args)})
+
+    def push_js(self, fn: str, *args):
+        """JarvisWebGUI.push_js 와 동일 시그니처(Py→JS 단방향 푸시). Electron 은 _send 위임."""
+        self._send(fn, *args)
 
     def _send_payload(self, payload: Dict[str, Any]):
         text = json.dumps(payload, ensure_ascii=False)
@@ -201,11 +253,21 @@ class JarvisWsGUI:
         self._send("hideLoadingScreen")
 
     # ─── 메시지 / 상태 API (Py → JS) ──────────────────────────────────────────
-    def add_user_message(self, message: str):
-        self._send("addUserMessage", message)
+    def add_user_message(self, message: str, conversation_id: str = None):
+        self._send("addUserMessage", message, None, conversation_id)
 
-    def add_jarvis_message(self, message: str):
-        self._send("addJarvisMessage", message)
+    def add_jarvis_message(self, message: str, conversation_id: str = None):
+        self._send("addJarvisMessage", message, None, conversation_id)
+
+    # ─── 대화 복원(직전 세션) — 타이핑 없이 즉시 렌더 + 흐린 표시 ──────────────
+    def add_user_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
+        self._send("addUserMessageInstant", message, timestamp, conversation_id)
+
+    def add_jarvis_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
+        self._send("addJarvisMessageInstant", message, timestamp, conversation_id)
+
+    def add_history_divider(self, label: str = "", conversation_id: str = None):
+        self._send("addHistoryDivider", label, conversation_id)
 
     def set_character(self, preset: dict):
         """화면 캐릭터 프리셋 전환(이미지 베이스/이름/표정). preset 은 JSON 직렬화 가능 dict."""
@@ -216,19 +278,36 @@ class JarvisWsGUI:
             return
         self._send("setCharacter", preset)
 
-    def start_jarvis_message_streaming(self):
-        self._streaming_id = str(uuid.uuid4())[:8]
-        self._send("startJarvisStreaming", self._streaming_id)
-
-    def append_to_last_message(self, text: str):
-        if self._streaming_id is None:
+    def bdi_update(self, state: dict):
+        """BDI 상태 변경을 렌더러로 푸시(BDI 탭 라이브 갱신)."""
+        try:
+            json.dumps(state, ensure_ascii=False)   # 직렬화 가능성 사전 검증
+        except Exception as e:
+            logger.warning("bdi_update: state 직렬화 불가 — 무시: %s", e)
             return
-        self._send("appendToStreaming", self._streaming_id, text)
+        self._send("bdiUpdate", state)
 
-    def finish_last_message(self):
-        if self._streaming_id is None:
+    def start_jarvis_message_streaming(self, conversation_id: str = None):
+        if not hasattr(self, "_streaming_ids"):
+            self._streaming_ids = {}
+        msg_id = str(uuid.uuid4())[:8]
+        self._streaming_ids[conversation_id] = msg_id
+        self._streaming_id = msg_id   # 하위호환
+        self._send("startJarvisStreaming", msg_id, conversation_id)
+
+    def append_to_last_message(self, text: str, conversation_id: str = None):
+        mid = getattr(self, "_streaming_ids", {}).get(conversation_id) or self._streaming_id
+        if mid is None:
             return
-        self._send("finishStreaming", self._streaming_id)
+        self._send("appendToStreaming", mid, text, conversation_id)
+
+    def finish_last_message(self, conversation_id: str = None):
+        mid = getattr(self, "_streaming_ids", {}).get(conversation_id) or self._streaming_id
+        if mid is None:
+            return
+        self._send("finishStreaming", mid, conversation_id)
+        if hasattr(self, "_streaming_ids"):
+            self._streaming_ids.pop(conversation_id, None)
         self._streaming_id = None
 
     def set_thinking(self, is_thinking: bool):
@@ -239,9 +318,9 @@ class JarvisWsGUI:
         self.is_listening = is_listening
         self._send("setListening", bool(is_listening))
 
-    def clear_conversation(self):
-        self._send("clearConversation")
-        self.add_jarvis_message("대화가 초기화되었습니다. 무엇을 도와드릴까요?")
+    def clear_conversation(self, conversation_id: str = None):
+        self._send("clearConversation", conversation_id)
+        self.add_jarvis_message("대화가 초기화되었습니다. 무엇을 도와드릴까요?", conversation_id)
 
     # ─── 창 제어 (Electron 이 창을 소유 — 통합은 phase 6) ──────────────────────
     def close(self):
@@ -254,16 +333,7 @@ class JarvisWsGUI:
     def show_main(self):
         self._send("jarvisShow")
 
-    # ─── 설정 창 / 콜백 ────────────────────────────────────────────────────────
-    def open_settings_window(self, current_config: Dict[str, Any],
-                             on_save: Callable[[Dict[str, Any]], None]):
-        def _open():
-            try:
-                SettingsWindow(self.root, current_config, on_save)
-            except Exception as e:
-                logger.error("설정 창 오류: %s", e)
-        self.run_on_tk_thread(_open)
-
+    # ─── 콜백 ──────────────────────────────────────────────────────────────────
     def register_callback(self, event: str, callback: Callable):
         self.callbacks[event] = callback
 
