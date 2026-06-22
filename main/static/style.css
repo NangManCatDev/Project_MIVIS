@@ -1519,6 +1519,65 @@ body.single-on .single-only { display: inline-block; }
 .agent-ev-medium { border-left-color: var(--teal); }
 .agent-ev-low { border-left-color: var(--teal-dim); color: var(--text-dim); }
 
+/* ─── FILE AGENT: 상단 파일 트리/내용 뷰어 + 하단 활동 패널 ─── */
+.agentfiles-pane { gap: 0.4rem; padding-top: 0.45rem; }
+.agentfiles-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.3rem 0.4rem;
+}
+.agentfiles-addr {
+    flex: 1;
+    min-width: 0;
+    background: rgba(3, 12, 18, 0.6);
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    color: var(--teal);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    padding: 0.25rem 0.5rem;
+}
+.agentfiles-viewer {
+    flex: 1.6 1 0;
+    min-height: 0;
+    overflow: auto;
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    background: rgba(3, 12, 18, 0.55);
+    padding: 0.5rem 0.7rem;
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    line-height: 1.55;
+}
+.agentfiles-viewer::-webkit-scrollbar { width: 6px; }
+.agentfiles-viewer::-webkit-scrollbar-thumb { background: var(--teal-dim); border-radius: 3px; }
+.agentfiles-empty { color: var(--text-dim); padding: 1rem 0.2rem; }
+
+/* 디렉터리 트리 */
+.agentfiles-node { display: flex; align-items: center; gap: 0.45rem; padding: 0.12rem 0.2rem; }
+.agentfiles-node.is-dir .agentfiles-node-name { color: var(--teal); }
+.agentfiles-node.is-file .agentfiles-node-name { color: var(--text-body); }
+.agentfiles-node-icon { flex: none; }
+.agentfiles-node-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agentfiles-node-size { flex: none; color: var(--text-dim); font-size: 0.66rem; }
+
+/* 파일 내용(줄 단위 타이핑) */
+.agentfiles-content { display: flex; flex-direction: column; }
+.agentfiles-line { display: flex; gap: 0.6rem; padding: 0 0.15rem; border-radius: 2px; }
+.agentfiles-ln { flex: none; width: 2.6rem; text-align: right; color: var(--teal-dim); user-select: none; }
+.agentfiles-lt { flex: 1; min-width: 0; color: var(--text-body); white-space: pre-wrap; word-break: break-word; }
+.agentfiles-line.hl { background: rgba(255, 107, 157, 0.1); }
+.agentfiles-line.hl .agentfiles-lt { color: var(--text-h1); }
+.agentfiles-line.hl .agentfiles-ln { color: var(--pink); }
+.agentfiles-more { color: var(--text-dim); padding: 0.3rem 0.2rem; }
+
+/* 활동 로그 한 줄(아이콘 + 텍스트) — 파일/웹 공용 step */
+.agent-act-step { display: flex; gap: 0.45rem; align-items: baseline; color: var(--teal); }
+.agent-act-icon { flex: none; }
+.agent-act-text { flex: 1; min-width: 0; word-break: break-word; }
+
 /* EDU 모드: 탭/페인 숨기고 iframe 풀폭 */
 body.mode-edu #shell-tabs,
 body.mode-edu #panes { display: none !important; }

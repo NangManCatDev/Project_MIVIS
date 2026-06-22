@@ -8,9 +8,45 @@ import json
 
 logger = logging.getLogger(__name__)
 
-# 대화 기록(conversation_history) 보관 상한. API 전송은 이미 [-10:]로 제한되지만, 리스트
-# 자체는 트림이 없어 긴 세션에서 무한 적재(메모리 누수)됐다. 오래된 것부터 버려 RAM 을 막는다.
+# 대화 기록(conversation_history) 보관 상한. 리스트 자체는 이 개수까지만 적재(메모리 누수 방지).
+# 오래된 것부터 버린다. 실제 API 전송 범위는 아래 토큰 예산(_recent_within_budget)이 정한다.
 _MAX_HISTORY_MESSAGES = 40
+
+# API 전송용 '최근 대화' 토큰 예산. 과거엔 개수 기준 [-10:] 으로 잘랐는데, 개수는 토큰을
+# 무시해 (짧은 잡담 10개=수백토큰 / 파일 인용 10개=수천토큰) 컨텍스트가 들쭉날쭉했다.
+# 토큰 예산으로 바꿔, 짧은 대화는 더 많이·긴 대화는 알아서 줄어들게 한다. few-shot 은
+# 이 예산과 별개(항상 고정 주입). 길어지는 대화의 '관련 과거 검색'은 추후 벡터 RAG 로(설계만 보류).
+_RECENT_TOKEN_BUDGET = 6000
+
+
+def _approx_tokens(text) -> int:
+    """대략적 토큰 수. tiktoken 이 있으면 정확히, 없으면 글자수 기반 근사(영문~4자/토큰,
+    한글~1.5자/토큰 혼재를 보수적으로 2자/토큰으로 잡는다)."""
+    s = str(text or "")
+    try:
+        import tiktoken
+        # 모델별 인코딩을 매번 찾으면 느리므로 범용 cl100k_base 로 근사(충분히 정확).
+        enc = tiktoken.get_encoding("cl100k_base")
+        return len(enc.encode(s))
+    except Exception:
+        return max(1, len(s) // 2)
+
+
+def _recent_within_budget(hist: list, budget: int = _RECENT_TOKEN_BUDGET) -> list:
+    """history 의 뒤(최근)에서부터 토큰 예산 안에 들어오는 메시지들만 시간순으로 반환.
+    개수 기준 [-10:] 을 대체한다. 최소 1개(가장 최근)는 예산을 넘더라도 보장한다."""
+    if not hist:
+        return []
+    picked = []
+    used = 0
+    for msg in reversed(hist):
+        t = _approx_tokens(msg.get("content"))   # 실제(근사) 토큰 — 클램프하지 않는다(예산 우회 방지)
+        if picked and used + t > budget:    # 최소 1개는 무조건 포함(picked 비었으면 통과)
+            break
+        picked.append(msg)
+        used += t
+    picked.reverse()                        # 다시 시간순
+    return picked
 
 
 class LLMClient:
@@ -202,7 +238,7 @@ class OpenAILLMClient(LLMClient):
             # API 호출
             messages = [{"role": "system", "content": self.system_prompt}]
             messages.extend(self.few_shot)                     # 고정 few-shot(말투 샘플)
-            messages.extend(self.conversation_history[-10:])  # 최근 10개만 사용
+            messages.extend(_recent_within_budget(self.conversation_history))  # 토큰 예산 내 최근 대화
 
             # Function Calling 지원
             tools = None
@@ -269,7 +305,7 @@ class OpenAILLMClient(LLMClient):
             # API 호출
             messages = [{"role": "system", "content": self._effective_system_prompt(system_suffix)}]
             messages.extend(self.few_shot)                     # 고정 few-shot(말투 샘플)
-            messages.extend(hist[-10:])                        # 이 세션 최근 10개만 사용
+            messages.extend(_recent_within_budget(hist))       # 이 세션 토큰 예산 내 최근 대화
 
             # Function Calling 지원
             tools = None
@@ -398,7 +434,7 @@ class AnthropicLLMClient(LLMClient):
             
             # 메시지 포맷 변환 (고정 few-shot 을 실제 대화 앞에 둔다)
             messages = list(self.few_shot)
-            for msg in self.conversation_history[-10:]:  # 최근 10개만 사용
+            for msg in _recent_within_budget(self.conversation_history):  # 토큰 예산 내 최근 대화
                 messages.append({
                     "role": msg["role"],
                     "content": msg["content"]
@@ -477,7 +513,7 @@ class AnthropicLLMClient(LLMClient):
 
             # 메시지 포맷 변환 (고정 few-shot 을 실제 대화 앞에 둔다)
             messages = list(self.few_shot)
-            for msg in hist[-10:]:  # 이 세션 최근 10개만 사용
+            for msg in _recent_within_budget(hist):  # 이 세션 토큰 예산 내 최근 대화
                 messages.append({
                     "role": msg["role"],
                     "content": msg["content"]

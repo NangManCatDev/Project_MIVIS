@@ -152,6 +152,22 @@ def _safe_resolve(path: str, roots: List[Path]) -> Optional[Path]:
             return None
         return rp if _under_any_root(rp, roots) else None
 
+    # 상대경로의 첫 세그먼트가 '루트 이름'과 같으면 그 루트로 해석한다.
+    # (list_directory 가 루트를 '<루트이름>/...' 형식으로 보여주므로, LLM 이 본 그대로
+    #  list_directory("Neo4j_lee") / read_file("Neo4j_lee/README.md") 로 호출한다.
+    #  이 분기가 없으면 루트이름이 'root/루트이름' 으로 또 결합돼 '경로 없음'이 됐다.)
+    parts = p.parts
+    if parts:
+        head = parts[0]
+        for root in roots:
+            if (root.name or str(root)) == head:
+                rest = Path(*parts[1:]) if len(parts) > 1 else None
+                try:
+                    rp = (root / rest).resolve() if rest is not None else root.resolve()
+                except Exception:
+                    break
+                return rp if _under_any_root(rp, roots) else None
+
     # 상대경로: 루트가 여럿이므로 각 루트 기준으로 해석해 본다. 실재하는 첫 후보 우선,
     # 없으면 첫 루트 기준 후보(파일 없음 메시지를 내기 위해). 어느 쪽이든 루트 하위 검사는 통과해야.
     fallback: Optional[Path] = None
@@ -191,17 +207,42 @@ def _list_roots(roots: List[Path]) -> str:
     return "\n".join(lines)
 
 
-def list_directory(path: str = "", app=None) -> str:
+def _push(gui, fn: str, payload) -> None:
+    """파일 에이전트 워크스페이스(agent_files.js)로 시각화 이벤트 단방향 푸시.
+    push_js(webview/ws 공용) 우선, 없으면 _send(ws) 폴백. 둘 다 없으면 조용히 무시
+    (시각화는 부가기능 — 읽기 동작·반환값엔 전혀 영향 없음)."""
+    if gui is None:
+        return
+    try:
+        if hasattr(gui, "push_js"):
+            gui.push_js(fn, payload)
+        elif hasattr(gui, "_send"):
+            gui._send(fn, payload)
+    except Exception:
+        pass
+
+
+def list_directory(path: str = "", app=None, gui=None) -> str:
     """허용된 읽기 폴더(화이트리스트) 안 디렉터리 목록. 화이트리스트 밖은 접근 불가.
-    path 가 비면 허용 루트 목록을 보여준다(루트가 여럿일 수 있으므로)."""
+    path 가 비면 허용 루트 목록을 보여준다(루트가 여럿일 수 있으므로).
+    gui 가 주어지면 파일 에이전트 탭에 목록을 시각화 푸시(반환 텍스트는 그대로)."""
     roots = _allowed_roots(app)
     if not str(path).strip() or str(path).strip() in (".", "/"):
+        # 루트 목록 자체도 트리로 보여준다(각 루트를 폴더로 표시).
+        _push(gui, "agentFileList", {
+            "label": "(읽기 허용 폴더 목록)",
+            "entries": [{"name": (r.name or str(r)), "type": "dir"} for r in roots],
+        })
         return _list_roots(roots)
     rp = _safe_resolve(path, roots)
     if rp is None:
+        _push(gui, "agentFileRead", {"label": str(path), "denied": True,
+                                     "content": "허용된 읽기 폴더 바깥 — 접근 거부."})
         return ("거부됨: 허용된 읽기 폴더(화이트리스트) 바깥은 접근할 수 없습니다. "
                 "list_directory() 를 인자 없이 호출하면 허용 폴더 목록을 볼 수 있습니다.")
     if _is_denied(rp):                       # 자격증명 폴더(.ssh 등) 자체를 list 하려는 경우
+        _push(gui, "agentFileRead", {"label": _root_label(rp, roots), "denied": True,
+                                     "content": "자격증명·키 폴더 — 목록 거부."})
         return "거부됨: 자격증명·키 폴더는 목록을 볼 수 없습니다(코드로 고정된 금지선)."
     if not rp.exists():
         return f"경로가 없습니다: {path}"
@@ -209,6 +250,7 @@ def list_directory(path: str = "", app=None) -> str:
         return f"디렉터리가 아닙니다: {path}"
     try:
         rows: List[str] = []
+        entries: List[dict] = []             # 시각화용 구조화 목록
         hidden = 0                           # deny-list 로 숨긴 항목 수(투명성: 끝에 알림)
         for child in sorted(rp.iterdir(), key=lambda c: (c.is_file(), c.name.lower())):
             if len(rows) >= _MAX_LIST:
@@ -220,27 +262,36 @@ def list_directory(path: str = "", app=None) -> str:
                     continue
                 if child.is_dir():
                     rows.append(f"[DIR]  {child.name}/")
+                    entries.append({"name": child.name, "type": "dir"})
                 else:
-                    rows.append(f"[FILE] {child.name} ({child.stat().st_size} bytes)")
+                    sz = child.stat().st_size
+                    rows.append(f"[FILE] {child.name} ({sz} bytes)")
+                    entries.append({"name": child.name, "type": "file", "size": sz})
             except OSError:
                 continue
         header = _root_label(rp, roots)
         body = "\n".join(rows) if rows else "(빈 폴더)"
         if hidden:
             body += f"\n(자격증명·키로 분류된 항목 {hidden}개는 숨겨짐 — 읽을 수 없음)"
+        _push(gui, "agentFileList", {"label": header.rstrip("/"), "entries": entries})
         return header + "\n" + body
     except Exception as e:
         return f"오류: {e}"
 
 
-def read_file(path: str, app=None) -> str:
-    """허용된 읽기 폴더(화이트리스트) 안 텍스트 파일 읽기(읽기 전용). 화이트리스트 밖은 접근 불가."""
+def read_file(path: str, app=None, gui=None) -> str:
+    """허용된 읽기 폴더(화이트리스트) 안 텍스트 파일 읽기(읽기 전용). 화이트리스트 밖은 접근 불가.
+    gui 가 주어지면 파일 에이전트 탭에 내용을 시각화 푸시(반환 텍스트는 그대로)."""
     roots = _allowed_roots(app)
     rp = _safe_resolve(path, roots)
     if rp is None:
+        _push(gui, "agentFileRead", {"label": str(path), "denied": True,
+                                     "content": "허용된 읽기 폴더 바깥 — 접근 거부."})
         return ("거부됨: 허용된 읽기 폴더(화이트리스트) 바깥은 접근할 수 없습니다. "
                 "list_directory() 를 인자 없이 호출하면 허용 폴더 목록을 볼 수 있습니다.")
     if _is_denied(rp):
+        _push(gui, "agentFileRead", {"label": _root_label(rp, roots), "denied": True,
+                                     "content": "자격증명·키 파일 — 읽기 거부."})
         return ("거부됨: 자격증명·키로 분류되는 파일(API 키·인증서·SSH 키 등)은 "
                 "화이트리스트 안이라도 읽을 수 없습니다(코드로 고정된 금지선).")
     if not rp.exists():
@@ -251,7 +302,9 @@ def read_file(path: str, app=None) -> str:
         size = rp.stat().st_size
         if size > _MAX_READ_BYTES:
             return f"파일이 너무 큽니다 ({size / 1048576:.1f}MB). 1MB 이하만 읽을 수 있습니다."
-        return rp.read_text(encoding="utf-8", errors="replace")
+        content = rp.read_text(encoding="utf-8", errors="replace")
+        _push(gui, "agentFileRead", {"label": _root_label(rp, roots), "content": content})
+        return content
     except Exception as e:
         return f"오류: {e}"
 
@@ -270,11 +323,12 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
 
     # LLM 은 app 인자를 모르므로 app 을 바인딩한 클로저로 등록한다(허용 루트는 호출 시점에
     # config 에서 다시 읽힌다 → 설정창에서 폴더를 추가/삭제하면 재시작 없이 반영).
+    # gui 는 호출 시점에 app.gui 에서 얻어 파일 에이전트 탭에 진행을 시각화 푸시한다.
     def _list_directory(path: str = "") -> str:
-        return list_directory(path, app=app)
+        return list_directory(path, app=app, gui=getattr(app, "gui", None))
 
     def _read_file(path: str) -> str:
-        return read_file(path, app=app)
+        return read_file(path, app=app, gui=getattr(app, "gui", None))
 
     llm_client.register_function(
         name="list_directory",
@@ -412,6 +466,32 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         return (f"{len(norm)}개 문장을 화면에서 강조 표시했습니다(중요도별 색). "
                 "이 문장들을 근거로 결론을 설명하세요.")
 
+    def highlight_file_evidence(items=None) -> str:
+        """read_file 로 읽은 파일에서 '결론의 근거'가 되는 핵심 줄만 파일 에이전트 탭에서
+        강조 표시한다(시각 전용). 화면이 그 줄로 스크롤되며 색으로 표시된다 — 파일을 바꾸지 않는다."""
+        gui = _gui()
+        if gui is None:
+            return "강조 표시를 사용할 수 없습니다(렌더러 미연결)."
+        if not isinstance(items, list):
+            return "items 는 [{quote}] 형식의 배열이어야 합니다."
+        norm = []
+        for it in items[:12]:                       # 과도한 강조 방지: 최대 12개
+            if not isinstance(it, dict):
+                continue
+            quote = str(it.get("quote") or it.get("text") or "").strip()
+            if quote:
+                norm.append({"quote": quote[:600]})
+            elif it.get("line") is not None:        # 줄 번호로도 지정 가능(보조)
+                try:
+                    norm.append({"line": int(it["line"])})
+                except (TypeError, ValueError):
+                    continue
+        if not norm:
+            return "강조할 근거가 없습니다. quote 는 read_file 이 돌려준 파일 원문 그대로 인용하세요."
+        _push(gui, "agentFileHighlight", norm)
+        return (f"{len(norm)}곳을 파일 화면에서 강조 표시했습니다. "
+                "이 부분을 근거로 결론을 설명하세요.")
+
     llm_client.register_function(
         name="open_web_page",
         description=(
@@ -481,6 +561,36 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         },
         func=highlight_evidence,
     )
+    llm_client.register_function(
+        name="highlight_file_evidence",
+        description=(
+            "read_file 로 파일을 읽은 뒤, 결론·요약의 '근거'가 되는 핵심 줄만 파일 에이전트 탭에서 "
+            "강조 표시한다. 화면이 그 줄로 스크롤되며 색으로 강조되어 사용자가 근거를 눈으로 따라갈 수 있다. "
+            "규칙: (1) quote 는 read_file 이 돌려준 파일 원문에서 '그대로' 인용한다(요약·변형 금지 — "
+            "안 그러면 화면에서 못 찾는다). 한 줄(또는 한 줄의 일부)을 그대로 옮긴다. "
+            "(2) 핵심만 — 결론에 직접 영향을 주는 줄 위주로 소수만(보통 2~6개). 전체/과도한 강조 금지. "
+            "(3) 강조한 줄과 최종 결론은 반드시 연결되어야 한다."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "강조할 근거 줄 목록(핵심만, 보통 2~6개).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "quote": {"type": "string",
+                                      "description": "파일 원문에서 그대로 인용한 핵심 줄(또는 그 일부)."},
+                        },
+                        "required": ["quote"],
+                    },
+                }
+            },
+            "required": ["items"],
+        },
+        func=highlight_file_evidence,
+    )
 
     llm_client.register_function(
         name="play_youtube",
@@ -500,7 +610,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         func=play_youtube,
     )
 
-    registered = ["list_directory", "read_file",
+    registered = ["list_directory", "read_file", "highlight_file_evidence",
                   "open_web_page", "navigate_web_page", "read_web_page",
                   "highlight_evidence", "play_youtube"]
     logger.info("에이전트 도구 등록(읽기전용 화이트리스트 루트=%s + 격리 브라우저): %s",
