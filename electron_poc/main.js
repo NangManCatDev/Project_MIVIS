@@ -27,7 +27,12 @@ const WINDOWED = PROBE || process.argv.includes('--windowed');   // 그 외엔 �
 //   - STATIC: 동봉된 static (files 에 ../main/static 을 main/static 으로 넣음 → __dirname/main/static)
 //   - 백엔드: resources/backend/JarvisBackend/JarvisBackend.exe (spawn)
 //   - config.json: 백엔드 exe 폴더(backend dir)에서 backend.py 가 로드 → 그쪽 기준.
-const PACKAGED = app.isPackaged;
+//
+// 주의: app.isPackaged 는 모듈 로드 시점에 쓰지 않는다 — run.py 가 ELECTRON_RUN_AS_NODE
+// 로 electron 을 띄우는 경로/일부 상황에서 require('electron') 의 app 이 undefined 라
+// 'Cannot read properties of undefined' 로 죽는다. 대신 __dirname 에 app.asar 가 들어있는지로
+// packaged 를 판별한다(패키징되면 main.js 는 .../resources/app.asar/ 안에서 로드됨).
+const PACKAGED = __dirname.includes('app.asar') || /[\\/]resources[\\/]app([\\/]|$)/.test(__dirname);
 const BACKEND_DIR = PACKAGED
   ? path.join(process.resourcesPath, 'backend', 'JarvisBackend')
   : __dirname;   // dev: backend.py 가 electron_poc/ 에 있음
