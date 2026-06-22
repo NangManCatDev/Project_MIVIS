@@ -58,7 +58,7 @@ _WS_RETURN = {
     "char_create_validate", "char_import_images", "char_import_ref_audio",
     "char_create_save", "char_activate",
     "char_load_examples", "char_save_examples",
-    "bdi_get_state", "bdi_get_last_trace",
+    "bdi_get_state", "bdi_get_last_trace", "bdi_save_beliefs",
     "create_conversation", "list_conversations",
     "reopen_conversation", "delete_conversation", "rename_conversation",
 }

@@ -209,6 +209,16 @@ class JsApi:
             logger.error("bdi_get_last_trace 오류: %s", e)
             return {"ok": False, "error": str(e), "trace": {}}
 
+    def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> dict:
+        """BDI 탭에서 메모리(belief) 카드를 편집/추가/삭제한 결과를 저장(요청-응답).
+        facts = [{text, category, source}] 전체 목록."""
+        try:
+            cb = self._gui.callbacks.get("bdi_save_beliefs")
+            return cb(conversation_id, facts) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("bdi_save_beliefs 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     # ─── 멀티세션 대화 브리지 ─────────────────────────────────────────────────
     def create_conversation(self, title: str = None) -> dict:
         """새 대화 생성 → {ok, id, title}. 새 탭이 이 id 로 세션을 연다."""

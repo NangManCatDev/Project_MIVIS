@@ -26,6 +26,25 @@
     var _cid = null;          // 현재 BDI 탭이 보고 있는 세션(null=활성). 무대 🧠 버튼이 pane 별로 넘긴다.
     var _returnPane = 'pane-shell';   // BDI 를 연 직전의 채팅 pane — '← 채팅' 으로 여기로 복귀.
 
+    // ── 메모리(belief) 카드 편집 상태 ──
+    // _facts: 화면이 들고 있는 작업본([{text,category,source}]). 저장 누르면 백엔드로 통째 전송.
+    // 카테고리는 BDI 정합적(장기/단기/관계도/목표/에피소드). 'all'=필터 없음.
+    var _facts = [];
+    var _filter = 'all';
+    var _memCid = null;       // 현재 메모리를 불러온 세션(저장 시 이 cid 로 보냄).
+    var _dirty = false;       // 편집 중(저장 전) — 라이브 푸시가 작업본을 덮지 않게 가드.
+    var CATS = [
+        { key: 'long', label: '장기 기억' },
+        { key: 'short', label: '단기 기억' },
+        { key: 'relation', label: '관계도' },
+        { key: 'goal', label: '목표' },
+        { key: 'episode', label: '에피소드' },
+    ];
+    function catLabel(k) {
+        for (var i = 0; i < CATS.length; i++) if (CATS[i].key === k) return CATS[i].label;
+        return k;
+    }
+
     // 처리 흐름 다이어그램용 — app.py TRACE_STAGES 와 같은 순서/이름.
     // 노드는 항상 이 순서로 그리고, 이번 턴에 실제 발생한 단계만 활성 표시(나머지는 흐릿).
     var STAGES = ['receive', 'belief_load', 'llm_call', 'stream',
@@ -117,49 +136,188 @@
     // ─── 렌더링 ──────────────────────────────────────────────────────────────
     function renderState(state) {
         state = state || {};
-        // Belief
-        var ul = $('bdi-beliefs');
-        if (ul) {
-            ul.innerHTML = '';
-            var beliefs = state.beliefs || {};
-            var facts = beliefs.facts || [];
-            if (!facts.length) {
-                var li = document.createElement('li');
-                li.className = 'bdi-empty';
-                li.textContent = '아직 파악한 사실이 없습니다. 대화를 나누면 채워집니다.';
-                ul.appendChild(li);
-            } else {
-                facts.forEach(function (f) {
-                    var li = document.createElement('li');
-                    li.textContent = f;
-                    ul.appendChild(li);
-                });
-            }
-            var meta = $('bdi-beliefs-meta');
-            if (meta) {
-                meta.textContent = beliefs.updated_at
-                    ? ('갱신: ' + beliefs.updated_at + (beliefs.turn ? ' · ' + beliefs.turn + '턴' : ''))
-                    : '';
-            }
+        // Belief(메모리) — 카드 UI 로. facts 는 [{text,category,source}] (백엔드가 정규화해 보냄).
+        var beliefs = state.beliefs || {};
+        _memCid = state.conversation_id || _cid || null;
+        // 라이브 푸시로 갱신될 때, 사용자가 편집 중인 작업본을 함부로 덮지 않는다:
+        // 현재 화면 _facts 와 들어온 facts 가 다를 때만 새로 로드(초기/세션전환/실제 변경).
+        var incoming = (beliefs.facts || []).map(function (f) {
+            return { text: String(f.text || ''), category: f.category || 'long', source: f.source || 'ai' };
+        });
+        if (!_dirty) _facts = incoming;       // 편집 중이 아니면 최신으로 동기화
+        renderMemory();
+        var meta = $('bdi-beliefs-meta');
+        if (meta) {
+            meta.textContent = beliefs.updated_at
+                ? ('갱신: ' + beliefs.updated_at + (beliefs.turn ? ' · ' + beliefs.turn + '턴' : ''))
+                : '';
         }
-        // Desire (mode)
-        if ($('bdi-mode')) $('bdi-mode').textContent = state.mode || '(미설정)';
-        // Intention (last decision)
+        // Desire — 추출된 사용자 목표(items) + 모드. 목표가 핵심, 모드는 보조 표시.
+        var dmode = $('bdi-mode');
+        if (dmode) {
+            var items = (state.desires && state.desires.items) || [];
+            dmode.innerHTML = '';
+            if (items.length) {
+                items.forEach(function (d) {
+                    var li = _mk('div', 'bdi-desire-item', '• ' + (d.text || ''));
+                    dmode.appendChild(li);
+                });
+            } else {
+                dmode.appendChild(_mk('div', 'bdi-empty', '아직 파악한 목표가 없습니다. 대화를 나누면 채워집니다.'));
+            }
+            // 모드는 작게 보조 표기
+            dmode.appendChild(_mk('div', 'bdi-desire-mode', '모드: ' + (state.mode || '미설정')));
+        }
+        // Intention — AI 가 다음에 할 행동(action/reason) + 보조로 능동발화 결정(last_decision).
         var dec = $('bdi-decision');
         if (dec) {
-            var d = state.last_decision;
-            if (!d) {
-                dec.textContent = '(아직 발화 결정 없음)';
+            dec.innerHTML = '';
+            var intent = state.intention || {};
+            if (intent.action) {
+                var act = _mk('div', 'bdi-intent-action', '→ ' + intent.action);
+                dec.appendChild(act);
+                if (intent.reason) dec.appendChild(_mk('div', 'bdi-intent-reason', '근거: ' + intent.reason));
+                if (intent.proactive) dec.appendChild(_mk('div', 'bdi-intent-proactive', '⚡ 먼저 말 걸 행동'));
             } else {
+                dec.appendChild(_mk('div', 'bdi-empty', '아직 정해진 다음 행동이 없습니다. 대화를 나누면 채워집니다.'));
+            }
+            // 능동발화 결정(있으면 보조 표기)
+            var d = state.last_decision;
+            if (d) {
                 var parts = [];
                 if (d.trigger_type) parts.push('유형: ' + d.trigger_type);
                 if (d.priority) parts.push('우선도: ' + d.priority);
                 if (d.result) parts.push('결과: ' + d.result);
-                dec.textContent = parts.join(' · ') + (d.content ? '\n“' + d.content + '”' : '');
+                var dd = _mk('div', 'bdi-intent-decision',
+                    '능동발화: ' + parts.join(' · ') + (d.content ? ' — “' + d.content + '”' : ''));
+                dec.appendChild(dd);
             }
         }
         // 실효 프롬프트
         if ($('bdi-effective-prompt')) $('bdi-effective-prompt').value = state.effective_prompt || '';
+    }
+
+    // ── 메모리(belief) 카드 렌더 + 편집/추가/삭제/저장 ──────────────────────────
+    function _mk(tag, cls, text) {
+        var e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text != null) e.textContent = text;
+        return e;
+    }
+
+    function renderMemory() {
+        var box = $('bdi-beliefs');
+        if (!box) return;
+        box.innerHTML = '';
+
+        // 카테고리 필터 칩(전체 + 각 카테고리). 개수도 함께 표시.
+        var chips = _mk('div', 'mem-chips');
+        var counts = { all: _facts.length };
+        _facts.forEach(function (f) { counts[f.category] = (counts[f.category] || 0) + 1; });
+        function chip(key, label) {
+            var c = _mk('button', 'mem-chip' + (_filter === key ? ' active' : ''),
+                        label + ' ' + (counts[key] || 0));
+            c.addEventListener('click', function () { _filter = key; renderMemory(); });
+            return c;
+        }
+        chips.appendChild(chip('all', '전체'));
+        CATS.forEach(function (c) { chips.appendChild(chip(c.key, c.label)); });
+        box.appendChild(chips);
+
+        // 카드 목록(필터 적용). 인덱스는 _facts 기준으로 유지(편집/삭제 정확성).
+        var list = _mk('div', 'mem-list');
+        var shown = 0;
+        _facts.forEach(function (f, idx) {
+            if (_filter !== 'all' && f.category !== _filter) return;
+            shown++;
+            list.appendChild(memCard(f, idx));
+        });
+        if (!shown) {
+            list.appendChild(_mk('div', 'bdi-empty',
+                _facts.length ? '이 카테고리에 항목이 없습니다.'
+                              : '아직 저장된 메모리가 없습니다. 대화로 쌓이거나 ＋추가로 직접 넣으세요.'));
+        }
+        box.appendChild(list);
+
+        // 하단 액션(추가 / 저장). 저장은 dirty 일 때만 강조.
+        var actions = _mk('div', 'mem-actions');
+        var addBtn = _mk('button', 'mem-btn', '＋ 추가');
+        addBtn.addEventListener('click', addMemory);
+        var saveBtn = _mk('button', 'mem-btn mem-save' + (_dirty ? ' dirty' : ''),
+                          _dirty ? '저장 *' : '저장');
+        saveBtn.addEventListener('click', saveMemory);
+        actions.appendChild(addBtn);
+        actions.appendChild(saveBtn);
+        box.appendChild(actions);
+    }
+
+    function memCard(f, idx) {
+        var card = _mk('div', 'mem-card');
+
+        // 카테고리 선택 + source 배지
+        var head = _mk('div', 'mem-card-head');
+        var sel = _mk('select', 'mem-cat');
+        CATS.forEach(function (c) {
+            var o = _mk('option', null, c.label); o.value = c.key;
+            if (c.key === f.category) o.selected = true;
+            sel.appendChild(o);
+        });
+        sel.addEventListener('change', function () {
+            _facts[idx].category = sel.value; _dirty = true; renderMemory();
+        });
+        head.appendChild(sel);
+        head.appendChild(_mk('span', 'mem-src ' + (f.source === 'manual' ? 'manual' : 'ai'),
+                             f.source === 'manual' ? '직접' : 'AI'));
+        var del = _mk('button', 'mem-del', '삭제');
+        del.addEventListener('click', function () {
+            _facts.splice(idx, 1); _dirty = true; renderMemory();
+        });
+        head.appendChild(del);
+        card.appendChild(head);
+
+        // 본문(편집 가능). blur 시 작업본에 반영.
+        var ta = _mk('textarea', 'mem-text');
+        ta.value = f.text;
+        ta.rows = 2;
+        ta.addEventListener('input', function () { _facts[idx].text = ta.value; _dirty = true; });
+        card.appendChild(ta);
+        return card;
+    }
+
+    function addMemory() {
+        // 현재 필터가 특정 카테고리면 그 카테고리로, 아니면 long(장기) 기본.
+        var cat = (_filter !== 'all') ? _filter : 'long';
+        _facts.push({ text: '', category: cat, source: 'manual' });
+        _dirty = true;
+        renderMemory();
+        // 새 카드의 textarea 에 포커스
+        var tas = document.querySelectorAll('#bdi-beliefs .mem-text');
+        if (tas.length) tas[tas.length - 1].focus();
+    }
+
+    function saveMemory() {
+        var a = api();
+        if (!a || !a.bdi_save_beliefs) { setStatus('저장 API 준비 중…', 'warn'); return; }
+        // 빈 text 카드는 저장에서 제외(정리).
+        var payload = _facts.filter(function (f) { return (f.text || '').trim(); })
+                            .map(function (f) {
+                                return { text: f.text.trim(), category: f.category, source: f.source };
+                            });
+        setStatus('저장 중…', '');
+        a.bdi_save_beliefs(_memCid, payload).then(function (res) {
+            if (!res || !res.ok) {
+                setStatus('저장 실패: ' + ((res && res.error) || '알 수 없음'), 'err');
+                return;
+            }
+            _dirty = false;
+            // 백엔드가 정규화/source=manual 반영한 최종본으로 동기화.
+            var b = res.beliefs || {};
+            _facts = (b.facts || []).map(function (f) {
+                return { text: String(f.text || ''), category: f.category || 'long', source: f.source || 'manual' };
+            });
+            renderMemory();
+            setStatus('저장됨 ✓', 'ok');
+        }).catch(function (e) { setStatus('저장 오류: ' + e, 'err'); });
     }
 
     var SVGNS = 'http://www.w3.org/2000/svg';

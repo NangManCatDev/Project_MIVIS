@@ -2304,6 +2304,122 @@ body.mode-edu #bottom-dock { display: none; }
     white-space: pre-wrap;
     color: var(--text-bright, #cfeeea);
 }
+/* Desire — 추출된 사용자 목표 항목 + 보조 모드 표기 */
+.bdi-desire-item {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    color: var(--text-bright, #cfeeea);
+    padding: 0.15rem 0;
+}
+.bdi-desire-mode {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--text-dim);
+    margin-top: 0.4rem;
+}
+/* Intention — AI 가 다음에 할 행동(action) + 근거 + 능동발화 보조 표기 */
+.bdi-intent-action {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    color: var(--teal);
+}
+.bdi-intent-reason {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-dim);
+    margin-top: 0.2rem;
+}
+.bdi-intent-proactive {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    color: var(--s-init, #f0c278);
+    margin-top: 0.25rem;
+}
+.bdi-intent-decision {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--text-dim);
+    margin-top: 0.45rem;
+    border-top: 1px solid var(--glass-bdr);
+    padding-top: 0.35rem;
+}
+
+/* ── 메모리(belief) 카드 UI — 카테고리 칩 + 편집 카드 + 추가/저장 ── */
+.bdi-memory { display: flex; flex-direction: column; gap: 0.6rem; }
+.mem-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.mem-chip {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    padding: 0.18rem 0.6rem;
+    border-radius: 999px;
+    border: 1px solid var(--glass-bdr);
+    background: rgba(57, 197, 187, 0.05);
+    color: var(--text-dim);
+    cursor: pointer;
+}
+.mem-chip.active { color: var(--bg, #04141a); background: var(--teal); border-color: var(--teal); }
+.mem-list { display: flex; flex-direction: column; gap: 0.45rem; }
+.mem-card {
+    border: 1px solid var(--glass-bdr);
+    border-left: 2px solid var(--teal);
+    border-radius: var(--radius-sm);
+    background: rgba(57, 197, 187, 0.05);
+    padding: 0.4rem 0.5rem;
+}
+.mem-card-head { display: flex; align-items: center; gap: 0.4rem; margin-bottom: 0.35rem; }
+.mem-cat {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    background: rgba(3, 12, 18, 0.6);
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    color: var(--teal);
+    padding: 0.1rem 0.3rem;
+}
+.mem-src {
+    font-family: var(--font-mono);
+    font-size: 0.6rem;
+    letter-spacing: 0.05em;
+    padding: 0.08rem 0.4rem;
+    border-radius: 999px;
+}
+.mem-src.ai { color: var(--text-dim); border: 1px solid var(--glass-bdr); }
+.mem-src.manual { color: var(--s-init, #f0c278); border: 1px solid var(--s-init, #f0c278); }
+.mem-del {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--s-err, #ff6b9d);
+    background: none;
+    border: 1px solid transparent;
+    cursor: pointer;
+}
+.mem-del:hover { border-color: var(--s-err, #ff6b9d); border-radius: var(--radius-sm); }
+.mem-text {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    background: rgba(3, 12, 18, 0.5);
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    color: var(--text-bright, #cfeeea);
+    padding: 0.3rem 0.4rem;
+}
+.mem-actions { display: flex; gap: 0.5rem; justify-content: flex-end; }
+.mem-btn {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    padding: 0.3rem 0.8rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--glass-bdr);
+    background: rgba(57, 197, 187, 0.06);
+    color: var(--teal);
+    cursor: pointer;
+}
+.mem-btn.mem-save.dirty { border-color: var(--s-init, #f0c278); color: var(--s-init, #f0c278); }
+
 /* 처리 흐름도 — SVG 플로우차트(세로 본선 + 비동기 옆가지). Canvas/WebGL 금지(메모). */
 .bdi-flow { margin: 0; padding: 0; }
 .bdi-flow-head {

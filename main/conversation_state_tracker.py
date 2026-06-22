@@ -242,11 +242,13 @@ class ConversationStateTracker:
             logger.error(f"대화 이벤트 삭제 실패: {e}")
 
     def clear_beliefs(self, conversation_id: str):
-        """해당 세션의 belief 삭제."""
+        """해당 세션의 BDI 상태(belief/desire/intention) 삭제. 대화 초기화 시 함께 비운다."""
         try:
             self.conn.execute(
-                "DELETE FROM session_state WHERE key = ?",
-                (f"beliefs:{conversation_id}",))
+                "DELETE FROM session_state WHERE key IN (?, ?, ?)",
+                (f"beliefs:{conversation_id}",
+                 f"desires:{conversation_id}",
+                 f"intention:{conversation_id}"))
             self.conn.commit()
         except Exception as e:
             logger.error(f"belief 삭제 실패: {e}")
@@ -429,6 +431,45 @@ class ConversationStateTracker:
             self.conn.commit()
         except Exception as e:
             logger.error(f"belief 저장 실패: {e}")
+
+    # ── Desire/Intention (BDI) — belief 와 동일하게 세션별 격리 키로 저장 ──────────
+    # 'desires:<cid>'  형식: {"items":[{"text":...}], "updated_at":..., "turn":N}
+    # 'intention:<cid>' 형식: {"action":..., "reason":..., "proactive":bool, "updated_at":..., "turn":N}
+    def _get_json_state(self, key: str) -> Dict[str, Any]:
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT value FROM session_state WHERE key = ?", (key,))
+            row = cursor.fetchone()
+            if row and row["value"]:
+                return json.loads(row["value"]) or {}
+            return {}
+        except Exception as e:
+            logger.error(f"상태 조회 실패({key}): {e}")
+            return {}
+
+    def _set_json_state(self, key: str, value: Dict[str, Any]):
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "INSERT OR REPLACE INTO session_state (key, value, updated_at) VALUES (?, ?, ?)",
+                (key, json.dumps(value, ensure_ascii=False), datetime.now().isoformat()))
+            self.conn.commit()
+        except Exception as e:
+            logger.error(f"상태 저장 실패({key}): {e}")
+
+    def get_desires(self, conversation_id: str) -> Dict[str, Any]:
+        """해당 세션의 Desire(사용자가 이루려는 것) 반환. 없으면 {}."""
+        return self._get_json_state(f"desires:{conversation_id}")
+
+    def set_desires(self, conversation_id: str, desires: Dict[str, Any]):
+        self._set_json_state(f"desires:{conversation_id}", desires)
+
+    def get_intention(self, conversation_id: str) -> Dict[str, Any]:
+        """해당 세션의 Intention(AI 가 다음에 할 행동) 반환. 없으면 {}."""
+        return self._get_json_state(f"intention:{conversation_id}")
+
+    def set_intention(self, conversation_id: str, intention: Dict[str, Any]):
+        self._set_json_state(f"intention:{conversation_id}", intention)
 
     def summarize_conversation(self, conversation_id: str,
                                max_facts: int = 3, preview_len: int = 60) -> Dict[str, Any]:

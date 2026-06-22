@@ -30,14 +30,54 @@ from .event_based_trigger import EventBasedTrigger
 
 # BDI Belief 추출용 프롬프트(별도 cheap 호출). 캐릭터 말투 금지 — 건조한 사실만, JSON 으로.
 BELIEF_EXTRACT_PROMPT = (
-    "너는 대화에서 '사용자(선생님)에 대한 지속적 사실'만 뽑는 추출기다.\n"
+    "너는 대화에서 '사용자(선생님)에 대한 지속적 사실'을 뽑아 카테고리로 분류하는 추출기다.\n"
     "기존 사실 목록과 이번 대화 1턴을 보고, 갱신된 사실 목록을 JSON 으로만 출력하라.\n"
     "규칙:\n"
     "(1) 일시적 잡담이 아니라 다음 대화에도 유효한 사실만 남긴다.\n"
     "(2) 최대 4개.\n"
     "(3) 캐릭터 말투 금지 — 건조한 사실 문장.\n"
-    '(4) 출력은 {{"facts": ["...", "..."]}} 형태의 JSON 만. 다른 텍스트 금지.\n\n'
+    "(4) 각 사실에 category 를 정확히 하나 붙인다(아래 중 하나):\n"
+    "    - long   : 잘 변하지 않는 장기 사실(전공·직업·지속적 선호·배경지식 수준).\n"
+    "    - short  : 지금/최근 맥락의 단기 사실(이번에 하는 작업·당장의 관심).\n"
+    "    - relation: 사람·대상·기술/개념 사이의 관계(무엇과 무엇이 연관되는지).\n"
+    "    - goal   : 사용자가 이루려는 목표·의도(무엇을 하고 싶어하는지).\n"
+    '(5) 출력은 {{"facts": [{{"text": "...", "category": "long"}}, ...]}} 형태의 JSON 만. 다른 텍스트 금지.\n\n'
     "기존 사실: {prev_facts}\n"
+    "사용자: {user_message}\n"
+    "AI: {ai_response}"
+)
+
+# Desire 추출 — BDI 의 D. '사용자가 지금 이루려는 것(목표/욕구)'을 belief 위에서 추론한다.
+# belief(사실)와 분리: 사실이 아니라 '향하는 방향'. 응답이 이 목표를 돕도록 다음 턴에 주입한다.
+DESIRE_EXTRACT_PROMPT = (
+    "너는 대화에서 '사용자(선생님)가 지금 이루려는 목표/욕구'를 추론하는 분석기다.\n"
+    "사용자에 대해 파악한 사실, 이번 대화 1턴을 보고 갱신된 목표 목록을 JSON 으로만 출력하라.\n"
+    "규칙:\n"
+    "(1) 사실의 나열이 아니라 '사용자가 향하는 방향/이루고 싶은 상태'를 적는다.\n"
+    "(2) 가장 핵심적인 것 1~2개만(너무 잘게 쪼개지 말 것).\n"
+    "(3) 건조한 문장. 캐릭터 말투 금지.\n"
+    '(4) 출력은 {{"desires": ["...", "..."]}} 형태의 JSON 만. 다른 텍스트 금지.\n\n'
+    "파악한 사실: {facts}\n"
+    "기존 목표: {prev_desires}\n"
+    "사용자: {user_message}\n"
+    "AI: {ai_response}"
+)
+
+# Intention 추출 — BDI 의 I. Desire(목표)를 이루기 위해 'AI 가 다음에 할 행동' 하나를 정한다.
+# Belief(사실)·Desire(목표)·직전 대화를 보고, 다음 응답에서 취할 가장 적절한 행동 1개와 그 근거.
+INTENTION_EXTRACT_PROMPT = (
+    "너는 AI 조수가 '다음에 무엇을 할지(의도)'를 정하는 플래너다.\n"
+    "사용자에 대해 파악한 사실, 사용자의 목표, 이번 대화 1턴을 보고,\n"
+    "그 목표를 돕기 위해 'AI 가 다음 답변에서 취할 가장 적절한 행동' 하나를 정해 JSON 으로만 출력하라.\n"
+    "규칙:\n"
+    "(1) action 은 AI 가 다음에 할 구체적 행동 1개(예: '커널 구조를 단계별로 설명한다', "
+    "'관련 파일을 읽어 핵심을 요약한다', '이해도를 확인하는 질문을 던진다').\n"
+    "(2) reason 은 그 행동을 고른 근거(사용자 목표/상황과 연결).\n"
+    "(3) proactive 는 그 행동이 '사용자가 묻지 않아도 AI 가 먼저 꺼내야 하는 것'이면 true, 아니면 false.\n"
+    "(4) 건조한 문장. 캐릭터 말투 금지.\n"
+    '(5) 출력은 {{"action": "...", "reason": "...", "proactive": false}} 형태의 JSON 만. 다른 텍스트 금지.\n\n'
+    "파악한 사실: {facts}\n"
+    "사용자의 목표: {desires}\n"
     "사용자: {user_message}\n"
     "AI: {ai_response}"
 )
@@ -392,6 +432,8 @@ class JarvisApp:
             # HTML BDI 탭이 상태/흐름을 조회(요청-응답).
             self.gui.register_callback("bdi_get_state", self.get_bdi_state)
             self.gui.register_callback("bdi_get_last_trace", self.get_last_turn_trace)
+            # HTML BDI 탭에서 메모리(belief) 카드를 편집/추가/삭제해 저장(요청-응답).
+            self.gui.register_callback("bdi_save_beliefs", self.bdi_save_beliefs)
             self.gui.register_callback("send_chat_message", self._on_chat_message)
             # 멀티세션: 대화 생성/활성전환/보관 + 목록
             self.gui.register_callback("create_conversation", self._create_conversation)
@@ -1314,8 +1356,12 @@ class JarvisApp:
                         except Exception:
                             pass
 
-            # BDI Belief 주입: 이 세션이 직전 턴까지 파악한 사실만 system_suffix 로 덧붙인다(격리).
+            # BDI 주입: 이 세션이 직전 턴까지 파악한 Belief(사실) + Desire(목표)를 system_suffix 로
+            # 덧붙인다(격리). B→D 사슬이 응답에 실제로 영향을 주게 한다.
             belief_block = self._format_belief_block(cid) if cid else ""
+            desire_block = self._format_desire_block(cid) if cid else ""
+            intention_block = self._format_intention_block(cid) if cid else ""
+            bdi_suffix = (belief_block + desire_block + intention_block) or None
             beliefs_now = (self.state_tracker.get_beliefs(cid) if (self.state_tracker and cid) else {})
             if cid:
                 self._trace(cid, "belief_load",
@@ -1326,7 +1372,7 @@ class JarvisApp:
                 self._trace(cid, "llm_call", "LLM 스트리밍 호출")
             sess_history = sess["history"] if sess is not None else None
             response = self.llm_client.chat_stream(message, on_chunk=on_chunk,
-                                                   system_suffix=belief_block or None,
+                                                   system_suffix=bdi_suffix,
                                                    history=sess_history)
             if cid:
                 self._trace(cid, "stream", "응답 스트리밍 완료")
@@ -1477,17 +1523,78 @@ class JarvisApp:
             self._sessions[cid] = s
         return s
 
+    # 메모리(belief) 카테고리 — 화면 표시/편집용. BDI 정합적으로 둔다(스크린샷의 장기/단기/
+    # 관계도/목표 + 에피소드). 'long' 을 기본값으로(레거시 문자열 사실은 장기기억으로 본다).
+    _BELIEF_CATEGORIES = ("long", "short", "relation", "goal", "episode")
+
+    @classmethod
+    def _norm_belief_fact(cls, item) -> Optional[Dict[str, Any]]:
+        """facts 항목을 {text, category, source} 로 정규화. 문자열(레거시)·dict 둘 다 허용.
+        text 가 비면 None(=버림). category 는 화이트리스트, source 는 ai/manual."""
+        if isinstance(item, str):
+            text = item.strip()
+            return {"text": text, "category": "long", "source": "ai"} if text else None
+        if isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if not text:
+                return None
+            cat = str(item.get("category") or "long").lower()
+            if cat not in cls._BELIEF_CATEGORIES:
+                cat = "long"
+            src = str(item.get("source") or "ai").lower()
+            if src not in ("ai", "manual"):
+                src = "ai"
+            return {"text": text, "category": cat, "source": src}
+        return None
+
+    @classmethod
+    def _norm_belief_facts(cls, facts) -> list:
+        """facts 리스트 전체를 정규화(빈 항목 제거). 항상 dict 리스트를 반환."""
+        out = []
+        for it in (facts or []):
+            n = cls._norm_belief_fact(it)
+            if n:
+                out.append(n)
+        return out
+
     def _format_belief_block(self, conversation_id: str) -> str:
-        """다음 턴 system_suffix 로 붙일 belief 블록(해당 세션). 사실만, 말투 지시 없음."""
+        """다음 턴 system_suffix 로 붙일 belief 블록(해당 세션). 사실만, 말투 지시 없음.
+        에피소드(category=episode)도 포함해 '우리가 뭘 했었는지'를 LLM 이 참고하게 한다."""
         if not self.state_tracker:
             return ""
-        facts = (self.state_tracker.get_beliefs(conversation_id) or {}).get("facts") or []
-        facts = [f for f in facts if isinstance(f, str) and f.strip()]
+        facts = self._norm_belief_facts(
+            (self.state_tracker.get_beliefs(conversation_id) or {}).get("facts"))
         if not facts:
             return ""
-        lines = "\n".join("- " + f.strip() for f in facts)
+        lines = "\n".join("- " + f["text"] for f in facts)
         return ("\n\n[현재 파악한 선생님 상황]\n" + lines +
                 "\n(위 정보는 사실 참고용입니다. 말투·성격은 당신의 캐릭터를 유지하세요.)")
+
+    def _format_desire_block(self, conversation_id: str) -> str:
+        """다음 턴 system_suffix 로 붙일 Desire 블록 — 사용자의 목표. 응답이 이 목표를
+        돕는 방향이 되게 한다(말투는 캐릭터 유지)."""
+        if not self.state_tracker:
+            return ""
+        items = [d.get("text", "").strip()
+                 for d in (self.state_tracker.get_desires(conversation_id) or {}).get("items", [])
+                 if d.get("text", "").strip()]
+        if not items:
+            return ""
+        lines = "\n".join("- " + t for t in items)
+        return ("\n\n[선생님이 지금 이루려는 것]\n" + lines +
+                "\n(답변이 이 목표를 향하도록 돕되, 말투·성격은 당신의 캐릭터를 유지하세요.)")
+
+    def _format_intention_block(self, conversation_id: str) -> str:
+        """다음 턴 system_suffix 로 붙일 Intention 블록 — AI 가 이번에 할 행동. 응답이 이
+        행동 방향을 따르게 한다(말투는 캐릭터 유지)."""
+        if not self.state_tracker:
+            return ""
+        intent = self.state_tracker.get_intention(conversation_id) or {}
+        action = (intent.get("action") or "").strip()
+        if not action:
+            return ""
+        return ("\n\n[이번 답변에서 할 것]\n- " + action +
+                "\n(위 행동 방향으로 답하되, 말투·성격은 당신의 캐릭터를 유지하세요.)")
 
     def _extract_beliefs_async(self, conversation_id: str, user_message: str, ai_response: str):
         """belief 추출을 별도 데몬 스레드에서(턴 비차단). 해당 세션 belief 에만 쓴다(격리)."""
@@ -1512,34 +1619,201 @@ class JarvisApp:
         belief 는 conversation_id 키로만 읽고 써서 다른 세션으로 새지 않는다(격리)."""
         try:
             prev = self.state_tracker.get_beliefs(conversation_id) or {}
-            prev_facts = prev.get("facts") or []
+            prev_all = self._norm_belief_facts(prev.get("facts"))
+            # 사람이 직접 넣은(manual) 항목은 자동추출이 건드리지 않는다(보존).
+            # LLM 에는 ai 항목만 '기존 사실'로 보여줘 그 위에서 갱신하게 한다.
+            prev_manual = [f for f in prev_all if f["source"] == "manual"]
+            # 기존 ai 사실은 {text,category} 로 줘서 LLM 이 분류 맥락을 이어가게 한다.
+            prev_ai = [{"text": f["text"], "category": f["category"]}
+                       for f in prev_all if f["source"] == "ai"]
             self._trace_into(tr, "belief_extract", "사실 추출 호출")
             prompt = BELIEF_EXTRACT_PROMPT.format(
-                prev_facts=json.dumps(prev_facts, ensure_ascii=False),
+                prev_facts=json.dumps(prev_ai, ensure_ascii=False),
                 user_message=(user_message or "")[:1000],
                 ai_response=(ai_response or "")[:1000],
             )
             raw = self.llm_client.complete(
                 system_prompt=prompt,
                 user_content="갱신된 사실 목록을 JSON 으로만 출력하세요.",
-                max_tokens=160,
+                max_tokens=220,    # category 가 늘어 토큰 여유를 준다.
                 temperature=0.2,
             )
             facts = self._parse_belief_facts(raw)
             if facts is None:
                 return   # 파싱 실패 → 기존 belief 유지(덮어쓰지 않음)
+            # 새 ai 항목(최대 4개, LLM 이 분류한 category 그대로) + 보존한 manual 항목.
+            new_ai = facts[:4]    # _parse_belief_facts 가 이미 {text,category,source=ai} 로 정규화
+            merged = prev_manual + new_ai
             turn = int(prev.get("turn", 0)) + 1
-            beliefs = {"facts": facts[:4], "updated_at": datetime.now().isoformat(), "turn": turn}
+            beliefs = {"facts": merged, "updated_at": datetime.now().isoformat(), "turn": turn}
             self.state_tracker.set_beliefs(conversation_id, beliefs)
             self._trace_into(tr, "belief_persist", "belief %d개 저장" % len(beliefs["facts"]))
-            # BDI 탭 라이브 갱신 푸시(해당 세션이 활성일 때만 의미 있음).
+            # B→D→I 사슬: Belief 위에서 Desire(목표), 그 위에서 Intention(다음 행동)을
+            # 같은 데몬 스레드에서 이어 추론한다.
+            desire_items = self._extract_and_persist_desires(
+                conversation_id, merged, user_message, ai_response)
+            self._extract_and_persist_intention(
+                conversation_id, merged, desire_items, user_message, ai_response)
+            # BDI 탭 라이브 갱신 푸시(belief+desire+intention 갱신 후 한 번에).
             self._push_bdi_update(conversation_id)
         except Exception as e:
             self.logger.debug("belief 추출 실패(무시): %s", e)
 
+    def _extract_and_persist_desires(self, conversation_id: str, facts: list,
+                                     user_message: str, ai_response: str):
+        """Belief(사실) 위에서 Desire(사용자가 이루려는 것)를 추론해 해당 세션에 영속.
+        belief 의 goal 카테고리는 이미 목표 신호이므로 입력 사실에 포함해 일관성을 높인다.
+        실패해도 조용히 넘어간다(부가 정보 — 응답 동작엔 영향 없음)."""
+        try:
+            prev = self.state_tracker.get_desires(conversation_id) or {}
+            prev_items = [d.get("text") for d in (prev.get("items") or []) if d.get("text")]
+            fact_texts = [f["text"] for f in facts]
+            prompt = DESIRE_EXTRACT_PROMPT.format(
+                facts=json.dumps(fact_texts, ensure_ascii=False),
+                prev_desires=json.dumps(prev_items, ensure_ascii=False),
+                user_message=(user_message or "")[:1000],
+                ai_response=(ai_response or "")[:1000],
+            )
+            raw = self.llm_client.complete(
+                system_prompt=prompt,
+                user_content="갱신된 목표 목록을 JSON 으로만 출력하세요.",
+                max_tokens=160,
+                temperature=0.2,
+            )
+            items = self._parse_desire_items(raw)
+            if items is None:
+                return None   # 파싱 실패 → 기존 유지(intention 단계는 기존 desire 로 진행)
+            turn = int(prev.get("turn", 0)) + 1
+            desires = {"items": items[:2], "updated_at": datetime.now().isoformat(), "turn": turn}
+            self.state_tracker.set_desires(conversation_id, desires)
+            return desires["items"]
+        except Exception as e:
+            self.logger.debug("desire 추출 실패(무시): %s", e)
+            return None
+
+    def _extract_and_persist_intention(self, conversation_id: str, facts: list,
+                                       desire_items: Optional[list],
+                                       user_message: str, ai_response: str):
+        """Belief(사실)·Desire(목표) 위에서 Intention(AI 가 다음에 할 행동)을 정해 영속.
+        desire_items 가 None 이면(이번 턴 desire 추출 실패) 기존 desire 를 읽어 쓴다.
+        실패해도 조용히 넘어간다(부가 정보)."""
+        try:
+            if desire_items is None:
+                desire_items = (self.state_tracker.get_desires(conversation_id) or {}).get("items") or []
+            desire_texts = [d.get("text") for d in desire_items if d.get("text")]
+            fact_texts = [f["text"] for f in facts]
+            prompt = INTENTION_EXTRACT_PROMPT.format(
+                facts=json.dumps(fact_texts, ensure_ascii=False),
+                desires=json.dumps(desire_texts, ensure_ascii=False),
+                user_message=(user_message or "")[:1000],
+                ai_response=(ai_response or "")[:1000],
+            )
+            raw = self.llm_client.complete(
+                system_prompt=prompt,
+                user_content="다음에 할 행동을 JSON 으로만 출력하세요.",
+                max_tokens=180,
+                temperature=0.2,
+            )
+            parsed = self._parse_intention(raw)
+            if parsed is None:
+                return   # 파싱 실패 → 기존 유지
+            turn = int((self.state_tracker.get_intention(conversation_id) or {}).get("turn", 0)) + 1
+            parsed["updated_at"] = datetime.now().isoformat()
+            parsed["turn"] = turn
+            self.state_tracker.set_intention(conversation_id, parsed)
+            # I→능동발화: '먼저 말 걸 행동'(proactive)이면 그 행동을 능동발화로 요청한다.
+            # 실제 발화 여부는 UtteranceDecisionEngine 의 침묵/쿨다운 게이트가 결정(스팸 방지).
+            if parsed.get("proactive"):
+                self._request_proactive_from_intention(conversation_id, parsed)
+        except Exception as e:
+            self.logger.debug("intention 추출 실패(무시): %s", e)
+
+    def _request_proactive_from_intention(self, conversation_id: str, intention: dict):
+        """Intention(proactive=true)의 action 을 캐릭터 말투 1문장으로 바꿔 능동발화로 요청한다.
+        엔진 게이트(침묵 N분·쿨다운·중복키·모드)를 그대로 통과해야 실제 발화된다 — 즉 사용자가
+        한동안 조용할 때만 AI 가 먼저 말을 건다. 변환/요청 실패는 조용히 무시(부가 기능)."""
+        if not self.utterance_engine:
+            return
+        action = (intention.get("action") or "").strip()
+        if not action:
+            return
+        try:
+            # action(건조한 행동 서술)을 캐릭터가 먼저 건넬 자연스러운 한 문장으로 변환.
+            phrase = self.llm_client.complete(
+                system_prompt=(
+                    "너는 AI 조수가 사용자에게 '먼저 말을 거는' 한 문장을 만든다.\n"
+                    "아래 '하려는 행동'을, 사용자가 한동안 조용한 상황에서 자연스럽게 먼저 꺼내는\n"
+                    "짧고 부담 없는 한 문장(한국어)으로 바꿔라. 한 문장만, 따옴표·설명 없이 출력.\n"
+                    "예: 행동='기술적 세부사항을 제공한다' → '선생님, 아까 그 프로젝트 더 깊이 들어가 볼까요?'"),
+                user_content="하려는 행동: " + action,
+                max_tokens=80,
+                temperature=0.7,
+            )
+            phrase = (phrase or "").strip().strip('"').strip()
+            if not phrase:
+                return
+            from .utterance_decision_engine import UtteranceRequest
+            ttl = int(((self.config.get("proactive", {}) or {}).get("followup", {}) or {})
+                      .get("ttl_minutes", 5)) * 60
+            req = UtteranceRequest(
+                trigger_type="intention",
+                priority="normal",
+                # 중복 방지: 같은 turn 의 같은 intention 은 한 번만(재추출 시 turn 증가로 키 갱신).
+                dedupe_key="intention:%s:%s" % (conversation_id, intention.get("turn", 0)),
+                ttl_seconds=ttl,
+                context={"message": phrase, "conversation_id": conversation_id},
+            )
+            self.utterance_engine.request_utterance(req)
+            self.logger.info("Intention 능동발화 요청[%s]: %s", conversation_id, phrase[:40])
+        except Exception as e:
+            self.logger.debug("intention 능동발화 요청 실패(무시): %s", e)
+
     @staticmethod
-    def _parse_belief_facts(raw: Optional[str]):
-        """LLM 출력에서 {"facts":[...]} 를 파싱. 실패 시 None(=기존 유지)."""
+    def _parse_intention(raw: Optional[str]):
+        """LLM 출력 {"action","reason","proactive"} 를 파싱. action 비면 None(=기존 유지)."""
+        if not raw:
+            return None
+        text = raw.strip()
+        s, e = text.find("{"), text.rfind("}")
+        if s != -1 and e != -1 and e > s:
+            text = text[s:e + 1]
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        action = str(data.get("action") or "").strip()
+        if not action:
+            return None
+        return {
+            "action": action,
+            "reason": str(data.get("reason") or "").strip(),
+            "proactive": bool(data.get("proactive", False)),
+        }
+
+    @staticmethod
+    def _parse_desire_items(raw: Optional[str]):
+        """LLM 출력 {"desires":[...]} 를 [{text}] 로 파싱. 실패 시 None(=기존 유지)."""
+        if not raw:
+            return None
+        text = raw.strip()
+        s, e = text.find("{"), text.rfind("}")
+        if s != -1 and e != -1 and e > s:
+            text = text[s:e + 1]
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        items = data.get("desires") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return None
+        return [{"text": str(d).strip()} for d in items if str(d).strip()]
+
+    @classmethod
+    def _parse_belief_facts(cls, raw: Optional[str]):
+        """LLM 출력에서 {"facts":[...]} 를 파싱해 [{text,category,source=ai}] 로 반환.
+        항목은 {text,category}(신규) 또는 문자열(구버전 폴백) 둘 다 허용. 실패 시 None(=기존 유지)."""
         if not raw:
             return None
         text = raw.strip()
@@ -1554,7 +1828,15 @@ class JarvisApp:
         facts = data.get("facts") if isinstance(data, dict) else None
         if not isinstance(facts, list):
             return None
-        return [str(f).strip() for f in facts if str(f).strip()]
+        # _norm_belief_fact 로 문자열/dict 둘 다 정규화(카테고리 화이트리스트·빈 항목 제거).
+        # 자동추출 결과이므로 source 는 무조건 ai 로 강제.
+        out = []
+        for f in facts:
+            n = cls._norm_belief_fact(f)
+            if n:
+                n["source"] = "ai"
+                out.append(n)
+        return out
 
     def _push_bdi_update(self, conversation_id: str = None):
         """BDI 상태 변경을 렌더러로 푸시(BDI 탭 라이브 갱신). 활성 세션 변경만 푸시한다
@@ -1575,27 +1857,66 @@ class JarvisApp:
         """해당(없으면 활성) 세션의 BDI 상태(Belief/Desire/Intention + 실효 프롬프트)."""
         cid = conversation_id or self._active_cid
         beliefs = (self.state_tracker.get_beliefs(cid) if (self.state_tracker and cid) else {})
+        beliefs = dict(beliefs or {})
+        # 프론트(카드 UI)가 레거시 문자열·신규 dict 를 일관되게 받도록 facts 를 정규화해 전달.
+        beliefs["facts"] = self._norm_belief_facts(beliefs.get("facts"))
+        # Desire(사용자 목표) — BDI 의 D. 탭이 표시하고, 응답 프롬프트에도 주입된다.
+        desires = (self.state_tracker.get_desires(cid) if (self.state_tracker and cid) else {}) or {}
+        # Intention(AI 가 다음에 할 행동) — BDI 의 I.
+        intention = (self.state_tracker.get_intention(cid) if (self.state_tracker and cid) else {}) or {}
         mode = ""
         try:
             if getattr(self, "user_mode_manager", None):
                 mode = str(self.user_mode_manager.get_current_mode())
         except Exception:
             pass
-        # 실효 system 프롬프트 = 캐릭터 본문(+emotion 등) + 이 세션의 belief 블록.
+        # 실효 system 프롬프트 = 캐릭터 본문(+emotion 등) + 이 세션의 belief + desire + intention 블록.
         effective = ""
         try:
             if cid and self.llm_client and hasattr(self.llm_client, "_effective_system_prompt"):
-                effective = self.llm_client._effective_system_prompt(self._format_belief_block(cid))
+                effective = self.llm_client._effective_system_prompt(
+                    self._format_belief_block(cid) + self._format_desire_block(cid)
+                    + self._format_intention_block(cid))
         except Exception:
             pass
         last_decision = (self._sessions.get(cid, {}) if cid else {}).get("last_bdi_decision")
         return {
             "conversation_id": cid,   # 어느 세션의 BDI 인지(라이브 푸시 시 탭이 맞는지 검사용)
             "beliefs": beliefs or {},
+            "desires": desires,       # {items:[{text}], updated_at, turn}
+            "intention": intention,   # {action, reason, proactive, updated_at, turn}
             "mode": mode,
             "last_decision": last_decision,
             "effective_prompt": effective,
         }
+
+    def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> Dict[str, Any]:
+        """메모리(belief) 카드를 사람이 편집/추가/삭제한 결과를 통째로 저장한다(BDI 탭).
+        facts = [{text, category, source}] 전체 목록. 프론트가 편집한 최종본을 그대로 받아
+        저장하므로 추가/수정/삭제가 한 경로로 처리된다(settings_save 와 같은 패턴).
+        사람이 UI 에서 편집한 항목은 source='manual' 로 기록해 자동추출이 덮어쓰지 않게 한다."""
+        cid = conversation_id or self._active_cid
+        if not cid or not self.state_tracker:
+            return {"ok": False, "error": "활성 대화가 없습니다."}
+        try:
+            # UI 에서 온 항목은 manual 로 강제(사람이 만진 건 보존 대상). 정규화로 빈 항목 제거.
+            norm = []
+            for it in self._norm_belief_facts(facts):
+                it["source"] = "manual"
+                norm.append(it)
+            prev = self.state_tracker.get_beliefs(cid) or {}
+            beliefs = {
+                "facts": norm,
+                "updated_at": datetime.now().isoformat(),
+                "turn": int(prev.get("turn", 0)),
+            }
+            self.state_tracker.set_beliefs(cid, beliefs)
+            self._push_bdi_update(cid)
+            self.logger.info("BDI 메모리 저장[%s]: %d개", cid, len(norm))
+            return {"ok": True, "beliefs": beliefs}
+        except Exception as e:
+            self.logger.error("bdi_save_beliefs 오류: %s", e)
+            return {"ok": False, "error": str(e)}
 
     def _tts_system_prompt(self) -> str:
         """음성 에이전트가 쓸 TTS 시스템 프롬프트(설정 값 또는 기본값)."""
@@ -2278,11 +2599,31 @@ class JarvisApp:
             # LLM을 사용하여 발화 생성 (필요시)
             # 현재는 컨텍스트에서 메시지를 가져오지만, 필요시 LLM 호출 가능
             final_message = message
-            
-            # GUI에 메시지 표시
+            cid = (getattr(request, "context", {}) or {}).get("conversation_id")
+
+            # GUI에 메시지 표시(해당 세션 탭에)
             if self.gui:
-                self.gui.add_jarvis_message(final_message)
-            
+                if cid:
+                    self.gui.add_jarvis_message(final_message, conversation_id=cid)
+                else:
+                    self.gui.add_jarvis_message(final_message)
+
+            # 능동발화를 그 세션 history 에도 기록(다음 턴 컨텍스트 일관성).
+            sess = self._sessions.get(cid) if cid else None
+            if sess is not None and self.llm_client:
+                self.llm_client._remember_into(sess["history"], "assistant", final_message)
+
+            # BDI Intention 가시화: 능동발화 결정을 그 세션에 기록(탭에 보이게).
+            if sess is not None:
+                sess["last_bdi_decision"] = {
+                    "trigger_type": getattr(request, "trigger_type", "intention"),
+                    "priority": getattr(request, "priority", None),
+                    "result": "SPOKEN",
+                    "dedupe_key": getattr(request, "dedupe_key", ""),
+                    "content": final_message[:80],
+                }
+                self._push_bdi_update(cid)
+
             # TTS 실행
             if self.voice_synthesis:
                 tts_thread = threading.Thread(
