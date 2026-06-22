@@ -14,15 +14,17 @@ logger = logging.getLogger(__name__)
 
 
 def _app_root() -> Path:
-    """GPT-SoVITS / TTS_Models 등 '외부 동봉 데이터'의 기준 루트.
+    """GPT-SoVITS / TTS_Models 등 '동봉 데이터'의 기준 루트.
 
     - 개발(스크립트) 실행: 프로젝트 루트(= main/ 의 부모).
-    - frozen(PyInstaller exe): exe 파일이 있는 폴더. onedir 배포에서 GPT-SoVITS·TTS_Models 를
-      exe 옆에 통째 동봉하므로, __file__(=_internal/임시폴더) 가 아니라 exe 위치를 기준으로 잡아야
-      이 데이터들을 찾을 수 있다. (onefile 도 exe 위치 기준이라 동일하게 동작.)
+    - frozen(PyInstaller): 번들 데이터가 풀리는 위치. PyInstaller 는 --add-data 를
+      sys._MEIPASS 아래 둔다(onedir 는 exe 옆 _internal/, onefile 은 임시 추출 폴더).
+      따라서 _MEIPASS 를 기준으로 잡아야 동봉한 GPT-SoVITS·TTS_Models 를 찾는다.
+      (_MEIPASS 가 없을 때만 exe 폴더로 폴백 — 사용자가 데이터를 exe 옆에 직접 둔 경우.)
     """
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
+        meipass = getattr(sys, "_MEIPASS", None)
+        return Path(meipass) if meipass else Path(sys.executable).parent
     return Path(__file__).resolve().parent.parent
 
 
