@@ -1,6 +1,8 @@
 """
 음성 인식 및 음성 합성 모듈
 """
+import os
+import sys
 import threading
 import queue
 import random
@@ -9,6 +11,19 @@ import logging
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def _app_root() -> Path:
+    """GPT-SoVITS / TTS_Models 등 '외부 동봉 데이터'의 기준 루트.
+
+    - 개발(스크립트) 실행: 프로젝트 루트(= main/ 의 부모).
+    - frozen(PyInstaller exe): exe 파일이 있는 폴더. onedir 배포에서 GPT-SoVITS·TTS_Models 를
+      exe 옆에 통째 동봉하므로, __file__(=_internal/임시폴더) 가 아니라 exe 위치를 기준으로 잡아야
+      이 데이터들을 찾을 수 있다. (onefile 도 exe 위치 기준이라 동일하게 동작.)
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).resolve().parent.parent
 
 
 def _detect_lang(s: str) -> str:
@@ -93,7 +108,7 @@ def scan_tts_models(base_path: Optional[Path] = None) -> List[Dict[str, str]]:
         List[Dict[str, str]]: 모델 정보 리스트. 각 항목은 {"name": 모델명, "path": 경로} 형식
     """
     if base_path is None:
-        base_path = Path(__file__).parent.parent / "TTS_Models"
+        base_path = _app_root() / "TTS_Models"
     else:
         base_path = Path(base_path)
     
@@ -164,7 +179,7 @@ def scan_model_files(model_path) -> Dict[str, List[str]]:
     name = Path(model_path).name  # 'TTS_Models/Yuuka'→'Yuuka', 'Yuuka'→'Yuuka'
     if not name:
         return {"gpt": [], "sovits": []}
-    root = Path(__file__).parent.parent
+    root = _app_root()
     gpt_dir = root / GPT_EXPORT_DIR
     sov_dir = root / SOVITS_EXPORT_DIR
     gpt = _sort_by_epoch([f.name for f in gpt_dir.glob(f"{name}-*.ckpt")]) if gpt_dir.exists() else []
@@ -383,7 +398,7 @@ class VoiceSynthesis:
             import librosa
             
             # GPT-SoVITS 경로 설정
-            gpt_sovits_path = Path(__file__).parent.parent / "GPT-SoVITS"
+            gpt_sovits_path = _app_root() / "GPT-SoVITS"
             if not gpt_sovits_path.exists():
                 logger.error(f"GPT-SoVITS 경로를 찾을 수 없습니다: {gpt_sovits_path}")
                 logger.warning("pyttsx3로 폴백합니다.")
@@ -405,10 +420,10 @@ class VoiceSynthesis:
             if self._model_path:
                 model_path = Path(self._model_path)
                 if not model_path.is_absolute():
-                    model_path = Path(__file__).parent.parent / model_path
+                    model_path = _app_root() / model_path
             else:
                 # 기본 모델 경로
-                model_path = Path(__file__).parent.parent / "TTS_Models" / "frieren"
+                model_path = _app_root() / "TTS_Models" / "frieren"
             
             model_path = model_path.resolve()
             
@@ -419,7 +434,7 @@ class VoiceSynthesis:
                 return self._initialize_pyttsx3()
             
             # export 가중치 폴더(캐릭터별 epoch 여러 개). 지정 파일은 여기서 해석한다.
-            root_dir = Path(__file__).parent.parent
+            root_dir = _app_root()
             gpt_export_dir = root_dir / GPT_EXPORT_DIR
             sovits_export_dir = root_dir / SOVITS_EXPORT_DIR
 
