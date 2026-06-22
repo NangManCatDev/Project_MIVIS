@@ -21,6 +21,14 @@ import sys
 import importlib.util
 from pathlib import Path
 
+# 한국어 Windows 기본 stdout(cp949)에선 안내 문구의 em-dash(—)/화살표 등이 인코딩 불가라
+# 빌드는 성공해도 마지막 print 에서 UnicodeEncodeError(exit 1)가 났다. UTF-8 로 재설정.
+for _s in ("stdout", "stderr"):
+    try:
+        getattr(sys, _s).reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def check_pathlib_conflict():
     """pathlib backport 패키지 충돌 확인"""
