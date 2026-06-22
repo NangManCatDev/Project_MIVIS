@@ -1,23 +1,20 @@
 """
-.exe 빌드 스크립트 (onedir 배포)
+JARVIS 백엔드 빌드 스크립트 (Electron 배포용 경량 onedir)
 사용법: python build_exe.py
 
-배포 형태: PyInstaller --onedir.
-  dist/Javis/
-    ├─ Javis.exe              ← 실행 파일
-    ├─ _internal/             ← 파이썬 런타임 + torch+CUDA + 의존 라이브러리
-    ├─ GPT-SoVITS/            ← TTS 추론 코드·사전학습 모델·v2Pro 가중치 (동봉)
-    ├─ TTS_Models/            ← 캐릭터별 음성 모델 (동봉)
-    ├─ main/static/, system_prompt/ ...
-배포 시 dist/Javis/ 폴더를 통째로 zip 해서 전달 → 사용자는 추가 설치 없이 Javis.exe 실행.
+배포 구조(plan): Electron 이 진입점이고 main.js 가 Python 백엔드를 spawn 한다.
+이 스크립트는 그 '백엔드'(electron_poc/backend.py → JarvisApp, JARVIS_GUI=ws)만
+PyInstaller --onedir 로 빌드한다. electron-builder 가 dist/JarvisBackend/ 를
+extraResources 로 동봉해 배포 폴더(Javis/)에 넣는다.
 
 설계 메모:
-  · GPT-SoVITS 는 PyInstaller 가 코드로 분석하기 까다로워(chdir·동적 import·상대경로),
-    '데이터'로 동봉한다(--add-data). voice.py 의 _app_root() 가 frozen 시 exe 폴더를 기준으로
-    잡고, _initialize_gpt_sovits 가 런타임에 sys.path 에 추가해 사용한다.
-  · GPT-SoVITS 폴더는 venv311(7.5G)·logs(7.8G)·token.json·jarvis_state.db 등 거대/민감
-    항목이 섞여 있어 통째 복사 금지. 추론에 필요한 하위만 화이트리스트로 동봉한다.
-  · torch+CUDA 는 exe 에 번들(사용자 추가 설치 불필요). PyQt5 는 폐기된 잔재라 제외.
+  · 진입점은 run.py(개발용 Electron 런처)가 아니라 backend.py(WS 백엔드).
+    run.py 가 띄우던 Second UI(visualize_screen)·BDI_edu 는 backend.py 경로에 없어
+    배포에서 자동 제외된다(정책: 배포 시 비활성).
+  · TTS(GPT-SoVITS)는 동봉하지 않는다 — torch+CUDA+pretrained 가 35GB 라 첫 설치 부담.
+    원하는 사용자만 앱 내 'TTS 설치'로 따로 받는다. voice.py 는 torch/GPT_SoVITS import 를
+    함수 내부 try/except 로 감싸 미설치 시 pyttsx3 로 폴백하므로 --exclude-module 해도 안전.
+  · 결과 백엔드는 수백MB 수준(torch 없음).
 """
 import PyInstaller.__main__
 import sys
@@ -44,203 +41,141 @@ def check_pathlib_conflict():
 
 
 def _add_data(src: str, dst: str) -> str:
-    """플랫폼에 맞는 --add-data 옵션 문자열 생성 (src 가 실제로 존재할 때만 호출)."""
+    """플랫폼에 맞는 --add-data 옵션 문자열 생성 (src 존재 시에만 호출)."""
     sep = ";" if sys.platform == "win32" else ":"
     return f"--add-data={src}{sep}{dst}"
 
 
-# GPT-SoVITS 에서 추론에 필요한 하위 항목만 화이트리스트로 동봉한다(나머지는 제외).
-# (블랙리스트보다 화이트리스트가 안전 — venv311·logs·token.json·db 등 거대/민감 항목 자동 배제.)
-#   · GPT_SoVITS/ 코어 코드 + pretrained_models(사전학습) — 통째(코드 트리 동적 import 보존).
-#   · GPT_weights_v2Pro / SoVITS_weights_v2Pro — voice.py 가 쓰는 export 가중치(v2Pro 만).
-# 주의: GPT_SoVITS/ 통째에는 __pycache__·TEMP 등 잡파일이 섞일 수 있으나 무해(용량만 약간).
-#       핵심은 venv311·logs 같은 수GB 항목을 GPT-SoVITS '최상위'에서 안 넣는 것.
-_GPT_SOVITS_INCLUDE = [
-    "GPT_SoVITS",            # 추론 코드 트리 + pretrained_models (동적 import 보존 위해 통째)
-    "GPT_weights_v2Pro",     # GPT export 가중치
-    "SoVITS_weights_v2Pro",  # SoVITS export 가중치
-    "tools",                 # GPT-SoVITS 내부 모듈(i18n 등)이 tools 를 import 하는 경우 대비
-    "configs",               # 일부 추론 설정 참조
+# TTS/ML 무거운 의존성 — 배포에서 제외(나중 설치). voice.py 가 런타임에 try/except 로
+# 폴백하므로 빌드에서 빼도 채팅·BDI 등 핵심 동작엔 영향 없다.
+_EXCLUDE_TTS = [
+    "torch", "torchaudio", "torchvision",
+    "GPT_SoVITS", "GPT-SoVITS",
+    "librosa", "numba", "llvmlite",
+    "transformers", "onnxruntime",
+    "matplotlib", "tensorboard", "scipy",
 ]
+# 폐기된 Qt 잔재 — .venv 에 남아 PyInstaller 가 끌어들이면 수백MB 낭비.
+_EXCLUDE_QT = ["PyQt5", "PyQt6", "PySide2", "PySide6"]
 
 
-def _collect_gpt_sovits_data(root: Path) -> list:
-    """GPT-SoVITS 추론 필수 하위를 --add-data 옵션으로. 존재하는 것만 추가.
-    dst 는 'GPT-SoVITS/<항목>' 으로 둬서 런타임 폴더 구조(exe 옆 GPT-SoVITS/)를 그대로 재현."""
-    opts = []
-    gs = root / "GPT-SoVITS"
-    if not gs.exists():
-        print("경고: GPT-SoVITS 폴더가 없습니다 — TTS 없이 빌드됩니다(pyttsx3 폴백).")
-        return opts
-    for item in _GPT_SOVITS_INCLUDE:
-        src = gs / item
-        if src.exists():
-            opts.append(_add_data(str(src), f"GPT-SoVITS/{item}"))
-            print(f"  동봉: GPT-SoVITS/{item}")
-        else:
-            print(f"  (없음, 건너뜀): GPT-SoVITS/{item}")
-    return opts
-
-
-def build_exe(script_name: str = "run.py", exe_name: str = "Javis", console_mode: bool = True):
-    """실행 파일 빌드 (onedir)
+def build_backend(exe_name: str = "JarvisBackend", console_mode: bool = True):
+    """JARVIS Python 백엔드(backend.py)를 onedir 로 빌드.
 
     Args:
-        script_name: 빌드할 스크립트 파일명
         exe_name: 생성될 실행 파일/폴더 이름
-        console_mode: True면 콘솔 창 표시(에러 확인), False면 GUI 모드(콘솔 숨김)
+        console_mode: True면 콘솔(로그 확인), False면 GUI 모드
     """
     if not check_pathlib_conflict():
         print("\n빌드를 중단합니다.")
         sys.exit(1)
 
     root = Path(__file__).parent
-    script_path = root / script_name
+    # 진입점: Electron 이 spawn 하는 WS 백엔드.
+    script_path = root / "electron_poc" / "backend.py"
     if not script_path.exists():
-        print(f"오류: {script_name} 파일을 찾을 수 없습니다.")
+        print(f"오류: {script_path} 를 찾을 수 없습니다.")
         sys.exit(1)
 
-    # --- 데이터 파일 목록 ---
+    # --- 데이터 파일(코드 자원만 — TTS 모델/GPT-SoVITS 는 동봉 안 함) ---
     data_options = []
-
-    # config.json - exe 옆에 없으면 번들 기본값 제공
     if (root / "config.json").exists():
         data_options.append(_add_data("config.json", "."))
-    # main/static - webview용 HTML/CSS/JS
     if (root / "main" / "static").exists():
+        # 백엔드는 정적파일을 직접 서빙하진 않지만(Electron 이 로드), 일부 경로 참조 대비 동봉.
         data_options.append(_add_data("main/static", "main/static"))
-    # system_prompt - 시스템 프롬프트 txt
     if (root / "system_prompt").exists():
         data_options.append(_add_data("system_prompt", "system_prompt"))
-
-    # TTS_Models - 캐릭터별 음성 모델(동봉). voice.py _app_root() 가 exe 옆에서 찾는다.
-    if (root / "TTS_Models").exists():
-        data_options.append(_add_data("TTS_Models", "TTS_Models"))
-        print("  동봉: TTS_Models")
-    else:
-        print("  (없음): TTS_Models — 캐릭터 음성 미동봉")
-
-    # GPT-SoVITS - 추론 필수 하위만 화이트리스트로 동봉
-    print("GPT-SoVITS 동봉 항목:")
-    data_options.extend(_collect_gpt_sovits_data(root))
 
     # --- PyInstaller 옵션 ---
     options = [
         str(script_path),
         f"--name={exe_name}",
-        "--onedir",        # 단일 exe 대신 폴더 배포(GB급 데이터 동봉·빠른 시작)
+        "--onedir",
         "--clean",
         "--noconfirm",
     ] + data_options
 
-    # 메인 애플리케이션 관련 import (run.py 빌드 시에만)
-    if script_name == "run.py":
-        options.extend([
-            "--hidden-import=main",
-            "--hidden-import=main.app",
-            # GUI 백엔드 (initialize_gui 에서 lazy import)
-            "--hidden-import=main.ws_gui",
-            "--hidden-import=main.webview_gui",
-            "--hidden-import=main.bdi_debug",
-            "--hidden-import=main.voice",
-            "--hidden-import=main.voice_agent",
-            "--hidden-import=main.llm_client",
-            "--hidden-import=main.prompt_manager",
-            "--hidden-import=main.agent_tools",
-            "--hidden-import=main.agent_rag",
-            "--hidden-import=main.calendar_service",
-            "--hidden-import=main.calendar_client",
-            "--hidden-import=main.location_service",
-            "--hidden-import=main.naver_api_client",
-            "--hidden-import=main.transport_service",
-            "--hidden-import=main.transport_dto",
-            "--hidden-import=main.conversation_state_tracker",
-            "--hidden-import=main.utterance_decision_engine",
-            "--hidden-import=main.utterance_helpers",
-            "--hidden-import=main.event_based_trigger",
-            "--hidden-import=main.followup_analyzer",
-            "--hidden-import=main.user_mode",
-            "--hidden-import=main.tts_trainer",
-            "--hidden-import=main.character_manager",
-            # speech / tts
-            "--hidden-import=speech_recognition",
-            "--hidden-import=pyttsx3",
-            "--hidden-import=pyttsx3.drivers",
-            "--hidden-import=pyttsx3.drivers.sapi5",
-            # GPT-SoVITS TTS — torch+CUDA·오디오 라이브러리(추가 설치 없이 동작하도록 번들)
-            "--hidden-import=torch",
-            "--hidden-import=torchaudio",
-            "--hidden-import=numpy",
-            "--hidden-import=librosa",
-            "--hidden-import=soundfile",
-            "--hidden-import=pygame",
-            "--collect-data=librosa",
-            # LLM
-            "--hidden-import=openai",
-            "--hidden-import=anthropic",
-            "--hidden-import=tiktoken",
-            "--hidden-import=tiktoken_ext",
-            "--hidden-import=tiktoken_ext.openai_public",
-            # webview (pywebview) + ws(Electron) 백엔드
-            "--hidden-import=webview",
-            "--hidden-import=webview.platforms.winforms",
-            "--collect-data=webview",
-            "--hidden-import=fastapi",
-            "--hidden-import=uvicorn",
-            "--hidden-import=websockets",
-            # 폐기된 Qt 잔재 — .venv 에 남아 PyInstaller 가 끌어들이면 수백MB 낭비. 명시 제외.
-            "--exclude-module=PyQt5",
-            "--exclude-module=PyQt6",
-            "--exclude-module=PySide2",
-            "--exclude-module=PySide6",
-            # 학습 전용 무거운 의존(추론 미사용) — 끌려오면 제외(없으면 무해).
-            "--exclude-module=matplotlib",
-            "--exclude-module=tensorboard",
-        ])
+    # 백엔드(JarvisApp, ws) 관련 import
+    options.extend([
+        "--hidden-import=main",
+        "--hidden-import=main.app",
+        "--hidden-import=main.ws_gui",
+        "--hidden-import=main.webview_gui",
+        "--hidden-import=main.bdi_debug",
+        "--hidden-import=main.voice",
+        "--hidden-import=main.voice_agent",
+        "--hidden-import=main.llm_client",
+        "--hidden-import=main.prompt_manager",
+        "--hidden-import=main.agent_tools",
+        "--hidden-import=main.agent_rag",
+        "--hidden-import=main.calendar_service",
+        "--hidden-import=main.calendar_client",
+        "--hidden-import=main.location_service",
+        "--hidden-import=main.naver_api_client",
+        "--hidden-import=main.transport_service",
+        "--hidden-import=main.transport_dto",
+        "--hidden-import=main.conversation_state_tracker",
+        "--hidden-import=main.utterance_decision_engine",
+        "--hidden-import=main.utterance_helpers",
+        "--hidden-import=main.event_based_trigger",
+        "--hidden-import=main.followup_analyzer",
+        "--hidden-import=main.user_mode",
+        "--hidden-import=main.character_manager",
+        # 기본 TTS(pyttsx3) + STT — 가벼움, 유지
+        "--hidden-import=speech_recognition",
+        "--hidden-import=pyttsx3",
+        "--hidden-import=pyttsx3.drivers",
+        "--hidden-import=pyttsx3.drivers.sapi5",
+        # LLM
+        "--hidden-import=openai",
+        "--hidden-import=anthropic",
+        "--hidden-import=tiktoken",
+        "--hidden-import=tiktoken_ext",
+        "--hidden-import=tiktoken_ext.openai_public",
+        # WS 백엔드(FastAPI/uvicorn/websockets)
+        "--hidden-import=fastapi",
+        "--hidden-import=uvicorn",
+        "--hidden-import=websockets",
+        "--collect-submodules=uvicorn",
+    ])
 
-    # 콘솔 모드 설정
-    if console_mode:
-        options.append("--console")
-        print("빌드 모드: 콘솔 모드 (에러 메시지 확인 가능)")
-    else:
-        options.append("--windowed")
-        print("빌드 모드: GUI 모드 (콘솔 창 숨김)")
+    # TTS/ML·Qt 제외 — 배포 경량화
+    for mod in _EXCLUDE_TTS + _EXCLUDE_QT:
+        options.append(f"--exclude-module={mod}")
+
+    options.append("--console" if console_mode else "--windowed")
+    print("빌드 모드:", "콘솔" if console_mode else "GUI")
 
     print("=" * 50)
-    print(f"{exe_name} onedir 빌드 시작")
+    print(f"{exe_name} (경량 백엔드, TTS 제외) onedir 빌드 시작")
+    print("진입점:", script_path)
     print("=" * 50)
 
     try:
         PyInstaller.__main__.run(options)
         print("\n빌드 완료!")
-        print(f"dist/{exe_name}/ 폴더를 통째로 배포하세요(zip).")
-        _print_deploy_guide(exe_name)
+        print(f"dist/{exe_name}/ — electron-builder 가 backend/ 로 동봉합니다.")
+        _print_guide()
     except Exception as e:
         print(f"\n빌드 실패: {e}")
         sys.exit(1)
 
 
-def _print_deploy_guide(exe_name: str):
-    """배포 안내 (onedir)"""
+def _print_guide():
     print("\n" + "=" * 50)
-    print(f"배포: dist/{exe_name}/ 폴더 전체를 zip 해서 전달")
-    print(f"사용자는 압축을 풀고 {exe_name}.exe 를 실행하면 됩니다(추가 설치 불필요).")
+    print("다음 단계(Electron 패키징):")
+    print("  cd electron_poc")
+    print("  npm install            # 최초 1회 (electron-builder 포함)")
+    print("  npm run dist           # Javis 배포 폴더 생성(backend 동봉)")
     print("")
-    print("폴더에 함께 들어가는 것(자동 동봉):")
-    print("  - _internal/        파이썬 런타임 + torch+CUDA + 라이브러리")
-    print("  - GPT-SoVITS/       TTS 추론 코드·사전학습 모델·v2Pro 가중치")
-    print("  - TTS_Models/       캐릭터 음성 모델")
-    print("  - main/static/, system_prompt/, config.json(있으면)")
-    print("")
-    print("※ config.json 은 API 키가 들어가므로 배포 전 점검(키 비우거나 안내).")
-    print("※ GPU 가속(GPT-SoVITS)은 사용자 PC 에 NVIDIA 드라이버가 있어야 최적.")
-    print("   드라이버/GPU 없으면 자동으로 CPU(느림) 또는 pyttsx3 폴백.")
+    print("TTS(GPT-SoVITS)는 이 백엔드에 포함되지 않습니다.")
+    print("기본 음성은 pyttsx3(SAPI), 고품질 음성은 앱 내 설정에서 별도 설치.")
     print("=" * 50)
 
 
 def build_main():
-    """메인 프로그램 빌드"""
-    build_exe("run.py", "Javis", console_mode=True)
+    build_backend("JarvisBackend", console_mode=True)
 
 
 if __name__ == "__main__":

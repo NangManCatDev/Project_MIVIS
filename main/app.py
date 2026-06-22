@@ -454,6 +454,8 @@ class JarvisApp:
             self.gui.register_callback("tts_train_stop", self._tts_train_stop)
             self.gui.register_callback("tts_train_status", self._tts_train_status)
             self.gui.register_callback("tts_train_apply", self._tts_train_apply)
+            # 고품질 음성(GPT-SoVITS) 설치 상태 조회(설정창 'TTS 설치' 버튼).
+            self.gui.register_callback("tts_install_status", self._tts_install_status)
             # 캐릭터 생성 탭 — 활성화(이미지+프롬프트+TTS 전환)
             self.gui.register_callback("char_activate", self._char_activate)
             return True
@@ -2223,6 +2225,43 @@ class JarvisApp:
                     "gpt_file": gpt_name, "sovits_file": sov_name}
         except Exception as e:
             self.logger.error(f"tts_train_apply 오류: {e}")
+            return {"ok": False, "error": str(e)}
+
+    # ─── 고품질 음성(GPT-SoVITS) 설치 상태 ─────────────────────────────────────
+    def _tts_install_status(self) -> dict:
+        """설정창 'TTS 설치' 버튼용 — 고품질 음성(GPT-SoVITS) 설치/가용 상태 감지.
+
+        배포 기본은 pyttsx3(경량)이고 GPT-SoVITS·TTS_Models·torch 는 동봉하지 않는다.
+        원하는 사용자만 따로 받으므로, 무엇이 갖춰졌는지 보여준다(실제 다운로드는 추후).
+        경로 기준은 voice._app_root()(frozen 이면 exe 폴더) — 동봉/외부설치 위치와 일치."""
+        try:
+            from .voice import _app_root
+            root = _app_root()
+            gsv = (root / "GPT-SoVITS").exists()
+            tts_models = (root / "TTS_Models").exists()
+            try:
+                import torch  # noqa: F401
+                torch_ok = True
+                cuda = bool(torch.cuda.is_available())
+            except Exception:
+                torch_ok = False
+                cuda = False
+            installed = gsv and tts_models and torch_ok
+            return {
+                "ok": True,
+                "installed": installed,
+                "gpt_sovits": gsv,
+                "tts_models": tts_models,
+                "torch": torch_ok,
+                "cuda": cuda,
+                # 실제 다운로드/설치 메커니즘은 아직 미구현 — 안내 문구만.
+                "message": ("고품질 음성(GPT-SoVITS)이 설치되어 있습니다."
+                            if installed else
+                            "고품질 음성(GPT-SoVITS)은 별도 다운로드가 필요합니다. "
+                            "현재는 기본 음성(pyttsx3)으로 동작하며, 추후 여기서 설치할 수 있습니다."),
+            }
+        except Exception as e:
+            self.logger.error("tts_install_status 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
     # ─── 캐릭터 생성 탭 — 활성화 ───────────────────────────────────────────────

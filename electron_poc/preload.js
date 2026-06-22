@@ -17,6 +17,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'pick_folder',   // 설정창 'AI 파일 접근' — OS 폴더 선택창(경로 문자열만 반환)
   'tts_train_validate_dataset', 'tts_train_check_env', 'tts_train_defaults',
   'tts_train_start', 'tts_train_stop', 'tts_train_status', 'tts_train_apply',
+  'tts_install_status',
   'char_create_validate', 'char_import_images', 'char_import_ref_audio',
   'char_create_save', 'char_activate',
   'char_load_examples', 'char_save_examples',

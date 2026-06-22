@@ -182,6 +182,51 @@
             // 브리지 메서드 부재 시에도 콤보를 결정적으로(빈 목록+센티넬) 채워 stale 방지.
             _gotTtsModels = true;
         }
+
+        // 5) 고품질 음성(GPT-SoVITS) 설치 상태
+        refreshTtsInstall();
+    }
+
+    // ─── 고품질 음성(GPT-SoVITS) 설치 상태 ────────────────────────────────────
+    function refreshTtsInstall() {
+        var a = api();
+        var stateEl = $('tts-install-state');
+        var msgEl = $('tts-install-msg');
+        var btn = $('tts-install-btn');
+        if (!stateEl) return;
+        if (!a || !a.tts_install_status) {
+            stateEl.textContent = '확인 불가';
+            return;
+        }
+        a.tts_install_status().then(function (res) {
+            if (!res || !res.ok) { stateEl.textContent = '확인 실패'; return; }
+            if (res.installed) {
+                stateEl.textContent = '설치됨 ✓';
+                stateEl.className = 'ed-status ok';
+                if (btn) { btn.textContent = '설치됨'; btn.disabled = true; }
+            } else {
+                // 무엇이 빠졌는지 짧게 표기(GPT-SoVITS/모델/torch).
+                var miss = [];
+                if (!res.gpt_sovits) miss.push('GPT-SoVITS');
+                if (!res.tts_models) miss.push('음성모델');
+                if (!res.torch) miss.push('torch');
+                stateEl.textContent = '미설치' + (miss.length ? ' (' + miss.join(', ') + ' 없음)' : '');
+                stateEl.className = 'ed-status warn';
+                if (btn) { btn.textContent = '설치'; btn.disabled = false; }
+            }
+            if (msgEl) msgEl.textContent = res.message || '';
+        }).catch(function () { stateEl.textContent = '확인 오류'; });
+    }
+
+    function onTtsInstallClick() {
+        // 실제 다운로드/설치는 아직 미구현 — 안내만(범위: 버튼+상태+안내).
+        var msgEl = $('tts-install-msg');
+        if (msgEl) {
+            msgEl.textContent = '고품질 음성(GPT-SoVITS)은 용량이 커서 별도 다운로드가 필요합니다. '
+                + '배포 페이지에 음성 팩이 공개되면 여기서 설치할 수 있습니다. '
+                + '그때까지는 기본 음성(pyttsx3)으로 동작합니다.';
+        }
+        setStatus('고품질 음성은 추후 별도 설치 예정입니다', 'warn');
     }
 
     function fillLlm(cfg) {
@@ -753,5 +798,7 @@
         if ($('set-tts-model')) {
             $('set-tts-model').addEventListener('change', function () { refreshTtsFiles({}, false); });
         }
+        // 고품질 음성(GPT-SoVITS) 설치 버튼
+        if ($('tts-install-btn')) $('tts-install-btn').addEventListener('click', onTtsInstallClick);
     });
 })();

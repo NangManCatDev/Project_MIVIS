@@ -1,15 +1,44 @@
 {
-  "name": "jarvis-electron-poc",
-  "version": "0.0.1",
-  "description": "PoC: Electron <webview> in-tab browser (YouTube) on this hardware",
+  "name": "jarvis-electron",
+  "version": "0.1.0",
+  "description": "JARVIS — Electron 메인 UI (Python 백엔드 동봉 배포)",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "dist": "electron-builder"
   },
   "devDependencies": {
-    "electron": "latest"
+    "electron": "latest",
+    "electron-builder": "^25.1.8"
   },
   "dependencies": {
     "systeminformation": "^5.31.6"
+  },
+  "build": {
+    "appId": "com.jarvis.app",
+    "productName": "Javis",
+    "directories": {
+      "output": "../dist_electron"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json",
+      "node_modules/**/*",
+      {
+        "from": "../main/static",
+        "to": "main/static"
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "../dist/JarvisBackend",
+        "to": "backend/JarvisBackend"
+      }
+    ],
+    "asar": true,
+    "win": {
+      "target": "dir"
+    }
   }
 }

@@ -229,6 +229,16 @@
                                     <label class="settings-field"><span class="settings-label">TTS 엔진</span>
                                         <select id="set-tts-type" class="settings-input">
                                             <option value="pyttsx3">pyttsx3</option><option value="gpt-sovits">gpt-sovits</option></select></label>
+                                    <div class="settings-field" style="align-items:flex-start">
+                                        <span class="settings-label">고품질 음성</span>
+                                        <div style="flex:1; min-width:0;">
+                                            <div style="display:flex; align-items:center; gap:0.5rem;">
+                                                <span id="tts-install-state" class="ed-status"></span>
+                                                <button type="button" id="tts-install-btn" class="toolbar-btn">설치</button>
+                                            </div>
+                                            <p class="settings-hint" id="tts-install-msg"></p>
+                                        </div>
+                                    </div>
                                     <label class="settings-field gsv-only"><span class="settings-label">TTS 모델</span>
                                         <select id="set-tts-model" class="settings-input"></select></label>
                                     <label class="settings-field gsv-only"><span class="settings-label">GPT(epoch)</span>

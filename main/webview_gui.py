@@ -357,6 +357,15 @@ class JsApi:
             logger.error("tts_train_status 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
+    def tts_install_status(self) -> dict:
+        """설정창 'TTS 설치' 버튼 — 고품질 음성(GPT-SoVITS) 설치/가용 상태."""
+        try:
+            cb = self._gui.callbacks.get("tts_install_status")
+            return cb() if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_install_status 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     def tts_train_apply(self, char: str, model_path: str,
                         gpt_file: str = "", sovits_file: str = "") -> dict:
         try:

@@ -21,8 +21,15 @@ for _stream in ("stdout", "stderr"):
     except Exception:
         pass
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+# ROOT: config.json·상대경로의 기준.
+#  - 개발(스크립트): electron_poc/ 의 부모 = 프로젝트 루트.
+#  - frozen(PyInstaller exe): exe 가 있는 폴더(backend exe 와 config.json 이 같이 놓임).
+#    main 패키지는 이미 번들돼 있으므로 sys.path 삽입은 개발 때만 필요.
+if getattr(sys, "frozen", False):
+    ROOT = Path(sys.executable).resolve().parent
+else:
+    ROOT = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)                      # config.json / 상대 경로 기준
 os.environ["JARVIS_GUI"] = "ws"     # JarvisApp 이 JarvisWsGUI 를 선택
 

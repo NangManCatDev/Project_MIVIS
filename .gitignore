@@ -38,6 +38,8 @@ env/
 *.spec
 build/
 dist/
+dist_electron/
+build_log*.txt
 
 # ============================
 # 로그 / DB / 임시 파일

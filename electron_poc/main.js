@@ -19,8 +19,21 @@ function primaryIPv4() {
 
 const PROBE = process.argv.includes('--probe');
 const WINDOWED = PROBE || process.argv.includes('--windowed');   // 그 외엔 풀스크린(키오스크)
-const REPO = path.resolve(__dirname, '..');
-const STATIC = path.join(REPO, 'main', 'static');
+
+// ── dev / packaged 경로 분기 ──────────────────────────────────────────────
+// dev: electron_poc/ 에서 실행, REPO = 프로젝트 루트(__dirname/..). static/config 는 REPO 기준.
+// packaged: electron-builder 가 main.js·preload·static 을 app(asar) 에, Python 백엔드를
+//   extraResources(resources/backend/JarvisBackend/) 에 동봉.
+//   - STATIC: 동봉된 static (files 에 ../main/static 을 main/static 으로 넣음 → __dirname/main/static)
+//   - 백엔드: resources/backend/JarvisBackend/JarvisBackend.exe (spawn)
+//   - config.json: 백엔드 exe 폴더(backend dir)에서 backend.py 가 로드 → 그쪽 기준.
+const PACKAGED = app.isPackaged;
+const BACKEND_DIR = PACKAGED
+  ? path.join(process.resourcesPath, 'backend', 'JarvisBackend')
+  : __dirname;   // dev: backend.py 가 electron_poc/ 에 있음
+const REPO = PACKAGED ? BACKEND_DIR : path.resolve(__dirname, '..');
+const STATIC = PACKAGED ? path.join(__dirname, 'main', 'static')
+                        : path.join(REPO, 'main', 'static');
 const PROJECT_ROOT = REPO;
 const WS_PORT = 8137;
 const FS_MAX_EDIT_BYTES = 10 * 1024 * 1024;   // 편집기로 열 수 있는 최대 파일 크기(10MB)
@@ -36,8 +49,17 @@ function startBackend() {
     env.PYTHONIOENCODING = 'utf-8';     // cp949(한국어 Windows) stdout 인코딩 에러 방지
                                         // — GPT-SoVITS 가 출력하는 중국어 문자로 TTS 가 죽던 문제
     env.PYTHONUTF8 = '1';
-    pyProc = spawn('python', [path.join(__dirname, 'backend.py'), String(WS_PORT)],
-      { cwd: REPO, env });
+    if (PACKAGED) {
+      // 배포: 동봉된 PyInstaller 백엔드 exe 를 직접 실행. cwd 를 exe 폴더로 둬서
+      // backend.py 의 ROOT(=cwd) 기준 config.json/상대경로가 그 폴더를 가리키게 한다.
+      const exe = path.join(BACKEND_DIR, 'JarvisBackend.exe');
+      console.log('[py] launching backend exe:', exe);
+      pyProc = spawn(exe, [String(WS_PORT)], { cwd: BACKEND_DIR, env });
+    } else {
+      // 개발: 시스템 python 으로 backend.py 실행(현행).
+      pyProc = spawn('python', [path.join(__dirname, 'backend.py'), String(WS_PORT)],
+        { cwd: REPO, env });
+    }
     pyProc.stdout.on('data', (d) => console.log('[py]', String(d).trim()));
     pyProc.stderr.on('data', (d) => console.error('[py-err]', String(d).trim()));
     pyProc.on('exit', (code) => console.log('[py] exited', code));
