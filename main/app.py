@@ -716,7 +716,7 @@ class JarvisApp:
         """답변 끝에 캐릭터 감정 태그를 붙이도록 하는 시스템 프롬프트 추가분.
 
         프론트엔드(chat.js)가 `[emotion:xxx]` 를 파싱해 캐릭터 표정 이미지를 바꾸고
-        화면 표시에서는 제거한다. 사용 가능한 표정은 assets 의 Yuuka_*.png 와 일치.
+        화면 표시에서는 제거한다. 사용 가능한 표정은 characters/<Name>/ 의 *.png 와 일치.
         """
         return (
             "\n\n[캐릭터 표정 규칙]\n"
