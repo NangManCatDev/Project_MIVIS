@@ -1,6 +1,6 @@
 {
   "name": "jarvis-electron",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "JARVIS — Electron 메인 UI (Python 백엔드 동봉 배포)",
   "main": "main.js",
   "scripts": {
