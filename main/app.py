@@ -454,8 +454,9 @@ class JarvisApp:
             self.gui.register_callback("tts_train_stop", self._tts_train_stop)
             self.gui.register_callback("tts_train_status", self._tts_train_status)
             self.gui.register_callback("tts_train_apply", self._tts_train_apply)
-            # 고품질 음성(GPT-SoVITS) 설치 상태 조회(설정창 'TTS 설치' 버튼).
+            # 고품질 음성(GPT-SoVITS) 설치 상태 조회 + 팩 폴더 지정(설정창 'TTS 설치').
             self.gui.register_callback("tts_install_status", self._tts_install_status)
+            self.gui.register_callback("tts_set_pack", self._tts_set_pack)
             # 캐릭터 생성 탭 — 활성화(이미지+프롬프트+TTS 전환)
             self.gui.register_callback("char_activate", self._char_activate)
             return True
@@ -2228,40 +2229,79 @@ class JarvisApp:
             return {"ok": False, "error": str(e)}
 
     # ─── 고품질 음성(GPT-SoVITS) 설치 상태 ─────────────────────────────────────
-    def _tts_install_status(self) -> dict:
-        """설정창 'TTS 설치' 버튼용 — 고품질 음성(GPT-SoVITS) 설치/가용 상태 감지.
+    @staticmethod
+    def _is_valid_tts_pack(d) -> bool:
+        """폴더 d 가 유효한 TTS 팩(JavisTTS)인지 — python/python.exe + backend.py +
+        GPT-SoVITS 가 있어야 main.js 가 그 python 으로 backend 를 띄울 수 있다."""
+        try:
+            d = Path(d)
+        except Exception:
+            return False
+        py = d / "python" / "python.exe"
+        return py.exists() and (d / "backend.py").exists() and (d / "GPT-SoVITS").exists()
 
-        배포 기본은 pyttsx3(경량)이고 GPT-SoVITS·TTS_Models·torch 는 동봉하지 않는다.
-        원하는 사용자만 따로 받으므로, 무엇이 갖춰졌는지 보여준다(실제 다운로드는 추후).
-        경로 기준은 voice._app_root()(frozen 이면 exe 폴더) — 동봉/외부설치 위치와 일치."""
+    def _tts_pack_dir(self) -> Optional[Path]:
+        """현재 인식되는 TTS 팩 위치(없으면 None). main.js findTtsPack 과 같은 우선순위:
+        config.tts.pack_dir → 기본위치(앱 루트의 dist_tts/JavisTTS 또는 exe 옆 tts/JavisTTS)."""
+        candidates = []
+        user_dir = (self.config.get("tts", {}) or {}).get("pack_dir")
+        if user_dir:
+            candidates.append(Path(user_dir))
         try:
             from .voice import _app_root
             root = _app_root()
-            gsv = (root / "GPT-SoVITS").exists()
-            tts_models = (root / "TTS_Models").exists()
-            try:
-                import torch  # noqa: F401
-                torch_ok = True
-                cuda = bool(torch.cuda.is_available())
-            except Exception:
-                torch_ok = False
-                cuda = False
-            installed = gsv and tts_models and torch_ok
+            candidates.append(root / "tts" / "JavisTTS")        # 배포(exe 옆) 기본
+            candidates.append(root / "dist_tts" / "JavisTTS")   # 개발 기본
+        except Exception:
+            pass
+        for d in candidates:
+            if self._is_valid_tts_pack(d):
+                return d
+        return None
+
+    def _tts_install_status(self) -> dict:
+        """설정창 'TTS 설치' 버튼용 — 고품질 음성(GPT-SoVITS) 팩 설치 상태.
+
+        설치 = 유효한 TTS 팩(JavisTTS: python+backend+GPT-SoVITS)이 인식되는 것.
+        팩은 자체 torch 2.9.1+cu128 등 검증 버전을 들고 있어, 인식되면 재시작 시 main.js 가
+        팩 python 으로 backend 를 띄워 GPT-SoVITS TTS 가 동작한다."""
+        try:
+            pack = self._tts_pack_dir()
+            installed = pack is not None
             return {
                 "ok": True,
                 "installed": installed,
-                "gpt_sovits": gsv,
-                "tts_models": tts_models,
-                "torch": torch_ok,
-                "cuda": cuda,
-                # 실제 다운로드/설치 메커니즘은 아직 미구현 — 안내 문구만.
-                "message": ("고품질 음성(GPT-SoVITS)이 설치되어 있습니다."
-                            if installed else
-                            "고품질 음성(GPT-SoVITS)은 별도 다운로드가 필요합니다. "
-                            "현재는 기본 음성(pyttsx3)으로 동작하며, 추후 여기서 설치할 수 있습니다."),
+                "pack_dir": str(pack) if pack else "",
+                "message": (("고품질 음성 팩이 설치되어 있습니다: %s\n"
+                             "재시작하면 적용됩니다." % pack) if installed else
+                            "고품질 음성(GPT-SoVITS) 팩이 없습니다. 현재는 기본 음성(pyttsx3)으로 "
+                            "동작합니다. 팩(JavisTTS) 폴더를 받은 뒤 아래 '설치'로 폴더를 지정하세요."),
             }
         except Exception as e:
             self.logger.error("tts_install_status 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def _tts_set_pack(self, pack_dir: str = "") -> dict:
+        """설정창에서 사용자가 지정한 TTS 팩 폴더를 검증 후 config.tts.pack_dir 에 기록.
+        복사하지 않고 경로만 기록(수십 GB 제자리 참조). 재시작 시 main.js 가 그 python 으로 실행."""
+        try:
+            d = (pack_dir or "").strip()
+            if not d:
+                return {"ok": False, "error": "폴더 경로가 비었습니다."}
+            if not self._is_valid_tts_pack(d):
+                return {"ok": False, "error": (
+                    "유효한 TTS 팩 폴더가 아닙니다. JavisTTS 폴더(python/python.exe, "
+                    "backend.py, GPT-SoVITS 포함)를 선택하세요.")}
+            self.config.setdefault("tts", {})["pack_dir"] = str(Path(d))
+            # 디스크에 저장(재시작 후에도 유지). _on_settings_save 의 저장 경로 재사용.
+            import json
+            with open(self.config_path, "w", encoding="utf-8") as f:
+                json.dump(self.config, f, indent=4, ensure_ascii=False)
+            self.logger.info("TTS 팩 경로 기록: %s", d)
+            return {"ok": True, "pack_dir": str(Path(d)),
+                    "message": "TTS 팩이 등록되었습니다. 재시작하면 고품질 음성이 적용됩니다."}
+        except Exception as e:
+            self.logger.error("tts_set_pack 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
     # ─── 캐릭터 생성 탭 — 활성화 ───────────────────────────────────────────────

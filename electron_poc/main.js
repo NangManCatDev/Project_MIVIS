@@ -43,6 +43,37 @@ const PROJECT_ROOT = REPO;
 const WS_PORT = 8137;
 const FS_MAX_EDIT_BYTES = 10 * 1024 * 1024;   // 편집기로 열 수 있는 최대 파일 크기(10MB)
 
+// ── TTS 팩(고품질 음성) 감지 ──────────────────────────────────────────────
+// 팩 = backend.py 를 돌릴 수 있는 완전한 Python 환경(JavisTTS/: python/ + GPT-SoVITS +
+// TTS_Models + main + backend.py). 있으면 그 python 으로 backend 를 실행해 GPT-SoVITS TTS 가
+// 동작한다. 위치 우선순위: config.tts.pack_dir → 기본위치(packaged: resources/tts/JavisTTS,
+// dev: REPO/dist_tts/JavisTTS). 없으면 경량 backend(pyttsx3)로 폴백.
+function _readConfig() {
+  // config.json 위치: packaged=BACKEND_DIR, dev=REPO. 둘 다 시도.
+  for (const base of [BACKEND_DIR, REPO]) {
+    try {
+      const c = JSON.parse(fs.readFileSync(path.join(base, 'config.json'), 'utf8'));
+      if (c) return c;
+    } catch (e) { /* 다음 후보 */ }
+  }
+  return {};
+}
+function findTtsPack() {
+  const cfg = _readConfig();
+  const candidates = [];
+  const userDir = cfg && cfg.tts && cfg.tts.pack_dir;
+  if (userDir) candidates.push(userDir);   // 사용자가 설정에서 지정한 경로 우선
+  candidates.push(PACKAGED ? path.join(process.resourcesPath, 'tts', 'JavisTTS')
+                           : path.join(REPO, 'dist_tts', 'JavisTTS'));
+  for (const dir of candidates) {
+    if (!dir) continue;
+    const py = path.join(dir, 'python', 'python.exe');
+    const be = path.join(dir, 'backend.py');
+    if (fs.existsSync(py) && fs.existsSync(be)) return { dir, py, backend: be };
+  }
+  return null;
+}
+
 let mainWin = null;
 
 // ── Python 백엔드(WebSocket) 기동 — 채팅/음성/LLM 담당 ──
@@ -54,14 +85,19 @@ function startBackend() {
     env.PYTHONIOENCODING = 'utf-8';     // cp949(한국어 Windows) stdout 인코딩 에러 방지
                                         // — GPT-SoVITS 가 출력하는 중국어 문자로 TTS 가 죽던 문제
     env.PYTHONUTF8 = '1';
-    if (PACKAGED) {
-      // 배포: 동봉된 PyInstaller 백엔드 exe 를 직접 실행. cwd 를 exe 폴더로 둬서
-      // backend.py 의 ROOT(=cwd) 기준 config.json/상대경로가 그 폴더를 가리키게 한다.
+    const pack = findTtsPack();
+    if (pack) {
+      // 고품질 음성 팩 설치됨: 팩의 python 으로 backend.py 실행 → torch+GPT-SoVITS 동작.
+      // cwd=팩 폴더(backend.py 의 ROOT 가 그 옆 main/GPT-SoVITS/TTS_Models 를 찾게).
+      console.log('[py] launching via TTS pack:', pack.py);
+      pyProc = spawn(pack.py, [pack.backend, String(WS_PORT)], { cwd: pack.dir, env });
+    } else if (PACKAGED) {
+      // 배포(팩 없음): 동봉된 경량 PyInstaller 백엔드 exe(pyttsx3). cwd=exe 폴더.
       const exe = path.join(BACKEND_DIR, 'JarvisBackend.exe');
       console.log('[py] launching backend exe:', exe);
       pyProc = spawn(exe, [String(WS_PORT)], { cwd: BACKEND_DIR, env });
     } else {
-      // 개발: 시스템 python 으로 backend.py 실행(현행).
+      // 개발(팩 없음): 시스템 python 으로 backend.py 실행(현행).
       pyProc = spawn('python', [path.join(__dirname, 'backend.py'), String(WS_PORT)],
         { cwd: REPO, env });
     }

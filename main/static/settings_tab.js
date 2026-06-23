@@ -203,30 +203,37 @@
             if (res.installed) {
                 stateEl.textContent = '설치됨 ✓';
                 stateEl.className = 'ed-status ok';
-                if (btn) { btn.textContent = '설치됨'; btn.disabled = true; }
+                if (btn) { btn.textContent = '경로 변경'; btn.disabled = false; }
             } else {
-                // 무엇이 빠졌는지 짧게 표기(GPT-SoVITS/모델/torch).
-                var miss = [];
-                if (!res.gpt_sovits) miss.push('GPT-SoVITS');
-                if (!res.tts_models) miss.push('음성모델');
-                if (!res.torch) miss.push('torch');
-                stateEl.textContent = '미설치' + (miss.length ? ' (' + miss.join(', ') + ' 없음)' : '');
+                stateEl.textContent = '미설치 (기본 음성 pyttsx3)';
                 stateEl.className = 'ed-status warn';
-                if (btn) { btn.textContent = '설치'; btn.disabled = false; }
+                if (btn) { btn.textContent = '팩 폴더 지정'; btn.disabled = false; }
             }
             if (msgEl) msgEl.textContent = res.message || '';
         }).catch(function () { stateEl.textContent = '확인 오류'; });
     }
 
+    // 설치 = 사용자가 받은 TTS 팩(JavisTTS) 폴더를 지정 → config 에 경로 기록(복사 안 함).
     function onTtsInstallClick() {
-        // 실제 다운로드/설치는 아직 미구현 — 안내만(범위: 버튼+상태+안내).
-        var msgEl = $('tts-install-msg');
-        if (msgEl) {
-            msgEl.textContent = '고품질 음성(GPT-SoVITS)은 용량이 커서 별도 다운로드가 필요합니다. '
-                + '배포 페이지에 음성 팩이 공개되면 여기서 설치할 수 있습니다. '
-                + '그때까지는 기본 음성(pyttsx3)으로 동작합니다.';
+        var a = api();
+        if (!a || !a.pick_folder || !a.tts_set_pack) {
+            setStatus('설치 API 준비 중…', 'warn'); return;
         }
-        setStatus('고품질 음성은 추후 별도 설치 예정입니다', 'warn');
+        a.pick_folder('고품질 음성 팩(JavisTTS) 폴더 선택').then(function (r) {
+            if (!r || !r.ok) { if (r && r.error) setStatus('폴더 선택 실패: ' + r.error, 'err'); return; }
+            var dir = (r.path || '').trim();
+            if (!dir) return;   // 취소
+            setStatus('팩 등록 중…', '');
+            a.tts_set_pack(dir).then(function (res) {
+                if (!res || !res.ok) {
+                    setStatus('팩 등록 실패: ' + ((res && res.error) || '알 수 없음'), 'err');
+                    var msgEl = $('tts-install-msg'); if (msgEl && res && res.error) msgEl.textContent = res.error;
+                    return;
+                }
+                setStatus('TTS 팩 등록됨 ✓ (재시작 후 적용)', 'ok');
+                refreshTtsInstall();
+            }).catch(function (e) { setStatus('팩 등록 오류: ' + e, 'err'); });
+        }).catch(function (e) { setStatus('폴더 선택 오류: ' + e, 'err'); });
     }
 
     function fillLlm(cfg) {

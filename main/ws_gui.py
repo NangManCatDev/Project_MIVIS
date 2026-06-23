@@ -54,7 +54,7 @@ _WS_RETURN = {
     # TTS 학습 탭(요청-응답). 진행은 push(_send)라 여기 없음.
     "tts_train_validate_dataset", "tts_train_check_env", "tts_train_defaults",
     "tts_train_start", "tts_train_stop", "tts_train_status", "tts_train_apply",
-    "tts_install_status",   # 고품질 음성(GPT-SoVITS) 설치 상태
+    "tts_install_status", "tts_set_pack",   # 고품질 음성(GPT-SoVITS) 팩 상태/등록
 
     # 캐릭터 생성 탭(요청-응답). 활성화는 콜백, 진행 push 없음.
     "char_create_validate", "char_import_images", "char_import_ref_audio",

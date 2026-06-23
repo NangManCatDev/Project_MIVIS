@@ -39,6 +39,7 @@ env/
 build/
 dist/
 dist_electron/
+dist_tts/
 build_log*.txt
 
 # ============================

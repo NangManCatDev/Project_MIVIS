@@ -366,6 +366,15 @@ class JsApi:
             logger.error("tts_install_status 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
+    def tts_set_pack(self, pack_dir: str = "") -> dict:
+        """지정한 TTS 팩(JavisTTS) 폴더를 검증 후 config 에 기록."""
+        try:
+            cb = self._gui.callbacks.get("tts_set_pack")
+            return cb(pack_dir) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_set_pack 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     def tts_train_apply(self, char: str, model_path: str,
                         gpt_file: str = "", sovits_file: str = "") -> dict:
         try:
