@@ -2231,14 +2231,15 @@ class JarvisApp:
     # ─── 고품질 음성(GPT-SoVITS) 설치 상태 ─────────────────────────────────────
     @staticmethod
     def _is_valid_tts_pack(d) -> bool:
-        """폴더 d 가 유효한 TTS 팩(JavisTTS)인지 — python/python.exe + backend.py +
-        GPT-SoVITS 가 있어야 main.js 가 그 python 으로 backend 를 띄울 수 있다."""
+        """폴더 d 가 유효한 TTS 팩(JavisTTS)인지 — python(venv)·backend.py·GPT-SoVITS 가
+        있어야 main.js 가 그 python 으로 backend 를 띄울 수 있다.
+        venv python 은 python/Scripts/python.exe(표준), 루트도 폴백 허용."""
         try:
             d = Path(d)
         except Exception:
             return False
-        py = d / "python" / "python.exe"
-        return py.exists() and (d / "backend.py").exists() and (d / "GPT-SoVITS").exists()
+        py = (d / "python" / "Scripts" / "python.exe").exists() or (d / "python" / "python.exe").exists()
+        return py and (d / "backend.py").exists() and (d / "GPT-SoVITS").exists()
 
     def _tts_pack_dir(self) -> Optional[Path]:
         """현재 인식되는 TTS 팩 위치(없으면 None). main.js findTtsPack 과 같은 우선순위:
@@ -2290,7 +2291,7 @@ class JarvisApp:
                 return {"ok": False, "error": "폴더 경로가 비었습니다."}
             if not self._is_valid_tts_pack(d):
                 return {"ok": False, "error": (
-                    "유효한 TTS 팩 폴더가 아닙니다. JavisTTS 폴더(python/python.exe, "
+                    "유효한 TTS 팩 폴더가 아닙니다. JavisTTS 폴더(python/Scripts/python.exe, "
                     "backend.py, GPT-SoVITS 포함)를 선택하세요.")}
             self.config.setdefault("tts", {})["pack_dir"] = str(Path(d))
             # 디스크에 저장(재시작 후에도 유지). _on_settings_save 의 저장 경로 재사용.

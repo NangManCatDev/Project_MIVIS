@@ -67,7 +67,9 @@ function findTtsPack() {
                            : path.join(REPO, 'dist_tts', 'JavisTTS'));
   for (const dir of candidates) {
     if (!dir) continue;
-    const py = path.join(dir, 'python', 'python.exe');
+    // venv python 은 Scripts/python.exe(표준). 혹시 모를 임베디드 배치 대비 루트도 폴백.
+    let py = path.join(dir, 'python', 'Scripts', 'python.exe');
+    if (!fs.existsSync(py)) py = path.join(dir, 'python', 'python.exe');
     const be = path.join(dir, 'backend.py');
     if (fs.existsSync(py) && fs.existsSync(be)) return { dir, py, backend: be };
   }

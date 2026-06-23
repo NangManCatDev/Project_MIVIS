@@ -80,9 +80,11 @@ def build():
     else:
         print("  경고: GPT-SoVITS 폴더 없음 — TTS 팩이 동작하지 않습니다.")
 
-    # 3) TTS_Models / main 소스 / backend.py / config.json
+    # 3) TTS_Models / main 소스 / system_prompt / backend.py / config.json
     _copytree(ROOT / "TTS_Models", OUT / "TTS_Models", "TTS_Models")
     _copytree(ROOT / "main", OUT / "main", "main (앱 소스)")
+    # system_prompt: BDI 템플릿 등(없으면 BDI 래핑이 기본 폴백 — 개발 환경과 맞추려 동봉).
+    _copytree(ROOT / "system_prompt", OUT / "system_prompt", "system_prompt")
     shutil.copy2(ROOT / "electron_poc" / "backend.py", OUT / "backend.py")
     print("  복사: backend.py")
     if (ROOT / "config.json").exists():
