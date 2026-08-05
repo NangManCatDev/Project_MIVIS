@@ -62,6 +62,8 @@
     //   프로필이 없는 모델도 Groups 보강(눈깜빡임·립싱크)은 그대로 적용된다.
     var PROFILES = {
         huohuo: {
+            displayName: 'HUOHUO',
+            role: 'OPERATOR',
             expressions: ['angry', 'baozhen', 'cry', 'qizi1', 'qizi2', 'white eyes'],
             motions: ['Scene1', 'haoqi', 'keshui', 'linghun', 'qizi', 'yaotou', 'zhentou'],
             // 앱 감정(characters/<이름>/<감정>.png) → 이 모델의 표정 이름.
@@ -106,6 +108,7 @@
                     }) };
                 }
                 state.emotionMap = prof.emotions || {};
+                state.profile = prof;
             }
 
             json.url = url;          // 상대 경로(moc3·텍스처) 해석 기준
@@ -195,6 +198,7 @@
             document.addEventListener('mousemove', onMouseMove, { passive: true });
             window.addEventListener('resize', layout);
             observeShell();
+            claimCharChip();
             loop();
         }).catch(function (e) {
             state.reason = '모델 로드 실패(' + url + '): ' + e;
@@ -216,6 +220,29 @@
             m.anchor.set(0.5, 0.5);
             m.position.set(w / 2, h / 2);
         } catch (e) { /* 모델마다 내부 구조가 달라 실패해도 치명적이지 않다 */ }
+    }
+
+    // ── 무대 캐릭터 칩 ──────────────────────────────────────────────────────
+    // Live2D 가 올라오면 화면의 캐릭터는 그 모델이다(정적 이미지는 가려진다). 그런데
+    // #stage-char 는 shell.js 가 vn.charName(= characters/<이름> 프리셋)으로 채우므로
+    // 그대로 두면 그림은 huohuo 인데 칩은 YUUKA 라고 나온다. 모델 프로필 이름으로 덮는다.
+    // shell.js 도 setCharacter 를 감싸므로, 그 위에 한 번 더 감싸 마지막에 우리가 이긴다.
+    function claimCharChip() {
+        var prof = state.profile;
+        if (!prof || !prof.displayName) return;
+        var apply = function () {
+            var chip = document.getElementById('stage-char');
+            if (chip) chip.textContent = prof.displayName + ' · ' + (prof.role || 'OPERATOR');
+        };
+        apply();
+        var prev = window.setCharacter;
+        if (typeof prev === 'function') {
+            window.setCharacter = function () {
+                var r = prev.apply(this, arguments);
+                apply();                       // 캐릭터 프리셋이 바뀌어도 화면 주인은 모델이다
+                return r;
+            };
+        }
     }
 
     // ── 셸 상태 관찰 (chat.js / shell.js 를 건드리지 않는다) ──────────────────
