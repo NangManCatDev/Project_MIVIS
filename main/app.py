@@ -27,6 +27,7 @@ from .utterance_decision_engine import UtteranceDecisionEngine, UtteranceRequest
 from .followup_analyzer import FollowupAnalyzer
 from .voice_agent import VoiceAgent, DEFAULT_TTS_SYSTEM_PROMPT
 from .event_based_trigger import EventBasedTrigger
+from .usage_tracker import UsageTracker
 
 # BDI Belief 추출용 프롬프트(별도 cheap 호출). 캐릭터 말투 금지 — 건조한 사실만, JSON 으로.
 BELIEF_EXTRACT_PROMPT = (
@@ -176,6 +177,11 @@ class JarvisApp:
         # 주입해 "방금 세컨드에서 뭘 했는지"를 대화가 알게 한다. 최근 N건만 보관.
         self._second_events: list[dict] = []
         self._second_events_max = 8
+        # 사용 기록(최근 프로젝트/자주 연 항목) — 셸이 관측한 신호를 SQLite 에 쌓고,
+        # 다음 턴 system_suffix 로 '요즘 뭘 하고 있는지'를 LLM 에 알려준다(FR-PNL-08/09).
+        # 실제 생성은 config 로드 뒤(_init_usage_tracker) — **__init__ 안에서** 만든다.
+        # 서비스 초기화(수 초~수십 초)까지 미루면 그 사이 렌더러가 보낸 관측이 통째로 버려진다.
+        self.usage = None
         # 항상 절대 경로로 변환 (CWD 변경에 영향받지 않도록)
         p = Path(config_path)
         if not p.is_absolute():
@@ -203,6 +209,10 @@ class JarvisApp:
                 ]
             )
         self.logger = logging.getLogger(__name__)
+
+        # 사용 기록 추적기 — 로거 준비 직후, **서비스 초기화 전에** 만든다.
+        # 서비스 초기화까지 미루면 그 사이 렌더러가 보낸 관측이 전부 버려진다(실측).
+        self._init_usage_tracker()
         
         # GUI (백엔드는 initialize_gui 에서 lazy 선택: ws/webview)
         self.gui: Optional[Any] = None
@@ -457,6 +467,10 @@ class JarvisApp:
             # 실제 장치 어댑터가 붙기 전까지는 미등록 상태가 정답이고, 세컨드 렌더러가
             # {ok:false, reason:'no_adapter'} 를 받아 데모 기기로 폴백한다(설계서 §1.3 비목표).
             self.gui.register_callback("second_event", self._on_second_event)
+            # 사용 기록 (FR-PNL-08/09)
+            self.gui.register_callback("usage_note", self._usage_note)
+            self.gui.register_callback("usage_list", self._usage_list)
+            self.gui.register_callback("usage_clear", self._usage_clear)
             # TTS 학습 탭
             self.gui.register_callback("tts_train_validate", self._tts_train_validate)
             self.gui.register_callback("tts_train_check_env", self._tts_train_check_env)
@@ -1392,7 +1406,10 @@ class JarvisApp:
             intention_block = self._format_intention_block(cid) if cid else ""
             # IPC-03: 세컨드 스크린 기기 이벤트도 같은 suffix 에 얹는다(세션 무관 전역 사실).
             second_block = self._format_second_events_block()
-            bdi_suffix = (belief_block + desire_block + intention_block + second_block) or None
+            # FR-PNL-08/09: 최근 작업 폴더·자주 여는 항목 — "요즘 뭐 했지?" 가 성립하게 한다.
+            usage_block = self.usage.summary_for_llm() if self.usage else ""
+            bdi_suffix = (belief_block + desire_block + intention_block
+                          + second_block + usage_block) or None
             beliefs_now = (self.state_tracker.get_beliefs(cid) if (self.state_tracker and cid) else {})
             if cid:
                 self._trace(cid, "belief_load",
@@ -1589,6 +1606,41 @@ class JarvisApp:
         return out
 
     # ─── 세컨드 스크린 연동 (IPC-03) ──────────────────────────────────────────
+
+    # ─── 사용 기록 (FR-PNL-08 최근 프로젝트 / FR-PNL-09 자주 연 항목) ──────────
+
+    def _init_usage_tracker(self) -> None:
+        """사용 기록 추적기 생성 + 설정 폴더로 시드.
+
+        DB 경로는 **절대경로**로 고정한다. GPT-SoVITS 초기화가 프로세스 cwd 를 자기 폴더로
+        바꾸기 때문에, 상대경로로 열면 DB 가 GPT-SoVITS/ 아래에 생기는 일이 실제로 있었다.
+        config.json 옆에 두면 어느 cwd 에서 열든 같은 파일을 본다.
+        """
+        try:
+            db = Path(self.config_path).resolve().parent / "jarvis_state.db"
+            self.usage = UsageTracker(str(db))
+            # 'AI 파일 접근' 허용 루트로 시드 — 사용자가 직접 지정한 폴더라
+            # '내 작업 폴더' 신호로 가장 확실하다. 첫 실행에도 패널이 비지 않는다.
+            roots = (self.config.get("agent_fs", {}) or {}).get("allowed_roots", []) or []
+            if roots:
+                self.usage.seed_projects(roots)
+        except Exception as e:
+            try:
+                self.logger.warning(f"사용 기록 추적기 초기화 실패(계속 진행): {e}")
+            except Exception:
+                pass
+            self.usage = None
+
+    def _usage_note(self, kind: str, path: str, name: str = "") -> None:
+        if self.usage:
+            self.usage.note(kind, path, name)
+
+    def _usage_list(self, limit: int = 6) -> dict:
+        return self.usage.snapshot(limit) if self.usage else {"projects": [], "frequent": []}
+
+    def _usage_clear(self, kind: str = "") -> None:
+        if self.usage:
+            self.usage.clear(kind)
 
     def _on_second_event(self, event: dict) -> None:
         """세컨드 스크린에서 기기를 조작/감지한 결과를 받아 둔다.
@@ -2856,6 +2908,8 @@ class JarvisApp:
             self.utterance_engine.stop()
         if self.state_tracker:
             self.state_tracker.close()
+        if self.usage:
+            self.usage.close()
         if self.user_mode_manager:
             self.user_mode_manager.close()
         

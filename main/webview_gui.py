@@ -533,6 +533,44 @@ class JsApi:
             logger.error("second_device_list 오류: %s", e)
             return {"ok": False, "reason": str(e), "devices": []}
 
+    # ─── 사용 기록 (FR-PNL-08 최근 프로젝트 / FR-PNL-09 자주 연 항목) ──────────
+    # 셸이 관측한 사용 신호를 백엔드 SQLite 로 넘긴다. localStorage 였을 때와 달리
+    # 캐시를 지워도 남고, LLM 이 '요즘 작업' 맥락으로 쓸 수 있다.
+
+    def usage_note(self, kind: str = "", path: str = "", name: str = "") -> None:
+        """사용 1회 기록. fire-and-forget — 실패해도 화면은 그대로 간다."""
+        cb = self._gui.callbacks.get("usage_note")
+        if cb and kind and path:
+            try:
+                cb(str(kind), str(path), str(name or ""))
+            except Exception as e:
+                logger.debug("usage_note 오류: %s", e)
+
+    def usage_list(self, limit: int = 6) -> dict:
+        """패널 렌더용 스냅샷: {ok, projects[], frequent[]}"""
+        cb = self._gui.callbacks.get("usage_list")
+        if not cb:
+            return {"ok": False, "projects": [], "frequent": []}
+        try:
+            snap = cb(int(limit or 6)) or {}
+            return {"ok": True, "projects": snap.get("projects", []),
+                    "frequent": snap.get("frequent", [])}
+        except Exception as e:
+            logger.error("usage_list 오류: %s", e)
+            return {"ok": False, "projects": [], "frequent": [], "error": str(e)}
+
+    def usage_clear(self, kind: str = "") -> dict:
+        """'비우기' 버튼. kind 가 비면 전부 삭제."""
+        cb = self._gui.callbacks.get("usage_clear")
+        if not cb:
+            return {"ok": False}
+        try:
+            cb(str(kind or ""))
+            return {"ok": True}
+        except Exception as e:
+            logger.error("usage_clear 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     def second_device_pair_scan(self) -> dict:
         """FR-DEV-05 페어링 — 주변 기기 검색. 어댑터가 없으면 {ok: False, reason: 'no_adapter'}.
 

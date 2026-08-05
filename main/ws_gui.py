@@ -42,6 +42,8 @@ _WS_INBOUND = {
     "set_active_conversation", "archive_conversation",
     # 세컨드 스크린 기기 이벤트 → 메인 대화 컨텍스트 (IPC-03)
     "on_second_event",
+    # 사용 기록(최근 프로젝트/자주 연 항목) — 관측 즉시 던지고 잊는다
+    "usage_note",
 }
 
 # 반환값이 필요한 JS→Py 메서드(요청-응답). 설정 탭이 config/캐릭터/프롬프트를 Py 에서
@@ -71,6 +73,8 @@ _WS_RETURN = {
     # 세컨드 렌더러가 데모 기기로 폴백한다.
     "second_device_list", "second_device_command",
     "second_device_pair_scan", "second_device_pair_add",   # FR-DEV-05 페어링
+    # 사용 기록 조회/비우기 (FR-PNL-08/09)
+    "usage_list", "usage_clear",
 }
 
 

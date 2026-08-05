@@ -8,7 +8,8 @@ const WS_PORT = 8137;
 const WS_METHODS = ['on_ready', 'on_send_message', 'on_voice_toggle', 'on_reset',
   'on_open_bdi_debug', 'on_open_settings', 'on_exit', 'on_toggle_view',
   'set_active_conversation', 'archive_conversation',   // 멀티세션 fire-and-forget
-  'on_second_event'];   // IPC-03 세컨드 스크린 기기 이벤트 → 메인 대화 컨텍스트
+  'on_second_event',    // IPC-03 세컨드 스크린 기기 이벤트 → 메인 대화 컨텍스트
+  'usage_note'];        // FR-PNL-08/09 사용 기록 관측(던지고 잊음)
 // 반환값이 필요한 Py 호출(JS→Py 요청-응답). fire-and-forget 인 WS_METHODS 와 달리
 // reqId 를 붙여 보내고 Py 의 {__resp,reqId,result} 응답으로 Promise 를 resolve 한다.
 // (settings_* 는 config/캐릭터/프롬프트를 Py 에서 읽어와야 하므로 Node IPC 로는 처리 불가.)
@@ -29,7 +30,8 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   // 세컨드 스크린 장치 어댑터 seam — Py 에 어댑터가 없으면 {ok:false} 를 돌려주고
   // 세컨드 렌더러가 데모 기기로 폴백한다.
   'second_device_list', 'second_device_command',
-  'second_device_pair_scan', 'second_device_pair_add'];   // FR-DEV-05 페어링
+  'second_device_pair_scan', 'second_device_pair_add',   // FR-DEV-05 페어링
+  'usage_list', 'usage_clear'];                          // FR-PNL-08/09 사용 기록
 const IPC_METHODS = ['get_map_client_id', 'fs_list', 'fs_read', 'fs_save',
   'term_init', 'term_run', 'term_complete', 'open_app', 'open_url_external', 'sys_stats'];
 

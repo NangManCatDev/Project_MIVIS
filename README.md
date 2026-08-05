@@ -382,6 +382,58 @@ JARVIS_VISION_BACKEND=legacy python run.py
 또는 RPi 의 ~/.bashrc / 서비스 unit 파일에 export JARVIS_VISION_BACKEND=legacy 한 줄 추가
 ---
 
+## 최근 프로젝트 / 자주 연 항목 (FR-PNL-08 / FR-PNL-09)
+
+5열의 두 패널은 **백엔드 SQLite**(`main/usage_tracker.py`, `jarvis_state.db`)에 기록을 쌓는다.
+localStorage 가 아닌 이유: 캐시를 지워도 남고, 세컨드 창에서도 읽을 수 있고, 무엇보다
+**LLM 이 '요즘 작업' 맥락으로 쓸 수 있다**(다음 턴 `system_suffix` 에 요약이 실린다).
+
+### 최근 프로젝트 — 폴더가 아니라 '프로젝트 루트'
+
+방문 경로에서 위로 올라가며 마커를 찾아 **그 루트를** 기록한다.
+
+```
+.git · .hg · .svn · package.json · pyproject.toml · requirements.txt · setup.py
+Cargo.toml · go.mod · pom.xml · build.gradle · CMakeLists.txt · .vscode · .idea
+*.sln · *.csproj · *.xcodeproj
+```
+
+`…/Project_Javis/main/static` 을 봐도 `Project_Javis` 하나로 모이고, 마커 없는 폴더
+(`~/.conda` 등)는 애초에 안 들어온다. 홈 디렉터리·드라이브 루트·`C:\Windows` 류는
+마커가 있어도 제외한다 — 홈에 `.vscode` 가 있는 건 흔해서 그대로 두면 아무 폴더나 올라온다.
+
+### 자주 연 항목 — frecency(최근성 가중)
+
+순수 횟수로 정렬하면 "한 달 전에 50번 연 파일"이 "오늘 3번 연 파일"을 영원히 이긴다.
+최근 방문 10건에 나이별 가중치를 매겨 합산한다(1일 100 · 4일 80 · 14일 50 · 31일 25 ·
+90일 8 · 그 외 2). 실측 정렬:
+
+| 항목 | score |
+|---|---|
+| 오늘 12회 | 1000 |
+| 7일 전 8회 | 400 |
+| 오늘 3회 | 300 |
+| 60일 전 50회 | 80 |
+
+키는 **전체 경로**다(예전엔 탭 라벨이라 서로 다른 프로젝트의 `main.js` 두 개가 한 항목으로
+합쳐졌다). 표시는 파일명 + 아래에 부모 폴더, 경로는 방송 모드에서 가려진다.
+
+### 수집 지점
+
+| 신호 | 어디서 |
+|---|---|
+| 파일 패널이 이동한 폴더 | `#fs-path` 변화 (초기값도 1회) |
+| 콘솔 작업 디렉터리 | `#term-cwd` 변화 |
+| 에디터로 연 파일 | `fs_browser.js` → `jarvisNoteUsage('file', …)` |
+| 앱 실행 | `apps.js` → `jarvisNoteUsage('app', …)` |
+| **AI 가 읽은 파일** | `agent_tools.read_file` (백엔드에서 직접) |
+
+첫 실행에 비지 않도록 `config.agent_fs.allowed_roots`(설정 → AI 파일 접근)로 시드한다.
+시드 항목은 `hits=0` + 아주 오래된 시각이라 실제 사용 기록이 항상 위로 온다.
+'비우기' 버튼은 백엔드의 `usage_clear` 를 부른다.
+
+---
+
 ## Live2D (선택 기능)
 
 메인 UI 무대에 Live2D 아바타를 띄울 수 있다. **없어도 앱은 정상 동작한다** — 그 경우

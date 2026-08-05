@@ -459,9 +459,11 @@ body.single-on .single-only { display: grid !important; }
 }
 .it .ic svg { width: 15px; height: 15px; }
 .it:hover .ic { transform: rotate(-6deg) scale(1.06); }
-.it .tx { min-width: 0; flex: 1; }
-.it .nm { font-size: .84375rem; line-height: 1.3; color: var(--tx); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.it .pa { font-family: var(--mono); font-size: .6875rem; color: var(--tx3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 이름 위 / 경로 아래로 쌓는다. .nm·.pa 는 span 이라 block 을 주지 않으면 한 줄에 붙고
+   text-overflow 도 먹지 않는다(패널이 비어 있던 동안 드러나지 않던 문제). */
+.it .tx { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+.it .nm { display: block; font-size: .84375rem; line-height: 1.3; color: var(--tx); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.it .pa { display: block; font-family: var(--mono); font-size: .6875rem; color: var(--tx3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .it .ag { flex: none; font-family: var(--mono); font-size: .6875rem; color: var(--tx3); }
 
 /* ── 대화 기록 tail (FR-PNL-10) ── */

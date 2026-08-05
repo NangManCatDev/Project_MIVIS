@@ -139,4 +139,26 @@ if __name__ == "__main__":
             getattr(sys, _s).reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+    # --sync: 앱 소스만 팩에 다시 밀어넣는다 (몇 초).
+    #
+    # 왜 필요한가: 팩이 설치돼 있으면 main.js 가 **팩 안의 backend.py + main/ 사본**으로
+    # 백엔드를 띄운다. 그래서 레포의 main/*.py 를 고쳐도 앱에는 반영되지 않는다
+    # (렌더러 main/static 은 레포에서 직접 읽으므로 즉시 반영 — 이 비대칭이 함정이다).
+    # 전체 build() 는 venv·GPT-SoVITS·모델까지 복사해 오래 걸리므로 소스만 따로 동기화한다.
+    if "--sync" in sys.argv:
+        if not OUT.exists():
+            print(f"팩이 없습니다: {OUT} — 동기화할 대상이 없습니다.")
+            sys.exit(0)
+        for rel in ("main", "system_prompt"):
+            src = ROOT / rel
+            if src.is_dir():
+                _copytree(src, OUT / rel, f"{rel} → 팩")
+        be = ROOT / "electron_poc" / "backend.py"
+        if be.exists():
+            shutil.copy2(be, OUT / "backend.py")
+            print("  backend.py → 팩")
+        print("동기화 완료 — 앱을 다시 실행하면 새 백엔드 코드가 적용됩니다.")
+        sys.exit(0)
+
     build()

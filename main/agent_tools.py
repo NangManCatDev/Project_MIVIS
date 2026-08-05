@@ -304,6 +304,14 @@ def read_file(path: str, app=None, gui=None) -> str:
             return f"파일이 너무 큽니다 ({size / 1048576:.1f}MB). 1MB 이하만 읽을 수 있습니다."
         content = rp.read_text(encoding="utf-8", errors="replace")
         _push(gui, "agentFileRead", {"label": _root_label(rp, roots), "content": content})
+        # 사용 기록(FR-PNL-08/09) — AI 가 읽은 파일은 '지금 무슨 작업 중인지'를 아주 잘 나타낸다.
+        # 실패해도 읽기 결과에는 영향 없다.
+        try:
+            tracker = getattr(app, "usage", None)
+            if tracker:
+                tracker.note("agent_read", str(rp), rp.name)
+        except Exception:
+            pass
         return content
     except Exception as e:
         return f"오류: {e}"

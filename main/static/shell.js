@@ -681,36 +681,66 @@
     }
 
     // ════════════════════ 최근 프로젝트 / 자주 연 항목 (FR-PNL-08/09) ════════════════════
-    // 백엔드 신호가 없으므로 셸이 직접 관측한다:
-    //   · 최근 프로젝트 = 파일 패널이 실제로 이동한 폴더 (#fs-path 변화)
-    //   · 자주 연 항목  = 실제로 탭으로 연 파일/앱 (탭 추가 이벤트) — 열람 횟수 정렬
-    var recent = lsGet(LS.recent, []) || [];
-    var freq = lsGet(LS.freq, {}) || {};
+    // 저장소는 **백엔드 SQLite**(main/usage_tracker.py)다. localStorage 였을 때와 달리
+    // 캐시를 지워도 남고, 무엇보다 LLM 이 '요즘 작업' 맥락으로 쓸 수 있다.
+    // 셸은 관측만 해서 usage_note 로 던지고, 그릴 땐 usage_list 로 받아 온다.
+    //
+    // 관측 지점(신호가 하나뿐이면 패널이 계속 비어 있다 — 예전엔 파일 패널 이동 하나뿐이었다):
+    //   · 파일 패널이 이동한 폴더   #fs-path 변화
+    //   · 콘솔 작업 디렉터리        #term-cwd 변화
+    //   · 에디터로 연 파일          fs_browser → jarvisNoteUsage('file', …)
+    //   · 앱 실행                  apps.js    → jarvisNoteUsage('app', …)
+    //   · AI 가 읽은 파일           agent_tools.read_file (백엔드에서 직접)
+    // 프로젝트 루트 판정(.git/package.json/…)과 frecency 정렬은 전부 백엔드가 한다.
+    var usage = { projects: [], frequent: [] };
+    var usageTimer = 0;
 
-    function baseName(p) {
-        var s = String(p || '').replace(/[\\/]+$/, '');
-        var m = s.split(/[\\/]/);
-        return m[m.length - 1] || s;
+    /** 다른 모듈이 부르는 관측 진입점. 실패해도 조용히 넘어간다.
+     *  경로처럼 생긴 것만 보낸다 — #fs-path 는 목록을 못 읽으면 그 자리에 오류 문구를
+     *  써 넣는데(예: '목록을 불러올 수 없습니다.'), 그대로 두면 그게 폴더로 기록된다. */
+    function looksLikePath(p) {
+        var t = String(p || '').trim();
+        if (t.length < 2) return false;
+        if (t.indexOf('/') >= 0 || t.indexOf('\\') >= 0) return true;
+        return /^[a-zA-Z]:$/.test(t);          // 드라이브 루트 표기
     }
 
-    function noteFolder(path) {
-        if (!path || path.indexOf('/') < 0 && path.indexOf('\\') < 0) return;
-        recent = recent.filter(function (r) { return r.path !== path; });
-        recent.unshift({ path: path, name: baseName(path), at: Date.now() });
-        if (recent.length > 12) recent.length = 12;
-        lsSet(LS.recent, recent);
-        renderRecent();
+    window.jarvisNoteUsage = function (kind, path, name) {
+        var a = api();
+        if (!a || typeof a.usage_note !== 'function' || !path) return;
+        // 앱 식별자(kind='app')는 경로가 아니다 — 그것만 예외로 통과시킨다.
+        if (kind !== 'app' && !looksLikePath(path)) return;
+        try { a.usage_note(String(kind), String(path), String(name || '')); } catch (e) { return; }
+        scheduleUsageRefresh();
+    };
+
+    // 관측 직후 바로 다시 그리면 왕복이 잦다 — 짧게 모아서 한 번만 받아 온다.
+    function scheduleUsageRefresh() {
+        if (usageTimer) return;
+        usageTimer = setTimeout(function () { usageTimer = 0; refreshUsage(); }, 600);
     }
 
-    function noteOpened(name, pid) {
-        if (!name) return;
-        var key = name;
-        var rec = freq[key] || (freq[key] = { name: name, n: 0, kind: '' });
-        rec.n += 1;
-        rec.kind = pid || rec.kind;
-        rec.at = Date.now();
-        lsSet(LS.freq, freq);
-        renderFrequent();
+    function refreshUsage() {
+        var a = api();
+        if (!a || typeof a.usage_list !== 'function') { renderRecent(); renderFrequent(); return; }
+        a.usage_list(6).then(function (r) {
+            if (!r || !r.ok) return;
+            usage.projects = r.projects || [];
+            usage.frequent = r.frequent || [];
+            renderRecent();
+            renderFrequent();
+        }).catch(function () { /* 백엔드 미기동 — 빈 상태 유지 */ });
+    }
+
+    function baseNameOf(p) {
+        var t = String(p || '').replace(/[\\/]+$/, '');
+        var m = t.split(/[\\/]/);
+        return m[m.length - 1] || t;
+    }
+    function parentDirOf(p) {
+        var t = String(p || '').replace(/[\\/]+$/, '');
+        var i = Math.max(t.lastIndexOf('/'), t.lastIndexOf('\\'));
+        return i > 0 ? t.slice(0, i) : '';
     }
 
     function ago(ts) {
@@ -727,22 +757,22 @@
         var box = $('recent-projects');
         if (!box) return;
         box.textContent = '';
-        if (!recent.length) {
+        if (!usage.projects.length) {
             box.appendChild(el('div', 'empty', '최근 연 폴더가 없습니다'));
             return;
         }
-        recent.slice(0, 6).forEach(function (r) {
+        usage.projects.forEach(function (r) {
             var b = el('button', 'it');
             b.type = 'button';
             b.title = r.path;
             var ic = el('span', 'ic');
             ic.innerHTML = svg(ICON.folder);
             var tx = el('span', 'tx');
-            tx.appendChild(el('span', 'nm', r.name));
+            tx.appendChild(el('span', 'nm', r.name || baseNameOf(r.path)));
             tx.appendChild(el('span', 'pa sensitive-value', r.path));
             b.appendChild(ic);
             b.appendChild(tx);
-            b.appendChild(el('span', 'ag', ago(r.at)));
+            b.appendChild(el('span', 'ag', ago((r.at || 0) * 1000)));
             b.addEventListener('click', function () {
                 if (window.jarvisFsOpen) window.jarvisFsOpen(r.path);
             });
@@ -753,57 +783,88 @@
     function renderFrequent() {
         var box = $('frequent-list');
         if (!box) return;
-        var list = Object.keys(freq).map(function (k) { return freq[k]; })
-            .sort(function (a, b) { return b.n - a.n || b.at - a.at; });
         box.textContent = '';
-        if (!list.length) {
+        if (!usage.frequent.length) {
             box.appendChild(el('div', 'empty', '아직 기록이 없습니다'));
             return;
         }
-        list.slice(0, 6).forEach(function (r) {
-            var row = el('div', 'it');
+        usage.frequent.forEach(function (r) {
+            var isApp = r.kind === 'app';
+            var row = el(isApp ? 'div' : 'button', 'it');
+            if (!isApp) { row.type = 'button'; row.title = r.path; }
             var ic = el('span', 'ic');
-            ic.innerHTML = svg(r.kind && r.kind.indexOf('pane-browser') === 0 ? ICON.globe :
-                r.kind && r.kind.indexOf('pane-term') === 0 ? ICON.term : ICON.file);
+            ic.innerHTML = svg(isApp ? ICON.globe : ICON.file);
             var tx = el('span', 'tx');
-            tx.appendChild(el('span', 'nm', r.name));
-            tx.appendChild(el('span', 'pa', r.n + '회 열람'));
+            tx.appendChild(el('span', 'nm', r.name || baseNameOf(r.path)));
+            // 파일은 부모 폴더를 함께 보여준다 — 같은 이름 파일을 구분하려면 이게 필요하다.
+            // 경로는 민감값이라 방송 모드에서 가려져야 한다.
+            var sub = isApp ? (r.hits + '회 실행') : (parentDirOf(r.path) || (r.hits + '회 열람'));
+            tx.appendChild(el('span', 'pa' + (isApp ? '' : ' sensitive-value'), sub));
             row.appendChild(ic);
             row.appendChild(tx);
-            row.appendChild(el('span', 'ag', ago(r.at)));
+            row.appendChild(el('span', 'ag', ago((r.at || 0) * 1000)));
+            if (!isApp) {
+                row.addEventListener('click', function () {
+                    if (window.jarvisFsOpen) window.jarvisFsOpen(r.path);
+                });
+            }
             box.appendChild(row);
         });
     }
 
+    /** 예전 localStorage 기록을 백엔드로 한 번만 옮긴다(쌓인 기록을 버리지 않기 위해). */
+    function migrateLegacyUsage() {
+        try {
+            if (localStorage.getItem('jarvis.ui.usageMigrated')) return;
+            (lsGet(LS.recent, []) || []).forEach(function (r) {
+                if (r && r.path) window.jarvisNoteUsage('folder', r.path, r.name || '');
+            });
+            var oldFreq = lsGet(LS.freq, {}) || {};
+            Object.keys(oldFreq).forEach(function (k) {
+                var v = oldFreq[k];
+                // 예전엔 탭 라벨로만 저장해 경로가 없다 — 앱 항목으로만 이관한다.
+                if (v && v.name) window.jarvisNoteUsage('app', v.name, v.name);
+            });
+            localStorage.setItem('jarvis.ui.usageMigrated', '1');
+        } catch (e) { /* noop */ }
+    }
+
     function initUsageTracking() {
+        // 폴더 이동 — 파일 패널
         var pathEl = $('fs-path');
         if (pathEl) {
-            new MutationObserver(function () { noteFolder(pathEl.textContent.trim()); })
-                .observe(pathEl, { childList: true, characterData: true, subtree: true });
+            new MutationObserver(function () {
+                window.jarvisNoteUsage('folder', pathEl.textContent.trim());
+            }).observe(pathEl, { childList: true, characterData: true, subtree: true });
+            // 초기값도 한 번 기록한다 — 예전엔 '변화'만 봐서, 앱을 켜고 폴더를 옮기지 않으면
+            // 패널이 영원히 비어 있었다.
+            if (pathEl.textContent.trim()) {
+                window.jarvisNoteUsage('folder', pathEl.textContent.trim());
+            }
         }
-        var bar = $('shell-tabs');
-        if (bar) {
-            new MutationObserver(function (muts) {
-                muts.forEach(function (m) {
-                    Array.prototype.forEach.call(m.addedNodes, function (n) {
-                        if (!n.classList || !n.classList.contains('shell-tab')) return;
-                        var pid = n.dataset.pane || '';
-                        // 대화 탭은 '자주 연 항목' 대상이 아니다(세션 패널이 따로 있음).
-                        if (pid === 'pane-shell' || pid.indexOf('pane-chat-') === 0) return;
-                        var lbl = n.querySelector('.tab-label');
-                        noteOpened(lbl ? lbl.textContent.trim() : '', pid);
-                    });
-                });
-            }).observe(bar, { childList: true });
+        // 콘솔 작업 디렉터리 — cd 로 옮긴 곳도 '작업 중인 프로젝트'다
+        var cwdEl = $('term-cwd');
+        if (cwdEl) {
+            new MutationObserver(function () {
+                window.jarvisNoteUsage('cwd', cwdEl.textContent.trim());
+            }).observe(cwdEl, { childList: true, characterData: true, subtree: true });
         }
         var clear = $('btn-frequent-clear');
         if (clear) {
             clear.addEventListener('click', function () {
-                freq = {}; lsSet(LS.freq, freq); renderFrequent();
+                var a = api();
+                if (a && typeof a.usage_clear === 'function') {
+                    a.usage_clear('').then(function () { refreshUsage(); })
+                        .catch(function () { /* noop */ });
+                }
             });
         }
         renderRecent();
         renderFrequent();
+        migrateLegacyUsage();
+        // 백엔드 WS 가 붙는 데 시간이 걸린다 — 조금 뒤 다시 받아 온다.
+        setTimeout(refreshUsage, 1500);
+        setTimeout(refreshUsage, 5000);
     }
 
     // ════════════════════ 대화 기록 라이브 tail (FR-PNL-10) ════════════════════

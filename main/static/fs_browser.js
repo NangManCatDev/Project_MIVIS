@@ -248,6 +248,8 @@
     // ─── 파일 열기 (탭 추가) ─────────────────────────────────────────────────
     function fsOpenFile(path) {
         var name = path.split(/[\\/]/).pop();
+        // 사용 기록(FR-PNL-09 자주 연 항목) — 탭 라벨이 아니라 **전체 경로**로 센다.
+        if (window.jarvisNoteUsage) window.jarvisNoteUsage('file', path, name);
         var kind = mediaKind(name);
         if (kind) { openMediaTab(path, name, kind); return; }   // 미디어 → 전용 뷰어/플레이어 탭
         if (isPdf(name)) { openPdfTab(path, name); return; }    // PDF → Chromium 뷰어 탭

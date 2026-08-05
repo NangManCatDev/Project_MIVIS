@@ -83,6 +83,8 @@ window.JARVIS_APPS = [
     window.launchApp = function (id, el) {
         var a = api();
         var app = appById(id);
+        // 사용 기록(FR-PNL-09) — 앱 실행도 '자주 연 항목'이다.
+        if (window.jarvisNoteUsage) window.jarvisNoteUsage('app', id, (app && app.label) || id);
 
         // 내부 동작 → 외부 실행이 아니라 지정된 window 함수 호출(예: 설정 탭 열기 handleSettings)
         if (app && app.type === 'action') {
