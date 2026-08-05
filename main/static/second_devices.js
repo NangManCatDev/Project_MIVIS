@@ -365,7 +365,7 @@ window.JS2 = window.JS2 || {};
         curId = id;
         renderList();
         JS2.shell.setView('dev');   // 헤더를 쓰려면 뷰 전환이 먼저다(renderDetail 이 뷰를 확인한다)
-        renderDetail();
+        renderDetail(true);          // 기기 전환은 사용자의 명시적 행동 — 보류 없이 즉시
     }
 
     // ── 상세 (§3.2 · §3.3) ───────────────────────────────────────────────────
@@ -373,10 +373,90 @@ window.JS2 = window.JS2 || {};
         return devices.filter(function (d) { return d.id === curId; })[0] || null;
     }
 
-    function renderDetail() {
+    // 상세 뷰는 통째로 다시 그린다(구조가 유형마다 달라 부분 갱신이 더 위험하다).
+    // 대신 **사용자 조작을 절대 파괴하지 않도록** 두 겹으로 막는다:
+    //   1) interacting — 포인터를 누르고 있거나 상세 안에 포커스가 있으면 다시 그리지 않고
+    //      보류했다가, 조작이 끝나면 그때 그린다. (안 막으면 어댑터가 상태를 밀 때마다
+    //      드래그 중인 슬라이더가 원래 값으로 되돌아가고 포커스가 BODY 로 날아간다.)
+    //   2) 시그니처 — 화면에 실제로 보이는 값이 그대로면 아예 다시 그리지 않는다.
+    //      (15초 폴링이 아무 변화 없이 DOM 을 갈아엎던 것 방지)
+    var interacting = false, pendingDetail = false, lastSig = null;
+
+    // '값을 들고 있는' 컨트롤만 보호 대상이다. 버튼은 눌리는 즉시 값이 확정되므로 막을 필요가
+    // 없고(막으면 클릭 후 화면이 안 바뀐다), 슬라이더·셀렉트는 조작 도중의 중간 상태가 있다.
+    function isValueControl(el) {
+        return !!el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName);
+    }
+
+    function detailSignature(d) {
+        if (!d) return 'none';
+        try {
+            return JSON.stringify([d.id, d.name, d.online, d.power, d.state, d.info,
+                                   ago(d.lastSeen), JS2.log.countFor(d.id),
+                                   !!frames[d.id]]);
+        } catch (e) { return String(Math.random()); }   // 순환 참조 등 — 그냥 다시 그린다
+    }
+
+    // 가드는 **시간 제한**이다. '포커스가 있는 동안' 잡으면, 사용자가 슬라이더에 포커스를 두고
+    // 자리를 뜬 순간 상세 화면이 영원히 안 바뀐다(감시 화면에선 치명적). 그래서
+    //   · 포인터를 누르고 있는 동안  · 마지막 값 변경 후 EDIT_IDLE_MS 이내
+    // 에만 보류하고, 그 뒤엔 스스로 풀린다. 키보드 연속성은 data-ctl 포커스 복원이 담당한다.
+    var EDIT_IDLE_MS = 1200;
+    var pointerDown = false, lastEditAt = 0, idleTimer = 0;
+
+    function armEditing() {
+        interacting = true;
+        lastEditAt = Date.now();
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(maybeEndEditing, EDIT_IDLE_MS);
+    }
+
+    function maybeEndEditing() {
+        var quiet = Date.now() - lastEditAt >= EDIT_IDLE_MS;
+        if (pointerDown || !quiet) {                 // 아직 조작 중 — 다시 확인
+            idleTimer = setTimeout(maybeEndEditing, EDIT_IDLE_MS);
+            return;
+        }
+        interacting = false;
+        if (pendingDetail) { pendingDetail = false; renderDetail(); }
+    }
+
+    function wireInteractionGuard() {
+        var el = $('view-dev');
+        if (!el) return;
+        el.addEventListener('pointerdown', function (e) {
+            if (isValueControl(e.target)) { pointerDown = true; armEditing(); }
+        });
+        // 값이 실제로 움직이는 중 — 드래그든 방향키든 확실한 편집 신호다
+        el.addEventListener('input', function (e) {
+            if (isValueControl(e.target)) armEditing();
+        });
+        var release = function () {
+            if (!pointerDown) return;
+            pointerDown = false;
+            armEditing();                             // 손을 뗀 시점부터 유예 시작
+        };
+        window.addEventListener('pointerup', release);
+        window.addEventListener('pointercancel', release);
+    }
+
+    function renderDetail(force) {
         var el = $('view-dev');
         if (!el) return;
         var d = current();
+
+        // 조작 중이면 미룬다 — 편집 중인 값과 포커스를 빼앗지 않는다
+        if (interacting && !force) { pendingDetail = true; return; }
+
+        var sig = detailSignature(d);
+        if (!force && sig === lastSig && el.childNodes.length) return;
+        lastSig = sig;
+
+        // 다시 그리면 노드가 바뀌어 포커스가 BODY 로 떨어진다. 키보드만으로 조작하는 경로가
+        // 끊기지 않도록 data-ctl 키로 같은 컨트롤에 포커스를 되돌린다(§8 키보드 도달성).
+        var refocus = (el.contains(document.activeElement) && document.activeElement.getAttribute)
+            ? document.activeElement.getAttribute('data-ctl') : null;
+
         el.textContent = '';
 
         // 헤더는 기기 뷰가 실제로 떠 있을 때만 건드린다. load() 가 비동기라
@@ -426,12 +506,18 @@ window.JS2 = window.JS2 || {};
                 document.createTextNode('이 기기 로그'),
                 h('span', { class: 'cnt', text: total + '건' }),
                 h('button', {
-                    class: 'fchip', type: 'button', text: '전체 로그에서 보기',
+                    class: 'fchip', type: 'button', text: '전체 로그에서 보기', 'data-ctl': 'alllogs',
                     onclick: function () { JS2.log.searchFor(d.name); JS2.shell.setView('log'); }
                 })
             ]),
             body
         ]));
+
+        // 다시 그리기 전에 포커스가 있던 컨트롤로 되돌린다
+        if (refocus) {
+            var back = el.querySelector('[data-ctl="' + refocus.replace(/"/g, '') + '"]');
+            if (back) { try { back.focus(); } catch (e) { /* noop */ } }
+        }
     }
 
     function infoRow(k, v) {
@@ -455,7 +541,7 @@ window.JS2 = window.JS2 || {};
             out.push(ctrlRow('파이프라인', [
                 h('span', { class: 'pipe' }, CV.map(function (c) {
                     return h('button', {
-                        class: 'pbtn', type: 'button',
+                        class: 'pbtn', type: 'button', 'data-ctl': 'pipe:' + c[1],
                         'aria-pressed': String(!!s.pipelines[c[1]]),
                         onclick: function () {
                             if (!d.online) { rejectOffline(d, c[0] + ' 파이프라인'); return; }
@@ -473,7 +559,7 @@ window.JS2 = window.JS2 || {};
             out.push(ctrlRow('캡처', [
                 h('button', {
                     class: 'act' + (s.running ? ' stop' : ''), type: 'button',
-                    text: s.running ? '정지' : '시작',
+                    'data-ctl': 'capture', text: s.running ? '정지' : '시작',
                     onclick: function () {
                         if (!d.online) { rejectOffline(d, '캡처'); return; }
                         s.running = !s.running;
@@ -501,7 +587,7 @@ window.JS2 = window.JS2 || {};
                 h('span', { class: 'pipe' }, [['주광', 'day', 5700], ['전구색', 'warm', 2900], ['취침', 'night', 2700]]
                     .map(function (p) {
                         return h('button', {
-                            class: 'pbtn', type: 'button',
+                            class: 'pbtn', type: 'button', 'data-ctl': 'preset:' + p[1],
                             'aria-pressed': String(s.preset === p[1]),
                             text: p[0],
                             onclick: function () {
@@ -520,7 +606,7 @@ window.JS2 = window.JS2 || {};
             out.push(ctrlRow('풍량', [
                 h('span', { class: 'pipe' }, [1, 2, 3].map(function (n) {
                     return h('button', {
-                        class: 'pbtn', type: 'button', text: n + '단',
+                        class: 'pbtn', type: 'button', text: n + '단', 'data-ctl': 'speed:' + n,
                         'aria-pressed': String(s.speed === n),
                         onclick: function () {
                             if (!d.online) { rejectOffline(d, '풍량'); return; }
@@ -535,7 +621,7 @@ window.JS2 = window.JS2 || {};
             out.push(ctrlRow('회전', [
                 h('span', { class: 'pipe' }, [['켜짐', true], ['꺼짐', false]].map(function (p) {
                     return h('button', {
-                        class: 'pbtn', type: 'button', text: p[0],
+                        class: 'pbtn', type: 'button', text: p[0], 'data-ctl': 'swing:' + p[1],
                         'aria-pressed': String(!!s.swing === p[1]),
                         onclick: function () {
                             if (!d.online) { rejectOffline(d, '회전'); return; }
@@ -551,7 +637,7 @@ window.JS2 = window.JS2 || {};
                 h('span', { class: 'pipe' }, [['없음', null], ['30분', 30], ['1시간', 60], ['2시간', 120]]
                     .map(function (p) {
                         return h('button', {
-                            class: 'pbtn', type: 'button', text: p[0],
+                            class: 'pbtn', type: 'button', text: p[0], 'data-ctl': 'timer:' + p[1],
                             'aria-pressed': String((s.timerMin || null) === p[1]),
                             onclick: function () {
                                 if (!d.online) { rejectOffline(d, '타이머'); return; }
@@ -586,7 +672,7 @@ window.JS2 = window.JS2 || {};
     }
 
     function select_(options, value, onChange, labelFn) {
-        var sel = h('select', { class: 'sel', onchange: function () { onChange(sel.value); } },
+        var sel = h('select', { class: 'sel', 'data-ctl': 'select', onchange: function () { onChange(sel.value); } },
             options.map(function (o) {
                 return h('option', { value: o, text: labelFn ? labelFn(o) : o, selected: o === value });
             }));
@@ -597,7 +683,7 @@ window.JS2 = window.JS2 || {};
         var s = d.state;
         var out = h('span', { class: 'v', text: s[key] != null ? fmt(s[key]) : '—' });
         var input = h('input', {
-            class: 'slider', type: 'range', min: min, max: max, step: step,
+            class: 'slider', type: 'range', min: min, max: max, step: step, 'data-ctl': key,
             value: s[key] != null ? s[key] : min,
             'aria-label': d.name + ' ' + label,
             oninput: function () { out.textContent = fmt(Number(input.value)); },
@@ -643,7 +729,7 @@ window.JS2 = window.JS2 || {};
                     document.createTextNode('기기가 응답하지 않음 · ' + ago(d.lastSeen)),
                     h('br'),
                     h('button', {
-                        class: 'fix', type: 'button', text: '재연결 시도',
+                        class: 'fix', type: 'button', text: '재연결 시도', 'data-ctl': 'fix',
                         onclick: function () {
                             feedback(d, 'INFO', '재연결 시도', '재연결 시도 중임.');
                             command(d, 'reconnect', {}).then(function (r) {
@@ -664,7 +750,7 @@ window.JS2 = window.JS2 || {};
                     document.createTextNode('캡처가 시작되지 않았음'),
                     h('br'),
                     h('button', {
-                        class: 'fix', type: 'button', text: '캡처 시작',
+                        class: 'fix', type: 'button', text: '캡처 시작', 'data-ctl': 'fix',
                         onclick: function () {
                             s.running = true;
                             command(d, 'capture', { on: true });
@@ -763,6 +849,7 @@ window.JS2 = window.JS2 || {};
     }
 
     function init() {
+        wireInteractionGuard();
         renderList();
         load();
         // 어댑터가 나중에 붙을 수 있으므로 주기적으로 다시 물어본다(데모 모드일 때만 자주).

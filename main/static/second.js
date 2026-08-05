@@ -293,8 +293,9 @@ window.JS2 = window.JS2 || {};
         });
         $('v-log').addEventListener('click', function () { setView('log'); });
         $('v-dev').addEventListener('click', function () {
-            if (JS2.devices.hasSelection()) setView('dev');
-            else { setView('dev'); JS2.devices.renderDetail(); }
+            setView('dev');
+            // force — 내용이 그대로여도 헤더(기기명·연결 배지)는 다시 세워야 한다
+            JS2.devices.renderDetail(true);
         });
     }
 

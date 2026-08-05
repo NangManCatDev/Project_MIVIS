@@ -143,10 +143,14 @@ window.JS2 = window.JS2 || {};
 
         elSpacer.style.height = (n * ROW_H) + 'px';
 
-        if (stick) elViewport.scrollTop = elViewport.scrollHeight;
-
-        var top = elViewport.scrollTop;
+        // 스크롤 위치는 **이번 목록 기준으로 clamp** 한다. 필터로 목록이 줄어든 직후
+        // elViewport.scrollTop 은 아직 이전(더 긴) 목록의 값이라, 그대로 쓰면 first 가
+        // last 를 넘어 화면에 한 줄도 안 그려진다 — '1428건인데 목록이 텅 빔' 증상.
         var h = elViewport.clientHeight || 1;
+        var maxTop = Math.max(0, n * ROW_H - h);
+        if (stick) elViewport.scrollTop = maxTop;
+
+        var top = Math.max(0, Math.min(elViewport.scrollTop, maxTop));
         var first = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
         var last = Math.min(n, Math.ceil((top + h) / ROW_H) + OVERSCAN);
 
