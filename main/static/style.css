@@ -11,12 +11,16 @@
 /* ════════════════════ Live2D 무대 (FR-STG-01) ════════════════════
    Core 가 없으면 live2d.js 가 body[data-live2d="off"] 로 두고 물러난다 →
    기존 캐릭터 이미지(#vn-char)가 그대로 화면을 담당한다. */
-#vn-live2d {
-    position: absolute; inset: 0;
-    width: 100%; height: 100%;
+/* Live2D 캔버스는 **정적 캐릭터 이미지(#vn-char)와 똑같은 자리**를 차지한다.
+   무대 우측은 #chat-scroll{right:42%} 로 캐릭터 몫이 비워져 있는데, 캔버스를 무대 전체로
+   깔면 모델이 한가운데로 와서 말풍선을 덮는다. 아래 값은 #vn-char 규칙과 맞춘 것이다.
+   PIXI 가 canvas 의 style 을 직접 건드리므로(autoDensity) 위치는 래퍼가 잡는다. */
+#vn-live2d-box {
+    position: absolute; right: -8px; bottom: 0; z-index: 1;
+    width: 56%; height: 92%;
     pointer-events: none;   /* 클릭은 아래 무대/입력바로 통과 */
-    z-index: 1;
 }
+#vn-live2d { display: block; width: 100%; height: 100%; }
 /* Live2D 가 실제로 올라온 경우에만 정적 이미지를 감춘다 */
 body[data-live2d="on"] #vn-char,
 body[data-live2d="on"] .vn-char { visibility: hidden; }

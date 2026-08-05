@@ -33,23 +33,42 @@
         app: null,             // PIXI.Application
         model: null,           // Live2DModel
         canvas: null,
+        box: null,
         mouth: 0,              // 0~1 립싱크 목표값
         mouthNow: 0,
         speaking: false,
         raf: 0,
+        fps: 0,
         ticking: true,         // PIXI ticker 가 도는 중인가 (창이 가려지면 멈춘다)
         lastStage: null
     };
 
     function log(msg) { try { console.log('[live2d] ' + msg); } catch (e) {} }
 
-    /** 이 화면을 돌리는 ticker 전부. Application 전용 + 라이브러리가 쓰는 shared. */
+    // 프레임률 — 설계서의 두 조항이 이 모델에선 동시에 성립하지 않는다.
+    //   NFR-PRF-01 "Live2D 렌더 60fps 유지"  vs  NFR-MOT-04 "유휴 시 CPU 3% 초과 금지"
+    // huohuo 는 moc3 5MB 에 디포머·물리가 많아 60fps 유지 시 유휴 CPU 가 ~5% 였다(실측).
+    // 그래서 **뭔가 일어날 때만 60**, 가만히 있을 땐 30 으로 떨어뜨린다. 눈깜빡임·호흡은
+    // 느린 동작이라 30 에서도 자연스럽고, 대화 중에는 60 이 유지된다.
+    var FPS_IDLE = 30, FPS_ACTIVE = 60;
+
+    function setFps(fps) {
+        if (state.fps === fps) return;
+        state.fps = fps;
+        tickers().forEach(function (t) { try { t.maxFPS = fps; } catch (e) {} });
+    }
+
+    /** 이 화면을 돌리는 ticker 전부.
+     *  Application 전용 · 라이브러리가 모델 갱신에 쓰는 shared · PIXI 내부용 system.
+     *  system 은 기본이 **무제한**이라 120Hz 모니터에서 120fps 로 돈다(실측). 빠뜨리면
+     *  shared 만 60 으로 묶어 놓고 실제로는 계속 120 으로 도는 상태가 된다. */
     function tickers() {
         var out = [];
-        try { if (state.app && state.app.ticker) out.push(state.app.ticker); } catch (e) {}
+        var add = function (t) { if (t && out.indexOf(t) === -1) out.push(t); };
+        try { if (state.app) add(state.app.ticker); } catch (e) {}
         try {
-            var sh = window.PIXI && window.PIXI.Ticker && window.PIXI.Ticker.shared;
-            if (sh && out.indexOf(sh) === -1) out.push(sh);
+            var T = window.PIXI && window.PIXI.Ticker;
+            if (T) { add(T.shared); add(T.system); }
         } catch (e) {}
         return out;
     }
@@ -198,10 +217,17 @@
         var stage = activeStage();
         if (!stage) { state.reason = '무대 요소 없음'; return; }
 
+        // 래퍼가 위치를 잡고(=#vn-char 와 같은 자리), 캔버스는 그 안을 채운다.
+        // PIXI 는 autoDensity 로 canvas 의 style.width/height 를 직접 쓰기 때문에
+        // 캔버스에 직접 % 배치를 걸면 덮어써진다.
+        var box = document.createElement('div');
+        box.id = 'vn-live2d-box';
+        box.setAttribute('aria-hidden', 'true');
         var canvas = document.createElement('canvas');
         canvas.id = 'vn-live2d';
-        canvas.setAttribute('aria-hidden', 'true');
-        stage.appendChild(canvas);
+        box.appendChild(canvas);
+        stage.appendChild(box);
+        state.box = box;
         state.canvas = canvas;
         state.lastStage = stage;
 
@@ -212,22 +238,29 @@
                 antialias: true,
                 autoDensity: true,
                 resolution: window.devicePixelRatio || 1,
-                resizeTo: stage
+                resizeTo: box
             });
             // 120Hz 모니터에서 그대로 두면 유휴에도 120fps 로 돈다. 상주 화면이라 60 으로 묶는다
             // (NFR-PRF-01 유휴 CPU / NFR-MOT-04).
             // ⚠ PIXI v6 의 Application 은 기본적으로 **자기 전용 ticker** 를 만든다. 그리고
             //   pixi-live2d-display 는 모델 모션을 Ticker.shared 로 돌린다 — 둘 다 잡아야 한다.
-            tickers().forEach(function (t) { try { t.maxFPS = 60; } catch (e2) {} });
+            setFps(FPS_IDLE);
+
+            // 모델은 포인터로 만지지 않는다(박스가 pointer-events:none, 시선은 document
+            // mousemove). InteractionManager 는 매 프레임 히트테스트만 돌리므로 떼어낸다.
+            try {
+                var im = state.app.renderer.plugins && state.app.renderer.plugins.interaction;
+                if (im) { im.destroy(); delete state.app.renderer.plugins.interaction; }
+            } catch (e2) { /* 버전에 따라 없을 수 있다 */ }
         } catch (e) {
             state.reason = 'PIXI 초기화 실패: ' + e;
             log(state.reason);
-            canvas.remove();
+            box.remove();
             document.body.setAttribute('data-live2d', 'off');
             return;
         }
 
-        var name = canvas.getAttribute('data-model') || DEFAULT_MODEL;
+        var name = box.getAttribute('data-model') || DEFAULT_MODEL;
         var url = MODEL_DIR + '/' + name + '/' + name + '.model3.json';
 
         loadSettings(url, name).then(function (settings) {
@@ -249,7 +282,7 @@
         }).catch(function (e) {
             state.reason = '모델 로드 실패(' + url + '): ' + e;
             log(state.reason);
-            try { canvas.remove(); } catch (e2) {}
+            try { box.remove(); } catch (e2) {}
             document.body.setAttribute('data-live2d', 'off');
         });
     }
@@ -257,20 +290,20 @@
     /** 모델을 무대에 맞춘다(캐릭터 이미지와 같은 자리).
      *  높이에 딱 맞추면 머리 위 장식(huohuo 의 유령 등)이 잘린다 — FIT 만큼 여백을 둔다.
      *  가로도 함께 보고 더 빡빡한 쪽을 기준으로 잡아 좌우가 넘치는 것도 막는다. */
-    var FIT = 0.88;
+    var FIT = 0.96;
     function layout() {
-        if (!state.model || !state.canvas) return;
-        var w = state.canvas.clientWidth || 1;
-        var h = state.canvas.clientHeight || 1;
+        if (!state.model || !state.box) return;
+        var w = state.box.clientWidth || 1;
+        var h = state.box.clientHeight || 1;
         var m = state.model;
         try {
             var mw = m.internalModel.width || w;
             var mh = m.internalModel.height || h;
             var scale = Math.min(h / mh, w / mw) * FIT;
             m.scale.set(scale);
-            m.anchor.set(0.5, 0.5);
-            // 입력바가 하단에 떠 있으므로 살짝 위로 — 얼굴이 화면 중앙에 오게 한다
-            m.position.set(w / 2, h * 0.47);
+            // 정적 이미지가 object-position:bottom right 였다 — 발이 바닥에 닿게 맞춘다
+            m.anchor.set(0.5, 1);
+            m.position.set(w / 2, h);
         } catch (e) { /* 모델마다 내부 구조가 달라 실패해도 치명적이지 않다 */ }
     }
 
@@ -306,6 +339,8 @@
             var s = document.body.getAttribute('data-state') || 'idle';
             state.speaking = (s === 'speaking');
             if (!state.speaking) state.mouth = 0;
+            // 대기 중이 아니면(듣는 중·생각 중·응답 중) 부드럽게, 가만히 있으면 아껴 쓴다
+            setFps(s === 'idle' ? FPS_IDLE : FPS_ACTIVE);
         };
         new MutationObserver(applyState).observe(document.body, {
             attributes: true, attributeFilter: ['data-state']
@@ -328,8 +363,8 @@
     }
 
     function onMouseMove(ev) {
-        if (!state.model || !state.canvas) return;
-        var r = state.canvas.getBoundingClientRect();
+        if (!state.model || !state.box) return;
+        var r = state.box.getBoundingClientRect();
         if (!r.width) return;
         try { state.model.focus(ev.clientX - r.left, ev.clientY - r.top); } catch (e) {}
     }
@@ -374,10 +409,9 @@
 
     function reattach() {
         var stage = activeStage();
-        if (!stage || !state.canvas || stage === state.lastStage) return;
-        stage.appendChild(state.canvas);
+        if (!stage || !state.box || stage === state.lastStage) return;
+        stage.appendChild(state.box);      // 래퍼째로 옮긴다(캔버스만 옮기면 배치가 깨진다)
         state.lastStage = stage;
-        try { if (state.app) state.app.resizeTo = stage; } catch (e) {}
         layout();
     }
 
@@ -412,7 +446,7 @@
 
         /** 이 모델이 실제로 가진 표정 이름들(매핑을 채울 때 콘솔에서 확인용). */
         expressions: function () {
-            var p = PROFILES[(state.canvas && state.canvas.getAttribute('data-model')) || DEFAULT_MODEL];
+            var p = state.profile || PROFILES[DEFAULT_MODEL];
             return p ? p.expressions.slice() : [];
         },
 

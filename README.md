@@ -422,7 +422,18 @@ main/static/live2d/<모델이름>/<모델이름>.model3.json
 cp -r visualize_screen/models/live2d/huohuo main/static/live2d/
 ```
 
-기본 모델 이름은 `huohuo` 이며, `#vn-live2d` 캔버스의 `data-model` 속성으로 바꿀 수 있다.
+기본 모델 이름은 `huohuo` 이며, `#vn-live2d-box` 의 `data-model` 속성으로 바꿀 수 있다.
+
+> **텍스처 크기 주의.** huohuo 원본은 8192×8192 텍스처 4장(디스크 46MB, GPU 메모리 약 1GB)인데
+> 실제 렌더는 828×875 라 380배 오버샘플링이다. 2048 로 줄이면 화질 차이 없이 디스크 4MB /
+> GPU 64MB 가 된다. 같은 GPU 에서 GPT-SoVITS 를 돌린다면 VRAM 확보에 의미가 크다.
+> (CPU 사용량은 텍스처와 무관했다 — 아래 참조)
+>
+> ```bash
+> python -c "from PIL import Image; import os,glob
+> [Image.open(f).convert('RGBA').resize((2048,2048), Image.LANCZOS).save(f,'PNG',optimize=True)
+>  for f in glob.glob('main/static/live2d/huohuo/huohuo.8192/*.png')]"
+> ```
 
 ### 동작
 
@@ -433,6 +444,21 @@ cp -r visualize_screen/models/live2d/huohuo main/static/live2d/
 | FR-STG-04 립싱크 | 발화 중 `ParamMouthOpenY` 근사 구동. TTS 는 Python 이 재생해 렌더러에 PCM 이 없다 — RMS 소스가 생기면 `JarvisLive2D.setMouth(0~1)` 로 교체 |
 | FR-STG-05 아이들 | 모델의 motion3 를 Idle 그룹으로 등록 + 눈깜빡임 파라미터 자동 주입 |
 | FR-STG-06 상태 | `body[data-state]` 관찰 (chat.js·shell.js 무수정) |
+
+**프레임률** — 설계서의 두 조항이 이 모델에선 동시에 성립하지 않는다:
+NFR-PRF-01 "Live2D 60fps 유지" vs NFR-MOT-04 "유휴 시 CPU 3% 초과 금지".
+실측(2560×1440, 12코어 기준 유휴 60초 평균):
+
+| 구성 | 유휴 CPU | Live2D 순증 |
+|------|---------|------------|
+| Live2D OFF (기준선) | 1.59 % | — |
+| Live2D 60fps 고정 | 4.95 % | +3.36 % |
+| **대기 30fps / 활동 60fps** | **3.35 %** | **+1.76 %** |
+
+그래서 `body[data-state]` 가 idle 이면 30fps, 그 외(듣는 중·생각 중·응답 중)엔 60fps 로 올린다.
+눈깜빡임·호흡은 느린 동작이라 30 에서도 자연스럽고, 대화 중에는 60 이 유지된다.
+`PIXI.Ticker` 는 shared·system·Application 전용이 따로 있고 **system 은 기본이 무제한**이라
+셋 다 잡아야 실제로 걸린다.
 
 많은 배포 모델이 `model3.json` 에 표정·모션·눈깜빡임 그룹을 비워 둔다. `live2d.js` 가 로드
 시점에 **메모리에서** 채우므로 모델 파일을 고칠 필요는 없다. 표정 이름 매핑은
