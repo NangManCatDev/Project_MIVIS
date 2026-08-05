@@ -707,8 +707,18 @@ body[data-view="app"] .tools { display: none; }
     position: absolute; left: 52px; bottom: 0; z-index: 8;
     width: max(280px, min(320px, 36%)); padding: 0 0 10px 8px;
 }
+/* 비채팅 pane(설정·BDI·캐릭터 생성·파일·터미널·브라우저)과 EDU 모드에서는 무대 전용 UI를
+   전부 내린다. .stage-top(상태칩·캐릭터칩·로그/BDI 버튼)과 .tools(표정 프리셋)는
+   position:absolute + z-index 라 숨기지 않으면 **활성 pane 위에 그대로 떠서 내용을 가린다**
+   — 캐릭터 생성 탭에서 '대기'·'YUUKA · OPERATOR' 칩이 입력 폼을 덮던 문제.
+   chat_tab.js 가 활성 pane 이 채팅(pane-shell / pane-chat-*)이 아닐 때
+   body.pane-no-input 을 붙여 주므로 그 신호를 그대로 쓴다. */
 body.pane-no-input #input-area,
-body.mode-edu #input-area { display: none; }
+body.mode-edu #input-area,
+body.pane-no-input .stage-top,
+body.mode-edu .stage-top,
+body.pane-no-input .tools,
+body.mode-edu .tools { display: none; }
 
 .inp {
     display: flex; align-items: center; gap: 5px;
