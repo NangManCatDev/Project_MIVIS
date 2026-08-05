@@ -1,6 +1,6 @@
 // [PoC step-2] 우리 진짜 index.html 을 Electron 에 띄우고, window.pywebview.api 를
 // IPC→Node 로 제공해 파일탐색/콘솔이 실제 동작하는지 검증.
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -19,6 +19,20 @@ function primaryIPv4() {
 
 const PROBE = process.argv.includes('--probe');
 const WINDOWED = PROBE || process.argv.includes('--windowed');   // 그 외엔 풀스크린(키오스크)
+
+// ── 세컨드 스크린 (JARVIS_세컨드스크린_요구사항설계서.md) ──
+// 기존 PyQt5 보조 UI(visualize_screen)를 대체하는 별도 BrowserWindow.
+//   --no-second   : 세컨드 창을 띄우지 않음
+//   --second-only : 세컨드 창만 띄움(단독 검수 — D-5 단독 실행 허용)
+const NO_SECOND = PROBE || process.argv.includes('--no-second');
+const SECOND_ONLY = process.argv.includes('--second-only');
+// 디스플레이 인덱스: run.py 가 config.json(ui.second_display)을 읽어 환경변수로 넘긴다.
+const MAIN_DISPLAY = parseInt(process.env.JARVIS_MAIN_DISPLAY || '0', 10) || 0;
+const SECOND_DISPLAY = parseInt(process.env.JARVIS_SECOND_DISPLAY || '1', 10) || 1;
+// 모니터가 하나뿐이면 두 창을 동시에 풀스크린으로 띄울 수 없다. run.py 가
+// JARVIS_DISPLAY_MODE=single 을 넘겨주면 세컨드를 **숨긴 채** 만들고 토글로만 전환한다
+// (구 PyQt 대시보드의 싱글모니터 동작을 그대로 이어받는다).
+const SINGLE_MODE = (process.env.JARVIS_DISPLAY_MODE || '').trim().toLowerCase() === 'single';
 
 // ── dev / packaged 경로 분기 ──────────────────────────────────────────────
 // dev: electron_poc/ 에서 실행, REPO = 프로젝트 루트(__dirname/..). static/config 는 REPO 기준.
@@ -77,6 +91,35 @@ function findTtsPack() {
 }
 
 let mainWin = null;
+let secondWin = null;
+
+// ── 세컨드 창 상태 영속 (IPC-05) ────────────────────────────────────────────
+// electron-store 를 새로 넣지 않고 userData 아래 JSON 한 장으로 처리한다
+// (의존성 추가 없이 같은 목적 달성 — 창 bounds·피벗·VRM 토글).
+const SECOND_STATE_DEFAULT = { pivot: false, vrm: true, bounds: null, display: SECOND_DISPLAY };
+let secondState = Object.assign({}, SECOND_STATE_DEFAULT);
+function secondStatePath() {
+  try { return path.join(app.getPath('userData'), 'second-window.json'); } catch (e) { return null; }
+}
+function loadSecondState() {
+  const p = secondStatePath();
+  try {
+    if (p && fs.existsSync(p)) {
+      secondState = Object.assign({}, SECOND_STATE_DEFAULT, JSON.parse(fs.readFileSync(p, 'utf8')));
+    }
+  } catch (e) { console.warn('[second] state load fail', e.message); }
+}
+let saveTimer = null;
+function saveSecondState(patch) {
+  Object.assign(secondState, patch || {});
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const p = secondStatePath();
+    if (!p) return;
+    try { fs.writeFileSync(p, JSON.stringify(secondState, null, 2), 'utf8'); }
+    catch (e) { console.warn('[second] state save fail', e.message); }
+  }, 400);
+}
 
 // ── Python 백엔드(WebSocket) 기동 — 채팅/음성/LLM 담당 ──
 let pyProc = null;
@@ -129,19 +172,42 @@ app.on('web-contents-created', (event, contents) => {
   } catch (e) {}
 });
 
+/** 지정 인덱스의 디스플레이(없으면 primary)의 작업 영역. */
+function displayArea(idx) {
+  try {
+    const all = screen.getAllDisplays();
+    const d = all[idx] || screen.getPrimaryDisplay();
+    return d.workArea || d.bounds;
+  } catch (e) {
+    return { x: 0, y: 0, width: 1500, height: 900 };
+  }
+}
+
 function createWindow() {
+  const area = displayArea(MAIN_DISPLAY);
   const win = new BrowserWindow({
-    width: 1500, height: 900, backgroundColor: '#030C12',
+    x: area.x, y: area.y,
+    width: Math.min(1500, area.width), height: Math.min(900, area.height),
+    backgroundColor: '#12100F',   // tokens.css --bg (첫 페인트 플래시 방지)
     fullscreen: !WINDOWED,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: false,   // PoC 단순화: preload 가 page window 에 직접 shim 주입
       nodeIntegration: false,
       webviewTag: true,
+      // 세컨드 창을 만지는 동안 메인이 백그라운드가 되면 Chromium 이 타이머를 1초로
+      // 클램프한다 → 시계·리소스 패널·세컨드로 보내는 하트비트가 같이 밀린다.
+      backgroundThrottling: false,
     },
   });
   mainWin = win;
   win.loadFile(path.join(STATIC, 'index.html'));
+
+  // 메인 창을 닫으면 세컨드도 같이 내린다 — 세컨드만 남아 앱이 살아 있는 상태 방지.
+  win.on('closed', () => {
+    mainWin = null;
+    if (secondWin && !secondWin.isDestroyed()) { try { secondWin.close(); } catch (e) {} }
+  });
 
   // 창이 OS 포커스를 다시 받았는데(Alt+Tab 복귀·작업표시줄 클릭·<webview>/iframe 자식에서
   // 빠져나옴) Chromium 이 그 포커스를 페이지 web contents 로 내려주지 않아 채팅 textarea 가
@@ -174,6 +240,319 @@ function createWindow() {
     });
   }
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// 세컨드 스크린 창 (JARVIS_세컨드스크린_요구사항설계서.md)
+// ════════════════════════════════════════════════════════════════════════════
+
+function createSecondWindow() {
+  if (NO_SECOND) return;
+  if (secondWin && !secondWin.isDestroyed()) { secondWin.focus(); return; }
+
+  const idx = (secondState.display != null) ? secondState.display : SECOND_DISPLAY;
+  const area = displayArea(idx);
+  // 저장된 bounds 가 지금 붙어 있는 모니터 안에 들어올 때만 복원한다(모니터를 뺐다 껴도 안전).
+  const saved = secondState.bounds;
+  const usable = saved && saved.width > 300 && saved.height > 200
+    && saved.x >= area.x - 40 && saved.x < area.x + area.width;
+
+  secondWin = new BrowserWindow({
+    x: usable ? saved.x : area.x,
+    y: usable ? saved.y : area.y,
+    width: usable ? saved.width : area.width,
+    height: usable ? saved.height : area.height,
+    backgroundColor: '#12100F',   // tokens.css --bg
+    title: 'JARVIS — 세컨드 스크린',
+    fullscreen: !WINDOWED && !usable && !SINGLE_MODE,
+    autoHideMenuBar: true,
+    show: !SINGLE_MODE,           // 싱글모니터: 숨긴 채 준비 → 토글로만 등장
+    webPreferences: {
+      preload: path.join(__dirname, 'preload_second.js'),
+      contextIsolation: true,     // NFR-SEC-01 — 메인 창과 달리 새 코드라 제대로 격리
+      nodeIntegration: false,
+      sandbox: false,             // preload 에서 ipcRenderer 사용
+      // 세컨드는 '곁눈질 감시' 화면이라 포커스가 거의 없다. Chromium 기본값은 비포커스·가려진
+      // 창의 setTimeout 을 1초로 클램프하고 rAF 를 멈춘다 → 시계·게이지·로그가 밀린다.
+      // 상주 대시보드에서는 이게 곧 오작동이므로 끈다.
+      backgroundThrottling: false,
+    },
+  });
+
+  secondWin.loadFile(path.join(STATIC, 'second.html'));
+
+  const remember = () => {
+    if (!secondWin || secondWin.isDestroyed() || secondWin.isFullScreen()) return;
+    // --windowed 는 개발·검수용 모드다. 여기서 저장하면 그 bounds 가 남아서 다음 정식 실행이
+    // 키오스크 풀스크린으로 안 뜬다(실제로 그렇게 깨졌었다). 개발 모드는 기억하지 않는다.
+    if (WINDOWED) return;
+    saveSecondState({ bounds: secondWin.getBounds(), display: idx });
+  };
+  secondWin.on('resize', remember);
+  secondWin.on('move', remember);
+  secondWin.on('closed', () => { secondWin = null; });
+
+  // 최신 지표 스냅샷을 바로 한 장 밀어 첫 화면이 '—' 로 남지 않게 한다.
+  secondWin.webContents.once('did-finish-load', () => {
+    if (statsCache) sendSecond('second:stats', statsCache);
+  });
+}
+
+function sendSecond(channel, payload) {
+  if (secondWin && !secondWin.isDestroyed()) {
+    try { secondWin.webContents.send(channel, payload); } catch (e) { /* noop */ }
+  }
+}
+function sendMain(channel, payload) {
+  if (mainWin && !mainWin.isDestroyed()) {
+    try { mainWin.webContents.send(channel, payload); } catch (e) { /* noop */ }
+  }
+}
+
+// ── IPC-01 지표 단일 수집 ────────────────────────────────────────────────────
+// systeminformation 호출은 메인 프로세스에서 **한 번만** 돈다. 두 창은 브로드캐스트를
+// 받고, 기존 api:sys_stats(메인 UI sysmon.js)는 이 캐시를 그대로 돌려준다 → 중복 폴링 없음.
+//
+// ⚠ 주기 설계의 근거 — NFR-PRF-01(유휴 CPU 2%)
+// Windows 에서 si.mem() / si.networkStats() / si.fsSize() / si.cpuTemperature() 는 매 호출마다
+// **powershell.exe 를 spawn** 한다(측정: 호출당 240~320ms 벽시계). 이걸 1초 틱에 두 개씩 넣었더니
+// 유휴 CPU 가 2.67% 로 예산을 넘겼다. 그래서 1초 경로에서 systeminformation 을 전부 걷어내고
+// **spawn 이 없는 Node os 내장 API** 로 바꿨다.
+//
+//   1초  (spawn 0회) : os.cpus() 델타 → CPU% · os.totalmem/freemem → 메모리 · os.uptime
+//   3초  (spawn 1회) : networkStats — 상하행 속도. OS 카운터라 내장 API 로 대체 불가
+//   6초  (spawn 0~1) : processes — 상위 프로세스 (si 내부 캐시가 있어 대체로 저렴)
+//   30초 (spawn 2회) : fsSize(디스크) · inetLatency(지연). 둘 다 천천히 변한다
+//   cpuTemp          : 3회 시도해서 계속 null 이면(대부분의 데스크톱 Windows) 영구 중단
+const FAST_MS = 1000;
+const NET_MS = 3000;
+const PROC_MS = 6000;
+const RARE_MS = 30000;
+
+let statsCache = null;
+let cpuStatic = null;      // {cores, ghz} — 하드웨어 고정값
+let slowPart = {
+  procs: [], diskUsed: null, diskTotal: null, diskMount: null,
+  cpuTemp: null, netUp: 0, netDown: 0, ping: null,
+};
+let tempTries = 0, tempEnabled = true;
+let netBusy = false, procBusy = false, rareBusy = false;
+
+// os.cpus() 는 코어별 누적 시간(ms)을 준다. 델타로 사용률을 직접 계산 — 자식 프로세스 0개.
+let lastCpu = null;
+function cpuPercent() {
+  const cpus = os.cpus();
+  if (!cpus || !cpus.length) return null;
+  let idle = 0, total = 0;
+  for (const c of cpus) {
+    const t = c.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  const prev = lastCpu;
+  lastCpu = { idle, total };
+  if (!prev) return null;                       // 첫 호출은 기준점만 잡는다
+  const dt = total - prev.total;
+  if (dt <= 0) return null;
+  const pct = (1 - (idle - prev.idle) / dt) * 100;
+  return Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
+}
+
+async function initCpuStatic() {
+  try {
+    const c = await si.cpu();                   // 1회성 — 코어 수/클럭은 변하지 않는다
+    cpuStatic = { cores: c.cores || c.physicalCores || null, ghz: c.speed || null };
+  } catch (e) {
+    const cpus = os.cpus();                     // 폴백: 코어 수만이라도
+    cpuStatic = { cores: cpus ? cpus.length : null, ghz: (cpus && cpus[0] && cpus[0].speed) ? cpus[0].speed / 1000 : null };
+  }
+}
+
+async function netTick() {
+  if (netBusy) return;
+  netBusy = true;
+  try {
+    const net = await si.networkStats().catch(() => null);
+    const nif = (Array.isArray(net) && net[0]) || null;
+    if (nif) {
+      slowPart.netUp = nif.tx_sec || 0;
+      slowPart.netDown = nif.rx_sec || 0;
+    }
+  } catch (e) { /* noop */ }
+  netBusy = false;
+}
+
+async function procTick() {
+  if (procBusy) return;
+  procBusy = true;
+  try {
+    const procs = await si.processes().catch(() => null);
+    if (procs && procs.list) {
+      slowPart.procs = procs.list
+        .filter((p) => !/^(System Idle Process|Idle)$/i.test(String(p.name || '').trim()))
+        .sort((a, b) => (b.cpu || 0) - (a.cpu || 0))
+        .slice(0, 5)
+        .map((p) => ({
+          name: String(p.name || '').replace(/\.exe$/i, ''),
+          cpu: Math.round((p.cpu || 0) * 10) / 10,
+          mem: Math.round((p.mem || 0) * 10) / 10,
+          memBytes: p.memRss != null ? p.memRss * 1024 : null,
+        }));
+    }
+  } catch (e) { /* noop */ }
+  procBusy = false;
+}
+
+async function rareTick() {
+  if (rareBusy) return;
+  rareBusy = true;
+  try {
+    const jobs = [
+      si.fsSize().catch(() => null),
+      si.inetLatency().catch(() => null),
+      tempEnabled ? si.cpuTemperature().catch(() => null) : Promise.resolve(null),
+    ];
+    const [fs_, ping, temp] = await Promise.all(jobs);
+
+    if (Array.isArray(fs_) && fs_.length) {
+      // 시스템 드라이브 우선, 없으면 가장 큰 볼륨
+      const sys = fs_.find((f) => /^(c:|\/)$/i.test(String(f.mount || '').trim()))
+        || fs_.slice().sort((a, b) => (b.size || 0) - (a.size || 0))[0];
+      if (sys) {
+        slowPart.diskUsed = sys.used || 0;
+        slowPart.diskTotal = sys.size || 0;
+        slowPart.diskMount = sys.mount || null;
+      }
+    }
+    slowPart.ping = (ping != null && ping > 0) ? Math.round(ping) : null;
+
+    if (tempEnabled) {
+      const t = (temp && temp.main != null && temp.main > 0) ? temp.main : null;
+      slowPart.cpuTemp = t;
+      // 대부분의 데스크톱 Windows 는 센서를 안 내준다. 계속 물어봐야 powershell 만 켜진다.
+      if (t == null && ++tempTries >= 3) {
+        tempEnabled = false;
+        console.log('[metrics] cpuTemperature 미지원 — 폴링 중단 (표시는 온도 —)');
+      }
+    }
+  } catch (e) { /* noop */ }
+  rareBusy = false;
+}
+
+/** 1초 틱 — 자식 프로세스를 하나도 안 띄운다. FR-MET-06 갱신 주기의 주역. */
+function fastTick() {
+  const ipinfo = primaryIPv4();
+  const total = os.totalmem();
+  const free = os.freemem();       // Windows: GlobalMemoryStatusEx().ullAvailPhys = 작업관리자 '사용 가능'
+
+  statsCache = {
+    ok: true,
+    cpu: cpuPercent(),
+    cpuCores: cpuStatic ? cpuStatic.cores : null,
+    cpuGhz: cpuStatic ? cpuStatic.ghz : null,
+    cpuTemp: slowPart.cpuTemp,
+    memUsed: total ? total - free : null,
+    memTotal: total || null,
+    diskUsed: slowPart.diskUsed,
+    diskTotal: slowPart.diskTotal,
+    diskMount: slowPart.diskMount,
+    netUp: slowPart.netUp,
+    netDown: slowPart.netDown,
+    ping: slowPart.ping,
+    ipv4: ipinfo.ip,
+    iface: ipinfo.iface,
+    uptime: os.uptime(),
+    node: os.hostname(),
+    platform: process.platform,
+    procs: slowPart.procs,
+  };
+  sendSecond('second:stats', statsCache);
+}
+
+function startSampler() {
+  cpuPercent();                    // 기준점
+  initCpuStatic();
+  netTick(); procTick(); rareTick();
+  setInterval(fastTick, FAST_MS);
+  setInterval(netTick, NET_MS);
+  setInterval(procTick, PROC_MS);
+  setInterval(rareTick, RARE_MS);
+}
+
+// ── 세컨드 → Python (메인 창의 WS 를 빌려 씀) ────────────────────────────────
+// ws_gui.py 가 연결을 하나만 보관하므로 세컨드 창은 자체 WS 를 열지 않는다.
+const PY_TIMEOUT_MS = 6000;
+let pyReqSeq = 0;
+const pyPending = new Map();
+
+ipcMain.handle('second:py', (e, method, args) => {
+  if (!mainWin || mainWin.isDestroyed()) {
+    return Promise.resolve({ ok: false, reason: 'no_main' });   // D-5 단독 실행
+  }
+  const id = ++pyReqSeq;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pyPending.delete(id);
+      resolve({ ok: false, reason: 'timeout' });
+    }, PY_TIMEOUT_MS);
+    pyPending.set(id, { resolve, timer });
+    sendMain('second:py-request', { id, method, args: args || [] });
+  });
+});
+
+ipcMain.on('second:py-response', (e, msg) => {
+  if (!msg || msg.id == null) return;
+  const slot = pyPending.get(msg.id);
+  if (!slot) return;
+  pyPending.delete(msg.id);
+  clearTimeout(slot.timer);
+  slot.resolve(msg.error ? { ok: false, reason: String(msg.error) } : (msg.result || { ok: false }));
+});
+
+// ── IPC-02/04 메인 → 세컨드 (캐릭터 상태·세션·지연) ──────────────────────────
+ipcMain.on('second:char', (e, payload) => sendSecond('second:char', payload));
+
+// ── IPC-03 세컨드 → 메인 대화 컨텍스트 ──────────────────────────────────────
+ipcMain.on('second:event', (e, payload) => {
+  sendMain('second:device-event', payload);   // 메인 preload 가 WS 로 Python 에 전달
+});
+
+// ── 세컨드 창 제어 ──────────────────────────────────────────────────────────
+ipcMain.on('second:pivot', (e, on) => saveSecondState({ pivot: !!on }));
+ipcMain.on('second:save-state', (e, patch) => saveSecondState(patch));
+ipcMain.handle('second:get-state', () => ({
+  pivot: !!secondState.pivot,
+  vrm: secondState.vrm !== false,
+  single: SINGLE_MODE,          // 싱글모니터면 세컨드 상단바에 '채팅으로'가 뜬다
+}));
+ipcMain.handle('second:config', () => {
+  const c = _readConfig();
+  return (c && c.ui && c.ui.second) || {};
+});
+ipcMain.on('second:open-settings', () => {
+  // 설정은 메인 UI 의 HTML 탭이 담당한다 — 메인 창을 띄우고 설정 탭을 연다.
+  if (mainWin && !mainWin.isDestroyed()) {
+    mainWin.show(); mainWin.focus();
+    sendMain('second:open-settings', true);
+  }
+});
+
+// 싱글 모니터 토글(app.py _toggle_view) — 메인 숨기고 세컨드 표시
+ipcMain.on('second:show', () => {
+  if (!secondWin || secondWin.isDestroyed()) createSecondWindow();
+  if (!secondWin) return;
+  if (SINGLE_MODE && !WINDOWED) { try { secondWin.setFullScreen(true); } catch (e) {} }
+  secondWin.show();
+  secondWin.focus();
+});
+
+// 세컨드 → 메인 복귀 (싱글 모니터에서만 노출되는 '채팅으로')
+ipcMain.on('second:back-to-main', () => {
+  if (secondWin && !secondWin.isDestroyed()) {
+    try { if (secondWin.isFullScreen()) secondWin.setFullScreen(false); } catch (e) {}
+    secondWin.hide();
+  }
+  if (mainWin && !mainWin.isDestroyed()) { mainWin.restore(); mainWin.show(); mainWin.focus(); }
+});
 
 // ─── window.pywebview.api 대체 IPC 핸들러 ───
 ipcMain.handle('api:get_map_client_id', () => {
@@ -243,46 +622,10 @@ ipcMain.handle('api:fs_save', (e, p, content) => {
   catch (err) { return { ok: false, error: String(err) }; }
 });
 
-// 시스템 모니터 — PANEL(CPU/메모리/프로세스/네트워크) 실시간 값
-ipcMain.handle('api:sys_stats', async () => {
-  try {
-    const [load, mem, net, procs, ping] = await Promise.all([
-      si.currentLoad(),
-      si.mem(),
-      si.networkStats(),
-      si.processes(),
-      si.inetLatency().catch(() => null),
-    ]);
-    const nif = (Array.isArray(net) && net[0]) || {};
-    const ipinfo = primaryIPv4();
-    const top = (procs && procs.list ? procs.list.slice() : [])
-      .filter((p) => !/^(System Idle Process|Idle)$/i.test(String(p.name || '').trim()))
-      .sort((a, b) => (b.cpu || 0) - (a.cpu || 0))
-      .slice(0, 5)
-      .map((p) => ({
-        name: String(p.name || '').replace(/\.exe$/i, ''),
-        cpu: Math.round((p.cpu || 0) * 10) / 10,
-        mem: Math.round((p.mem || 0) * 10) / 10,
-      }));
-    return {
-      ok: true,
-      cpu: Math.round((load.currentLoad || 0) * 10) / 10,
-      memUsed: (mem.total || 0) - (mem.available || 0),
-      memTotal: mem.total || 0,
-      netUp: nif.tx_sec || 0,
-      netDown: nif.rx_sec || 0,
-      ping: (ping != null && ping > 0) ? Math.round(ping) : null,
-      ipv4: ipinfo.ip,
-      iface: ipinfo.iface,
-      uptime: os.uptime(),
-      node: os.hostname(),
-      platform: process.platform,
-      procs: top,
-    };
-  } catch (e) {
-    return { ok: false, error: String(e) };
-  }
-});
+// 시스템 모니터 — PANEL(CPU/메모리/프로세스/네트워크) 실시간 값.
+// IPC-01: 수집은 startSampler() 하나뿐이다. 여기서는 캐시만 돌려준다 — 메인 UI 의
+// sysmon.js 가 2.5초마다 불러도 systeminformation 이 다시 돌지 않는다(중복 폴링 금지).
+ipcMain.handle('api:sys_stats', () => statsCache || { ok: false, error: 'not sampled yet' });
 
 // 콘솔 — Node child_process(PowerShell) 로 직접
 ipcMain.handle('api:term_init', () => ({ ok: true, cwd: PROJECT_ROOT }));
@@ -345,8 +688,13 @@ app.whenReady().then(() => {
       .replace(/ Electron\/[\d.]+/, '')
       .replace(/ jarvis-electron-poc\/[\d.]+/i, '');
   } catch (e) { /* noop */ }
-  startBackend();
-  createWindow();
+  loadSecondState();
+  // --second-only 는 세컨드 렌더러만 확인하는 모드다. Python 백엔드(:8137)를 띄우면
+  // 이미 돌고 있는 본체와 포트가 겹치므로 spawn 하지 않는다(D-5 단독 실행).
+  if (!SECOND_ONLY) startBackend();
+  startSampler();                       // IPC-01 지표 단일 수집
+  if (!SECOND_ONLY) createWindow();
+  createSecondWindow();                 // 세컨드 스크린 (NO_SECOND 면 내부에서 무시)
 });
 app.on('window-all-closed', () => { stopBackend(); app.quit(); });
 app.on('before-quit', stopBackend);

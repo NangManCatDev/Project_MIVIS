@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>JARVIS — 세컨드 스크린</title>
+    <!-- NFR-SEC — 전부 로컬 자산이고 인라인 <script> 가 없다. style-src 의 unsafe-inline 은
+         패널별 --acc 지정 등 style 속성 때문에 필요하다(스크립트 실행과 무관). -->
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+    <!-- 디자인 토큰 — 메인 UI(index.html)와 같은 파일. §4.1 NFR-TKN "동일 토큰 공유". -->
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="second.css">
+</head>
+<!-- data-* 셸 상태 — second.js 가 관리하고 CSS 가 읽는다.
+     state : idle|listening|thinking|speaking   (IPC-02, FR-CHR-02)
+     pivot : 0|1  세로 회전 배치                 (FR-TOP-01)
+     link  : on|off  메인 창 연동                (FR-TOP-06)
+     view  : log|dev  중앙 패널                  (FR-DTL-05) -->
+<body data-state="idle" data-pivot="0" data-link="off" data-view="log">
+
+<div class="app">
+
+    <!-- ═══════════════ 상단바 (§3.7 FR-TOP) ═══════════════ -->
+    <header class="bar">
+        <span class="lg">J.A.R.V.I.S</span>
+        <span class="sub">세컨드 스크린</span>
+
+        <!-- FR-TOP-06 메인 창 연동 상태 -->
+        <span class="linkchip" id="link-chip" role="status" aria-live="polite">
+            <span class="d" aria-hidden="true"></span>
+            <span id="link-text">메인 창 연결 대기</span>
+        </span>
+
+        <div class="sp"></div>
+
+        <!-- 싱글모니터에서만 노출 — 메인 창으로 되돌아가는 유일한 길.
+             (듀얼에서는 두 창이 각자 모니터에 있으므로 필요 없다.) -->
+        <button class="mbtn" id="btn-back" type="button" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-5.6A8 8 0 0 1 13 4a8 8 0 0 1 8 8Z"/></svg>
+            채팅으로
+        </button>
+
+        <!-- FR-TOP-01 피벗 -->
+        <button class="mbtn" id="btn-pivot" type="button" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            피벗
+        </button>
+        <!-- FR-TOP-02 VRM -->
+        <button class="mbtn" id="btn-vrm" type="button" aria-pressed="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>
+            VRM
+        </button>
+        <!-- FR-TOP-03 설정 -->
+        <button class="mbtn" id="btn-settings" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-3-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.3 7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.2a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.6 1Z"/></svg>
+            설정
+        </button>
+        <!-- FR-TOP-04 종료: 평상시 무채색, hover 에서만 경고색 (S-6 해소) -->
+        <button class="mbtn danger-on-hover" id="btn-exit" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+            종료
+        </button>
+
+        <!-- FR-TOP-05 실시간 시계 -->
+        <div class="clk mono"><span id="clk-time">--:--:--</span><small id="clk-date">—</small></div>
+    </header>
+
+    <!-- ═══════════════ 3열 본문 ═══════════════ -->
+    <div class="main">
+
+        <!-- ─────── 연결 기기 (§3.1 FR-DEV) ─────── -->
+        <section class="pnl" id="pnl-dev" style="--acc: var(--lav)" aria-labelledby="h-dev">
+            <div class="hd">
+                <span id="h-dev">연결 기기</span>
+                <em id="dev-count">—</em>
+            </div>
+            <div class="bd" id="dev-list">
+                <!-- second_devices.js 렌더 -->
+            </div>
+        </section>
+
+        <!-- ─────── 기기 상세 / 로그 (§3.2 · §3.4) ─────── -->
+        <section class="pnl" id="pnl-mid" style="--acc: var(--sky)" aria-labelledby="h-mid">
+            <div class="hd">
+                <span id="h-mid">시스템 로그</span>
+                <span class="stag" id="mid-tag" hidden></span>
+                <!-- FR-DTL-05 뷰 전환 세그먼트 -->
+                <span class="seg" role="tablist" aria-label="중앙 패널 보기">
+                    <button class="fchip" id="v-dev" type="button" role="tab" aria-selected="false">기기</button>
+                    <button class="fchip" id="v-log" type="button" role="tab" aria-selected="true">로그</button>
+                </span>
+            </div>
+
+            <!-- 로그 뷰 -->
+            <div id="view-log" class="viewpane">
+                <div class="logtools">
+                    <label class="sr-only" for="log-search">로그 검색</label>
+                    <input class="lsearch" id="log-search" type="search" placeholder="로그 검색 — 메시지·기기명" autocomplete="off">
+                    <!-- FR-LOG-05 레벨 필터 -->
+                    <span class="seg" role="group" aria-label="레벨 필터">
+                        <button class="fchip" data-lv="all"  type="button" aria-pressed="true">전체</button>
+                        <button class="fchip" data-lv="warn" type="button" aria-pressed="false">경고</button>
+                        <button class="fchip" data-lv="err"  type="button" aria-pressed="false">오류</button>
+                    </span>
+                    <em class="cnt mono" id="log-count">0건</em>
+                </div>
+                <!-- 가상 스크롤 뷰포트 (NFR-PRF-03) -->
+                <div class="bd logviewport" id="log-viewport">
+                    <div class="logspacer" id="log-spacer"><div class="logwin" id="log-window"></div></div>
+                    <div class="empty" id="log-empty" hidden>조건에 맞는 로그가 없음</div>
+                </div>
+                <button class="tailbtn" id="log-tail" type="button" hidden>새 로그 ▼</button>
+            </div>
+
+            <!-- 기기 상세 뷰 -->
+            <div id="view-dev" class="bd" hidden>
+                <!-- second_devices.js 렌더 -->
+            </div>
+        </section>
+
+        <!-- ─────── 시스템 지표 (§3.5 FR-MET) ─────── -->
+        <section class="pnl" id="pnl-met" style="--acc: var(--peach)" aria-labelledby="h-met">
+            <div class="hd">
+                <span id="h-met">시스템 지표</span>
+                <em>1초 간격</em>
+            </div>
+            <div class="bd">
+                <!-- FR-MET-01 동일 규격 게이지 3종 -->
+                <div class="mrow" id="m-cpu">
+                    <span class="gauge">
+                        <svg viewBox="0 0 76 76" aria-hidden="true">
+                            <circle class="tr" cx="38" cy="38" r="31"/>
+                            <circle class="vl" cx="38" cy="38" r="31"/>
+                        </svg>
+                        <b class="mono val">—</b>
+                    </span>
+                    <span class="minfo">
+                        <span class="k">CPU</span>
+                        <span class="s mono det">—</span>
+                    </span>
+                    <span class="mtag">—</span>
+                </div>
+                <div class="mrow" id="m-mem">
+                    <span class="gauge">
+                        <svg viewBox="0 0 76 76" aria-hidden="true">
+                            <circle class="tr" cx="38" cy="38" r="31"/>
+                            <circle class="vl" cx="38" cy="38" r="31"/>
+                        </svg>
+                        <b class="mono val">—</b>
+                    </span>
+                    <span class="minfo">
+                        <span class="k">메모리</span>
+                        <span class="s mono det">—</span>
+                    </span>
+                    <span class="mtag">—</span>
+                </div>
+                <div class="mrow" id="m-disk">
+                    <span class="gauge">
+                        <svg viewBox="0 0 76 76" aria-hidden="true">
+                            <circle class="tr" cx="38" cy="38" r="31"/>
+                            <circle class="vl" cx="38" cy="38" r="31"/>
+                        </svg>
+                        <b class="mono val">—</b>
+                    </span>
+                    <span class="minfo">
+                        <span class="k">디스크</span>
+                        <span class="s mono det">—</span>
+                    </span>
+                    <span class="mtag">—</span>
+                </div>
+
+                <!-- FR-MET-04 네트워크 -->
+                <div class="netrow">
+                    <span class="k2">네트워크</span>
+                    <span class="mono" id="net-up">↑ —</span>
+                    <span class="mono" id="net-down">↓ —</span>
+                    <span class="mono lat" id="net-lat">—</span>
+                </div>
+                <svg class="spark" viewBox="0 0 100 34" preserveAspectRatio="none" aria-hidden="true">
+                    <polyline id="net-spark" fill="none" stroke="var(--ai)" stroke-width="1.4" points=""/>
+                </svg>
+
+                <!-- FR-MET-05 상위 프로세스 -->
+                <div class="netrow sep"><span class="k2">상위 프로세스</span></div>
+                <div id="proc-list" class="procs">
+                    <div class="prow empty-inline">—</div>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- ═══════════════ 캐릭터 상태바 (§3.6 FR-CHR) ═══════════════ -->
+    <div class="dockbar">
+        <div class="who">
+            <!-- FR-CHR-01 VRM 슬롯 -->
+            <!-- 썸네일은 활성 캐릭터의 감정별 초상(characters/<이름>/<감정>.png).
+                 이미지가 없거나 VRM 모드를 끄면 아래 라벨로 폴백한다. -->
+            <div class="face" id="vrm-slot">
+                <img id="vrm-img" alt="" hidden>
+                <span class="ph mono" id="vrm-ph">VRM<br>SLOT</span>
+            </div>
+            <div>
+                <div class="nm2" id="char-name">JARVIS</div>
+                <div class="rl" id="char-role">VRM 모드 · 세컨드 스크린</div>
+            </div>
+        </div>
+
+        <div class="speech">
+            <div class="lab">상태 · <span id="state-label" role="status" aria-live="polite">대기 중</span></div>
+            <p id="subtitle">—</p>
+            <!-- FR-CHR-03 발화 파형 -->
+            <div class="wave" id="wave" aria-hidden="true"></div>
+        </div>
+
+        <!-- FR-CHR-05 -->
+        <div class="stats">
+            <div><div class="k3">응답 지연</div><div class="v3 mono" id="stat-latency">—</div></div>
+            <div><div class="k3">활성 세션</div><div class="v3 mono" id="stat-sessions">—</div></div>
+            <div><div class="k3">가동</div><div class="v3 mono" id="stat-uptime">—</div></div>
+        </div>
+    </div>
+</div>
+
+<script src="second_log.js"></script>
+<script src="second_metrics.js"></script>
+<script src="second_devices.js"></script>
+<script src="second.js"></script>
+</body>
+</html>

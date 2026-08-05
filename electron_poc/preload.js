@@ -7,7 +7,8 @@ const { ipcRenderer } = require('electron');
 const WS_PORT = 8137;
 const WS_METHODS = ['on_ready', 'on_send_message', 'on_voice_toggle', 'on_reset',
   'on_open_bdi_debug', 'on_open_settings', 'on_exit', 'on_toggle_view',
-  'set_active_conversation', 'archive_conversation'];   // 멀티세션 fire-and-forget
+  'set_active_conversation', 'archive_conversation',   // 멀티세션 fire-and-forget
+  'on_second_event'];   // IPC-03 세컨드 스크린 기기 이벤트 → 메인 대화 컨텍스트
 // 반환값이 필요한 Py 호출(JS→Py 요청-응답). fire-and-forget 인 WS_METHODS 와 달리
 // reqId 를 붙여 보내고 Py 의 {__resp,reqId,result} 응답으로 Promise 를 resolve 한다.
 // (settings_* 는 config/캐릭터/프롬프트를 Py 에서 읽어와야 하므로 Node IPC 로는 처리 불가.)
@@ -23,7 +24,12 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'char_load_examples', 'char_save_examples',
   'bdi_get_state', 'bdi_get_last_trace', 'bdi_save_beliefs',
   'create_conversation', 'list_conversations',
-  'reopen_conversation', 'delete_conversation', 'rename_conversation'];
+  'reopen_conversation', 'delete_conversation', 'rename_conversation',
+  'peek_conversation',   // 기록 오버레이 전문 미리보기(읽기 전용)
+  // 세컨드 스크린 장치 어댑터 seam — Py 에 어댑터가 없으면 {ok:false} 를 돌려주고
+  // 세컨드 렌더러가 데모 기기로 폴백한다.
+  'second_device_list', 'second_device_command',
+  'second_device_pair_scan', 'second_device_pair_add'];   // FR-DEV-05 페어링
 const IPC_METHODS = ['get_map_client_id', 'fs_list', 'fs_read', 'fs_save',
   'term_init', 'term_run', 'term_complete', 'open_app', 'open_url_external', 'sys_stats'];
 
@@ -60,6 +66,9 @@ function connectWS() {
         if (d.fn === 'jarvisExit') { ipcRenderer.send('jarvis-exit'); return; }
         if (d.fn === 'jarvisHide') { ipcRenderer.send('jarvis-hide'); return; }
         if (d.fn === 'jarvisShow') { ipcRenderer.send('jarvis-show'); return; }
+        if (d.fn === 'secondShow') { ipcRenderer.send('second:show'); return; }
+        // 세컨드 스크린으로 캐릭터 상태를 중계 (IPC-02). 원래 dispatch 는 그대로 이어진다.
+        relaySecond(d.fn, d.args || []);
         // 요청-응답: Py 가 반환값을 기다림(reqId). window[fn] 결과(Promise 가능)를 돌려준다.
         if (d.reqId != null) {
           var reply = function (result, error) {
@@ -106,10 +115,128 @@ function wsRequest(method, args) {
   });
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// 세컨드 스크린 중계 (JARVIS_세컨드스크린_요구사항설계서.md §5)
+//
+// ws_gui.py 는 WS 연결을 하나만 보관한다(self._conn). 세컨드 창이 자기 WS 를 열면
+// 메인 창이 Py→JS 푸시를 잃는다. 그래서 세컨드가 필요한 Py 통신은 전부 이 창을 경유한다.
+//   Py → 세컨드 : 여기서 ipcRenderer.send('second:char', …) → main.js → 세컨드 창
+//   세컨드 → Py : main.js 가 'second:py-request' 를 보내고 여기서 WS 로 대신 호출
+// ════════════════════════════════════════════════════════════════════════════
+
+var sendAt = 0;          // 마지막 사용자 전송 시각 — 응답 지연 측정용 (IPC-04)
+var latencyMs = null;
+
+function toSecond(msg) {
+  try { ipcRenderer.send('second:char', msg); } catch (e) { /* noop */ }
+}
+
+function relaySecond(fn, args) {
+  switch (fn) {
+    case 'setThinking':
+      toSecond({ type: 'state', state: args[0] ? 'thinking' : 'idle' });
+      break;
+    case 'setListening':
+      toSecond({ type: 'state', state: args[0] ? 'listening' : 'idle' });
+      break;
+    case 'startJarvisStreaming':
+      toSecond({ type: 'state', state: 'thinking' });
+      break;
+    case 'appendToStreaming':
+      if (sendAt) { latencyMs = Date.now() - sendAt; sendAt = 0; }
+      break;
+    case 'finishStreaming':
+      toSecond({ type: 'state', state: 'idle' });
+      break;
+    case 'addJarvisMessage':
+    case 'addJarvisMessageInstant': {
+      if (sendAt) { latencyMs = Date.now() - sendAt; sendAt = 0; }
+      // 답변에 실려 오는 [emotion:xxx] 로 세컨드 슬롯 표정도 같이 바꾼다(자막에선 제거).
+      var raw = String(args[0] == null ? '' : args[0]);
+      var emo = null;
+      var clean = raw.replace(/\[emotion:\s*([a-zA-Z]+)\s*\]/g, function (m, e) { emo = e.toLowerCase(); return ''; });
+      toSecond({ type: 'say', text: clean.trim().slice(0, 200), emotion: emo });
+      break;
+    }
+    case 'setCharacter':
+      if (args[0]) {
+        toSecond({
+          type: 'meta',
+          name: args[0].displayName || args[0].name,
+          imageBase: args[0].charDir || args[0].imageBase
+            || (args[0].name ? 'characters/' + args[0].name : null),
+          emotions: args[0].emotions || null,
+          emotion: args[0]['default'] || null,
+        });
+      }
+      break;
+    // app.py _push_visualize() 가 보내는 이벤트 — 구 visualize_screen 큐를 대체한다.
+    case 'secondEvent': {
+      var kind = args[0], data = args[1] || {};
+      if (kind === 'llm_streaming') {
+        toSecond({ type: 'state', state: data.phase === 'start' ? 'thinking' : 'idle' });
+      } else if (kind === 'tts_playback') {
+        if (data.phase === 'start') {
+          toSecond({ type: 'say', text: String(data.text || '').slice(0, 200), state: 'speaking' });
+        } else {
+          toSecond({ type: 'state', state: 'idle' });
+        }
+      } else if (kind === 'device') {
+        toSecond({ type: 'device', device: data });
+      } else if (kind === 'frame') {
+        // 카메라 미리보기 프레임 — {deviceId, jpeg(base64)} 또는 {deviceId, dataUrl}
+        toSecond({ type: 'frame', frame: data });
+      } else if (kind === 'log') {
+        toSecond({ type: 'log', level: data.level, message: data.message,
+                   deviceId: data.deviceId, deviceName: data.deviceName });
+      }
+      break;
+    }
+  }
+}
+
+// 세컨드 → Py 요청 대행 (main.js 가 중계)
+ipcRenderer.on('second:py-request', function (e, req) {
+  if (!req || req.id == null) return;
+  var done = function (result, error) {
+    try { ipcRenderer.send('second:py-response', { id: req.id, result: result, error: error || null }); }
+    catch (e2) { /* noop */ }
+  };
+  if (WS_RETURN_METHODS.indexOf(req.method) === -1) { done(null, 'not allowed: ' + req.method); return; }
+  wsRequest(req.method, req.args || []).then(function (r) { done(r); },
+                                            function (err) { done(null, String(err)); });
+});
+
+// IPC-03 세컨드에서 발생한 기기 이벤트 → Python(대화 컨텍스트)
+ipcRenderer.on('second:device-event', function (e, payload) {
+  wsSend('on_second_event', [payload || {}]);
+});
+
+// 설정 열기 요청(세컨드 상단바) → 메인 UI 의 설정 탭.
+// handleSettings() 가 탭 생성까지 하는 정식 진입점이다(index.html 헤더 버튼과 동일 경로).
+ipcRenderer.on('second:open-settings', function () {
+  try {
+    if (typeof window.handleSettings === 'function') window.handleSettings();
+    else if (typeof window.activatePane === 'function') window.activatePane('pane-settings');
+  } catch (e2) { /* noop */ }
+});
+
+// IPC-04 활성 세션 수 · 응답 지연 · 연동 하트비트(FR-TOP-06)
+setInterval(function () {
+  var sessions = null;
+  try { sessions = document.querySelectorAll('#shell-tabs .shell-tab').length || null; } catch (e) { /* noop */ }
+  toSecond({ type: 'meta', sessions: sessions, latencyMs: latencyMs });
+}, 3000);
+
 // ── api 구성 ──
 var api = {};
 WS_METHODS.forEach(function (m) {
-  api[m] = function () { wsSend(m, Array.prototype.slice.call(arguments)); return Promise.resolve(); };
+  api[m] = function () {
+    // 응답 지연 측정 시작점 (IPC-04) — 첫 스트리밍 청크가 오면 relaySecond 가 끊는다.
+    if (m === 'on_send_message') sendAt = Date.now();
+    wsSend(m, Array.prototype.slice.call(arguments));
+    return Promise.resolve();
+  };
 });
 WS_RETURN_METHODS.forEach(function (m) {
   api[m] = function () { return wsRequest(m, Array.prototype.slice.call(arguments)); };

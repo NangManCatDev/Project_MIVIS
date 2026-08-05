@@ -265,6 +265,18 @@ class JsApi:
             logger.error("reopen_conversation 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
+    def peek_conversation(self, conversation_id: str) -> dict:
+        """읽기 전용 미리보기 — 기록 오버레이(FR-HIS-03) 전문 표시용.
+
+        reopen_conversation 과 달리 보관을 풀지도, 세션 history 를 재시드하지도 않는다.
+        훑어보기만 하려고 클릭했는데 대화가 되살아나는 부작용을 막기 위해 분리했다."""
+        try:
+            cb = self._gui.callbacks.get("peek_conversation")
+            return cb(conversation_id) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("peek_conversation 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     def delete_conversation(self, conversation_id: str) -> dict:
         """보관소에서 완전 삭제(복구 불가) → {ok, id}."""
         try:
@@ -490,6 +502,79 @@ class JsApi:
         cb = self._gui.callbacks.get("toggle_view")
         if cb:
             threading.Thread(target=cb, daemon=True).start()
+
+    # ─── 세컨드 스크린 (JARVIS_세컨드스크린_요구사항설계서.md) ─────────────────
+    # 세컨드 창은 자체 WS 를 열지 않는다(ws_gui 가 연결을 하나만 보관). 메인 창의 WS 를
+    # 빌려 여기로 들어온다: second(renderer) → main.js → 메인 renderer → WS → JsApi.
+
+    def on_second_event(self, event: dict = None) -> None:
+        """IPC-03 — 세컨드에서 발생한 기기 이벤트를 메인 대화 컨텍스트로.
+
+        fire-and-forget. 콜백이 없으면(= 앱이 아직 이 층을 안 쓰면) 조용히 버린다.
+        """
+        cb = self._gui.callbacks.get("second_event")
+        if cb and isinstance(event, dict):
+            threading.Thread(target=cb, args=(event,), daemon=True).start()
+
+    def second_device_list(self) -> dict:
+        """§3.1 기기 목록 — 장치 어댑터 seam.
+
+        어댑터(콜백 'second_device_list')가 등록돼 있으면 그 결과를, 없으면
+        {ok: False, reason: 'no_adapter'} 를 돌려준다. 세컨드 렌더러는 후자를 받으면
+        데모 기기 4종으로 폴백한다(설계서 §1.3 — 프로토콜 스택은 비목표).
+        """
+        cb = self._gui.callbacks.get("second_device_list")
+        if not cb:
+            return {"ok": False, "reason": "no_adapter", "devices": []}
+        try:
+            devices = cb() or []
+            return {"ok": True, "devices": list(devices)}
+        except Exception as e:
+            logger.error("second_device_list 오류: %s", e)
+            return {"ok": False, "reason": str(e), "devices": []}
+
+    def second_device_pair_scan(self) -> dict:
+        """FR-DEV-05 페어링 — 주변 기기 검색. 어댑터가 없으면 {ok: False, reason: 'no_adapter'}.
+
+        반환: {ok: True, found: [{id, name, type, hint}]}  (type 은 cam|light|fan|sensor)
+        """
+        cb = self._gui.callbacks.get("second_device_pair_scan")
+        if not cb:
+            return {"ok": False, "reason": "no_adapter", "found": []}
+        try:
+            found = cb() or []
+            return {"ok": True, "found": list(found)}
+        except Exception as e:
+            logger.error("second_device_pair_scan 오류: %s", e)
+            return {"ok": False, "reason": str(e), "found": []}
+
+    def second_device_pair_add(self, found_id: str = "") -> dict:
+        """검색 결과 중 하나를 등록. 반환: {ok: True, device: {...Device}}"""
+        cb = self._gui.callbacks.get("second_device_pair_add")
+        if not cb:
+            return {"ok": False, "reason": "no_adapter"}
+        try:
+            device = cb(str(found_id))
+            return {"ok": True, "device": device} if device else {"ok": False, "reason": "등록 실패"}
+        except Exception as e:
+            logger.error("second_device_pair_add 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def second_device_command(self, device_id: str = "", action: str = "",
+                              payload: dict = None) -> dict:
+        """§3.2/3.3 기기 명령 — 어댑터가 없으면 {ok: False}. 세컨드는 낙관적 반영 상태를 유지한다."""
+        cb = self._gui.callbacks.get("second_device_command")
+        if not cb:
+            return {"ok": False, "reason": "no_adapter"}
+        try:
+            result = cb(str(device_id), str(action), dict(payload or {}))
+            if isinstance(result, dict):
+                result.setdefault("ok", True)
+                return result
+            return {"ok": bool(result)}
+        except Exception as e:
+            logger.error("second_device_command 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
 
     def get_map_client_id(self) -> str:
         naver_cfg = self._gui.config.get("naver", {})

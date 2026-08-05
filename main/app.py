@@ -164,13 +164,18 @@ class JarvisApp:
     
     def __init__(self, config_path: str = "config.json", ipc_queue=None,
                  single_mode: bool = False, to_vs_queue=None):
-        # ipc_queue: visualize_screen 서브프로세스로 LLM/TTS 이벤트를 전달하는
-        # multiprocessing.Queue. 없으면 push 호출이 no-op.
+        # ipc_queue: 구 PyQt5 visualize_screen 서브프로세스로 LLM/TTS 이벤트를 보내던
+        # multiprocessing.Queue. 세컨드 스크린이 Electron 창으로 바뀌어 run.py 는 더 이상
+        # 주입하지 않는다(= None → no-op). _push_visualize 는 이제 WS 경로를 함께 쓴다.
         self._vs_queue = ipc_queue
         # 싱글모니터(토글) 모드 — Main UI / Second UI 를 한 화면에서 번갈아 표시.
         #   _to_vs_queue: 대시보드에 "show"/"hide" 명령 전달용 큐.
         self._single_mode = single_mode
         self._to_vs_queue = to_vs_queue
+        # 세컨드 스크린에서 올라온 최근 기기 이벤트 (IPC-03). 다음 턴 system_suffix 로
+        # 주입해 "방금 세컨드에서 뭘 했는지"를 대화가 알게 한다. 최근 N건만 보관.
+        self._second_events: list[dict] = []
+        self._second_events_max = 8
         # 항상 절대 경로로 변환 (CWD 변경에 영향받지 않도록)
         p = Path(config_path)
         if not p.is_absolute():
@@ -441,11 +446,17 @@ class JarvisApp:
             self.gui.register_callback("archive_conversation", self._archive_conversation)
             self.gui.register_callback("list_conversations", self._list_conversations)
             self.gui.register_callback("reopen_conversation", self._reopen_conversation)
+            self.gui.register_callback("peek_conversation", self._peek_conversation)
             self.gui.register_callback("delete_conversation", self._delete_conversation)
             self.gui.register_callback("rename_conversation", self._rename_conversation)
             self.gui.register_callback("request_exit", self._request_exit)
             # 싱글모니터: 채팅 → 대시보드 전환
             self.gui.register_callback("toggle_view", self._toggle_view)
+            # 세컨드 스크린 → 메인 대화 컨텍스트 (IPC-03).
+            # 'second_device_list' / 'second_device_command' 는 **일부러 등록하지 않는다** —
+            # 실제 장치 어댑터가 붙기 전까지는 미등록 상태가 정답이고, 세컨드 렌더러가
+            # {ok:false, reason:'no_adapter'} 를 받아 데모 기기로 폴백한다(설계서 §1.3 비목표).
+            self.gui.register_callback("second_event", self._on_second_event)
             # TTS 학습 탭
             self.gui.register_callback("tts_train_validate", self._tts_train_validate)
             self.gui.register_callback("tts_train_check_env", self._tts_train_check_env)
@@ -1274,15 +1285,30 @@ class JarvisApp:
         thread.start()
     
     def _push_visualize(self, msg_type: str, data: dict | None = None) -> None:
-        """visualize_screen 서브프로세스로 이벤트 메시지를 전송.
+        """세컨드 스크린으로 캐릭터/상태 이벤트를 전송 (IPC-02).
 
-        큐가 None 이거나 put 실패 시 조용히 무시 — Main UI 동작 영향 없음.
+        보내는 곳이 둘이다:
+          1) gui.push_js("secondEvent", …) — Electron 세컨드 창(현행).
+             메인 창 preload 가 받아 main.js 를 거쳐 세컨드 렌더러로 중계한다.
+             (ws_gui 가 WS 연결을 하나만 보관해서 세컨드가 직접 붙을 수 없다.)
+          2) self._vs_queue — 구 PyQt5 visualize_screen 서브프로세스 큐.
+             run.py 가 더 이상 그 프로세스를 띄우지 않아 보통 None 이지만,
+             큐를 주입해 쓰는 호출자를 위해 남겨 둔다.
+
+        어느 쪽이든 실패는 조용히 무시 — Main UI 동작에 영향 없음.
         """
+        payload = dict(data or {})
+        try:
+            if self.gui is not None:
+                self.gui.push_js("secondEvent", msg_type, payload)
+        except Exception:
+            pass
+
         q = self._vs_queue
         if q is None:
             return
         try:
-            q.put_nowait({"type": msg_type, "data": dict(data or {})})
+            q.put_nowait({"type": msg_type, "data": payload})
         except Exception:
             pass
 
@@ -1364,7 +1390,9 @@ class JarvisApp:
             belief_block = self._format_belief_block(cid) if cid else ""
             desire_block = self._format_desire_block(cid) if cid else ""
             intention_block = self._format_intention_block(cid) if cid else ""
-            bdi_suffix = (belief_block + desire_block + intention_block) or None
+            # IPC-03: 세컨드 스크린 기기 이벤트도 같은 suffix 에 얹는다(세션 무관 전역 사실).
+            second_block = self._format_second_events_block()
+            bdi_suffix = (belief_block + desire_block + intention_block + second_block) or None
             beliefs_now = (self.state_tracker.get_beliefs(cid) if (self.state_tracker and cid) else {})
             if cid:
                 self._trace(cid, "belief_load",
@@ -1559,6 +1587,48 @@ class JarvisApp:
             if n:
                 out.append(n)
         return out
+
+    # ─── 세컨드 스크린 연동 (IPC-03) ──────────────────────────────────────────
+
+    def _on_second_event(self, event: dict) -> None:
+        """세컨드 스크린에서 기기를 조작/감지한 결과를 받아 둔다.
+
+        여기서 LLM 을 부르지 않는다 — 조작 한 번에 발화가 튀어나오면 상주 화면이
+        시끄러워진다(D-6). 다음 사용자 턴의 system_suffix 로만 실려 간다.
+        """
+        try:
+            name = str(event.get("deviceName") or event.get("deviceId") or "").strip()
+            msg = str(event.get("message") or "").strip()
+            if not msg:
+                return
+            self._second_events.append({
+                "ts": time.time(),
+                "device": name,
+                "level": str(event.get("level") or "INFO"),
+                "message": msg,
+            })
+            if len(self._second_events) > self._second_events_max:
+                del self._second_events[:-self._second_events_max]
+            self.logger.debug("세컨드 기기 이벤트: %s / %s", name, msg)
+        except Exception as e:
+            self.logger.debug("second_event 처리 오류: %s", e)
+
+    def _format_second_events_block(self) -> str:
+        """다음 턴 system_suffix 로 붙일 세컨드 스크린 기기 이벤트 블록.
+
+        세션별이 아니라 전역이다 — 기기 상태는 대화 세션이 아니라 집에 속한 사실이라
+        어느 세션에서 물어도 같은 답이 나와야 한다.
+        """
+        if not self._second_events:
+            return ""
+        recent = self._second_events[-5:]
+        lines = "\n".join(
+            "- " + (e["device"] + ": " if e["device"] else "") + e["message"]
+            for e in recent
+        )
+        return ("\n\n[세컨드 스크린에서 방금 일어난 일]\n" + lines +
+                "\n(기기 상태 참고용입니다. 묻지 않으면 굳이 먼저 나열하지 마세요. "
+                "말투·성격은 당신의 캐릭터를 유지하세요.)")
 
     def _format_belief_block(self, conversation_id: str) -> str:
         """다음 턴 system_suffix 로 붙일 belief 블록(해당 세션). 사실만, 말투 지시 없음.
@@ -2596,6 +2666,30 @@ class JarvisApp:
             ],
         }
 
+    def _peek_conversation(self, conversation_id: str):
+        """읽기 전용 미리보기 — 기록 오버레이 우측 '전문' 패널용(FR-HIS-03).
+
+        _reopen_conversation 과 달리 부작용이 없다: 보관 상태를 건드리지 않고 세션
+        history 도 재시드하지 않는다. 목록에서 훑어보는 것만으로 보관 대화가 되살아나면
+        안 되기 때문. 이어서 대화하려면 프론트가 따로 reopen_conversation 을 부른다."""
+        if not (self.state_tracker and conversation_id):
+            return {"ok": False, "error": "state_tracker/cid 없음"}
+        meta = self.state_tracker.get_conversation(conversation_id)
+        if not meta:
+            return {"ok": False, "error": "대화 없음"}
+        msgs = self.state_tracker.get_recent_messages(conversation_id, limit=200)
+        return {
+            "ok": True,
+            "id": conversation_id,
+            "title": meta.get("title") or "대화",
+            "archived": bool(meta.get("archived")),
+            "messages": [
+                {"role": m["role"], "content": m["content"],
+                 "ts": self._fmt_restore_ts(m.get("timestamp", ""))}
+                for m in msgs
+            ],
+        }
+
     def _delete_conversation(self, conversation_id: str):
         """보관소에서 대화 완전 삭제 — conversations 행 + 이벤트 + belief 키까지 제거(복구 불가)."""
         if not (self.state_tracker and conversation_id):
@@ -2720,8 +2814,8 @@ class JarvisApp:
     def _request_exit(self) -> None:
         """EXIT 버튼 콜백 — webview 창을 닫아 run.py 의 finally 정리 흐름을 트리거.
 
-        gui.close() 호출 시 webview.start() 가 반환되고, run.py 가 visualize_screen
-        및 BDI_edu 서브프로세스 종료까지 책임진다.
+        gui.close() 호출 시 Electron 이 종료되고, run.py 가 BDI_edu 서브프로세스
+        정리까지 책임진다. (세컨드 스크린은 Electron 창이라 함께 닫힌다.)
         """
         self.logger.info("EXIT 버튼 클릭 — JARVIS 전체 종료 요청")
         try:
@@ -2731,19 +2825,22 @@ class JarvisApp:
             self.logger.error(f"EXIT 처리 중 오류: {e}", exc_info=True)
 
     def _toggle_view(self) -> None:
-        """싱글모니터: 채팅 → 대시보드 전환.
+        """싱글모니터: 채팅 → 세컨드 스크린 전환.
 
-        대시보드(visualize_screen)에 표시 명령을 보내고 Main UI(webview)는 숨긴다.
-        대시보드의 '채팅으로' 버튼이 반대 방향(대시보드 숨김 + webview 표시)을 처리한다.
+        세컨드 창(Electron BrowserWindow)을 앞으로 내보내고 Main UI 는 최소화한다.
+        세컨드의 종료/설정 버튼이 반대 방향을 처리한다.
+        (구 PyQt5 대시보드 큐 경로는 _to_vs_queue 가 주입된 경우에만 함께 동작.)
         """
-        self.logger.info("채팅 → 대시보드 전환 요청")
+        self.logger.info("채팅 → 세컨드 스크린 전환 요청")
         try:
+            if self.gui:
+                self.gui.push_js("secondShow")
             if self._to_vs_queue is not None:
                 self._to_vs_queue.put_nowait("show")
             if self.gui:
                 self.gui.hide_main()
         except Exception as e:
-            self.logger.error(f"대시보드 전환 처리 오류: {e}")
+            self.logger.error(f"세컨드 스크린 전환 처리 오류: {e}")
 
     def shutdown(self):
         """애플리케이션 종료"""

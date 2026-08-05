@@ -1,0 +1,570 @@
+/* ════════════════════════════════════════════════════════════════════════════
+   JARVIS — 세컨드 스크린 스타일
+   JARVIS_세컨드스크린_요구사항설계서.md 구현본
+
+   ⚠ 색·폰트·라운드·이징 토큰은 이 파일에 정의하지 않는다. tokens.css 가 정본이고
+     메인 UI(style.css)와 **같은 파일**을 공유한다 (§4.1 NFR-TKN).
+     하드코딩된 색 리터럴이 이 파일에 있으면 그건 버그다 — 유일한 예외는
+     미리보기 영역의 무광 검정(카메라 스트림 letterbox)이다.
+   ════════════════════════════════════════════════════════════════════════════ */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+html { font-size: 16px; }              /* NFR-TYP-01 본문 16px */
+html, body { height: 100%; }
+
+body {
+    background: var(--bg);
+    color: var(--tx);
+    font-family: var(--sans);
+    font-size: 1rem;
+    line-height: 1.55;
+    letter-spacing: -.005em;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+}
+
+button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+input, select { font: inherit; color: inherit; }
+svg { display: block; }
+
+/* NFR-A11Y-02 */
+:focus-visible { outline: 2px solid var(--ai); outline-offset: 2px; border-radius: 6px; }
+
+/* [hidden] 은 UA 스타일(display:none)로 동작하는데, 아래 컴포넌트들이 display 를 직접
+   지정한다(.viewpane=flex, .empty=grid). 작성자 규칙이 UA 규칙을 이기므로 숨김이 먹지 않는다
+   — 로그 뷰와 기기 상세가 겹쳐 보이던 원인. 전역으로 못 박는다. */
+[hidden] { display: none !important; }
+
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+* { scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: var(--line2); border-radius: var(--pill); }
+*::-webkit-scrollbar-track { background: transparent; }
+
+/* ════════════════════ 셸 골격 (§2) ════════════════════
+   상단 52px / 본문 1fr / 하단 108px · gap 8 · 열 340 / 1fr / 340 */
+
+.app {
+    display: grid;
+    grid-template-rows: 52px minmax(0, 1fr) 108px;
+    height: 100vh;
+    gap: var(--gap);
+    padding: var(--gap);
+}
+
+.main {
+    display: grid;
+    grid-template-columns: 340px minmax(0, 1fr) 340px;
+    gap: var(--gap);
+    min-height: 0;
+}
+
+/* FR-TOP-01 피벗 — 세로(포트레이트) 모니터용 단일 열 적층.
+   기기 목록과 지표는 높이를 나눠 갖고, 중앙(상세/로그)이 남는 공간을 먹는다. */
+body[data-pivot="1"] .main {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(150px, 22%) minmax(0, 1fr) minmax(180px, 26%);
+}
+/* 세로 배치에서는 가로로 남는 폭을 열로 접어 쓴다 — 한 항목이 화면 폭만큼 늘어나면
+   곁눈질 판독(NFR-TYP-04)이 오히려 나빠진다. */
+body[data-pivot="1"] #dev-list,
+body[data-pivot="1"] #pnl-met > .bd {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 0 16px; align-content: start;
+}
+body[data-pivot="1"] #dev-list .dgrp,
+body[data-pivot="1"] #dev-list .addr,
+body[data-pivot="1"] #pnl-met .netrow,
+body[data-pivot="1"] #pnl-met .spark,
+body[data-pivot="1"] #pnl-met .procs { grid-column: 1 / -1; }
+body[data-pivot="1"] .prev { max-width: 640px; }
+body[data-pivot="1"] .dockbar { grid-template-columns: auto minmax(0, 1fr); }
+body[data-pivot="1"] .stats { display: none; }
+
+/* ── 패널 공통 ── */
+.pnl {
+    background: var(--s0);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    display: flex; flex-direction: column;
+    min-height: 0; overflow: hidden;
+    animation: popIn .45s var(--ease) both;
+}
+@keyframes popIn {
+    0%   { opacity: 0; transform: translateY(10px) scale(.98); }
+    100% { opacity: 1; transform: none; }
+}
+
+/* NFR-CMN-04: 헤더는 기능명만. 접두 라벨 금지 */
+.hd {
+    display: flex; align-items: center; gap: 9px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--line);
+    font-size: .875rem;              /* 14px */
+    color: var(--tx2);
+    flex: none;
+}
+.hd::before {
+    content: ""; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--acc, var(--ai)); flex: none;
+}
+.hd em {
+    font-style: normal; margin-left: auto;
+    font-family: var(--mono); font-size: .719rem;   /* 11.5px */
+    color: var(--tx3); background: var(--s1);
+    padding: 3px 10px; border-radius: var(--pill);
+}
+.hd .seg { margin-left: auto; display: flex; gap: 5px; }
+.hd em + .seg, .hd .stag + .seg { margin-left: auto; }
+
+.bd {
+    padding: 12px 14px; overflow-y: auto; flex: 1; min-height: 0;
+}
+
+.viewpane { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+
+/* NFR-CMN-05: 빈 상태 = 사유 + 다음 행동 */
+.empty {
+    display: grid; place-items: center; padding: 28px 12px;
+    text-align: center; color: var(--tx3);
+    font-size: .875rem; line-height: 1.9;
+}
+.empty b { display: block; color: var(--tx2); font-size: .938rem; margin-bottom: 2px; }
+.empty-inline { color: var(--tx3); font-size: .813rem; padding: 6px 2px; }
+
+/* 알약 칩 */
+.fchip {
+    font-size: .781rem;              /* 12.5px */
+    padding: 4px 12px; border-radius: var(--pill);
+    background: var(--s1); color: var(--tx3);
+    transition: background .15s, color .15s, transform .16s var(--ease);
+}
+.fchip:hover { background: var(--s2); color: var(--tx2); }
+.fchip:active { transform: scale(.94); }
+.fchip[aria-pressed="true"], .fchip[aria-selected="true"] {
+    background: rgba(var(--ai-rgb), var(--a-soft)); color: var(--ai);
+}
+
+.stag {
+    font-size: .719rem; padding: 2px 10px; border-radius: var(--pill);
+    background: var(--s1); color: var(--tx3); flex: none;
+}
+.stag.live { background: rgba(var(--ok-rgb), var(--a-soft)); color: var(--ok); }
+.stag.off  { background: rgba(var(--dang-rgb), var(--a-soft)); color: var(--dang); }
+
+/* ════════════════════ 상단바 (§3.7) ════════════════════ */
+
+.bar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 0 16px;
+    background: var(--s0); border: 1px solid var(--line); border-radius: var(--r);
+}
+.lg { font-family: var(--mono); font-size: 1rem; letter-spacing: .22em; color: var(--tx); }
+.sub { font-size: .781rem; color: var(--tx3); }
+.sp { flex: 1; }
+
+/* FR-TOP-06 메인 창 연동 상태 — 색 + 텍스트 병기(NFR-CMN-02) */
+.linkchip {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-size: .75rem; color: var(--tx3);
+    background: var(--s1); padding: 4px 12px; border-radius: var(--pill);
+}
+.linkchip .d { width: 7px; height: 7px; border-radius: 50%; background: var(--tx3); flex: none; }
+body[data-link="on"]  .linkchip { background: rgba(var(--ok-rgb), var(--a-soft)); color: var(--ok); }
+body[data-link="on"]  .linkchip .d { background: var(--ok); }
+body[data-link="off"] .linkchip { background: rgba(var(--warn-rgb), var(--a-soft)); color: var(--warn); }
+body[data-link="off"] .linkchip .d { background: var(--warn); }
+
+.mbtn {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 7px 14px; border-radius: var(--pill);
+    background: var(--s1); font-size: .875rem; color: var(--tx2);
+    transition: background .15s, color .15s, transform .16s var(--ease);
+}
+.mbtn svg { width: 15px; height: 15px; }
+.mbtn:hover { background: var(--s2); color: var(--tx); }
+.mbtn:active { transform: scale(.94); }
+.mbtn[aria-pressed="true"] { background: rgba(var(--lav-rgb), var(--a-soft)); color: var(--lav); }
+
+/* FR-TOP-04 / NFR-CMN-03 — 위험색은 hover 에서만. 평상시 무채색 (S-6 해소) */
+.mbtn.danger-on-hover { color: var(--tx3); }
+.mbtn.danger-on-hover:hover { background: rgba(var(--dang-rgb), var(--a-soft)); color: var(--dang); }
+
+.clk { font-family: var(--mono); font-size: 1.25rem; color: var(--tx); text-align: right; line-height: 1.15; }
+.clk small { display: block; font-size: .719rem; color: var(--tx3); font-family: var(--sans); }
+
+/* ════════════════════ 기기 목록 (§3.1) ════════════════════ */
+
+/* FR-DEV-01 연결 상태별 그룹 헤더 */
+.dgrp {
+    font-size: .75rem; color: var(--tx3);
+    padding: 10px 4px 6px; display: flex; align-items: center; gap: 7px;
+}
+.dgrp i { flex: 1; height: 1px; background: var(--line); display: block; }
+.dgrp b { font-weight: 400; font-family: var(--mono); }
+
+.dev {
+    display: flex; align-items: center; gap: 12px;
+    width: 100%; text-align: left; padding: 11px 12px;
+    border-radius: var(--r2); border: 1px solid transparent;
+    margin-bottom: 6px; position: relative; min-width: 0;
+    transition: background .15s, border-color .15s, transform .16s var(--ease);
+}
+.dev:hover { background: var(--s1); border-color: var(--line2); transform: translateY(-2px); }
+/* FR-DEV-06 선택 상태 */
+.dev[aria-current="true"] { background: var(--s2); border-color: rgba(var(--ai-rgb), .4); }
+
+/* FR-DEV-07 유형별 틴트 */
+.dev .ic {
+    width: 40px; height: 40px; border-radius: 12px;
+    display: grid; place-items: center; flex: none;
+    background: var(--tint, var(--s2)); color: var(--tone, var(--ai));
+    transition: transform .22s var(--ease);
+}
+.dev .ic svg { width: 20px; height: 20px; }
+.dev:hover .ic { transform: rotate(-7deg) scale(1.07); }
+.dev .txt { min-width: 0; flex: 1; }
+.dev .nm  { font-size: .938rem; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* FR-DEV-02 부제 — 실측값 또는 사유 */
+.dev .st2 { font-size: .75rem; color: var(--tx3); margin-top: 1px; display: block;
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* FR-DEV-03 전원 토글 */
+.dev .sw {
+    margin-left: auto; width: 40px; height: 23px; border-radius: var(--pill);
+    background: var(--s2); position: relative; flex: none; cursor: pointer;
+}
+.dev .sw::after {
+    content: ""; position: absolute; top: 3px; left: 3px;
+    width: 17px; height: 17px; border-radius: 50%;
+    background: var(--tx3); transition: transform .22s var(--ease), background .22s;
+}
+.dev.on .sw { background: rgba(var(--ai-rgb), var(--a-hard)); }
+.dev.on .sw::after { transform: translateX(17px); background: var(--ai); }
+/* FR-DEV-04 끊긴 기기 */
+.dev.offline { opacity: .62; }
+.dev.offline .st2 { color: var(--dang); }
+.dev.offline .sw { cursor: not-allowed; }
+
+/* FR-DEV-05 기기 추가 */
+.addr {
+    width: 100%; padding: 11px; border: 1px dashed var(--line2);
+    border-radius: var(--r2); color: var(--tx3); font-size: .844rem; margin-top: 2px;
+    transition: border-color .15s, color .15s;
+}
+.addr:hover { border-color: var(--ai); color: var(--ai); }
+
+/* ════════════════════ 로그 (§3.4) ════════════════════ */
+
+.logtools {
+    display: flex; gap: 6px; align-items: center;
+    padding: 10px 14px; border-bottom: 1px solid var(--line); flex: none;
+}
+.lsearch {
+    flex: 1; min-width: 0;
+    background: var(--s1); border: 1px solid var(--line); border-radius: var(--pill);
+    padding: 6px 14px; font-size: .844rem; outline: none;
+}
+.lsearch::placeholder { color: var(--tx3); }
+.lsearch:focus { border-color: var(--ai); }
+.logtools .seg { display: flex; gap: 5px; }
+.logtools .cnt { font-style: normal; font-size: .719rem; color: var(--tx3); flex: none; }
+
+/* 가상 스크롤 (NFR-PRF-03: 1만 건 필터 100ms) */
+.logviewport { position: relative; padding: 6px 8px; }
+.logspacer { position: relative; width: 100%; }
+.logwin { position: absolute; top: 0; left: 0; right: 0; will-change: transform; }
+
+.lg2 {
+    display: grid; grid-template-columns: 74px 62px minmax(0, 1fr);
+    gap: 10px; padding: 5px 8px; border-radius: 8px;
+    font-family: var(--mono); font-size: .813rem; align-items: baseline;
+    height: 30px; overflow: hidden;
+}
+.lg2:hover { background: var(--s1); }
+.lg2 .t { color: var(--tx3); font-size: .75rem; }
+/* FR-LOG-03 레벨 4종 — 색 + 텍스트 라벨 병기 */
+.lg2 .v {
+    font-size: .688rem; padding: 1px 8px; border-radius: var(--pill);
+    text-align: center; background: var(--s2); color: var(--tx3);
+}
+.lg2.i  .v { background: rgba(var(--sky-rgb), var(--a-soft));  color: var(--sky); }
+.lg2.ok .v { background: rgba(var(--ok-rgb), var(--a-soft));   color: var(--ok); }
+.lg2.w  .v { background: rgba(var(--warn-rgb), var(--a-soft)); color: var(--warn); }
+.lg2.e  .v { background: rgba(var(--dang-rgb), var(--a-soft)); color: var(--dang); }
+.lg2 .m {
+    color: var(--tx2); font-family: var(--sans); font-size: .844rem;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.lg2.e .m { color: var(--tx); }
+
+/* FR-LOG-02 출처 기기 태그 (S-12 해소) */
+.dsrc {
+    font-family: var(--mono); font-size: .688rem;
+    padding: 1px 7px; border-radius: var(--pill);
+    background: var(--s2); color: var(--tx3); margin-right: 7px;
+}
+
+/* FR-LOG-07 자동 스크롤 중단 시 복귀 버튼 */
+.tailbtn {
+    position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
+    padding: 5px 14px; border-radius: var(--pill); font-size: .75rem;
+    background: rgba(var(--ai-rgb), var(--a-hard)); color: var(--ai);
+    border: 1px solid var(--line2);
+}
+.pnl { position: relative; }
+
+/* ════════════════════ 기기 상세 (§3.2 · §3.3) ════════════════════ */
+
+.drow {
+    display: flex; align-items: center; gap: 12px;
+    padding: 11px 0; border-bottom: 1px solid var(--line);
+}
+.drow:last-child { border-bottom: none; }
+.drow .k { font-size: .844rem; color: var(--tx3); width: 92px; flex: none; }
+.drow .v { font-family: var(--mono); font-size: .875rem; color: var(--tx2); }
+
+.pipe { display: flex; gap: 6px; flex-wrap: wrap; }
+.pbtn {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 7px 14px; border-radius: var(--pill);
+    background: var(--s1); color: var(--tx3); font-size: .844rem;
+    transition: background .15s, color .15s, transform .16s var(--ease);
+}
+.pbtn svg { width: 14px; height: 14px; opacity: .85; }
+.pbtn:hover { background: var(--s2); color: var(--tx2); }
+.pbtn:active { transform: scale(.94); }
+.pbtn[aria-pressed="true"] { background: rgba(var(--ai-rgb), var(--a-soft)); color: var(--ai); }
+
+/* FR-DTL-06 상태에 따라 하나만 노출 (S-10 해소) */
+.act {
+    padding: 7px 18px; border-radius: var(--pill); font-size: .875rem;
+    background: rgba(var(--ai-rgb), var(--a-soft)); color: var(--ai);
+    transition: background .15s, transform .16s var(--ease);
+}
+.act:hover { background: rgba(var(--ai-rgb), var(--a-hard)); }
+.act:active { transform: scale(.94); }
+/* NFR-CMN-03 위험 동작 전용색 */
+.act.stop { background: rgba(var(--dang-rgb), var(--a-soft)); color: var(--dang); }
+.act.stop:hover { background: rgba(var(--dang-rgb), var(--a-hard)); }
+
+.sel {
+    background: var(--s1); border: 1px solid var(--line); border-radius: var(--pill);
+    padding: 6px 14px; color: var(--tx2); font-size: .844rem; outline: none;
+}
+.sel:focus { border-color: var(--ai); }
+
+.slider {
+    -webkit-appearance: none; appearance: none; flex: 1;
+    height: 4px; border-radius: var(--pill); background: var(--s2); outline: none;
+}
+.slider::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 15px; height: 15px;
+    border-radius: 50%; background: var(--ai); cursor: pointer;
+}
+
+/* 미리보기 — §3.3 빈 상태 규칙 (S-1 해소) */
+.prev {
+    margin-top: 14px; border-radius: var(--r2);
+    border: 1px solid var(--line);
+    background: #000;                 /* 유일한 색 리터럴: 영상 letterbox */
+    aspect-ratio: 16 / 9; display: grid; place-items: center;
+    position: relative; overflow: hidden; max-height: 340px;
+}
+.prev .frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.prev .ph { text-align: center; color: var(--tx3); font-size: .844rem; line-height: 1.9; padding: 12px; }
+.prev .ph b { display: block; color: var(--tx2); font-size: .938rem; margin-bottom: 4px; }
+.prev .badge {
+    position: absolute; top: 10px; left: 10px;
+    font-family: var(--mono); font-size: .688rem;
+    padding: 3px 9px; border-radius: var(--pill);
+    background: rgba(0, 0, 0, .8); color: var(--tx2);
+}
+.prev .fix {
+    display: inline-block; margin-top: 12px; padding: 7px 16px;
+    border-radius: var(--pill); background: var(--s1); color: var(--tx2); font-size: .813rem;
+}
+.prev .fix:hover { background: var(--s2); color: var(--ai); }
+.scanbox {
+    position: absolute; inset: 0; pointer-events: none;
+    background: repeating-linear-gradient(0deg,
+        rgba(var(--ai-rgb), .05) 0 1px, transparent 1px 4px);
+}
+
+/* FR-DTL-04 기기별 로그 섹션 */
+.dsec { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.dsec .h2 {
+    font-size: .813rem; color: var(--tx3); margin-bottom: 6px;
+    display: flex; align-items: center; gap: 8px;
+}
+.dsec .h2 .cnt { margin-left: 0; font-family: var(--mono); }
+.dsec .h2 .fchip { margin-left: auto; font-size: .719rem; }
+
+/* ════════════════════ 시스템 지표 (§3.5) ════════════════════ */
+
+/* FR-MET-07 hover 로 어포던스 대체 (S-5 해소 — '▶' 삭제) */
+.mrow {
+    display: flex; align-items: center; gap: 14px;
+    padding: 11px 4px; border-radius: var(--r2);
+    transition: background .15s;
+}
+.mrow:hover { background: var(--s1); }
+
+/* FR-MET-01 세 게이지 동일 규격 (S-4 해소) */
+.gauge { width: 76px; height: 76px; flex: none; position: relative; }
+.gauge svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+.gauge .tr { fill: none; stroke: var(--s2); stroke-width: 7; }
+.gauge .vl {
+    fill: none; stroke-width: 7; stroke-linecap: round; stroke: var(--ok);
+    transition: stroke-dashoffset .6s var(--ease2), stroke .3s;
+}
+/* NFR-TYP-04 곁눈질 판독 — 게이지 수치 17px 이상 */
+.gauge b { position: absolute; inset: 0; display: grid; place-items: center;
+           font-family: var(--mono); font-size: 1.063rem; font-weight: 400; }
+
+.minfo { flex: 1; min-width: 0; }
+.minfo .k { font-size: .875rem; color: var(--tx2); display: block; }
+/* FR-MET-03 부제 실측값 — 한 줄 유지(줄바꿈되면 게이지 행 높이가 들쭉날쭉해진다) */
+.minfo .s { font-size: .75rem; color: var(--tx3); margin-top: 2px; display: block;
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* FR-MET-02 임계 3단 — 색 + 텍스트 배지 병기 (S-3 해소) */
+.mtag { font-size: .719rem; padding: 2px 9px; border-radius: var(--pill); flex: none;
+        background: var(--s1); color: var(--tx3); }
+.mrow[data-lvl="ok"]   .mtag { background: rgba(var(--ok-rgb), var(--a-soft));   color: var(--ok); }
+.mrow[data-lvl="warn"] .mtag { background: rgba(var(--warn-rgb), var(--a-soft)); color: var(--warn); }
+.mrow[data-lvl="crit"] .mtag { background: rgba(var(--dang-rgb), var(--a-soft)); color: var(--dang); }
+.mrow[data-lvl="ok"]   .gauge .vl { stroke: var(--ok); }
+.mrow[data-lvl="warn"] .gauge .vl { stroke: var(--warn); }
+.mrow[data-lvl="crit"] .gauge .vl { stroke: var(--dang); }
+
+.netrow {
+    display: flex; align-items: center; gap: 10px;
+    padding: 12px 4px 4px; margin-top: 6px; border-top: 1px solid var(--line);
+    font-size: .844rem; color: var(--tx2);
+}
+.netrow.sep { margin-top: 10px; }
+.netrow .k2 { font-size: .813rem; color: var(--tx3); flex: none; }
+.netrow .lat { margin-left: auto; color: var(--tx3); }
+.spark { width: 100%; height: 34px; display: block; margin-top: 8px; }
+
+.procs { margin-top: 2px; }
+.prow {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 10px; padding: 5px 8px; border-radius: 8px;
+    font-size: .813rem; color: var(--tx2);
+}
+.prow:hover { background: var(--s1); }
+.prow .pn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prow .pv { font-family: var(--mono); font-size: .75rem; color: var(--tx3); }
+
+/* ════════════════════ 캐릭터 상태바 (§3.6) ════════════════════ */
+
+.dockbar {
+    background: var(--s0); border: 1px solid var(--line); border-radius: var(--r);
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center; gap: 18px; padding: 0 18px;
+}
+.who { display: flex; align-items: center; gap: 12px; }
+
+/* FR-CHR-01 VRM 슬롯 + 상태 링 */
+.face {
+    width: 64px; height: 64px; border-radius: 18px;
+    background: var(--s1); border: 1px solid var(--line2);
+    display: grid; place-items: center; position: relative; overflow: hidden; flex: none;
+}
+.face .ph { font-family: var(--mono); font-size: .688rem; color: var(--tx3);
+            text-align: center; line-height: 1.6; letter-spacing: .04em; white-space: pre-line; }
+/* 초상은 얼굴이 위쪽에 오도록 상단 정렬 크롭 */
+.face img { position: absolute; inset: 0; width: 100%; height: 100%;
+            object-fit: cover; object-position: 50% 12%; }
+/* 상태 링 — border 로 그린다(inset box-shadow 는 프레임마다 래스터가 비싸다).
+   NFR-PRF-01: 끝나지 않는 애니메이션은 컴포지터를 60fps 로 계속 깨워 유휴 CPU 를 잡아먹는다.
+   그래서 **대기 중에는 정지**시키고, 뭔가 일어나는 상태에서만 돌린다. */
+.face::after {
+    content: ""; position: absolute; inset: -1px; border-radius: 18px; pointer-events: none;
+    border: 1.5px solid rgba(var(--ai-rgb), .4);
+    opacity: .55;
+    animation: ring 2.6s ease-in-out infinite;
+    animation-play-state: paused;
+}
+@keyframes ring { 0%, 100% { opacity: .3 } 50% { opacity: .9 } }
+/* 상태별 링 색 — 색 단독이 아니라 상태 라벨과 병기(NFR-CMN-02) */
+body[data-state="listening"] .face::after { border-color: rgba(var(--mint-rgb), .55); animation-play-state: running; }
+body[data-state="thinking"]  .face::after { border-color: rgba(var(--lav-rgb), .55);  animation-play-state: running; }
+body[data-state="speaking"]  .face::after { border-color: rgba(var(--ai-rgb), .7);    animation-play-state: running; animation-duration: 1s; }
+
+.who .nm2 { font-size: 1.063rem; }
+.who .rl  { font-size: .781rem; color: var(--tx3); }
+
+.speech { min-width: 0; }
+.speech .lab { font-size: .75rem; color: var(--tx3); margin-bottom: 2px; }
+.speech #state-label { color: var(--tx2); }
+body[data-state="listening"] .speech #state-label { color: var(--mint); }
+body[data-state="thinking"]  .speech #state-label { color: var(--lav); }
+body[data-state="speaking"]  .speech #state-label { color: var(--ai); }
+/* FR-CHR-02 자막 */
+.speech p {
+    font-size: 1.125rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.speech p.alert { color: var(--warn); }
+/* 자막 캐럿 — 링과 같은 이유로 대기 중에는 깜빡임을 멈춘다(무한 애니메이션 = 상시 컴포지트) */
+.cur {
+    display: inline-block; width: 7px; height: 16px; background: var(--ai);
+    vertical-align: -2px; animation: bk .9s steps(1) infinite;
+}
+body[data-state="idle"] .cur { animation: none; opacity: .35; }
+@keyframes bk { 50% { opacity: 0 } }
+
+/* FR-CHR-03 파형 — 발화 중에만 활성.
+   자막 열이 1fr 이라 폭을 안 잡아두면 막대 하나가 25px 넘게 부풀어 알약처럼 보인다. */
+.wave { display: flex; align-items: flex-end; gap: 2px; height: 22px; margin-top: 6px;
+        max-width: 520px; }
+.wave i { flex: 1; background: var(--line2); min-height: 2px; border-radius: 2px;
+          transform-origin: bottom; }
+body[data-state="speaking"] .wave i { background: var(--ai); }
+
+.stats { display: flex; gap: 22px; flex: none; }
+.stats div { text-align: right; }
+.stats .k3 { font-size: .719rem; color: var(--tx3); }
+.stats .v3 { font-size: 1.063rem; color: var(--tx); }
+.stats .v3.ok   { color: var(--ok); }
+.stats .v3.warn { color: var(--warn); }
+
+/* ════════════════════ 페어링 모달 (FR-DEV-05) ════════════════════ */
+
+.modal {
+    position: fixed; inset: 0; z-index: 50;
+    background: rgba(0, 0, 0, .55);
+    display: grid; place-items: center;
+}
+.modal-box {
+    width: min(520px, 92vw); max-height: 70vh;
+    background: var(--s0); border: 1px solid var(--line2); border-radius: var(--r);
+    display: flex; flex-direction: column; overflow: hidden;
+}
+.modal-hd {
+    display: flex; align-items: center; gap: 8px;
+    padding: 12px 14px; border-bottom: 1px solid var(--line);
+    font-size: .938rem; color: var(--tx2);
+}
+.modal-hd > span:first-child { flex: 1; }
+.pairbody { padding: 10px 12px; overflow-y: auto; }
+.pairbody .dev { cursor: pointer; }
+.pairbody .dev .fchip { margin-left: auto; flex: none; }
+
+/* ════════════════════ 모션 정지 (NFR-MOT-02) ════════════════════ */
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: .001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: .001ms !important;
+    }
+}

@@ -40,6 +40,8 @@ _WS_INBOUND = {
     "on_open_bdi_debug", "on_open_settings", "on_exit", "on_toggle_view",
     # 멀티세션 fire-and-forget(반환 불필요)
     "set_active_conversation", "archive_conversation",
+    # 세컨드 스크린 기기 이벤트 → 메인 대화 컨텍스트 (IPC-03)
+    "on_second_event",
 }
 
 # 반환값이 필요한 JS→Py 메서드(요청-응답). 설정 탭이 config/캐릭터/프롬프트를 Py 에서
@@ -63,6 +65,12 @@ _WS_RETURN = {
     "bdi_get_state", "bdi_get_last_trace", "bdi_save_beliefs",
     "create_conversation", "list_conversations",
     "reopen_conversation", "delete_conversation", "rename_conversation",
+    # 기록 오버레이 전문 미리보기 — 읽기 전용(보관 해제 부작용 없음).
+    "peek_conversation",
+    # 세컨드 스크린 장치 어댑터 seam(§3.1~3.3). 어댑터 미등록이면 {ok:False} 를 돌려주고
+    # 세컨드 렌더러가 데모 기기로 폴백한다.
+    "second_device_list", "second_device_command",
+    "second_device_pair_scan", "second_device_pair_add",   # FR-DEV-05 페어링
 }
 
 
