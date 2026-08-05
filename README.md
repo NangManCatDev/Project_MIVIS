@@ -420,18 +420,29 @@ Cargo.toml · go.mod · pom.xml · build.gradle · CMakeLists.txt · .vscode · 
 
 ### 상태 DB 위치 (중요)
 
-대화 기록·세션·사용 기록은 전부 `jarvis_state.db` **한 파일**에 들어간다. 경로는
-**config.json 옆**으로 절대경로 고정이다(`JarvisApp.state_db_path()`).
+대화 기록·세션·사용 기록은 전부 한 파일에 들어가고, 위치는 **사용자 데이터 폴더로 고정**이다.
 
-상대경로로 열면 안 된다 — GPT-SoVITS 초기화가 프로세스 cwd 를 자기 폴더로 바꿔서,
-그 뒤에 열리는 DB 가 `GPT-SoVITS/` 아래에 생긴다. 실제로 대화 기록이 그쪽에 쌓이고 있었다.
-`ConversationStateTracker` · `UserModeManager` · `LocationService` · `UsageTracker` 넷 다
-같은 절대경로를 받는다.
+```
+Windows : %APPDATA%\MIVIS\state.db
+macOS   : ~/Library/Application Support/MIVIS/state.db
+Linux   : $XDG_DATA_HOME/MIVIS/state.db   (기본 ~/.local/share/MIVIS)
+```
 
-TTS 팩이 설치돼 있으면 앱은 팩 폴더에서 돌므로 DB 도 거기 있다
-(`dist_tts/JavisTTS/jarvis_state.db`). `build_tts_pack.py` 의 전체 빌드는 팩 폴더를
-`rmtree` 하는데, 그때 이 DB 는 **보존했다가 되돌려 놓는다** — 안 그러면 팩을 다시 빌드할 때마다
-대화 기록이 날아간다.
+환경변수 `MIVIS_STATE_DIR` 로 폴더를 통째로 덮어쓸 수 있다(테스트·포터블 실행용).
+결정 로직은 `main/state_paths.py`, 앱에서의 진입점은 `JarvisApp.state_db_path()` 다.
+
+**왜 고정 위치인가.** 예전엔 `config.json` 옆이었는데, 그러면 실행 형태마다 위치가 달라진다
+(팩 미설치=레포 루트 / 팩 설치=`dist_tts/JavisTTS/` / 배포 exe=exe 폴더). 같은 사람이 팩을
+깔고 빼는 것만으로 대화 기록이 갈라졌다. 게다가 팩 폴더는 `build_tts_pack.py` 가 통째로
+지우고 다시 만드는 곳이다.
+
+그 전에는 아예 **상대경로**였는데 더 위험했다 — GPT-SoVITS 초기화가 프로세스 cwd 를 자기
+폴더로 바꾸기 때문에, 그 뒤에 열리는 DB 가 `GPT-SoVITS/` 아래에 생겼다. 실제로 대화 기록이
+거기 쌓이고 있었다.
+
+**이전은 자동이다.** 고정 위치가 비어 있고 옛 위치에 기록이 있으면 첫 실행 때 한 번
+복사해 온다(대화가 가장 많은 후보 선택, **원본은 남긴다**). `ConversationStateTracker` ·
+`UserModeManager` · `LocationService` · `UsageTracker` 넷 다 같은 경로를 받는다.
 
 ### 수집 지점
 

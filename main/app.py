@@ -28,6 +28,7 @@ from .followup_analyzer import FollowupAnalyzer
 from .voice_agent import VoiceAgent, DEFAULT_TTS_SYSTEM_PROMPT
 from .event_based_trigger import EventBasedTrigger
 from .usage_tracker import UsageTracker
+from . import state_paths
 
 # BDI Belief 추출용 프롬프트(별도 cheap 호출). 캐릭터 말투 금지 — 건조한 사실만, JSON 으로.
 BELIEF_EXTRACT_PROMPT = (
@@ -182,6 +183,7 @@ class JarvisApp:
         # 실제 생성은 config 로드 뒤(_init_usage_tracker) — **__init__ 안에서** 만든다.
         # 서비스 초기화(수 초~수십 초)까지 미루면 그 사이 렌더러가 보낸 관측이 통째로 버려진다.
         self.usage = None
+        self._state_db = None      # state_db_path() 캐시
         # 항상 절대 경로로 변환 (CWD 변경에 영향받지 않도록)
         p = Path(config_path)
         if not p.is_absolute():
@@ -1610,14 +1612,44 @@ class JarvisApp:
     # ─── 사용 기록 (FR-PNL-08 최근 프로젝트 / FR-PNL-09 자주 연 항목) ──────────
 
     def state_db_path(self) -> str:
-        """앱 상태 SQLite 의 **절대경로**. 모든 추적기가 이걸 쓴다.
+        """앱 상태 SQLite 의 절대경로. 모든 추적기가 이걸 쓴다.
 
-        상대경로("jarvis_state.db")로 열면 안 되는 이유: GPT-SoVITS 초기화가 프로세스 cwd 를
-        자기 폴더로 바꾸기 때문에, 그 뒤에 열리는 DB 는 GPT-SoVITS/ 아래에 생긴다.
-        실제로 대화 기록이 그쪽에 쌓이고 있었다. config.json 옆으로 고정하면 어느 cwd 에서
-        열든 같은 파일을 본다.
+        **사용자 데이터 폴더 고정**이다(Windows: %APPDATA%/MIVIS/state.db).
+        config.json 옆에 두면 실행 형태(팩 설치/미설치/배포 exe)마다 위치가 바뀌어 같은
+        사람의 기록이 갈라지고, 팩 폴더는 재빌드 때 통째로 지워진다.
+        상대경로는 더 위험하다 — GPT-SoVITS 초기화가 cwd 를 바꿔서 DB 가 GPT-SoVITS/ 아래에
+        생긴 적이 있다. 자세한 근거는 main/state_paths.py.
+
+        첫 호출 때 옛 위치에 기록이 있으면 한 번 복사해 온다(원본은 남긴다).
         """
-        return str(Path(self.config_path).resolve().parent / "jarvis_state.db")
+        if getattr(self, "_state_db", None):
+            return self._state_db
+        try:
+            state_paths.migrate_if_needed(self._legacy_db_hints())
+            self._state_db = str(state_paths.state_db_path())
+        except Exception as e:
+            # 고정 위치를 못 쓰면(권한 등) config.json 옆으로 폴백 — 앱은 계속 돌아야 한다.
+            try:
+                self.logger.warning(f"고정 상태 폴더 사용 실패 — config 옆으로 폴백: {e}")
+            except Exception:
+                pass
+            self._state_db = str(Path(self.config_path).resolve().parent / "jarvis_state.db")
+        return self._state_db
+
+    def _legacy_db_hints(self) -> list:
+        """옛 위치 후보 — 고정 위치가 비어 있을 때만 여기서 한 번 가져온다."""
+        out = []
+        try:
+            base = Path(self.config_path).resolve().parent
+            out.append(base / "jarvis_state.db")
+            out.append(base / "GPT-SoVITS" / "jarvis_state.db")
+        except Exception:
+            pass
+        try:
+            out.append(Path(__file__).resolve().parent.parent / "jarvis_state.db")
+        except Exception:
+            pass
+        return out
 
     def _init_usage_tracker(self) -> None:
         """사용 기록 추적기 생성 + 설정 폴더로 시드."""
