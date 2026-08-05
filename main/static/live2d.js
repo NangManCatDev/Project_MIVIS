@@ -37,10 +37,22 @@
         mouthNow: 0,
         speaking: false,
         raf: 0,
+        ticking: true,         // PIXI ticker 가 도는 중인가 (창이 가려지면 멈춘다)
         lastStage: null
     };
 
     function log(msg) { try { console.log('[live2d] ' + msg); } catch (e) {} }
+
+    /** 이 화면을 돌리는 ticker 전부. Application 전용 + 라이브러리가 쓰는 shared. */
+    function tickers() {
+        var out = [];
+        try { if (state.app && state.app.ticker) out.push(state.app.ticker); } catch (e) {}
+        try {
+            var sh = window.PIXI && window.PIXI.Ticker && window.PIXI.Ticker.shared;
+            if (sh && out.indexOf(sh) === -1) out.push(sh);
+        } catch (e) {}
+        return out;
+    }
 
     /** 현재 활성 pane 의 무대 요소. chat_tab.js 가 #vn-stage 를 복제하므로 클래스도 본다. */
     function activeStage() {
@@ -202,6 +214,11 @@
                 resolution: window.devicePixelRatio || 1,
                 resizeTo: stage
             });
+            // 120Hz 모니터에서 그대로 두면 유휴에도 120fps 로 돈다. 상주 화면이라 60 으로 묶는다
+            // (NFR-PRF-01 유휴 CPU / NFR-MOT-04).
+            // ⚠ PIXI v6 의 Application 은 기본적으로 **자기 전용 ticker** 를 만든다. 그리고
+            //   pixi-live2d-display 는 모델 모션을 Ticker.shared 로 돌린다 — 둘 다 잡아야 한다.
+            tickers().forEach(function (t) { try { t.maxFPS = 60; } catch (e2) {} });
         } catch (e) {
             state.reason = 'PIXI 초기화 실패: ' + e;
             log(state.reason);
@@ -237,17 +254,23 @@
         });
     }
 
-    /** 모델을 무대 중앙 하단에 맞춘다(캐릭터 이미지와 같은 자리). */
+    /** 모델을 무대에 맞춘다(캐릭터 이미지와 같은 자리).
+     *  높이에 딱 맞추면 머리 위 장식(huohuo 의 유령 등)이 잘린다 — FIT 만큼 여백을 둔다.
+     *  가로도 함께 보고 더 빡빡한 쪽을 기준으로 잡아 좌우가 넘치는 것도 막는다. */
+    var FIT = 0.88;
     function layout() {
         if (!state.model || !state.canvas) return;
         var w = state.canvas.clientWidth || 1;
         var h = state.canvas.clientHeight || 1;
         var m = state.model;
         try {
-            var scale = (h / (m.internalModel.height || h)) * 1.0;
+            var mw = m.internalModel.width || w;
+            var mh = m.internalModel.height || h;
+            var scale = Math.min(h / mh, w / mw) * FIT;
             m.scale.set(scale);
             m.anchor.set(0.5, 0.5);
-            m.position.set(w / 2, h / 2);
+            // 입력바가 하단에 떠 있으므로 살짝 위로 — 얼굴이 화면 중앙에 오게 한다
+            m.position.set(w / 2, h * 0.47);
         } catch (e) { /* 모델마다 내부 구조가 달라 실패해도 치명적이지 않다 */ }
     }
 
@@ -317,7 +340,18 @@
     var attachTick = 0, mouthTick = 0;
     function loop() {
         state.raf = requestAnimationFrame(loop);
-        if (document.hidden) return;
+        // NFR-PRF-02: 창이 가려지면 모델 렌더까지 멈춘다(파라미터 갱신만 쉬는 게 아니라)
+        if (document.hidden) {
+            if (state.ticking) {
+                tickers().forEach(function (t) { try { t.stop(); } catch (e) {} });
+                state.ticking = false;
+            }
+            return;
+        }
+        if (!state.ticking) {
+            tickers().forEach(function (t) { try { t.start(); } catch (e) {} });
+            state.ticking = true;
+        }
 
         // 립싱크 — 실제 PCM 이 렌더러에 없다(TTS 는 Python 이 재생). 그래서 발화 중에는
         // 근사치를 스스로 만든다. 나중에 RMS 소스가 생기면 setMouth() 를 매 프레임 호출하는

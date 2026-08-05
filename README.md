@@ -391,14 +391,21 @@ JARVIS_VISION_BACKEND=legacy python run.py
 
 ### 1. Cubism Core (필수)
 
-[live2d.com](https://www.live2d.com/sdk/download/web/) 에서 **Cubism SDK for Web** 을 받아,
-그 안의 `Core/live2dcubismcore.min.js` 한 파일만 복사한다.
-
 ```
 main/static/vendor/live2d/live2dcubismcore.min.js
 ```
 
-> Live2D 사 독점 라이선스다. 배포 규모에 따라 별도 라이선스가 필요할 수 있으니 약관을 확인할 것.
+받는 방법 두 가지:
+
+1. **공식** — [live2d.com](https://www.live2d.com/sdk/download/web/) 에서 **Cubism SDK for Web** 을
+   받아 그 안의 `Core/live2dcubismcore.min.js` 한 파일만 복사.
+2. **npm** — `npm i --no-save live2dcubismcore` 후 패키지 안의 `live2dcubismcore.min.js` 복사.
+   (비공식 미러이고 130MB 짜리라 PSD·샘플 모델까지 딸려 온다. Core 만 꺼내고 지울 것.)
+
+> 이 파일 자체는 헤더에 *"This file corresponds to the **Redistributable Code** in the agreement"*
+> 라고 명시돼 있어 재배포가 허용된 구성요소다. 다만 [Live2D Proprietary Software License](https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html)
+> 적용을 받으므로 배포 규모에 따라 별도 계약이 필요할 수 있다.
+> 현재 `.gitignore` 로 제외돼 있다 — 저장소에 포함하고 싶으면 그 줄을 지우면 된다.
 > 같은 폴더의 `pixi.min.js` · `cubism4.min.js`(pixi-live2d-display)는 MIT 라 동봉돼 있다.
 
 ### 2. 모델
