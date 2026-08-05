@@ -784,5 +784,16 @@
     <script src="landdots.js"></script>
     <script src="worldview.js"></script>
     <script src="shell.js"></script>
+
+    <!-- ── Live2D 무대 (FR-STG) ──────────────────────────────────────────────
+         live2dcubismcore.min.js 는 Live2D 사 독점 배포라 저장소에 없다(.gitignore).
+         없으면 아래 스크립트들이 조용히 물러나고 캐릭터 이미지(#vn-char)가 그대로 남는다.
+         넣는 법: live2d.com → Cubism SDK for Web → Core/live2dcubismcore.min.js 를
+                  main/static/vendor/live2d/ 에 복사.
+         pixi.min.js · cubism4.min.js 는 MIT (vendor 에 동봉). -->
+         pixi.min.js · cubism4.min.js 는 live2d.js 가 **Core 확인 후에만** 동적으로 불러온다.
+         (Core 없이 cubism4 를 로드하면 uncaught 예외를 던지고 580KB 를 헛로드한다) -->
+    <script src="vendor/live2d/live2dcubismcore.min.js" onerror="window.__live2dCoreMissing=1"></script>
+    <script src="live2d.js"></script>
 </body>
 </html>

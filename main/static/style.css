@@ -8,6 +8,19 @@
      토큰을 바꾸려면 tokens.css 를 고친다. 전체 표는 PALETTE.md (레포 루트).
    ════════════════════════════════════════════════════════════════════════════ */
 
+/* ════════════════════ Live2D 무대 (FR-STG-01) ════════════════════
+   Core 가 없으면 live2d.js 가 body[data-live2d="off"] 로 두고 물러난다 →
+   기존 캐릭터 이미지(#vn-char)가 그대로 화면을 담당한다. */
+#vn-live2d {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%;
+    pointer-events: none;   /* 클릭은 아래 무대/입력바로 통과 */
+    z-index: 1;
+}
+/* Live2D 가 실제로 올라온 경우에만 정적 이미지를 감춘다 */
+body[data-live2d="on"] #vn-char,
+body[data-live2d="on"] .vn-char { visibility: hidden; }
+
 /* ════════════════════ 베이스 ════════════════════ */
 
 * { margin: 0; padding: 0; box-sizing: border-box; }

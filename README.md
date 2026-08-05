@@ -380,3 +380,60 @@ FollowupAnalyzer
 JARVIS_VISION_BACKEND=legacy python run.py
 ```
 또는 RPi 의 ~/.bashrc / 서비스 unit 파일에 export JARVIS_VISION_BACKEND=legacy 한 줄 추가
+---
+
+## Live2D (선택 기능)
+
+메인 UI 무대에 Live2D 아바타를 띄울 수 있다. **없어도 앱은 정상 동작한다** — 그 경우
+기존 캐릭터 이미지(`characters/<이름>/<감정>.png`)가 그대로 표시된다.
+
+두 가지를 직접 넣어야 한다. 둘 다 재배포가 불가해 저장소에 포함돼 있지 않다(`.gitignore`).
+
+### 1. Cubism Core (필수)
+
+[live2d.com](https://www.live2d.com/sdk/download/web/) 에서 **Cubism SDK for Web** 을 받아,
+그 안의 `Core/live2dcubismcore.min.js` 한 파일만 복사한다.
+
+```
+main/static/vendor/live2d/live2dcubismcore.min.js
+```
+
+> Live2D 사 독점 라이선스다. 배포 규모에 따라 별도 라이선스가 필요할 수 있으니 약관을 확인할 것.
+> 같은 폴더의 `pixi.min.js` · `cubism4.min.js`(pixi-live2d-display)는 MIT 라 동봉돼 있다.
+
+### 2. 모델
+
+`.model3.json` 과 관련 에셋을 아래 구조로 둔다.
+
+```
+main/static/live2d/<모델이름>/<모델이름>.model3.json
+```
+
+세컨드 UI 쪽 모델을 쓰려면 그대로 복사하면 된다:
+
+```bash
+cp -r visualize_screen/models/live2d/huohuo main/static/live2d/
+```
+
+기본 모델 이름은 `huohuo` 이며, `#vn-live2d` 캔버스의 `data-model` 속성으로 바꿀 수 있다.
+
+### 동작
+
+| 요구사항 | 구현 |
+|---|---|
+| FR-STG-01 렌더링 | pixi-live2d-display(Cubism 4/5), 무대 캔버스 |
+| FR-STG-02 시선 추적 | 마우스 위치 → `model.focus()` |
+| FR-STG-04 립싱크 | 발화 중 `ParamMouthOpenY` 근사 구동. TTS 는 Python 이 재생해 렌더러에 PCM 이 없다 — RMS 소스가 생기면 `JarvisLive2D.setMouth(0~1)` 로 교체 |
+| FR-STG-05 아이들 | 모델의 motion3 를 Idle 그룹으로 등록 + 눈깜빡임 파라미터 자동 주입 |
+| FR-STG-06 상태 | `body[data-state]` 관찰 (chat.js·shell.js 무수정) |
+
+많은 배포 모델이 `model3.json` 에 표정·모션·눈깜빡임 그룹을 비워 둔다. `live2d.js` 가 로드
+시점에 **메모리에서** 채우므로 모델 파일을 고칠 필요는 없다. 표정 이름 매핑은
+`live2d.js` 의 `PROFILES` 에 있고, 콘솔에서 확인할 수 있다:
+
+```js
+JarvisLive2D.active()            // 실제로 그려지고 있는가
+JarvisLive2D.reason()            // 아니라면 이유
+JarvisLive2D.expressions()       // 이 모델이 가진 표정 이름들
+JarvisLive2D.setExpression('cry')
+```

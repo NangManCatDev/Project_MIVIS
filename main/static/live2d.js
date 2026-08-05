@@ -1,0 +1,337 @@
+/**
+ * JARVIS 메인 UI — Live2D 무대 (FR-STG-01 ~ 06)
+ *
+ * 세컨드 UI(visualize_screen)가 live2d-py 로 네이티브 렌더하던 것을, 메인 UI 에서는
+ * 웹 런타임으로 그린다. 스택:
+ *
+ *   live2dcubismcore.min.js   Live2D 사 독점 배포 — 저장소에 없음(재배포 불가)
+ *   pixi.min.js               MIT
+ *   cubism4.min.js            pixi-live2d-display, MIT
+ *   live2d.js                 이 파일
+ *
+ * ⚠ Core 가 없으면 **아무것도 하지 않고 조용히 물러난다.** 기존 캐릭터 이미지
+ *   (#vn-char, characters/<이름>/<감정>.png)가 그대로 남는다. Live2D 는 덤이지
+ *   메인 UI 의 전제 조건이 아니다.
+ *
+ * Core 를 넣는 법:
+ *   live2d.com → "Cubism SDK for Web" 다운로드 → Core/live2dcubismcore.min.js 를
+ *   main/static/vendor/live2d/ 에 복사. (독점 라이선스라 .gitignore 돼 있다)
+ *
+ * 모델:
+ *   main/static/live2d/<이름>/<이름>.model3.json
+ *   visualize_screen/models/live2d/ 에서 복사해 쓴다(.gitignore 됨).
+ */
+'use strict';
+
+(function () {
+    var MODEL_DIR = 'live2d';
+    var DEFAULT_MODEL = 'huohuo';
+
+    var state = {
+        ready: false,          // 모델까지 올라왔나
+        reason: null,          // 못 올라온 이유(한 줄)
+        app: null,             // PIXI.Application
+        model: null,           // Live2DModel
+        canvas: null,
+        mouth: 0,              // 0~1 립싱크 목표값
+        mouthNow: 0,
+        speaking: false,
+        raf: 0,
+        lastStage: null
+    };
+
+    function log(msg) { try { console.log('[live2d] ' + msg); } catch (e) {} }
+
+    /** 현재 활성 pane 의 무대 요소. chat_tab.js 가 #vn-stage 를 복제하므로 클래스도 본다. */
+    function activeStage() {
+        var pane = document.querySelector('.pane.active') || document;
+        return pane.querySelector('#vn-stage, .vn-stage')
+            || document.getElementById('vn-stage');
+    }
+    function stageImg(stage) {
+        return stage ? stage.querySelector('#vn-char, .vn-char') : null;
+    }
+
+    // ── 모델 설정 보강 ──────────────────────────────────────────────────────
+    // 많은 배포 모델(huohuo 포함)이 model3.json 에 Expressions/Motions 를 아예 안 적고
+    // EyeBlink·LipSync 그룹의 Ids 도 비워 둔다. 그대로 로드하면 눈도 안 깜빡이고
+    // (FR-STG-05 필수) 표정도 못 고른다. 모델 파일을 수정하는 대신 **메모리에서** 채운다 —
+    // 사용자가 모델을 다시 복사해 와도 동일하게 동작한다.
+    //
+    // PROFILES: 모델별로 실제 존재하는 exp3/motion3 파일 목록과 감정 매핑.
+    //   프로필이 없는 모델도 Groups 보강(눈깜빡임·립싱크)은 그대로 적용된다.
+    var PROFILES = {
+        huohuo: {
+            expressions: ['angry', 'baozhen', 'cry', 'qizi1', 'qizi2', 'white eyes'],
+            motions: ['Scene1', 'haoqi', 'keshui', 'linghun', 'qizi', 'yaotou', 'zhentou'],
+            // 앱 감정(characters/<이름>/<감정>.png) → 이 모델의 표정 이름.
+            // 확신하는 것만 넣었다. 나머지는 기본 표정을 쓴다 —
+            // 콘솔에서 JarvisLive2D.setExpression('qizi1') 처럼 직접 확인하고 채우면 된다.
+            emotions: { sad: 'cry', unamused: 'angry', flustered: 'baozhen' }
+        }
+    };
+
+    function loadSettings(url, name) {
+        return fetch(url).then(function (r) {
+            if (!r.ok) throw new Error('model3.json 응답 ' + r.status);
+            return r.json();
+        }).then(function (json) {
+            var fr = json.FileReferences = json.FileReferences || {};
+            var prof = PROFILES[name];
+
+            // 1) 눈깜빡임·립싱크 그룹 — 비어 있으면 표준 파라미터로 채운다(모델 무관)
+            var groups = json.Groups = json.Groups || [];
+            var find = function (n) {
+                for (var i = 0; i < groups.length; i++) if (groups[i].Name === n) return groups[i];
+                var g = { Target: 'Parameter', Name: n, Ids: [] };
+                groups.push(g);
+                return g;
+            };
+            var blink = find('EyeBlink');
+            if (!blink.Ids || !blink.Ids.length) blink.Ids = ['ParamEyeLOpen', 'ParamEyeROpen'];
+            var lip = find('LipSync');
+            if (!lip.Ids || !lip.Ids.length) lip.Ids = ['ParamMouthOpenY'];
+
+            // 2) 표정·모션 — 프로필이 있는 모델만
+            if (prof) {
+                if (!fr.Expressions && prof.expressions) {
+                    fr.Expressions = prof.expressions.map(function (e) {
+                        return { Name: e, File: e + '.exp3.json' };
+                    });
+                }
+                if (!fr.Motions && prof.motions) {
+                    // 전부 Idle 그룹에 넣는다 → 라이브러리의 idleMotion 이 무작위 재생
+                    fr.Motions = { Idle: prof.motions.map(function (m) {
+                        return { File: m + '.motion3.json' };
+                    }) };
+                }
+                state.emotionMap = prof.emotions || {};
+            }
+
+            json.url = url;          // 상대 경로(moc3·텍스처) 해석 기준
+            return json;
+        });
+    }
+
+    // ── 런타임 동적 로드 ────────────────────────────────────────────────────
+    // pixi / cubism4 는 Core 가 확인된 뒤에만 불러온다. Core 없이 cubism4 를 로드하면
+    // "Could not find Cubism 4 runtime" uncaught 예외가 나고 580KB 를 헛로드한다.
+    function loadScript(src) {
+        return new Promise(function (resolve, reject) {
+            var s = document.createElement('script');
+            s.src = src;
+            s.onload = function () { resolve(); };
+            s.onerror = function () { reject(new Error('load fail: ' + src)); };
+            document.head.appendChild(s);
+        });
+    }
+
+    function giveUp(why) {
+        state.reason = why;
+        log(why + ' → 캐릭터 이미지로 표시합니다(정상 동작)');
+        document.body.setAttribute('data-live2d', 'off');
+    }
+
+    // ── 부팅 ────────────────────────────────────────────────────────────────
+    function start() {
+        if (!window.Live2DCubismCore) {
+            giveUp('Cubism Core 없음 — main/static/vendor/live2d/live2dcubismcore.min.js 를 넣으면 활성화됩니다');
+            return;                       // 이미지 폴백 유지. 아무것도 건드리지 않는다.
+        }
+        loadScript('vendor/live2d/pixi.min.js')
+            .then(function () { return loadScript('vendor/live2d/cubism4.min.js'); })
+            .then(function () {
+                if (!window.PIXI || !window.PIXI.live2d || !window.PIXI.live2d.Live2DModel) {
+                    giveUp('pixi-live2d-display 초기화 실패');
+                    return;
+                }
+                boot();
+            })
+            .catch(function (e) { giveUp('Live2D 런타임 로드 실패: ' + e.message); });
+    }
+
+    function boot() {
+        var stage = activeStage();
+        if (!stage) { state.reason = '무대 요소 없음'; return; }
+
+        var canvas = document.createElement('canvas');
+        canvas.id = 'vn-live2d';
+        canvas.setAttribute('aria-hidden', 'true');
+        stage.appendChild(canvas);
+        state.canvas = canvas;
+        state.lastStage = stage;
+
+        try {
+            state.app = new window.PIXI.Application({
+                view: canvas,
+                backgroundAlpha: 0,
+                antialias: true,
+                autoDensity: true,
+                resolution: window.devicePixelRatio || 1,
+                resizeTo: stage
+            });
+        } catch (e) {
+            state.reason = 'PIXI 초기화 실패: ' + e;
+            log(state.reason);
+            canvas.remove();
+            document.body.setAttribute('data-live2d', 'off');
+            return;
+        }
+
+        var name = canvas.getAttribute('data-model') || DEFAULT_MODEL;
+        var url = MODEL_DIR + '/' + name + '/' + name + '.model3.json';
+
+        loadSettings(url, name).then(function (settings) {
+            return window.PIXI.live2d.Live2DModel.from(settings);
+        }).then(function (model) {
+            state.model = model;
+            state.app.stage.addChild(model);
+            layout();
+            document.body.setAttribute('data-live2d', 'on');
+            state.ready = true;
+            log('모델 로드 완료: ' + name);
+
+            // FR-STG-02 마우스 시선 추적 — 무대 위에서만
+            document.addEventListener('mousemove', onMouseMove, { passive: true });
+            window.addEventListener('resize', layout);
+            observeShell();
+            loop();
+        }).catch(function (e) {
+            state.reason = '모델 로드 실패(' + url + '): ' + e;
+            log(state.reason);
+            try { canvas.remove(); } catch (e2) {}
+            document.body.setAttribute('data-live2d', 'off');
+        });
+    }
+
+    /** 모델을 무대 중앙 하단에 맞춘다(캐릭터 이미지와 같은 자리). */
+    function layout() {
+        if (!state.model || !state.canvas) return;
+        var w = state.canvas.clientWidth || 1;
+        var h = state.canvas.clientHeight || 1;
+        var m = state.model;
+        try {
+            var scale = (h / (m.internalModel.height || h)) * 1.0;
+            m.scale.set(scale);
+            m.anchor.set(0.5, 0.5);
+            m.position.set(w / 2, h / 2);
+        } catch (e) { /* 모델마다 내부 구조가 달라 실패해도 치명적이지 않다 */ }
+    }
+
+    // ── 셸 상태 관찰 (chat.js / shell.js 를 건드리지 않는다) ──────────────────
+    // shell.js 가 body[data-state] 로 IDLE/LISTENING/THINKING/SPEAKING 을 이미 파생해 두고,
+    // 캐릭터 감정은 #vn-char 의 src(…/<감정>.png)에 그대로 드러난다. 그 둘만 보면
+    // 기존 코드를 수정하지 않고 FR-STG-04/06 을 붙일 수 있다.
+    function observeShell() {
+        var applyState = function () {
+            var s = document.body.getAttribute('data-state') || 'idle';
+            state.speaking = (s === 'speaking');
+            if (!state.speaking) state.mouth = 0;
+        };
+        new MutationObserver(applyState).observe(document.body, {
+            attributes: true, attributeFilter: ['data-state']
+        });
+        applyState();
+
+        var applyEmotion = function () {
+            var img = stageImg(activeStage());
+            if (!img) return;
+            var m = /([^/]+)\.png(?:\?.*)?$/.exec(img.getAttribute('src') || '');
+            if (m) window.JarvisLive2D.setExpression(m[1]);
+        };
+        var img = stageImg(activeStage());
+        if (img) {
+            new MutationObserver(applyEmotion).observe(img, {
+                attributes: true, attributeFilter: ['src']
+            });
+            applyEmotion();
+        }
+    }
+
+    function onMouseMove(ev) {
+        if (!state.model || !state.canvas) return;
+        var r = state.canvas.getBoundingClientRect();
+        if (!r.width) return;
+        try { state.model.focus(ev.clientX - r.left, ev.clientY - r.top); } catch (e) {}
+    }
+
+    // ── 렌더 루프 부속: 립싱크 + 활성 pane 추적 ──────────────────────────────
+    // NFR-PRF: 창이 가려지면 멈춘다. PIXI 자체 ticker 는 계속 돌지만 여기서 파라미터만
+    // 얹으므로 비용이 작다.
+    var attachTick = 0, mouthTick = 0;
+    function loop() {
+        state.raf = requestAnimationFrame(loop);
+        if (document.hidden) return;
+
+        // 립싱크 — 실제 PCM 이 렌더러에 없다(TTS 는 Python 이 재생). 그래서 발화 중에는
+        // 근사치를 스스로 만든다. 나중에 RMS 소스가 생기면 setMouth() 를 매 프레임 호출하는
+        // 쪽으로 갈아끼우면 되고, 그때 mouthDriven 이 자동 생성을 멈춘다.
+        if (state.speaking && !state.mouthDriven && ++mouthTick % 6 === 0) {
+            state.mouth = 0.15 + Math.random() * 0.65;
+        }
+        var target = state.speaking ? state.mouth : 0;
+        state.mouthNow += (target - state.mouthNow) * 0.35;
+        if (state.model) {
+            try {
+                state.model.internalModel.coreModel
+                    .setParameterValueById('ParamMouthOpenY', state.mouthNow);
+            } catch (e) { /* 파라미터 없는 모델 */ }
+        }
+
+        // 활성 pane 이 바뀌면 캔버스를 옮긴다(복제 pane 은 캔버스를 공유할 수 없다)
+        if (++attachTick % 30 === 0) reattach();
+    }
+
+    function reattach() {
+        var stage = activeStage();
+        if (!stage || !state.canvas || stage === state.lastStage) return;
+        stage.appendChild(state.canvas);
+        state.lastStage = stage;
+        try { if (state.app) state.app.resizeTo = stage; } catch (e) {}
+        layout();
+    }
+
+    // ── 외부 API ────────────────────────────────────────────────────────────
+    window.JarvisLive2D = {
+        /** Live2D 가 실제로 그려지고 있는가. false 면 캐릭터 이미지가 화면을 담당한다. */
+        active: function () { return !!state.ready; },
+        /** 못 켜진 이유(진단용). */
+        reason: function () { return state.reason; },
+
+        /** FR-STG-06 상태 — 발화 중에만 입을 움직인다. */
+        setState: function (s) {
+            state.speaking = (s === 'speaking');
+            if (!state.speaking) state.mouth = 0;
+        },
+
+        /** FR-STG-04 립싱크. 0~1. 실제 RMS 소스가 생기면 매 프레임 이걸 호출하면 되고,
+         *  그 순간부터 내부 근사 생성은 멈춘다. */
+        setMouth: function (v) {
+            state.mouthDriven = true;
+            state.mouth = Math.max(0, Math.min(1, Number(v) || 0));
+        },
+
+        /** 표정. 앱 감정 이름(happy/sad/…)을 모델 표정 이름으로 매핑해서 적용한다.
+         *  매핑이 없으면 이름 그대로 시도하고, 그것도 없으면 조용히 무시(기본 표정 유지). */
+        setExpression: function (name) {
+            if (!state.model || !name) return;
+            var mapped = (state.emotionMap && state.emotionMap[name]) || null;
+            if (!mapped && state.emotionMap && Object.keys(state.emotionMap).length) return;
+            try { state.model.expression(mapped || name); } catch (e) { /* 없는 표정 */ }
+        },
+
+        /** 이 모델이 실제로 가진 표정 이름들(매핑을 채울 때 콘솔에서 확인용). */
+        expressions: function () {
+            var p = PROFILES[(state.canvas && state.canvas.getAttribute('data-model')) || DEFAULT_MODEL];
+            return p ? p.expressions.slice() : [];
+        },
+
+        /** 활성 pane 이 바뀌었을 때 호출(자동 감지도 하지만 즉시 반영용). */
+        reattach: reattach
+    };
+
+    document.addEventListener('DOMContentLoaded', function () {
+        // 셸이 무대를 다 만든 뒤에 붙는다.
+        setTimeout(start, 300);
+    });
+})();

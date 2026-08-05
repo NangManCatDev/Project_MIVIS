@@ -143,3 +143,11 @@ BDI_edu/textbook_book/
 
 # 노출되어 비활성화된 캘린더 토큰(자격증명) — 절대 커밋 금지
 token.json.disabled-leak
+
+# ── Live2D (재배포 불가 / 대용량) ────────────────────────────────────
+# 모델: 팬제작 VTube 모델(게임 캐릭터)이라 공개 저장소에 올리지 않는다.
+#   visualize_screen/models/live2d/<모델>/ 를 여기로 복사해서 쓴다.
+main/static/live2d/
+# Cubism Core for Web: Live2D 사 독점 라이선스라 재배포 불가.
+#   live2d.com 의 "Cubism SDK for Web" → Core/live2dcubismcore.min.js 를 여기에 둔다.
+main/static/vendor/live2d/live2dcubismcore.min.js
