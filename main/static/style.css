@@ -21,6 +21,15 @@
 body[data-live2d="on"] #vn-char,
 body[data-live2d="on"] .vn-char { visibility: hidden; }
 
+/* 모델은 넣었는데 Core 가 없을 때의 안내 칩 (live2d.js 가 필요할 때만 생성).
+   상태 표현이라 경고색을 쓴다(NFR-VIS-04). */
+.chip.l2d-hint {
+    background: rgba(var(--warn-rgb), .13);
+    border-color: rgba(var(--warn-rgb), .35);
+    color: var(--warn);
+    cursor: help;
+}
+
 /* ════════════════════ 베이스 ════════════════════ */
 
 * { margin: 0; padding: 0; box-sizing: border-box; }

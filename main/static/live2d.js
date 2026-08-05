@@ -135,10 +135,39 @@
         document.body.setAttribute('data-live2d', 'off');
     }
 
+    /** 무대에 "왜 Live2D 가 안 켜졌는지"를 보여준다.
+     *  모델을 이미 넣어 둔 사용자에게만 띄운다 — Live2D 를 쓸 생각이 없는 사람에게
+     *  상시 표시되는 칩은 그냥 소음이다. (설계서 NFR-CMN-05: 사유 + 다음 행동) */
+    function showSetupHint(hint, title) {
+        var top = document.querySelector('.stage-top');
+        if (!top || document.getElementById('l2d-hint')) return;
+        var chip = document.createElement('span');
+        chip.id = 'l2d-hint';
+        chip.className = 'chip l2d-hint';
+        chip.textContent = hint;
+        chip.title = title || '';
+        var tg = top.querySelector('.tg');
+        top.insertBefore(chip, tg || null);
+    }
+
+    /** 모델은 있는데 Core 만 없는가? — 그때만 안내를 띄운다. */
+    function hintIfModelReady() {
+        var name = DEFAULT_MODEL;
+        var url = MODEL_DIR + '/' + name + '/' + name + '.model3.json';
+        fetch(url).then(function (r) {
+            if (!r.ok) return;                    // 모델도 없음 = Live2D 미설정 → 조용히
+            showSetupHint('Live2D 꺼짐 · Core 파일 필요',
+                'main/static/vendor/live2d/live2dcubismcore.min.js 가 없습니다.\n'
+                + 'live2d.com 의 Cubism SDK for Web 에서 Core/live2dcubismcore.min.js 를 넣으면\n'
+                + '시작할 때 ' + name + ' 모델이 표시됩니다.');
+        }).catch(function () { /* 모델 확인 불가 — 조용히 */ });
+    }
+
     // ── 부팅 ────────────────────────────────────────────────────────────────
     function start() {
         if (!window.Live2DCubismCore) {
             giveUp('Cubism Core 없음 — main/static/vendor/live2d/live2dcubismcore.min.js 를 넣으면 활성화됩니다');
+            hintIfModelReady();           // 모델까지 넣어 둔 사용자에게만 사유를 보여준다
             return;                       // 이미지 폴백 유지. 아무것도 건드리지 않는다.
         }
         loadScript('vendor/live2d/pixi.min.js')
