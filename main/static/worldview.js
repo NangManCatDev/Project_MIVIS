@@ -1,8 +1,8 @@
 /**
- * JARVIS — WORLD VIEW: 점으로 그린 회전 지구 (GLOBAL NETWORK MAP)
+ * MIVIS — WORLD VIEW: 점으로 그린 회전 지구 (GLOBAL NETWORK MAP)
  *
  * WebGL 없이 Canvas 2D 로 렌더한다(이 PC는 GPU WebGL 이 disabled 라 software 폴백 →
- * 상시 렌더에 부적합). 육지 좌표(window.JARVIS_LANDDOTS, landdots.js)를 단위구면 점으로
+ * 상시 렌더에 부적합). 육지 좌표(window.MIVIS_LANDDOTS, landdots.js)를 단위구면 점으로
  * 바꿔 Y축 회전 + X축 기울기 후 정사영. 앞면 점만 깊이별 투명도로 찍고, 네트워크 엔드포인트
  * 마커(+아크)를 올린다.
  */
@@ -33,7 +33,7 @@
         var ctx = canvas.getContext('2d');
         if (!ctx) return;
 
-        var dots = (window.JARVIS_LANDDOTS || []).map(function (d) { return toXYZ(d[0], d[1]); });
+        var dots = (window.MIVIS_LANDDOTS || []).map(function (d) { return toXYZ(d[0], d[1]); });
         var eps = ENDPOINTS.map(function (e) { return toXYZ(e.lat, e.lon); });
 
         var ll = $('worldview-ll');
@@ -141,7 +141,7 @@
     }
 
     function whenReady() {
-        if (window.JARVIS_LANDDOTS && document.getElementById('worldview-canvas')) init();
+        if (window.MIVIS_LANDDOTS && document.getElementById('worldview-canvas')) init();
         else setTimeout(whenReady, 50);
     }
     document.addEventListener('DOMContentLoaded', whenReady);

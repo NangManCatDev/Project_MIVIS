@@ -1,13 +1,13 @@
 /* ════════════════════════════════════════════════════════════════════════════
-   JARVIS — 디자인 토큰 (정본 / single source of truth)
+   MIVIS — 디자인 토큰 (정본 / single source of truth)
 
    두 화면이 **같은 파일을 링크**한다. 값을 복사하지 않는다.
      · 메인 UI      : main/static/index.html   → tokens.css + style.css
      · 세컨드 스크린 : main/static/second.html  → tokens.css + second.css
 
    근거:
-     JARVIS_UI_요구사항설계서.md          §5.2 NFR-VIS-02 파스텔 6색 · D-7 = 피치·버터(따뜻)
-     JARVIS_세컨드스크린_요구사항설계서.md §4.1 NFR-TKN "메인 UI 구현본과 동일 토큰을 공유해야
+     MIVIS_UI_요구사항설계서.md          §5.2 NFR-VIS-02 파스텔 6색 · D-7 = 피치·버터(따뜻)
+     MIVIS_세컨드스크린_요구사항설계서.md §4.1 NFR-TKN "메인 UI 구현본과 동일 토큰을 공유해야
                                           함. 세컨드 스크린이 별도 톤을 갖는 것을 금지함."
                                           → 파일 공유로 구조적으로 강제한다(색 추출 검증 통과).
 

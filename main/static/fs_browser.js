@@ -1,5 +1,5 @@
 /**
- * JARVIS — 하단 FILESYSTEM 패널 + 중앙 터미널 탭 편집기
+ * MIVIS — 하단 FILESYSTEM 패널 + 중앙 터미널 탭 편집기
  *
  * 파일 클릭 → 중앙 셸 영역에 탭이 추가되고 그 자리(인라인)에서 편집·저장한다.
  * (별도 창/오버레이가 아니라 MAIN CHAT 옆에 탭으로 열린다.)
@@ -11,7 +11,7 @@
     var fs = { path: '', parent: null, home: '', entries: [], truncated: false };
     var filterText = '';   // FILESYSTEM 검색어 (현재 폴더 내 이름 필터)
     var favorites = [];    // 즐겨찾는 폴더 [{ path, name }] — localStorage 영속
-    var FAV_KEY = 'jarvis.fs.favorites';
+    var FAV_KEY = 'mivis.fs.favorites';
     var tabs = {};       // path → { id, tab, pane, ta, status, dirty }
     var mediaTabs = {};  // 미디어(이미지/오디오/비디오) 탭: path → { id, tab, pane }
     var paneSeq = 0;
@@ -227,7 +227,7 @@
     }
     window.activatePane = activatePane;   // browser.js 등에서 탭 전환에 재사용
     // shell.js '최근 프로젝트' 항목 클릭 → 파일 패널을 그 폴더로 이동.
-    window.jarvisFsOpen = function (path) { fsLoad(path || ''); };
+    window.mivisFsOpen = function (path) { fsLoad(path || ''); };
 
     function entryByPane(pid) {
         for (var k in tabs) { if (tabs[k].id === pid) return tabs[k]; }
@@ -249,7 +249,7 @@
     function fsOpenFile(path) {
         var name = path.split(/[\\/]/).pop();
         // 사용 기록(FR-PNL-09 자주 연 항목) — 탭 라벨이 아니라 **전체 경로**로 센다.
-        if (window.jarvisNoteUsage) window.jarvisNoteUsage('file', path, name);
+        if (window.mivisNoteUsage) window.mivisNoteUsage('file', path, name);
         var kind = mediaKind(name);
         if (kind) { openMediaTab(path, name, kind); return; }   // 미디어 → 전용 뷰어/플레이어 탭
         if (isPdf(name)) { openPdfTab(path, name); return; }    // PDF → Chromium 뷰어 탭

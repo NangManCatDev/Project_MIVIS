@@ -1,10 +1,10 @@
 /**
- * JARVIS — AI 에이전트 워크스페이스 (격리 브라우저 + 활동 패널).
+ * MIVIS — AI 에이전트 워크스페이스 (격리 브라우저 + 활동 패널).
  *
  * 한 탭에 위=격리 프로필 webview(에이전트가 연 페이지), 아래=활동 패널.
  * 에이전트가 페이지를 열고(🌐) 빠르게 훑고(🔍 — 화면 스캔) 핵심 근거 문장을 강조(🖍 —
  * 화면이 각 문장으로 스크롤되며 색으로 표시)한 뒤 응답을 작성(✍ — 실시간)하는 과정이
- * 이 탭 안에서 가시적으로 흐른다. 격리 partition("jarvis-agent", persist 아님)이라
+ * 이 탭 안에서 가시적으로 흐른다. 격리 partition("mivis-agent", persist 아님)이라
  * 기존 로그인·쿠키와 분리. 보기/읽기 전용(클릭·폼·로그인 기능 없음).
  *
  * 백엔드(ws_gui)가 _send/request 로 호출:
@@ -204,7 +204,7 @@
 
         var wv = document.createElement('webview');
         wv.className = 'browser-webview';
-        wv.setAttribute('partition', 'jarvis-agent');           // persist 아님 → 격리
+        wv.setAttribute('partition', 'mivis-agent');           // persist 아님 → 격리
         wv.setAttribute('webpreferences', 'autoplayPolicy=no-user-gesture-required');  // 유튜브 자동재생
         wv.setAttribute('src', initialUrl || 'about:blank');    // 초기 src 로 로드
 

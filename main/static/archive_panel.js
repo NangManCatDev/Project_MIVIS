@@ -7,7 +7,7 @@
  *   FR-HIS-02  좌측: 검색 + 필터(전체/열림/보관/컨텍스트) + 날짜 그룹
  *   FR-HIS-03  우측: 제목 + 자동 요약 + 전문
  *   FR-HIS-04  액션 4종: 이어서 대화 / 컨텍스트 토글 / 내보내기 / 삭제
- *   FR-HIS-05  컨텍스트 토글은 '활성 탭' 기준 (shell.js 의 JarvisPins 가 탭별로 보관)
+ *   FR-HIS-05  컨텍스트 토글은 '활성 탭' 기준 (shell.js 의 MivisPins 가 탭별로 보관)
  *
  * 전문은 peek_conversation(읽기 전용)으로 가져온다 — reopen_conversation 은 보관을
  * 풀어버리므로 훑어보기용으로 쓰면 안 된다.
@@ -23,7 +23,7 @@
         if (text != null) e.textContent = text;
         return e;
     }
-    function pins() { return window.JarvisPins || null; }
+    function pins() { return window.MivisPins || null; }
 
     var _root = null;         // 오버레이 루트(지연 생성)
     var _list = [];           // list_conversations 결과
@@ -277,8 +277,8 @@
             }
             msgs.forEach(function (m) {
                 var isUser = m.role === 'user';
-                var row = el('div', 'hsMsg ' + (isUser ? 'user' : 'jarvis'));
-                row.appendChild(el('span', 'who', isUser ? '나' : ((window.vn && window.vn.charName) || 'JARVIS')));
+                var row = el('div', 'hsMsg ' + (isUser ? 'user' : 'mivis'));
+                row.appendChild(el('span', 'who', isUser ? '나' : ((window.vn && window.vn.charName) || 'MIVIS')));
                 var what = el('div', 'what');
                 // chat.js 의 formatMessage 는 DOMPurify 정화를 거친 HTML 을 돌려준다.
                 if (window.formatMessage) what.innerHTML = window.formatMessage(m.content);
@@ -307,7 +307,7 @@
         close();
     }
 
-    // FR-HIS-05: 토글 대상은 '활성 탭'. JarvisPins 가 탭(cid)별로 따로 보관한다.
+    // FR-HIS-05: 토글 대상은 '활성 탭'. MivisPins 가 탭(cid)별로 따로 보관한다.
     function toggleContext(c) {
         var P = pins();
         if (!P) return;
@@ -323,7 +323,7 @@
             if (c.turn_count) out.push('- 턴 수: ' + c.turn_count);
             out.push('', '---', '');
             (msgs || []).forEach(function (m) {
-                out.push('**' + (m.role === 'user' ? '나' : 'JARVIS') + '**' +
+                out.push('**' + (m.role === 'user' ? '나' : 'MIVIS') + '**' +
                     (m.ts ? ' _(' + m.ts + ')_' : ''), '', String(m.content || ''), '');
             });
             var blob = new Blob([out.join('\n')], { type: 'text/markdown;charset=utf-8' });

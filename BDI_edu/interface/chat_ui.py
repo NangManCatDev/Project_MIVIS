@@ -3594,7 +3594,7 @@ def chat_page():
                 background:linear-gradient(90deg,#667eea,#764ba2); transition:width 0.5s; }
             /* ── 앱 상단 사용자 바 ─────────────────────────── */
         </style>
-        <!-- 튜터 채팅 개편: 본문은 라이트 전용(다크 jarvis-theme 미로딩). 헤더는 TOPBAR_CSS로 유지 -->
+        <!-- 튜터 채팅 개편: 본문은 라이트 전용(다크 mivis-theme 미로딩). 헤더는 TOPBAR_CSS로 유지 -->
         <!-- 튜터 채팅: 헤더(topbar) 제외하고 회색-흰색 라이트 톤 -->
         <style>
         html, body { background:#eef1f5 !important; }   /* 본문 주변 여백 = 연한 회색 */

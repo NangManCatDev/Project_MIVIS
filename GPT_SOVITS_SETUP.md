@@ -93,7 +93,7 @@ python api.py
 
 브라우저에서 `http://localhost:9880`에 접속하여 서버 상태를 확인할 수 있습니다.
 
-## 6. Javis 프로젝트와 연동
+## 6. Mivis 프로젝트와 연동
 
 1. GPT-SoVITS API 서버를 실행합니다 (위 단계 참조)
 2. `config.json`에서 TTS 설정 확인:
@@ -104,7 +104,7 @@ python api.py
        "api_url": "http://localhost:9880/tts"
    }
    ```
-3. Javis 프로젝트 실행:
+3. Mivis 프로젝트 실행:
    ```bash
    python run.py
    ```

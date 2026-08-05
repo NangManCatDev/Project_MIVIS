@@ -1,7 +1,7 @@
-"""[phase 5b] JARVIS Python 백엔드 런처 (Electron/WebSocket GUI).
+"""[phase 5b] MIVIS Python 백엔드 런처 (Electron/WebSocket GUI).
 
-JARVIS_GUI=ws 로 JarvisApp 을 띄우면:
-  initialize_gui() → JarvisWsGUI (FastAPI WS /ws 준비)
+MIVIS_GUI=ws 로 MivisApp 을 띄우면:
+  initialize_gui() → MivisWsGUI (FastAPI WS /ws 준비)
   initialize_services() → 음성/캘린더/LLM 등 (백그라운드 스레드)
   gui.run() → uvicorn WS 서버(블로킹). Electron 렌더러가 ws://127.0.0.1:8137/ws 로 연결.
 
@@ -23,9 +23,9 @@ for _stream in ("stdout", "stderr"):
 
 # ROOT: config.json·상대경로의 기준 + main 패키지를 import 할 위치.
 #  - frozen(PyInstaller exe): exe 가 있는 폴더(backend exe·config.json 동거, main 번들됨).
-#  - 스크립트: backend.py 옆에 main/ 이 있으면(=TTS 팩 JavisTTS/) 거기가 ROOT,
+#  - 스크립트: backend.py 옆에 main/ 이 있으면(=TTS 팩 MivisTTS/) 거기가 ROOT,
 #    없으면 부모(=개발 electron_poc/ 의 부모 프로젝트 루트)가 ROOT. 둘 다 sys.path 에 추가.
-#    (이 분기로 'electron_poc/backend.py'(개발)와 'JavisTTS/backend.py'(팩)가 한 코드로 동작.)
+#    (이 분기로 'electron_poc/backend.py'(개발)와 '<팩>/backend.py'(팩)가 한 코드로 동작.)
 if getattr(sys, "frozen", False):
     ROOT = Path(sys.executable).resolve().parent
 else:
@@ -33,13 +33,13 @@ else:
     ROOT = _here if (_here / "main").is_dir() else _here.parent
     sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)                      # config.json / 상대 경로 기준
-os.environ["JARVIS_GUI"] = "ws"     # JarvisApp 이 JarvisWsGUI 를 선택
+os.environ["MIVIS_GUI"] = "ws"     # MivisApp 이 MivisWsGUI 를 선택
 
-from main.app import JarvisApp
+from main.app import MivisApp
 
 
 def main():
-    app = JarvisApp()               # config.json 로드
+    app = MivisApp()               # config.json 로드
     app.start()                     # initialize_gui(ws) + services + gui.run()(uvicorn, blocking)
 
 

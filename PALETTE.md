@@ -1,4 +1,4 @@
-# JARVIS 팔레트 (정본)
+# MIVIS 팔레트 (정본)
 
 **정본은 `main/static/tokens.css` 의 `:root` 한 곳뿐이다.** 메인 UI와 세컨드 스크린이
 그 파일을 함께 링크하므로 값이 어긋날 수 없다.
@@ -13,7 +13,7 @@ main/static/tokens.css      :root { --bg, --peach, --butter, ... }   ← 정본
 한 곳만 고치면 두 화면에 동시에 반영된다.
 
 > 세컨드 스크린은 2026-08-05 에 PyQt5(`visualize_screen`) → Electron `BrowserWindow` 로
-> 교체됐다(`JARVIS_세컨드스크린_요구사항설계서.md`). 그 전까지 있던 `theme.py` 수동 미러는
+> 교체됐다(`MIVIS_세컨드스크린_요구사항설계서.md`). 그 전까지 있던 `theme.py` 수동 미러는
 > 더 이상 제품 경로가 아니다 — 아래 "구 미러" 절 참조.
 
 ---

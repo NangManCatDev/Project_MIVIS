@@ -60,7 +60,7 @@ class LLMClient:
         # system 다음·실제 대화 history 앞에 항상 끼워넣어 첫 응답부터 말투를 고정한다.
         # conversation_history 와 분리해 둬서 [-10:] 트림에 밀려나지 않는다.
         self.few_shot: List[Dict[str, str]] = []
-        self.system_prompt = """당신은 JARVIS입니다. 아이언맨의 AI 어시스턴트처럼 행동하세요.
+        self.system_prompt = """당신은 MIVIS입니다. 아이언맨의 AI 어시스턴트처럼 행동하세요.
 친절하고 전문적이며, 때로는 유머러스하게 대답하세요.
 한국어로 대화하세요."""
         self.functions: Dict[str, Callable] = {}

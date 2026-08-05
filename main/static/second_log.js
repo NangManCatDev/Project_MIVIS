@@ -1,5 +1,5 @@
 /**
- * JARVIS 세컨드 스크린 — 로그 (§3.4 FR-LOG)
+ * MIVIS 세컨드 스크린 — 로그 (§3.4 FR-LOG)
  *
  * 요구사항 대응
  *   FR-LOG-01  레코드에 출처 기기 필드(deviceId). 시스템 이벤트는 null

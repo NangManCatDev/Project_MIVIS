@@ -1,17 +1,17 @@
 """
-JarvisWsGUI — Electron(WebSocket) 백엔드용 GUI drop-in.
+MivisWsGUI — Electron(WebSocket) 백엔드용 GUI drop-in.
 
-JarvisWebGUI 와 동일한 public 인터페이스를 제공하되, JS 호출 대신 로컬
+MivisWebGUI 와 동일한 public 인터페이스를 제공하되, JS 호출 대신 로컬
 WebSocket 으로 {fn, args} 를 Electron 렌더러에 보낸다. 렌더러는 window[fn](...args) 를
-호출(chat.js 의 addJarvisMessage/startJarvisStreaming/appendToStreaming/finishStreaming 등).
+호출(chat.js 의 addMivisMessage/startMivisStreaming/appendToStreaming/finishStreaming 등).
 
 JS→Py(on_send_message 등)는 WS 로 받아 기존 JsApi 로 디스패치(콜백/스레드 재사용).
 파일/콘솔/지도 client_id 등 "반환값" API 는 Electron 메인(Node)이 직접 처리하므로 여기서
 다루지 않는다.
 
-스레드 모델: JarvisApp 콜백은 별도 스레드에서 gui.add_jarvis_message 등을 호출한다.
+스레드 모델: MivisApp 콜백은 별도 스레드에서 gui.add_mivis_message 등을 호출한다.
 WS 전송은 uvicorn asyncio 루프에서 일어나야 하므로 run_coroutine_threadsafe 로 넘긴다.
-설정/BDI 디버그 다이얼로그는 기존 Tkinter 를 데몬 스레드에서 유지(JarvisWebGUI 와 동일).
+설정/BDI 디버그 다이얼로그는 기존 Tkinter 를 데몬 스레드에서 유지(MivisWebGUI 와 동일).
 """
 from __future__ import annotations
 
@@ -78,8 +78,8 @@ _WS_RETURN = {
 }
 
 
-class JarvisWsGUI:
-    """JarvisWebGUI 와 동일 인터페이스의 WebSocket(Electron) 구현."""
+class MivisWsGUI:
+    """MivisWebGUI 와 동일 인터페이스의 WebSocket(Electron) 구현."""
 
     def __init__(self, config: Optional[Dict[str, Any]] = None,
                  on_started: Optional[Callable] = None,
@@ -211,7 +211,7 @@ class JarvisWsGUI:
         self._send_payload({"fn": fn, "args": list(args)})
 
     def push_js(self, fn: str, *args):
-        """JarvisWebGUI.push_js 와 동일 시그니처(Py→JS 단방향 푸시). Electron 은 _send 위임."""
+        """MivisWebGUI.push_js 와 동일 시그니처(Py→JS 단방향 푸시). Electron 은 _send 위임."""
         self._send(fn, *args)
 
     def _send_payload(self, payload: Dict[str, Any]):
@@ -270,15 +270,15 @@ class JarvisWsGUI:
     def add_user_message(self, message: str, conversation_id: str = None):
         self._send("addUserMessage", message, None, conversation_id)
 
-    def add_jarvis_message(self, message: str, conversation_id: str = None):
-        self._send("addJarvisMessage", message, None, conversation_id)
+    def add_mivis_message(self, message: str, conversation_id: str = None):
+        self._send("addMivisMessage", message, None, conversation_id)
 
     # ─── 대화 복원(직전 세션) — 타이핑 없이 즉시 렌더 + 흐린 표시 ──────────────
     def add_user_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
         self._send("addUserMessageInstant", message, timestamp, conversation_id)
 
-    def add_jarvis_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
-        self._send("addJarvisMessageInstant", message, timestamp, conversation_id)
+    def add_mivis_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
+        self._send("addMivisMessageInstant", message, timestamp, conversation_id)
 
     def add_history_divider(self, label: str = "", conversation_id: str = None):
         self._send("addHistoryDivider", label, conversation_id)
@@ -301,13 +301,13 @@ class JarvisWsGUI:
             return
         self._send("bdiUpdate", state)
 
-    def start_jarvis_message_streaming(self, conversation_id: str = None):
+    def start_mivis_message_streaming(self, conversation_id: str = None):
         if not hasattr(self, "_streaming_ids"):
             self._streaming_ids = {}
         msg_id = str(uuid.uuid4())[:8]
         self._streaming_ids[conversation_id] = msg_id
         self._streaming_id = msg_id   # 하위호환
-        self._send("startJarvisStreaming", msg_id, conversation_id)
+        self._send("startMivisStreaming", msg_id, conversation_id)
 
     def append_to_last_message(self, text: str, conversation_id: str = None):
         mid = getattr(self, "_streaming_ids", {}).get(conversation_id) or self._streaming_id
@@ -334,18 +334,18 @@ class JarvisWsGUI:
 
     def clear_conversation(self, conversation_id: str = None):
         self._send("clearConversation", conversation_id)
-        self.add_jarvis_message("대화가 초기화되었습니다. 무엇을 도와드릴까요?", conversation_id)
+        self.add_mivis_message("대화가 초기화되었습니다. 무엇을 도와드릴까요?", conversation_id)
 
     # ─── 창 제어 (Electron 이 창을 소유 — 통합은 phase 6) ──────────────────────
     def close(self):
         self._exit_requested = True
-        self._send("jarvisExit")     # 렌더러/메인이 Electron 종료 처리(phase 6)
+        self._send("mivisExit")     # 렌더러/메인이 Electron 종료 처리(phase 6)
 
     def hide_main(self):
-        self._send("jarvisHide")
+        self._send("mivisHide")
 
     def show_main(self):
-        self._send("jarvisShow")
+        self._send("mivisShow")
 
     # ─── 콜백 ──────────────────────────────────────────────────────────────────
     def register_callback(self, event: str, callback: Callable):
@@ -356,7 +356,7 @@ class JarvisWsGUI:
         try:
             self.root = tk.Tk()
             self.root.withdraw()
-            self.root.title("JARVIS Dialogs")
+            self.root.title("MIVIS Dialogs")
             self._poll_tk_queue()
             self._tk_root_ready.set()
             self.root.mainloop()

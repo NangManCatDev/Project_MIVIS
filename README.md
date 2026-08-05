@@ -1,6 +1,6 @@
-# JARVIS — AI 대화형 어시스턴트
+# MIVIS — AI 대화형 어시스턴트
 
-아이언맨의 JARVIS처럼 동작하는 LLM 기반 대화형 AI 어시스턴트입니다.
+아이언맨의 MIVIS처럼 동작하는 LLM 기반 대화형 AI 어시스턴트입니다.
 **음성 입력**, **채팅 입력**, 그리고 **능동적 대화(BDI 모델)** 를 지원합니다.
 
 ---
@@ -78,7 +78,7 @@ python build_exe.py
 ```
 
 빌드 결과물은 `dist/` 폴더에 생성됩니다:
-- `Javis.exe`: 메인 프로그램
+- `Mivis.exe`: 메인 프로그램
 
 ---
 
@@ -102,7 +102,7 @@ python build_exe.py
 └───────────────────────────────────────────────────────────────┘
 ```
 
-설계서: `JARVIS_UI_요구사항설계서.md`
+설계서: `MIVIS_UI_요구사항설계서.md`
 
 ### 세컨드 스크린 — 감시·제어 중심 (`main/static/second.html`)
 
@@ -127,7 +127,7 @@ python build_exe.py
 - 두 화면은 `main/static/tokens.css` 를 **함께 링크**해 색·형태 토큰을 공유한다 → `PALETTE.md`
 - 단축키: `L` 로그 · `D` 기기 · `P` 피벗 · `V` VRM · `/` 로그 검색
 
-설계서: `JARVIS_세컨드스크린_요구사항설계서.md`
+설계서: `MIVIS_세컨드스크린_요구사항설계서.md`
 
 > 세컨드 스크린은 2026-08-05 이전까지 PyQt5 앱(`visualize_screen/`)이었다. 지금은 Electron 창이
 > 그 자리를 대신하며 `run.py` 는 PyQt 쪽을 더 이상 기동하지 않는다. `visualize_screen/` 디렉터리는
@@ -261,7 +261,7 @@ GPT-SoVITS TTS를 사용하려면:
 
 | 파일 | 설명 |
 |------|------|
-| `default.txt` | 기본 JARVIS 프롬프트 (이름 기반 폴백) |
+| `default.txt` | 기본 MIVIS 프롬프트 (이름 기반 폴백) |
 | `bdi_template.txt` | BDI 래핑 템플릿 (직접 수정 가능) |
 
 > 캐릭터별 시스템 프롬프트 본문은 이제 `main/static/characters/<이름>/preset.json` 의 `systemPrompt` 필드에 인라인으로 둡니다(없으면 위 이름 기반 `.txt` 폴백).
@@ -286,8 +286,8 @@ BDI 디버그 창(`🧠 BDI 디버그`)에서 원본 프롬프트, 래핑된 프
 Project_Javis/
 ├── run.py                          # 메인 진입점 (Electron + BDI_edu 기동)
 ├── config.json                     # 설정 파일 (자동 생성)
-├── jarvis.log                      # 실행 로그
-├── jarvis_state.db                 # 대화 상태 SQLite DB
+├── mivis.log                       # 실행 로그
+│                                   # (상태 DB 는 레포가 아니라 %APPDATA%\MIVIS\state.db)
 │
 ├── electron_poc/                   # Electron 셸 (창 2개를 한 프로세스가 소유)
 │   ├── main.js                     # 창 생성 · 지표 단일 수집 · IPC 중계 · 백엔드 spawn
@@ -336,7 +336,7 @@ Project_Javis/
 
 ## 능동적 대화 파이프라인
 
-JARVIS는 사용자의 입력 없이도 스스로 발화를 결정하는 능동적 대화 구조를 가집니다.
+MIVIS는 사용자의 입력 없이도 스스로 발화를 결정하는 능동적 대화 구조를 가집니다.
 
 ```
 이벤트 발생
@@ -370,21 +370,21 @@ FollowupAnalyzer
 
 | 파일/도구 | 용도 |
 |----------|------|
-| `jarvis.log` | 전체 실행 로그 (INFO 레벨) |
-| `jarvis_state.db` | 대화 상태 SQLite DB (발화 이력, 세션 정보) |
+| `mivis.log` | 전체 실행 로그 (INFO 레벨) |
+| `%APPDATA%\MIVIS\state.db` | 대화 상태 SQLite DB (발화 이력·세션·사용 기록). 실행 형태와 무관한 고정 위치 — `main/state_paths.py` |
 | `🧠 BDI 디버그` 버튼 | BDI 프롬프트 래핑 상태 확인 |
 
 
 ## 라즈베리파이 배포 시 - 자원절약
 ```
-JARVIS_VISION_BACKEND=legacy python run.py
+MIVIS_VISION_BACKEND=legacy python run.py
 ```
-또는 RPi 의 ~/.bashrc / 서비스 unit 파일에 export JARVIS_VISION_BACKEND=legacy 한 줄 추가
+또는 RPi 의 ~/.bashrc / 서비스 unit 파일에 export MIVIS_VISION_BACKEND=legacy 한 줄 추가
 ---
 
 ## 최근 프로젝트 / 자주 연 항목 (FR-PNL-08 / FR-PNL-09)
 
-5열의 두 패널은 **백엔드 SQLite**(`main/usage_tracker.py`, `jarvis_state.db`)에 기록을 쌓는다.
+5열의 두 패널은 **백엔드 SQLite**(`main/usage_tracker.py`, `%APPDATA%\MIVIS\state.db`)에 기록을 쌓는다.
 localStorage 가 아닌 이유: 캐시를 지워도 남고, 세컨드 창에서도 읽을 수 있고, 무엇보다
 **LLM 이 '요즘 작업' 맥락으로 쓸 수 있다**(다음 턴 `system_suffix` 에 요약이 실린다).
 
@@ -429,7 +429,7 @@ Linux   : $XDG_DATA_HOME/MIVIS/state.db   (기본 ~/.local/share/MIVIS)
 ```
 
 환경변수 `MIVIS_STATE_DIR` 로 폴더를 통째로 덮어쓸 수 있다(테스트·포터블 실행용).
-결정 로직은 `main/state_paths.py`, 앱에서의 진입점은 `JarvisApp.state_db_path()` 다.
+결정 로직은 `main/state_paths.py`, 앱에서의 진입점은 `MivisApp.state_db_path()` 다.
 
 **왜 고정 위치인가.** 예전엔 `config.json` 옆이었는데, 그러면 실행 형태마다 위치가 달라진다
 (팩 미설치=레포 루트 / 팩 설치=`dist_tts/JavisTTS/` / 배포 exe=exe 폴더). 같은 사람이 팩을
@@ -450,8 +450,8 @@ Linux   : $XDG_DATA_HOME/MIVIS/state.db   (기본 ~/.local/share/MIVIS)
 |---|---|
 | 파일 패널이 이동한 폴더 | `#fs-path` 변화 (초기값도 1회) |
 | 콘솔 작업 디렉터리 | `#term-cwd` 변화 |
-| 에디터로 연 파일 | `fs_browser.js` → `jarvisNoteUsage('file', …)` |
-| 앱 실행 | `apps.js` → `jarvisNoteUsage('app', …)` |
+| 에디터로 연 파일 | `fs_browser.js` → `mivisNoteUsage('file', …)` |
+| 앱 실행 | `apps.js` → `mivisNoteUsage('app', …)` |
 | **AI 가 읽은 파일** | `agent_tools.read_file` (백엔드에서 직접) |
 
 첫 실행에 비지 않도록 `config.agent_fs.allowed_roots`(설정 → AI 파일 접근)로 시드한다.
@@ -519,7 +519,7 @@ cp -r visualize_screen/models/live2d/huohuo main/static/live2d/
 |---|---|
 | FR-STG-01 렌더링 | pixi-live2d-display(Cubism 4/5), 무대 캔버스 |
 | FR-STG-02 시선 추적 | 마우스 위치 → `model.focus()` |
-| FR-STG-04 립싱크 | 발화 중 `ParamMouthOpenY` 근사 구동. TTS 는 Python 이 재생해 렌더러에 PCM 이 없다 — RMS 소스가 생기면 `JarvisLive2D.setMouth(0~1)` 로 교체 |
+| FR-STG-04 립싱크 | 발화 중 `ParamMouthOpenY` 근사 구동. TTS 는 Python 이 재생해 렌더러에 PCM 이 없다 — RMS 소스가 생기면 `MivisLive2D.setMouth(0~1)` 로 교체 |
 | FR-STG-05 아이들 | 모델의 motion3 를 Idle 그룹으로 등록 + 눈깜빡임 파라미터 자동 주입 |
 | FR-STG-06 상태 | `body[data-state]` 관찰 (chat.js·shell.js 무수정) |
 
@@ -548,8 +548,8 @@ NFR-PRF-01 "Live2D 60fps 유지" vs NFR-MOT-04 "유휴 시 CPU 3% 초과 금지"
 진단이 필요하면(앱 안 콘솔 패널은 PowerShell 이다 — JS 는 DevTools `Ctrl+Shift+I`):
 
 ```js
-JarvisLive2D.active()            // 실제로 그려지고 있는가
-JarvisLive2D.reason()            // 아니라면 이유
-JarvisLive2D.expressions()       // 이 모델이 가진 표정 이름들
-JarvisLive2D.setExpression('sad')
+MivisLive2D.active()            // 실제로 그려지고 있는가
+MivisLive2D.reason()            // 아니라면 이유
+MivisLive2D.expressions()       // 이 모델이 가진 표정 이름들
+MivisLive2D.setExpression('sad')
 ```

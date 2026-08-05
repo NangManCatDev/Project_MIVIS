@@ -65,9 +65,9 @@ function connectWS() {
         }
         if (!d.fn) return;
         // 창 제어 신호는 메인 프로세스로
-        if (d.fn === 'jarvisExit') { ipcRenderer.send('jarvis-exit'); return; }
-        if (d.fn === 'jarvisHide') { ipcRenderer.send('jarvis-hide'); return; }
-        if (d.fn === 'jarvisShow') { ipcRenderer.send('jarvis-show'); return; }
+        if (d.fn === 'mivisExit') { ipcRenderer.send('mivis-exit'); return; }
+        if (d.fn === 'mivisHide') { ipcRenderer.send('mivis-hide'); return; }
+        if (d.fn === 'mivisShow') { ipcRenderer.send('mivis-show'); return; }
         if (d.fn === 'secondShow') { ipcRenderer.send('second:show'); return; }
         // 세컨드 스크린으로 캐릭터 상태를 중계 (IPC-02). 원래 dispatch 는 그대로 이어진다.
         relaySecond(d.fn, d.args || []);
@@ -86,7 +86,7 @@ function connectWS() {
           } catch (e) { reply(null, String(e)); }
           return;
         }
-        // 그 외는 렌더러 함수 호출 (addJarvisMessage 등)
+        // 그 외는 렌더러 함수 호출 (addMivisMessage 등)
         if (typeof window[d.fn] === 'function') window[d.fn].apply(window, d.args || []);
       } catch (e) { /* noop */ }
     };
@@ -118,7 +118,7 @@ function wsRequest(method, args) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 세컨드 스크린 중계 (JARVIS_세컨드스크린_요구사항설계서.md §5)
+// 세컨드 스크린 중계 (MIVIS_세컨드스크린_요구사항설계서.md §5)
 //
 // ws_gui.py 는 WS 연결을 하나만 보관한다(self._conn). 세컨드 창이 자기 WS 를 열면
 // 메인 창이 Py→JS 푸시를 잃는다. 그래서 세컨드가 필요한 Py 통신은 전부 이 창을 경유한다.
@@ -141,7 +141,7 @@ function relaySecond(fn, args) {
     case 'setListening':
       toSecond({ type: 'state', state: args[0] ? 'listening' : 'idle' });
       break;
-    case 'startJarvisStreaming':
+    case 'startMivisStreaming':
       toSecond({ type: 'state', state: 'thinking' });
       break;
     case 'appendToStreaming':
@@ -150,8 +150,8 @@ function relaySecond(fn, args) {
     case 'finishStreaming':
       toSecond({ type: 'state', state: 'idle' });
       break;
-    case 'addJarvisMessage':
-    case 'addJarvisMessageInstant': {
+    case 'addMivisMessage':
+    case 'addMivisMessageInstant': {
       if (sendAt) { latencyMs = Date.now() - sendAt; sendAt = 0; }
       // 답변에 실려 오는 [emotion:xxx] 로 세컨드 슬롯 표정도 같이 바꾼다(자막에선 제거).
       var raw = String(args[0] == null ? '' : args[0]);

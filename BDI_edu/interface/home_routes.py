@@ -243,10 +243,10 @@ h1 {{ margin-top:0; }}
 .toast.show {{ opacity:1; }}
 </style>
 <!-- visualize_screen 디자인 언어 적용 (override layer) -->
-<link rel="stylesheet" href="/static/jarvis-theme.css">
+<link rel="stylesheet" href="/static/mivis-theme.css">
 <!-- 헤더 제외 본문은 라이트(회색-흰색) 톤으로 (PDF 학습/튜터 채팅과 동일) -->
 <link rel="stylesheet" href="/static/light-theme.css">
-<!-- 헤더(.topbar)를 튜터 채팅과 동일하게 통일 (jarvis 뒤에 로드) -->
+<!-- 헤더(.topbar)를 튜터 채팅과 동일하게 통일 (mivis 뒤에 로드) -->
 <link rel="stylesheet" href="/static/topbar-unify.css">
 </head>
 <body>

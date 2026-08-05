@@ -7,7 +7,7 @@ from tkinter import ttk, scrolledtext
 from typing import Optional, Dict, Any, Callable
 from .prompt_manager import PromptManager
 
-# JARVIS 색상 팔레트
+# MIVIS 색상 팔레트
 COLORS = {
     'bg_dark': '#0a0a0a',
     'bg_panel': '#1a1a2e',
@@ -57,7 +57,7 @@ class BDIDebugWindow:
             else:
                 self.root = tk.Tk()
             
-            self.root.title("JARVIS - BDI 디버그 창")
+            self.root.title("MIVIS - BDI 디버그 창")
             
             # 윈도우 크기 설정
             width = 1400
@@ -93,12 +93,12 @@ class BDIDebugWindow:
         style.theme_use('clam')
         
         # 버튼 스타일
-        style.configure('Jarvis.TButton',
+        style.configure('Mivis.TButton',
                        background=COLORS['bg_accent'],
                        foreground=COLORS['neon_blue'],
                        borderwidth=0,
                        focuscolor='none')
-        style.map('Jarvis.TButton',
+        style.map('Mivis.TButton',
                  background=[('active', COLORS['bg_panel'])])
     
     def create_main_window(self) -> bool:

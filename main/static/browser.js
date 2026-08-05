@@ -1,5 +1,5 @@
 /**
- * JARVIS — 인앱 브라우저 탭 (Electron `<webview>` 백엔드)
+ * MIVIS — 인앱 브라우저 탭 (Electron `<webview>` 백엔드)
  *
  * 중앙 #shell-tabs 탭 시스템(fs_browser.js)을 재사용한다. 브라우저 탭 = 툴바(주소창/
  * 뒤로·앞으로·새로고침) + 진짜 `<webview>` 요소. Electron 의 풀 크로미움이라 유튜브 등
@@ -60,7 +60,7 @@
         wv.className = 'browser-webview';
         wv.setAttribute('src', url);
         wv.setAttribute('allowpopups', '');
-        wv.setAttribute('partition', 'persist:jarvis-browser');   // 로그인/세션 영구 유지(재시작 후에도)
+        wv.setAttribute('partition', 'persist:mivis-browser');   // 로그인/세션 영구 유지(재시작 후에도)
 
         pane.appendChild(bar);
         pane.appendChild(wv);

@@ -1,7 +1,7 @@
 {
-  "name": "jarvis-electron",
+  "name": "mivis-electron",
   "version": "1.0.0",
-  "description": "JARVIS — Electron 메인 UI (Python 백엔드 동봉 배포)",
+  "description": "MIVIS — Electron 메인 UI (Python 백엔드 동봉 배포)",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -15,8 +15,8 @@
     "systeminformation": "^5.31.6"
   },
   "build": {
-    "appId": "com.jarvis.app",
-    "productName": "Javis",
+    "appId": "com.mivis.app",
+    "productName": "MIVIS",
     "directories": {
       "output": "../dist_electron"
     },
@@ -32,8 +32,8 @@
     ],
     "extraResources": [
       {
-        "from": "../dist/JarvisBackend",
-        "to": "backend/JarvisBackend"
+        "from": "../dist/MivisBackend",
+        "to": "backend/MivisBackend"
       }
     ],
     "asar": true,

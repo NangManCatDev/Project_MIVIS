@@ -1,5 +1,5 @@
 /**
- * JARVIS — 터미널 Tab 자동완성 (공용)
+ * MIVIS — 터미널 Tab 자동완성 (공용)
  *
  * <input> 에서 Tab 을 누르면 (1) 브라우저 기본 동작(포커스 이동 = 레이아웃 전환)을 막고
  * (2) PowerShell CommandCompletion 으로 실제 자동완성을 수행한다.
@@ -37,7 +37,7 @@
      * opts.getCwd()        : 현재 작업 디렉터리 (완성 기준)
      * opts.writeOut(t, c)  : 후보 목록을 터미널 출력에 미리보기로 찍는 콜백 (선택)
      */
-    window.jarvisAttachComplete = function (input, opts) {
+    window.mivisAttachComplete = function (input, opts) {
         opts = opts || {};
         var busy = false;
 

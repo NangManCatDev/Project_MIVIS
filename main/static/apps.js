@@ -1,7 +1,7 @@
 /**
- * JARVIS — 빠른 도구 (FR-PNL-07)
+ * MIVIS — 빠른 도구 (FR-PNL-07)
  *
- * 버튼은 아래 JARVIS_APPS 배열로 관리됩니다. 앱을 추가하려면:
+ * 버튼은 아래 MIVIS_APPS 배열로 관리됩니다. 앱을 추가하려면:
  *   1) 이 배열에 { id, label, icon, tone } 한 줄 추가 (icon 은 아래 APP_ICON 키)
  *   2) 외부 실행이라면 백엔드 main/webview_gui.py 의 _APPS 에 같은 id 로 실행 경로 추가
  *
@@ -10,8 +10,8 @@
 'use strict';
 
 // 라인아트 아이콘 — shell.js / fs_browser.js 와 같은 계열(stroke 1.7, 24 그리드).
-window.JARVIS_ICONS = window.JARVIS_ICONS || {};
-window.JARVIS_ICONS.apps = {
+window.MIVIS_ICONS = window.MIVIS_ICONS || {};
+window.MIVIS_ICONS.apps = {
     globe:   '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/>',
     term:    '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
     chat:    '<path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-5.6A8 8 0 0 1 13 4a8 8 0 0 1 8 8Z"/>',
@@ -24,7 +24,7 @@ window.JARVIS_ICONS.apps = {
 // type:'browser' → 인앱 브라우저 탭(<webview>). type:'terminal' → 인앱 터미널 탭.
 // type:'action' → 내부 동작(window[action]() 호출, 외부 실행 아님). 그 외 → 외부 앱 실행(open_app).
 // tone: 타일 아이콘 색 — 파스텔 6색 중 하나 (NFR-VIS-02 패널별 고유 색).
-window.JARVIS_APPS = [
+window.MIVIS_APPS = [
     { id: 'chrome', label: 'Chrome', icon: 'globe', tone: 'sky', type: 'browser', url: 'https://www.google.com' },
     { id: 'terminal', label: '터미널', icon: 'term', tone: 'mint', type: 'terminal' },
     // Discord 웹앱 — 인앱 브라우저 탭(persist 세션이라 로그인 유지). 데스크톱 앱 대신 웹 클라이언트.
@@ -42,7 +42,7 @@ window.JARVIS_APPS = [
     function api() { return (window.pywebview && window.pywebview.api) || null; }
 
     function iconSvg(key) {
-        var set = window.JARVIS_ICONS.apps;
+        var set = window.MIVIS_ICONS.apps;
         var path = set[key] || set.app;
         return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" ' +
                'stroke-linecap="round" stroke-linejoin="round">' + path + '</svg>';
@@ -52,7 +52,7 @@ window.JARVIS_APPS = [
         var grid = document.getElementById('app-launcher');
         if (!grid) return;
         grid.textContent = '';
-        (window.JARVIS_APPS || []).forEach(function (app) {
+        (window.MIVIS_APPS || []).forEach(function (app) {
             var t = document.createElement('button');
             t.type = 'button';
             t.className = 'app-tile';
@@ -75,7 +75,7 @@ window.JARVIS_APPS = [
     }
 
     function appById(id) {
-        var list = window.JARVIS_APPS || [];
+        var list = window.MIVIS_APPS || [];
         for (var i = 0; i < list.length; i++) { if (list[i].id === id) return list[i]; }
         return null;
     }
@@ -84,7 +84,7 @@ window.JARVIS_APPS = [
         var a = api();
         var app = appById(id);
         // 사용 기록(FR-PNL-09) — 앱 실행도 '자주 연 항목'이다.
-        if (window.jarvisNoteUsage) window.jarvisNoteUsage('app', id, (app && app.label) || id);
+        if (window.mivisNoteUsage) window.mivisNoteUsage('app', id, (app && app.label) || id);
 
         // 내부 동작 → 외부 실행이 아니라 지정된 window 함수 호출(예: 설정 탭 열기 handleSettings)
         if (app && app.type === 'action') {

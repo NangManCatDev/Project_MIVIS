@@ -1,5 +1,5 @@
 """
-JARVIS WebView GUI - 카카오톡 스타일 대화형 인터페이스
+MIVIS WebView GUI - 카카오톡 스타일 대화형 인터페이스
 pywebview 기반 HTML/CSS/JS 채팅 UI
 """
 import json
@@ -29,7 +29,7 @@ _TERM_SENTINEL = "<<<JVCWD>>>"                       # 실행 후 현재 디렉�
 PROJECT_ROOT = Path(__file__).resolve().parent.parent   # 콘솔 시작 디렉터리(프로젝트 루트)
 
 # SYSTEM 패널 하단 APPS 런처에서 띄울 외부 앱 — id → 후보 실행 경로(있는 첫 경로 실행).
-# ▶ 앱 추가: 여기 한 줄 + static/apps.js 의 JARVIS_APPS 에 한 줄.
+# ▶ 앱 추가: 여기 한 줄 + static/apps.js 의 MIVIS_APPS 에 한 줄.
 # (현재는 외부 앱 실행. Qt 이식 후엔 인앱 브라우저 탭 열기로 전환 예정)
 _APPS = {
     "chrome": [
@@ -69,7 +69,7 @@ def _resolve_target_screen(idx):
 class JsApi:
     """JavaScript → Python 브리지 클래스"""
 
-    def __init__(self, gui: 'JarvisWebGUI'):
+    def __init__(self, gui: 'MivisWebGUI'):
         self._gui = gui
 
     def on_ready(self):
@@ -379,7 +379,7 @@ class JsApi:
             return {"ok": False, "error": str(e)}
 
     def tts_set_pack(self, pack_dir: str = "") -> dict:
-        """지정한 TTS 팩(JavisTTS) 폴더를 검증 후 config 에 기록."""
+        """지정한 TTS 팩(MivisTTS) 폴더를 검증 후 config 에 기록."""
         try:
             cb = self._gui.callbacks.get("tts_set_pack")
             return cb(pack_dir) if cb else {"ok": False, "error": "콜백 없음"}
@@ -398,7 +398,7 @@ class JsApi:
 
     # ─── 캐릭터 생성 탭 브리지 ──────────────────────────────────────────────────
     # 생성/편집 마법사. 검증·이미지/오디오 임포트·preset 저장은 CharacterManager 직접 호출,
-    # 활성화만 콜백(JarvisApp 의 _apply_character_to_config 필요).
+    # 활성화만 콜백(MivisApp 의 _apply_character_to_config 필요).
     def char_create_validate(self, name: str) -> dict:
         try:
             from .character_manager import CharacterManager, validate_char_name
@@ -492,7 +492,7 @@ class JsApi:
             return {"ok": False, "error": str(e)}
 
     def on_exit(self):
-        """EXIT 버튼 — JARVIS 전체 종료 요청"""
+        """EXIT 버튼 — MIVIS 전체 종료 요청"""
         cb = self._gui.callbacks.get("request_exit")
         if cb:
             threading.Thread(target=cb, daemon=True).start()
@@ -503,7 +503,7 @@ class JsApi:
         if cb:
             threading.Thread(target=cb, daemon=True).start()
 
-    # ─── 세컨드 스크린 (JARVIS_세컨드스크린_요구사항설계서.md) ─────────────────
+    # ─── 세컨드 스크린 (MIVIS_세컨드스크린_요구사항설계서.md) ─────────────────
     # 세컨드 창은 자체 WS 를 열지 않는다(ws_gui 가 연결을 하나만 보관). 메인 창의 WS 를
     # 빌려 여기로 들어온다: second(renderer) → main.js → 메인 renderer → WS → JsApi.
 
@@ -812,9 +812,9 @@ class JsApi:
             return {"ok": False, "error": str(e)}
 
 
-class JarvisWebGUI:
+class MivisWebGUI:
     """
-    JARVIS 메인 GUI - pywebview 기반 카카오톡 스타일 채팅 UI.
+    MIVIS 메인 GUI - pywebview 기반 카카오톡 스타일 채팅 UI.
     """
 
     def __init__(self, config: Optional[Dict[str, Any]] = None,
@@ -875,7 +875,7 @@ class JarvisWebGUI:
             # 키오스크 모드 — 시작 즉시 풀스크린 (Second UI 와 동일). 라즈베리파이 배포용.
             # width/height/min_size 는 풀스크린에서는 무시되나, 비-풀스크린 폴백을 위해 유지.
             create_kwargs: Dict[str, Any] = dict(
-                title="JARVIS - Just A Rather Very Intelligent System",
+                title="MIVIS - Just A Rather Very Intelligent System",
                 url=html_path,
                 js_api=js_api,
                 width=width,
@@ -987,7 +987,7 @@ class JarvisWebGUI:
             # Tk root를 이 스레드(데몬 스레드)에서 직접 생성
             self.root = tk.Tk()
             self.root.withdraw()
-            self.root.title("JARVIS Dialogs")
+            self.root.title("MIVIS Dialogs")
             self.root.protocol("WM_DELETE_WINDOW", self.close)
 
             # 큐 폴링 시작 후 준비 신호
@@ -1085,16 +1085,16 @@ class JarvisWebGUI:
         """사용자 메시지 추가(세션 cid 지정 시 그 pane 으로 라우팅, 없으면 활성)"""
         self._call_js(f"addUserMessage({_js_str(message)}, null, {_js_str(conversation_id)})")
 
-    def add_jarvis_message(self, message: str, conversation_id: str = None):
-        """JARVIS 메시지 추가"""
-        self._call_js(f"addJarvisMessage({_js_str(message)}, null, {_js_str(conversation_id)})")
+    def add_mivis_message(self, message: str, conversation_id: str = None):
+        """MIVIS 메시지 추가"""
+        self._call_js(f"addMivisMessage({_js_str(message)}, null, {_js_str(conversation_id)})")
 
     # ─── 대화 복원(직전 세션) — 타이핑 없이 즉시 렌더 + 흐린 표시 ──────────────
     def add_user_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
         self._call_js(f"addUserMessageInstant({_js_str(message)}, {_js_str(timestamp)}, {_js_str(conversation_id)})")
 
-    def add_jarvis_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
-        self._call_js(f"addJarvisMessageInstant({_js_str(message)}, {_js_str(timestamp)}, {_js_str(conversation_id)})")
+    def add_mivis_message_instant(self, message: str, timestamp: str = "", conversation_id: str = None):
+        self._call_js(f"addMivisMessageInstant({_js_str(message)}, {_js_str(timestamp)}, {_js_str(conversation_id)})")
 
     def add_history_divider(self, label: str = "", conversation_id: str = None):
         self._call_js(f"addHistoryDivider({_js_str(label)}, {_js_str(conversation_id)})")
@@ -1119,7 +1119,7 @@ class JarvisWebGUI:
 
     def push_js(self, fn: str, *args):
         """임의의 JS 전역 함수(window[fn])를 인자와 함께 호출(Py→JS 단방향 푸시).
-        ws_gui.JarvisWsGUI.push_js 와 동일 시그니처 — 학습 진행 이벤트 등 공용 푸시용.
+        ws_gui.MivisWsGUI.push_js 와 동일 시그니처 — 학습 진행 이벤트 등 공용 푸시용.
         (allowlist 불필요: 렌더러에 window[fn] 핸들러만 있으면 됨. 선례 bdiUpdate.)"""
         try:
             argstr = ", ".join(json.dumps(a, ensure_ascii=False) for a in args)
@@ -1128,14 +1128,14 @@ class JarvisWebGUI:
             return
         self._call_js(f"{fn}({argstr})")
 
-    def start_jarvis_message_streaming(self, conversation_id: str = None):
-        """스트리밍 JARVIS 메시지 시작(세션별 streaming id)"""
+    def start_mivis_message_streaming(self, conversation_id: str = None):
+        """스트리밍 MIVIS 메시지 시작(세션별 streaming id)"""
         if not hasattr(self, "_streaming_ids"):
             self._streaming_ids = {}
         msg_id = str(uuid.uuid4())[:8]
         self._streaming_ids[conversation_id] = msg_id
         self._streaming_id = msg_id   # 하위호환(단일 세션 폴백)
-        self._call_js(f"startJarvisStreaming({_js_str(msg_id)}, {_js_str(conversation_id)})")
+        self._call_js(f"startMivisStreaming({_js_str(msg_id)}, {_js_str(conversation_id)})")
 
     def append_to_last_message(self, text: str, conversation_id: str = None):
         """스트리밍 청크 추가"""
@@ -1172,7 +1172,7 @@ class JarvisWebGUI:
         """해당(없으면 활성) 세션 대화 초기화"""
         self._call_js(f"clearConversation({_js_str(conversation_id)})")
         # 초기화 안내 메시지(그 세션에)
-        self.add_jarvis_message("대화가 초기화되었습니다. 무엇을 도와드릴까요?", conversation_id)
+        self.add_mivis_message("대화가 초기화되었습니다. 무엇을 도와드릴까요?", conversation_id)
 
     # ─── 콜백 등록 ────────────────────────────────────────────────────────────
 

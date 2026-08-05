@@ -7,6 +7,48 @@ const os = require('os');
 const { execFile, spawn } = require('child_process');
 const si = require('systeminformation');
 
+// ── 앱 신원 · userData 위치 (앱 이름 JARVIS → MIVIS) ──────────────────────
+// Electron 은 userData 폴더 이름을 package.json 의 name/productName 에서 만든다. 이름만
+// 바꾸면 폴더가 통째로 새로 생겨 **localStorage(독 배치·핀·열린 탭·즐겨찾기)와 인앱 브라우저
+// 로그인 세션(Partitions/)이 전부 사라진 것처럼** 보인다. 그래서 두 가지를 직접 한다.
+//
+//  1) 경로를 이름에 맡기지 않고 %APPDATA%/MIVIS/electron 으로 고정한다.
+//     - dev(name)와 packaged(productName)가 서로 다른 폴더를 쓰던 문제도 같이 사라진다.
+//     - 상태 DB(%APPDATA%/MIVIS/state.db, main/state_paths.py)와 한 지붕 아래 모이되,
+//       Chromium 이 관리하는 파일들과는 하위 폴더로 분리한다(같은 층에 두면 위험).
+//  2) 옛 폴더가 있고 새 폴더가 비어 있으면 **상태만** 한 번 옮긴다. 캐시류는 다시 만들어지므로
+//     복사하지 않는다(294MB 중 ~140MB 만 이동).
+const APP_STATE_DIR = path.join(app.getPath('appData'), 'MIVIS');
+const USER_DATA = path.join(APP_STATE_DIR, 'electron');
+// 상태가 든 항목만. 나머지(Cache·Code Cache·GPUCache·Service Worker·Dictionaries·DIPS…)는
+// 재생성되므로 옮기지 않는다.
+const _MIGRATE_ENTRIES = [
+  'Local Storage', 'Session Storage', 'IndexedDB', 'Partitions',
+  'Preferences', 'Local State', 'Network', 'second-window.json',
+];
+function _migrateUserData() {
+  try {
+    if (fs.existsSync(path.join(USER_DATA, 'Local Storage'))) return;   // 이미 옮겼다
+    const legacy = ['jarvis-electron', 'jarvis-electron-poc', 'Jarvis', 'Javis']
+      .map((n) => path.join(app.getPath('appData'), n))
+      .find((d) => fs.existsSync(path.join(d, 'Local Storage')));
+    if (!legacy) return;
+    fs.mkdirSync(USER_DATA, { recursive: true });
+    let moved = 0;
+    for (const name of _MIGRATE_ENTRIES) {
+      const src = path.join(legacy, name);
+      if (!fs.existsSync(src)) continue;
+      try { fs.cpSync(src, path.join(USER_DATA, name), { recursive: true }); moved++; }
+      catch (e) { console.warn('[userData] 이전 실패:', name, e.message); }
+    }
+    // 옛 폴더는 지우지 않는다 — 이전이 잘못돼도 사용자가 되돌릴 수 있게 남긴다.
+    console.log(`[userData] ${legacy} → ${USER_DATA} (${moved}개 항목 이전, 캐시 제외)`);
+  } catch (e) { console.warn('[userData] 이전 건너뜀:', e.message); }
+}
+app.setName('MIVIS');
+_migrateUserData();
+app.setPath('userData', USER_DATA);
+
 function primaryIPv4() {
   const ifs = os.networkInterfaces();
   for (const name of Object.keys(ifs)) {
@@ -20,26 +62,26 @@ function primaryIPv4() {
 const PROBE = process.argv.includes('--probe');
 const WINDOWED = PROBE || process.argv.includes('--windowed');   // 그 외엔 풀스크린(키오스크)
 
-// ── 세컨드 스크린 (JARVIS_세컨드스크린_요구사항설계서.md) ──
+// ── 세컨드 스크린 (MIVIS_세컨드스크린_요구사항설계서.md) ──
 // 기존 PyQt5 보조 UI(visualize_screen)를 대체하는 별도 BrowserWindow.
 //   --no-second   : 세컨드 창을 띄우지 않음
 //   --second-only : 세컨드 창만 띄움(단독 검수 — D-5 단독 실행 허용)
 const NO_SECOND = PROBE || process.argv.includes('--no-second');
 const SECOND_ONLY = process.argv.includes('--second-only');
 // 디스플레이 인덱스: run.py 가 config.json(ui.second_display)을 읽어 환경변수로 넘긴다.
-const MAIN_DISPLAY = parseInt(process.env.JARVIS_MAIN_DISPLAY || '0', 10) || 0;
-const SECOND_DISPLAY = parseInt(process.env.JARVIS_SECOND_DISPLAY || '1', 10) || 1;
+const MAIN_DISPLAY = parseInt(process.env.MIVIS_MAIN_DISPLAY || '0', 10) || 0;
+const SECOND_DISPLAY = parseInt(process.env.MIVIS_SECOND_DISPLAY || '1', 10) || 1;
 // 모니터가 하나뿐이면 두 창을 동시에 풀스크린으로 띄울 수 없다. run.py 가
-// JARVIS_DISPLAY_MODE=single 을 넘겨주면 세컨드를 **숨긴 채** 만들고 토글로만 전환한다
+// MIVIS_DISPLAY_MODE=single 을 넘겨주면 세컨드를 **숨긴 채** 만들고 토글로만 전환한다
 // (구 PyQt 대시보드의 싱글모니터 동작을 그대로 이어받는다).
-const SINGLE_MODE = (process.env.JARVIS_DISPLAY_MODE || '').trim().toLowerCase() === 'single';
+const SINGLE_MODE = (process.env.MIVIS_DISPLAY_MODE || '').trim().toLowerCase() === 'single';
 
 // ── dev / packaged 경로 분기 ──────────────────────────────────────────────
 // dev: electron_poc/ 에서 실행, REPO = 프로젝트 루트(__dirname/..). static/config 는 REPO 기준.
 // packaged: electron-builder 가 main.js·preload·static 을 app(asar) 에, Python 백엔드를
-//   extraResources(resources/backend/JarvisBackend/) 에 동봉.
+//   extraResources(resources/backend/MivisBackend/) 에 동봉.
 //   - STATIC: 동봉된 static (files 에 ../main/static 을 main/static 으로 넣음 → __dirname/main/static)
-//   - 백엔드: resources/backend/JarvisBackend/JarvisBackend.exe (spawn)
+//   - 백엔드: resources/backend/MivisBackend/MivisBackend.exe (spawn)
 //   - config.json: 백엔드 exe 폴더(backend dir)에서 backend.py 가 로드 → 그쪽 기준.
 //
 // 주의: app.isPackaged 는 모듈 로드 시점에 쓰지 않는다 — run.py 가 ELECTRON_RUN_AS_NODE
@@ -48,7 +90,7 @@ const SINGLE_MODE = (process.env.JARVIS_DISPLAY_MODE || '').trim().toLowerCase()
 // packaged 를 판별한다(패키징되면 main.js 는 .../resources/app.asar/ 안에서 로드됨).
 const PACKAGED = __dirname.includes('app.asar') || /[\\/]resources[\\/]app([\\/]|$)/.test(__dirname);
 const BACKEND_DIR = PACKAGED
-  ? path.join(process.resourcesPath, 'backend', 'JarvisBackend')
+  ? path.join(process.resourcesPath, 'backend', 'MivisBackend')
   : __dirname;   // dev: backend.py 가 electron_poc/ 에 있음
 const REPO = PACKAGED ? BACKEND_DIR : path.resolve(__dirname, '..');
 const STATIC = PACKAGED ? path.join(__dirname, 'main', 'static')
@@ -58,10 +100,14 @@ const WS_PORT = 8137;
 const FS_MAX_EDIT_BYTES = 10 * 1024 * 1024;   // 편집기로 열 수 있는 최대 파일 크기(10MB)
 
 // ── TTS 팩(고품질 음성) 감지 ──────────────────────────────────────────────
-// 팩 = backend.py 를 돌릴 수 있는 완전한 Python 환경(JavisTTS/: python/ + GPT-SoVITS +
+// 팩 = backend.py 를 돌릴 수 있는 완전한 Python 환경(MivisTTS/: python/ + GPT-SoVITS +
 // TTS_Models + main + backend.py). 있으면 그 python 으로 backend 를 실행해 GPT-SoVITS TTS 가
-// 동작한다. 위치 우선순위: config.tts.pack_dir → 기본위치(packaged: resources/tts/JavisTTS,
-// dev: REPO/dist_tts/JavisTTS). 없으면 경량 backend(pyttsx3)로 폴백.
+// 동작한다. 위치 우선순위: config.tts.pack_dir → 기본위치(packaged: resources/tts/MivisTTS,
+// dev: REPO/dist_tts/MivisTTS). 없으면 경량 backend(pyttsx3)로 폴백.
+//
+// 앱 이름이 JARVIS→MIVIS 로 바뀌기 전에 받은 팩은 폴더명이 'JavisTTS' 다. 팩은 수 GB 라
+// 사용자에게 다시 받게 할 수 없으므로 옛 이름도 계속 후보로 둔다(새 이름 우선).
+const PACK_NAMES = ['MivisTTS', 'JavisTTS'];
 function _readConfig() {
   // config.json 위치: packaged=BACKEND_DIR, dev=REPO. 둘 다 시도.
   for (const base of [BACKEND_DIR, REPO]) {
@@ -77,8 +123,10 @@ function findTtsPack() {
   const candidates = [];
   const userDir = cfg && cfg.tts && cfg.tts.pack_dir;
   if (userDir) candidates.push(userDir);   // 사용자가 설정에서 지정한 경로 우선
-  candidates.push(PACKAGED ? path.join(process.resourcesPath, 'tts', 'JavisTTS')
-                           : path.join(REPO, 'dist_tts', 'JavisTTS'));
+  for (const name of PACK_NAMES) {
+    candidates.push(PACKAGED ? path.join(process.resourcesPath, 'tts', name)
+                             : path.join(REPO, 'dist_tts', name));
+  }
   for (const dir of candidates) {
     if (!dir) continue;
     // venv python 은 Scripts/python.exe(표준). 혹시 모를 임베디드 배치 대비 루트도 폴백.
@@ -138,7 +186,7 @@ function startBackend() {
       pyProc = spawn(pack.py, [pack.backend, String(WS_PORT)], { cwd: pack.dir, env });
     } else if (PACKAGED) {
       // 배포(팩 없음): 동봉된 경량 PyInstaller 백엔드 exe(pyttsx3). cwd=exe 폴더.
-      const exe = path.join(BACKEND_DIR, 'JarvisBackend.exe');
+      const exe = path.join(BACKEND_DIR, 'MivisBackend.exe');
       console.log('[py] launching backend exe:', exe);
       pyProc = spawn(exe, [String(WS_PORT)], { cwd: BACKEND_DIR, env });
     } else {
@@ -157,7 +205,7 @@ app.on('render-process-gone', (e, wc, d) => console.error('[render-process-gone]
 app.on('child-process-gone', (e, d) => console.error('[child-process-gone]', d));
 
 // webview 안의 사이트가 window.open / target=_blank / 팝업으로 '새 최상위 창'을 열어
-// JARVIS UI 전체를 덮어버리는 것을 막는다. 새 창은 항상 거부하고, 진짜 http(s) URL 이면
+// MIVIS UI 전체를 덮어버리는 것을 막는다. 새 창은 항상 거부하고, 진짜 http(s) URL 이면
 // 같은 webview 안에서 이동시킨다(탭 밖으로 튀어나오지 않게). webview 타입에만 적용.
 app.on('web-contents-created', (event, contents) => {
   try {
@@ -242,7 +290,7 @@ function createWindow() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 세컨드 스크린 창 (JARVIS_세컨드스크린_요구사항설계서.md)
+// 세컨드 스크린 창 (MIVIS_세컨드스크린_요구사항설계서.md)
 // ════════════════════════════════════════════════════════════════════════════
 
 function createSecondWindow() {
@@ -262,7 +310,7 @@ function createSecondWindow() {
     width: usable ? saved.width : area.width,
     height: usable ? saved.height : area.height,
     backgroundColor: '#12100F',   // tokens.css --bg
-    title: 'JARVIS — 세컨드 스크린',
+    title: 'MIVIS — 세컨드 스크린',
     fullscreen: !WINDOWED && !usable && !SINGLE_MODE,
     autoHideMenuBar: true,
     show: !SINGLE_MODE,           // 싱글모니터: 숨긴 채 준비 → 토글로만 등장
@@ -676,17 +724,17 @@ ipcMain.handle('api:term_complete', (e, line, cwd) => new Promise((resolve) => {
     });
 }));
 
-// 렌더러(WS의 jarvisExit/Hide/Show) → 창 제어
-ipcMain.on('jarvis-exit', () => { stopBackend(); app.quit(); });
-ipcMain.on('jarvis-hide', () => { if (mainWin) mainWin.minimize(); });
-ipcMain.on('jarvis-show', () => { if (mainWin) { mainWin.restore(); mainWin.show(); } });
+// 렌더러(WS의 mivisExit/Hide/Show) → 창 제어
+ipcMain.on('mivis-exit', () => { stopBackend(); app.quit(); });
+ipcMain.on('mivis-hide', () => { if (mainWin) mainWin.minimize(); });
+ipcMain.on('mivis-show', () => { if (mainWin) { mainWin.restore(); mainWin.show(); } });
 
 app.whenReady().then(() => {
   // 임베드 표시(Electron/앱 토큰)를 UA 에서 제거 → 구글 로그인 등 호환성↑ (순수 Chrome UA 처럼)
   try {
     app.userAgentFallback = app.userAgentFallback
       .replace(/ Electron\/[\d.]+/, '')
-      .replace(/ jarvis-electron-poc\/[\d.]+/i, '');
+      .replace(/ mivis-electron-poc\/[\d.]+/i, '');
   } catch (e) { /* noop */ }
   loadSecondState();
   // --second-only 는 세컨드 렌더러만 확인하는 모드다. Python 백엔드(:8137)를 띄우면

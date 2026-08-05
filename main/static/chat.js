@@ -1,5 +1,5 @@
 /**
- * JARVIS Chat UI - Frontend Logic
+ * MIVIS Chat UI - Frontend Logic
  * - KakaoTalk style bubble messages
  * - HTML/Markdown rendering
  * - Streaming support
@@ -350,9 +350,9 @@ function getTimestamp() {
 function createMessageRow(role, htmlContent, ts) {
     var isUser = (role === 'user');
     var row = document.createElement('div');
-    row.className = 'message-row ' + (isUser ? 'user-row' : 'jarvis-row');
+    row.className = 'message-row ' + (isUser ? 'user-row' : 'mivis-row');
 
-    // 사용자만 좌/우 아바타. JARVIS 는 버블 내부 헤더(얼굴+이름+상태)로 대체.
+    // 사용자만 좌/우 아바타. MIVIS 는 버블 내부 헤더(얼굴+이름+상태)로 대체.
     if (isUser) {
         var avatar = document.createElement('div');
         avatar.className = 'avatar';
@@ -365,7 +365,7 @@ function createMessageRow(role, htmlContent, ts) {
     wrap.className = 'bubble-wrap';
 
     var bubble = document.createElement('div');
-    bubble.className = 'bubble ' + (isUser ? 'user-bubble' : 'jarvis-bubble');
+    bubble.className = 'bubble ' + (isUser ? 'user-bubble' : 'mivis-bubble');
 
     var timestamp = document.createElement('div');
     timestamp.className = 'timestamp';
@@ -379,7 +379,7 @@ function createMessageRow(role, htmlContent, ts) {
             ? DOMPurify.sanitize(htmlContent)
             : escapeHtml(htmlContent);
     } else {
-        // JARVIS 버블 = 캐릭터 대사창: SF 프레임 + 헤더(얼굴/이름/상태/파형) + 본문 + '더 읽기' 노치
+        // MIVIS 버블 = 캐릭터 대사창: SF 프레임 + 헤더(얼굴/이름/상태/파형) + 본문 + '더 읽기' 노치
         bubble.classList.add('vn-panel');
         var charName = vn.charName || 'YUUKA';
         bubble.innerHTML =
@@ -424,17 +424,17 @@ function scrollToBottom() {
 }
 
 // ═══════════════ 말풍선 채팅 + 캐릭터 무대 (BlueArchive) ═══════════════
-// Python → JS 계약(addUserMessage/addJarvisMessage/스트리밍)은 그대로 두고,
-// 출력을 "왼쪽 말풍선 채팅 + 우측 캐릭터"로 바꾼다. JARVIS 응답은 한 버블에
+// Python → JS 계약(addUserMessage/addMivisMessage/스트리밍)은 그대로 두고,
+// 출력을 "왼쪽 말풍선 채팅 + 우측 캐릭터"로 바꾼다. MIVIS 응답은 한 버블에
 // 전체를 담고, 길어지면 버블이 상한 높이까지 늘어난 뒤 내부 스크롤(CSS)한다.
 
 var vn = {
-    name: 'JARVIS',          // 로그용 화자명
+    name: 'MIVIS',          // 로그용 화자명
     charName: 'YUUKA',       // 대사창 헤더에 표시할 캐릭터명(displayName)
     charDir: 'characters/Yuuka',  // 이미지 베이스 경로(static 기준 상대). setCharacter 가 교체.
     emotions: ['neutral','calm','talk','happy','smug','surprised','flustered','unamused','sad'],
     speed: 22,               // 타자기 글자당 ms (작을수록 빠름)
-    active: null,            // 현재 타이핑 중인 JARVIS 버블 컨트롤러
+    active: null,            // 현재 타이핑 중인 MIVIS 버블 컨트롤러
     emotion: 'neutral',      // 현재 캐릭터 감정(헤더 얼굴/큰 캐릭터 공유)
 };
 
@@ -539,13 +539,13 @@ function toPlainTextFast(text) {
 // 대화 로그에 한 줄 추가. 반환: 생성된 엔트리 element (스트리밍 갱신용)
 // 무대 안 로그 오버레이와 5열 '대화 기록' 패널(FR-PNL-10) 양쪽에 넣는다.
 function appendLog(role, rawText) {
-    if (window.__jarvisLiveLog) {
-        try { window.__jarvisLiveLog(role, rawText); } catch (e) { /* noop */ }
+    if (window.__mivisLiveLog) {
+        try { window.__mivisLiveLog(role, rawText); } catch (e) { /* noop */ }
     }
     var body = activeLogBody();
     if (!body) return null;
     var entry = document.createElement('div');
-    entry.className = 'vn-log-entry ' + (role === 'user' ? 'user' : 'jarvis');
+    entry.className = 'vn-log-entry ' + (role === 'user' ? 'user' : 'mivis');
     var who = document.createElement('span');
     who.className = 'who';
     who.textContent = (role === 'user' ? '나' : vn.name) + ':';
@@ -560,12 +560,12 @@ function appendLog(role, rawText) {
     return entry;
 }
 
-// ── JARVIS 버블 컨트롤러 ────────────────────────────────────────
-// 하나의 JARVIS 응답 = 하나의 버블. 페이지 분할 없이 전체 내용을 한 버블에
+// ── MIVIS 버블 컨트롤러 ────────────────────────────────────────
+// 하나의 MIVIS 응답 = 하나의 버블. 페이지 분할 없이 전체 내용을 한 버블에
 // 담는다. 길어지면 CSS(max-height + overflow-y:auto)가 버블 내부 스크롤을
 // 자동 처리한다. 타자기로 평문을 찍고, 완료 시 마크다운으로 렌더한다.
-function JarvisBubble(targetArea) {
-    var made = createMessageRow('jarvis', '', getTimestamp());
+function MivisBubble(targetArea) {
+    var made = createMessageRow('mivis', '', getTimestamp());
     this.row = made.row;
     this._area = targetArea || null;   // 소유 세션의 chat-area(없으면 활성)
     this.bubble = made.bubble;
@@ -596,13 +596,13 @@ function JarvisBubble(targetArea) {
 }
 
 // 정리: 타이머 중단 + speaking 상태 해제 (대화 초기화/교체 시)
-JarvisBubble.prototype.dispose = function () {
+MivisBubble.prototype.dispose = function () {
     this.stopTimer();
     document.body.classList.remove('speaking');
 };
 
 // 헤더 상태 배지 변경 (thinking/speaking/done/idle)
-JarvisBubble.prototype.setStatus = function (key) {
+MivisBubble.prototype.setStatus = function (key) {
     if (!this.statusEl) return;
     this.statusEl.textContent = VN_STATUS[key] || key;
     this.statusEl.className = 'head-status status-' + key;
@@ -610,17 +610,17 @@ JarvisBubble.prototype.setStatus = function (key) {
 };
 
 // 전체 마크다운 텍스트를 설정(스트리밍 중간/완료). 렌더는 type()/finish() 가 처리.
-JarvisBubble.prototype.setFull = function (mdText) {
+MivisBubble.prototype.setFull = function (mdText) {
     this.full = mdText || '';
 };
 
 // 타자기 대상 평문(마크다운 마커 제거)
-JarvisBubble.prototype.plain = function () {
+MivisBubble.prototype.plain = function () {
     return toPlainTextFast(this.full);
 };
 
 // 타자기로 평문을 한 글자씩 표시. 스트리밍으로 내용이 길어지면 이어서 찍는다.
-JarvisBubble.prototype.type = function () {
+MivisBubble.prototype.type = function () {
     var self = this;
     this.stopTimer();
     this.bubble.classList.add('typing');
@@ -637,7 +637,7 @@ JarvisBubble.prototype.type = function () {
 };
 
 // 타이핑 즉시 완료 → 마크다운/지도/수식 렌더 + 상태 DONE
-JarvisBubble.prototype.finish = function () {
+MivisBubble.prototype.finish = function () {
     this.stopTimer();
     this.bubble.classList.remove('typing');
     this.setStatus('done');
@@ -650,12 +650,12 @@ JarvisBubble.prototype.finish = function () {
     scrollToBottom();
 };
 
-JarvisBubble.prototype.stopTimer = function () {
+MivisBubble.prototype.stopTimer = function () {
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
 };
 
 // 버블이 내부 스크롤 상태면 버블 안을 맨 아래로, 그리고 채팅 전체도 맨 아래로.
-JarvisBubble.prototype.keepBottom = function () {
+MivisBubble.prototype.keepBottom = function () {
     var b = this.body;
     if (b && b.scrollHeight > b.clientHeight + 2) b.scrollTop = b.scrollHeight;
     this.updateReadMore();
@@ -663,7 +663,7 @@ JarvisBubble.prototype.keepBottom = function () {
 };
 
 // '▼ 더 읽기' 노치: 본문 아래에 안 보이는 내용이 남아있을 때만 노출.
-JarvisBubble.prototype.updateReadMore = function () {
+MivisBubble.prototype.updateReadMore = function () {
     if (!this.readMore || !this.body) return;
     var b = this.body;
     var hasMoreBelow = b.scrollHeight - b.scrollTop - b.clientHeight > 6;
@@ -692,27 +692,27 @@ window.addUserMessageInstant = function (htmlText, timestamp, cid) {
     scrollToBottom();
 };
 
-window.addJarvisMessage = function (htmlText, timestamp, cid) {
+window.addMivisMessage = function (htmlText, timestamp, cid) {
     // 비스트리밍 1회 응답: 감정 태그 분리 → 새 버블 → 타이핑(긴 내용은 버블 내부 스크롤).
     var s = sess(cid);
     var ex = extractEmotion(htmlText);
     if (s.activeBubble) s.activeBubble.finish();   // 이 세션의 진행 버블 마무리
-    var b = new JarvisBubble(chatAreaOf(cid || activeCid()));
+    var b = new MivisBubble(chatAreaOf(cid || activeCid()));
     s.activeBubble = b;
     b.streaming = false;
     b.shown = 0;
     b.setFull(ex.text);   // 마크다운 원문(렌더는 finish 가 처리)
     b.type();
-    appendLog('jarvis', ex.text);
+    appendLog('mivis', ex.text);
     if (ex.emotion) setEmotion(ex.emotion);
     tabUnread(cid);
     scrollToBottom();
 };
 
-// 복원용: 직전 세션 JARVIS 답변을 타이핑 없이 즉시 렌더(라이브와 동일 마크다운/지도 렌더 = finish()).
-window.addJarvisMessageInstant = function (htmlText, timestamp, cid) {
+// 복원용: 직전 세션 MIVIS 답변을 타이핑 없이 즉시 렌더(라이브와 동일 마크다운/지도 렌더 = finish()).
+window.addMivisMessageInstant = function (htmlText, timestamp, cid) {
     var ex = extractEmotion(htmlText);
-    var b = new JarvisBubble(chatAreaOf(cid || activeCid()));
+    var b = new MivisBubble(chatAreaOf(cid || activeCid()));
     b.streaming = false;
     b.setFull(ex.text);
     b.finish();              // 타이핑 생략, 즉시 마크다운/지도 렌더 + DONE
@@ -722,7 +722,7 @@ window.addJarvisMessageInstant = function (htmlText, timestamp, cid) {
         if (tsEl) tsEl.textContent = timestamp;
     }
     sess(cid).activeBubble = null;   // 복원 버블은 활성 버블로 두지 않음
-    appendLog('jarvis', ex.text);
+    appendLog('mivis', ex.text);
     scrollToBottom();
 };
 
@@ -738,7 +738,7 @@ window.renderRestoredMessages = function (cid, messages) {
         if (m.role === 'user') {
             window.addUserMessageInstant(m.content, m.ts || '', cid);
         } else {
-            window.addJarvisMessageInstant(m.content, m.ts || '', cid);
+            window.addMivisMessageInstant(m.content, m.ts || '', cid);
         }
     });
 };
@@ -755,19 +755,19 @@ window.addHistoryDivider = function (label, cid) {
 
 // 탭 상태 점(FR-TAB-02) — shell.js 가 제공. 없으면 조용히 넘어간다.
 function tabBusy(cid, on) {
-    if (window.__jarvisTabBusy) { try { window.__jarvisTabBusy(cid, on); } catch (e) { /* noop */ } }
+    if (window.__mivisTabBusy) { try { window.__mivisTabBusy(cid, on); } catch (e) { /* noop */ } }
 }
 function tabUnread(cid) {
-    if (window.__jarvisTabUnread) { try { window.__jarvisTabUnread(cid); } catch (e) { /* noop */ } }
+    if (window.__mivisTabUnread) { try { window.__mivisTabUnread(cid); } catch (e) { /* noop */ } }
 }
 
-window.startJarvisStreaming = function (messageId, cid) {
+window.startMivisStreaming = function (messageId, cid) {
     var s = sess(cid);
     tabBusy(cid, true);
     s.streamingId = messageId;
     s.streamingBuffer = '';
     if (s.activeBubble) s.activeBubble.finish();
-    var b = new JarvisBubble(chatAreaOf(cid || activeCid()));
+    var b = new MivisBubble(chatAreaOf(cid || activeCid()));
     b.streaming = true;
     b.setStatus('thinking');   // 첫 청크 전엔 생각 중
     s.activeBubble = b;
@@ -793,7 +793,7 @@ window.finishStreaming = function (messageId, cid) {
         b.streaming = false;
         b.setFull(ex.text);   // 마크다운 원문(태그 제거)
         b.finish();           // 전체 즉시 표시 + 마크다운 렌더
-        appendLog('jarvis', ex.text);   // 로그엔 전문 기록
+        appendLog('mivis', ex.text);   // 로그엔 전문 기록
     }
     if (ex.emotion) setEmotion(ex.emotion);
     s.streamingId = null;
@@ -876,7 +876,7 @@ window.clearConversation = function (cid) {
     var logBody = activeLogBody();
     if (logBody) logBody.innerHTML = '';
     tabBusy(cid, false);
-    if (window.__jarvisClearLiveLog) window.__jarvisClearLiveLog();
+    if (window.__mivisClearLiveLog) window.__mivisClearLiveLog();
 };
 
 // 로딩 화면 종료 — Main UI / Second UI 가 모두 준비되면 Python(run.py 코디네이터)이 호출.
@@ -978,19 +978,19 @@ window.handleSettings = function () {
 };
 
 window.handleExit = function () {
-    if (!confirm('JARVIS를 완전히 종료하시겠습니까?')) return;
+    if (!confirm('MIVIS를 완전히 종료하시겠습니까?')) return;
     window.pywebview.api.on_exit();
 };
 
 // ─── 모드 토글 (Main Chat / EDU Chat) ───────────────────────────────────
 // 양쪽 모두 DOM/iframe 콘텐츠를 그대로 두고 CSS class 만 토글하므로
 // 전환 시 어느 쪽도 초기화되지 않는다 (유휴 상태로 유지).
-window._jarvisMode = 'main';
+window._mivisMode = 'main';
 const EDU_BASE = 'http://127.0.0.1:8000';
 
 window.setMode = function (mode) {
     if (mode !== 'main' && mode !== 'edu') return;
-    if (mode === window._jarvisMode) return;
+    if (mode === window._mivisMode) return;
 
     document.body.classList.remove('mode-main', 'mode-edu');
     document.body.classList.add('mode-' + mode);
@@ -1015,7 +1015,7 @@ window.setMode = function (mode) {
         }
     }
 
-    window._jarvisMode = mode;
+    window._mivisMode = mode;
 };
 
 // ─── EDU 툴바 — iframe 내비게이션 ───────────────────────────────────────

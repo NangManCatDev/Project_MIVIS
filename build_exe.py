@@ -1,11 +1,11 @@
 """
-JARVIS 백엔드 빌드 스크립트 (Electron 배포용 경량 onedir)
+MIVIS 백엔드 빌드 스크립트 (Electron 배포용 경량 onedir)
 사용법: python build_exe.py
 
 배포 구조(plan): Electron 이 진입점이고 main.js 가 Python 백엔드를 spawn 한다.
-이 스크립트는 그 '백엔드'(electron_poc/backend.py → JarvisApp, JARVIS_GUI=ws)만
-PyInstaller --onedir 로 빌드한다. electron-builder 가 dist/JarvisBackend/ 를
-extraResources 로 동봉해 배포 폴더(Javis/)에 넣는다.
+이 스크립트는 그 '백엔드'(electron_poc/backend.py → MivisApp, MIVIS_GUI=ws)만
+PyInstaller --onedir 로 빌드한다. electron-builder 가 dist/MivisBackend/ 를
+extraResources 로 동봉해 배포 폴더(Mivis/)에 넣는다.
 
 설계 메모:
   · 진입점은 run.py(개발용 Electron 런처)가 아니라 backend.py(WS 백엔드).
@@ -67,8 +67,8 @@ _EXCLUDE_TTS = [
 _EXCLUDE_QT = ["PyQt5", "PyQt6", "PySide2", "PySide6"]
 
 
-def build_backend(exe_name: str = "JarvisBackend", console_mode: bool = True):
-    """JARVIS Python 백엔드(backend.py)를 onedir 로 빌드.
+def build_backend(exe_name: str = "MivisBackend", console_mode: bool = True):
+    """MIVIS Python 백엔드(backend.py)를 onedir 로 빌드.
 
     Args:
         exe_name: 생성될 실행 파일/폴더 이름
@@ -104,7 +104,7 @@ def build_backend(exe_name: str = "JarvisBackend", console_mode: bool = True):
         "--noconfirm",
     ] + data_options
 
-    # 백엔드(JarvisApp, ws) 관련 import
+    # 백엔드(MivisApp, ws) 관련 import
     options.extend([
         "--hidden-import=main",
         "--hidden-import=main.app",
@@ -175,7 +175,7 @@ def _print_guide():
     print("다음 단계(Electron 패키징):")
     print("  cd electron_poc")
     print("  npm install            # 최초 1회 (electron-builder 포함)")
-    print("  npm run dist           # Javis 배포 폴더 생성(backend 동봉)")
+    print("  npm run dist           # Mivis 배포 폴더 생성(backend 동봉)")
     print("")
     print("TTS(GPT-SoVITS)는 이 백엔드에 포함되지 않습니다.")
     print("기본 음성은 pyttsx3(SAPI), 고품질 음성은 앱 내 설정에서 별도 설치.")
@@ -183,7 +183,7 @@ def _print_guide():
 
 
 def build_main():
-    build_backend("JarvisBackend", console_mode=True)
+    build_backend("MivisBackend", console_mode=True)
 
 
 if __name__ == "__main__":

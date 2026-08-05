@@ -1,5 +1,5 @@
 /* 모든 카테고리 페이지의 헤더(.topbar)를 튜터 채팅(/chat)의 TOPBAR_CSS 와 동일하게 통일한다.
-   jarvis-theme.css 가 .topbar 를 !important 로 어둡게 덮으므로, 이 파일을 그 '뒤'에 로드해
+   mivis-theme.css 가 .topbar 를 !important 로 어둡게 덮으므로, 이 파일을 그 '뒤'에 로드해
    같은 특이도 + 나중 선언 + !important 로 다시 보라 그라데이션 헤더로 되돌린다.
    본문(.header/.page-header 등)은 건드리지 않고 .topbar 만 대상으로 한다. */
 

@@ -1,5 +1,5 @@
 /**
- * JARVIS — 중앙 셸 터미널 탭 (APPS → Terminal)
+ * MIVIS — 중앙 셸 터미널 탭 (APPS → Terminal)
  *
  * 하단 CONSOLE(terminal.js, 싱글톤) 과 별개로, APPS 런처의 Terminal 을 누르면 중앙
  * #shell-tabs 에 풀사이즈 터미널 탭이 열린다. 탭마다 독립 세션(cwd/히스토리)을 가지며
@@ -131,8 +131,8 @@
         pane.addEventListener('click', function () { input.focus(); });
 
         // Tab 자동완성 (포커스 이동 차단 + PowerShell 완성)
-        if (window.jarvisAttachComplete) {
-            window.jarvisAttachComplete(input, {
+        if (window.mivisAttachComplete) {
+            window.mivisAttachComplete(input, {
                 getCwd: function () { return cwd; },
                 writeOut: function (t, c) { writeLine(out, t, c); },
             });
@@ -160,10 +160,10 @@
             if (a && typeof a.term_init === 'function') {
                 a.term_init().then(function (res) {
                     if (res && res.cwd) setCwd(res.cwd);
-                    writeLine(out, 'JARVIS Terminal (PowerShell) — 명령을 입력하세요. (clear: 화면 정리)', 'term-banner');
+                    writeLine(out, 'MIVIS Terminal (PowerShell) — 명령을 입력하세요. (clear: 화면 정리)', 'term-banner');
                     input.focus();
                 }).catch(function () {
-                    writeLine(out, 'JARVIS Terminal — 백엔드를 사용할 수 없습니다.', 'term-err');
+                    writeLine(out, 'MIVIS Terminal — 백엔드를 사용할 수 없습니다.', 'term-err');
                 });
             } else {
                 setTimeout(start, 80);   // 풀스크린 등 느린 초기화 대비

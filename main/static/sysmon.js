@@ -1,5 +1,5 @@
 /**
- * JARVIS — 시스템 / 리소스 / 네트워크 패널 실시간 모니터
+ * MIVIS — 시스템 / 리소스 / 네트워크 패널 실시간 모니터
  *
  * Electron 메인(Node, systeminformation)의 api.sys_stats() 를 주기적으로 폴링해
  * 1열(시스템·리소스)과 2열(네트워크) 패널을 실제 값으로 갱신한다.
@@ -129,7 +129,7 @@
             if (s.platform) set('sys-type', s.platform === 'win32' ? 'WINDOWS' : s.platform.toUpperCase());
 
             // 추천 작업(FR-PNL-06)이 근거로 쓸 실측 스냅샷
-            if (window.__jarvisSysSnapshot) window.__jarvisSysSnapshot(s);
+            if (window.__mivisSysSnapshot) window.__mivisSysSnapshot(s);
         }).catch(function () { /* noop */ });
     }
 

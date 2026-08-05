@@ -1,5 +1,5 @@
 /**
- * JARVIS 세컨드 스크린 — 셸 (§3.6 캐릭터 상태바 · §3.7 상단바 · §5 메인 창 연동)
+ * MIVIS 세컨드 스크린 — 셸 (§3.6 캐릭터 상태바 · §3.7 상단바 · §5 메인 창 연동)
  *
  * 요구사항 대응
  *   FR-TOP-01~06  피벗 / VRM / 설정 / 종료(hover 시에만 경고색) / 시계 / 연동 상태
@@ -36,7 +36,7 @@ window.JS2 = window.JS2 || {};
     var linkTimer = 0;
     var vrmOn = true;
 
-    function bridge() { return window.jarvisSecond || null; }
+    function bridge() { return window.mivisSecond || null; }
     function $(id) { return document.getElementById(id); }
 
     // ════════════════════ 상단바 ════════════════════

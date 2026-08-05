@@ -1,4 +1,4 @@
-# JARVIS 의존성
+# MIVIS 의존성
 # .exe 빌드 시 필요한 패키지들
 
 # GUI (선택사항 - tkinter는 표준 라이브러리)

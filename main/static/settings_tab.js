@@ -213,13 +213,13 @@
         }).catch(function () { stateEl.textContent = '확인 오류'; });
     }
 
-    // 설치 = 사용자가 받은 TTS 팩(JavisTTS) 폴더를 지정 → config 에 경로 기록(복사 안 함).
+    // 설치 = 사용자가 받은 TTS 팩(MivisTTS) 폴더를 지정 → config 에 경로 기록(복사 안 함).
     function onTtsInstallClick() {
         var a = api();
         if (!a || !a.pick_folder || !a.tts_set_pack) {
             setStatus('설치 API 준비 중…', 'warn'); return;
         }
-        a.pick_folder('고품질 음성 팩(JavisTTS) 폴더 선택').then(function (r) {
+        a.pick_folder('고품질 음성 팩(MivisTTS) 폴더 선택').then(function (r) {
             if (!r || !r.ok) { if (r && r.error) setStatus('폴더 선택 실패: ' + r.error, 'err'); return; }
             var dir = (r.path || '').trim();
             if (!dir) return;   // 취소

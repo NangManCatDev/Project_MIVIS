@@ -1,6 +1,6 @@
 /* shell.js — 5열 셸 동작 계층.
  *
- * JARVIS_UI_요구사항설계서.md 의 셸 요구를 한곳에 모은다. 기존 탭 인프라
+ * MIVIS_UI_요구사항설계서.md 의 셸 요구를 한곳에 모은다. 기존 탭 인프라
  * (#shell-tabs / .shell-tab[data-pane] / window.activatePane)는 그대로 두고
  * "장식·조정" 만 얹는 방식이라, 탭을 만드는 10개 모듈은 무수정으로 동작한다.
  *
@@ -67,12 +67,12 @@
     }
 
     var LS = {
-        dock:   'jarvis.ui.dock',
-        tabs:   'jarvis.ui.openTabs',
-        active: 'jarvis.ui.activeTab',
-        pins:   'jarvis.ui.pins',
-        recent: 'jarvis.ui.recentFolders',
-        freq:   'jarvis.ui.frequent'
+        dock:   'mivis.ui.dock',
+        tabs:   'mivis.ui.openTabs',
+        active: 'mivis.ui.activeTab',
+        pins:   'mivis.ui.pins',
+        recent: 'mivis.ui.recentFolders',
+        freq:   'mivis.ui.frequent'
     };
     function lsGet(k, dflt) {
         try { var v = localStorage.getItem(k); return v == null ? dflt : JSON.parse(v); }
@@ -411,7 +411,7 @@
     function syncCharChip() {
         var vn = window.vn;
         var chip = $('stage-char');
-        if (chip && vn) chip.textContent = (vn.charName || 'JARVIS') + ' · OPERATOR';
+        if (chip && vn) chip.textContent = (vn.charName || 'MIVIS') + ' · OPERATOR';
     }
 
     function initCharacter() {
@@ -456,7 +456,7 @@
         },
         drop: function (cid) { delete pins[cid]; lsSet(LS.pins, pins); syncPinCount(); }
     };
-    window.JarvisPins = Pins;
+    window.MivisPins = Pins;
 
     function syncPinCount() {
         var cid = currentCid();
@@ -524,7 +524,7 @@
         return a.list_conversations(true).then(function (res) {
             _sessions = (res && res.conversations) || [];
             _defaultCid = (res && res.default_cid) || null;
-            window.JarvisSessions = { list: _sessions, defaultCid: _defaultCid };
+            window.MivisSessions = { list: _sessions, defaultCid: _defaultCid };
             renderSessions();
             renderSuggestions();
             return _sessions;
@@ -625,7 +625,7 @@
     // 근거 없는 추천은 만들지 않는다 — 실제로 관측된 신호(리소스 압박·미확인 응답)에서만
     // 생성하고, 근거 1줄을 반드시 병기한다. 신호가 없으면 빈 상태를 유지한다.
     var _sysSnapshot = null;
-    window.__jarvisSysSnapshot = function (s) { _sysSnapshot = s; renderSuggestions(); };
+    window.__mivisSysSnapshot = function (s) { _sysSnapshot = s; renderSuggestions(); };
 
     function renderSuggestions() {
         var box = $('suggest-list');
@@ -688,8 +688,8 @@
     // 관측 지점(신호가 하나뿐이면 패널이 계속 비어 있다 — 예전엔 파일 패널 이동 하나뿐이었다):
     //   · 파일 패널이 이동한 폴더   #fs-path 변화
     //   · 콘솔 작업 디렉터리        #term-cwd 변화
-    //   · 에디터로 연 파일          fs_browser → jarvisNoteUsage('file', …)
-    //   · 앱 실행                  apps.js    → jarvisNoteUsage('app', …)
+    //   · 에디터로 연 파일          fs_browser → mivisNoteUsage('file', …)
+    //   · 앱 실행                  apps.js    → mivisNoteUsage('app', …)
     //   · AI 가 읽은 파일           agent_tools.read_file (백엔드에서 직접)
     // 프로젝트 루트 판정(.git/package.json/…)과 frecency 정렬은 전부 백엔드가 한다.
     var usage = { projects: [], frequent: [] };
@@ -705,7 +705,7 @@
         return /^[a-zA-Z]:$/.test(t);          // 드라이브 루트 표기
     }
 
-    window.jarvisNoteUsage = function (kind, path, name) {
+    window.mivisNoteUsage = function (kind, path, name) {
         var a = api();
         if (!a || typeof a.usage_note !== 'function' || !path) return;
         // 앱 식별자(kind='app')는 경로가 아니다 — 그것만 예외로 통과시킨다.
@@ -774,7 +774,7 @@
             b.appendChild(tx);
             b.appendChild(el('span', 'ag', ago((r.at || 0) * 1000)));
             b.addEventListener('click', function () {
-                if (window.jarvisFsOpen) window.jarvisFsOpen(r.path);
+                if (window.mivisFsOpen) window.mivisFsOpen(r.path);
             });
             box.appendChild(b);
         });
@@ -805,7 +805,7 @@
             row.appendChild(el('span', 'ag', ago((r.at || 0) * 1000)));
             if (!isApp) {
                 row.addEventListener('click', function () {
-                    if (window.jarvisFsOpen) window.jarvisFsOpen(r.path);
+                    if (window.mivisFsOpen) window.mivisFsOpen(r.path);
                 });
             }
             box.appendChild(row);
@@ -815,17 +815,17 @@
     /** 예전 localStorage 기록을 백엔드로 한 번만 옮긴다(쌓인 기록을 버리지 않기 위해). */
     function migrateLegacyUsage() {
         try {
-            if (localStorage.getItem('jarvis.ui.usageMigrated')) return;
+            if (localStorage.getItem('mivis.ui.usageMigrated')) return;
             (lsGet(LS.recent, []) || []).forEach(function (r) {
-                if (r && r.path) window.jarvisNoteUsage('folder', r.path, r.name || '');
+                if (r && r.path) window.mivisNoteUsage('folder', r.path, r.name || '');
             });
             var oldFreq = lsGet(LS.freq, {}) || {};
             Object.keys(oldFreq).forEach(function (k) {
                 var v = oldFreq[k];
                 // 예전엔 탭 라벨로만 저장해 경로가 없다 — 앱 항목으로만 이관한다.
-                if (v && v.name) window.jarvisNoteUsage('app', v.name, v.name);
+                if (v && v.name) window.mivisNoteUsage('app', v.name, v.name);
             });
-            localStorage.setItem('jarvis.ui.usageMigrated', '1');
+            localStorage.setItem('mivis.ui.usageMigrated', '1');
         } catch (e) { /* noop */ }
     }
 
@@ -834,19 +834,19 @@
         var pathEl = $('fs-path');
         if (pathEl) {
             new MutationObserver(function () {
-                window.jarvisNoteUsage('folder', pathEl.textContent.trim());
+                window.mivisNoteUsage('folder', pathEl.textContent.trim());
             }).observe(pathEl, { childList: true, characterData: true, subtree: true });
             // 초기값도 한 번 기록한다 — 예전엔 '변화'만 봐서, 앱을 켜고 폴더를 옮기지 않으면
             // 패널이 영원히 비어 있었다.
             if (pathEl.textContent.trim()) {
-                window.jarvisNoteUsage('folder', pathEl.textContent.trim());
+                window.mivisNoteUsage('folder', pathEl.textContent.trim());
             }
         }
         // 콘솔 작업 디렉터리 — cd 로 옮긴 곳도 '작업 중인 프로젝트'다
         var cwdEl = $('term-cwd');
         if (cwdEl) {
             new MutationObserver(function () {
-                window.jarvisNoteUsage('cwd', cwdEl.textContent.trim());
+                window.mivisNoteUsage('cwd', cwdEl.textContent.trim());
             }).observe(cwdEl, { childList: true, characterData: true, subtree: true });
         }
         var clear = $('btn-frequent-clear');
@@ -869,13 +869,13 @@
 
     // ════════════════════ 대화 기록 라이브 tail (FR-PNL-10) ════════════════════
     var _logCount = 0;
-    window.__jarvisLiveLog = function (role, html) {
+    window.__mivisLiveLog = function (role, html) {
         var box = $('live-log');
         if (!box) return;
         var em = box.querySelector('.empty');
         if (em) em.remove();
         var row = el('div', 'ln ' + (role === 'user' ? 'me' : 'ai'));
-        row.appendChild(el('span', 'who', role === 'user' ? '나' : ((window.vn && window.vn.charName) || 'JARVIS')));
+        row.appendChild(el('span', 'who', role === 'user' ? '나' : ((window.vn && window.vn.charName) || 'MIVIS')));
         var p = document.createElement('p');
         // chat.js 의 formatMessage 는 DOMPurify 로 정화된 HTML 을 돌려준다.
         p.innerHTML = (window.formatMessage ? window.formatMessage(html) : String(html));
@@ -887,7 +887,7 @@
         var c = $('live-log-count');
         if (c) c.textContent = String(++_logCount);
     };
-    window.__jarvisClearLiveLog = function () {
+    window.__mivisClearLiveLog = function () {
         var box = $('live-log');
         if (!box) return;
         box.textContent = '';
@@ -1121,7 +1121,7 @@
     });
 
     // chat.js 가 세션 상태를 알릴 때 쓰는 훅 (아래 chat.js 패치 참조)
-    window.__jarvisTabBusy = markBusy;
-    window.__jarvisTabUnread = markUnread;
+    window.__mivisTabBusy = markBusy;
+    window.__mivisTabUnread = markUnread;
 
 })();

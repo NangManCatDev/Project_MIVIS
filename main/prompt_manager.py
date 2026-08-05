@@ -82,7 +82,7 @@ class PromptManager:
                 return content
         
         # 기본 프롬프트가 없으면 기본값 반환
-        return """당신은 JARVIS입니다. 아이언맨의 AI 어시스턴트처럼 행동하세요.
+        return """당신은 MIVIS입니다. 아이언맨의 AI 어시스턴트처럼 행동하세요.
 친절하고 전문적이며, 때로는 유머러스하게 대답하세요.
 한국어로 대화하세요."""
     

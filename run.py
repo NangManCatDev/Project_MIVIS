@@ -1,11 +1,11 @@
 """
-JARVIS 메인 런처 (Electron).
+MIVIS 메인 런처 (Electron).
 
 run.py 는 다음 컴포넌트를 기동한다:
   1. Electron (electron_poc) — 창 2개를 한 프로세스가 소유한다.
        · 메인 UI    : main/static/index.html  (ui.main_display 모니터, 풀스크린 키오스크)
        · 세컨드 스크린: main/static/second.html (ui.second_display 모니터)
-     Electron(main.js)이 자체적으로 JARVIS WS 백엔드(JarvisApp + ws_gui, :8137)를 spawn 한다
+     Electron(main.js)이 자체적으로 MIVIS WS 백엔드(MivisApp + ws_gui, :8137)를 spawn 한다
      → 채팅/LLM/음성 + 인앱 브라우저(<webview>) + 파일탐색 + 콘솔.
   2. BDI_edu (uvicorn) — EDU Chat iframe 의 백엔드 (subprocess.Popen, port 8000, best-effort).
 
@@ -15,7 +15,7 @@ Electron 이 종료되면(또는 EXIT) 함께 정리한다.
 (과거 pywebview 를 이 프로세스에서 직접 기동하던 경로는 Electron 이식 후 제거됨 — git 이력 참조.
  별도였던 run_electron.py 가 이 파일로 통합되었다.
  구 PyQt5 보조 UI(visualize_screen) 기동 경로는 세컨드 스크린을 Electron 창으로 옮기면서
- 제거됐다 — JARVIS_세컨드스크린_요구사항설계서.md 참조. 디렉터리는 별도 저장소라 남아 있다.)
+ 제거됐다 — MIVIS_세컨드스크린_요구사항설계서.md 참조. 디렉터리는 별도 저장소라 남아 있다.)
 
 실행:  python run.py
 """
@@ -44,10 +44,17 @@ BDI_EDU_HOST  = "127.0.0.1"
 BDI_EDU_PORT  = 8000
 
 
+# ── 옛 환경변수 이름 호환 (앱 이름 JARVIS → MIVIS) ──────────────────────────
+# 셸 프로필·작업 스케줄러·바로가기에 JARVIS_* 로 박아 둔 설정이 이름 변경만으로 조용히
+# 무시되는 일을 막는다. 새 이름이 이미 있으면 그쪽이 정본.
+for _k, _v in list(os.environ.items()):
+    if _k.startswith("JARVIS_"):
+        os.environ.setdefault("MIVIS_" + _k[len("JARVIS_"):], _v)
+
 # ── Display assignment ──────────────────────────────────────────────────────
 # 메인 UI / 세컨드 스크린을 어느 모니터에 띄울지는 **설정의 "UI 설정"** 에서 바꾼다
 # (config.json 의 ui.main_display / ui.second_display).
-# 환경변수 JARVIS_MAIN_DISPLAY / JARVIS_SECOND_DISPLAY 가 있으면 그 값이 우선.
+# 환경변수 MIVIS_MAIN_DISPLAY / MIVIS_SECOND_DISPLAY 가 있으면 그 값이 우선.
 # 두 인덱스 모두 Electron(main.js)이 읽어 각 BrowserWindow 를 배치한다.
 
 def _load_display_indices() -> tuple[int, int]:
@@ -66,8 +73,8 @@ def _load_display_indices() -> tuple[int, int]:
         log.debug("config.json 디스플레이 설정 읽기 실패 — 기본값 사용: %s", e)
 
     # 환경변수 오버라이드 (개발자/테스트용)
-    env_main = os.environ.get("JARVIS_MAIN_DISPLAY")
-    env_second = os.environ.get("JARVIS_SECOND_DISPLAY") or os.environ.get("JARVIS_VS_DISPLAY")
+    env_main = os.environ.get("MIVIS_MAIN_DISPLAY")
+    env_second = os.environ.get("MIVIS_SECOND_DISPLAY") or os.environ.get("MIVIS_VS_DISPLAY")
     if env_main is not None:
         try: main_idx = int(env_main)
         except ValueError: pass
@@ -81,8 +88,8 @@ def _load_display_indices() -> tuple[int, int]:
 MAIN_UI_DISPLAY, SECOND_UI_DISPLAY = _load_display_indices()
 
 # 자식 프로세스(Electron, BDI_edu)가 동일 값을 읽도록 환경변수에 전파
-os.environ["JARVIS_MAIN_DISPLAY"]   = str(MAIN_UI_DISPLAY)
-os.environ["JARVIS_SECOND_DISPLAY"] = str(SECOND_UI_DISPLAY)
+os.environ["MIVIS_MAIN_DISPLAY"]   = str(MAIN_UI_DISPLAY)
+os.environ["MIVIS_SECOND_DISPLAY"] = str(SECOND_UI_DISPLAY)
 log.info("Display 할당 — main=%d, second=%d", MAIN_UI_DISPLAY, SECOND_UI_DISPLAY)
 
 
@@ -118,11 +125,11 @@ def _detect_monitor_count() -> int:
 def _resolve_display_mode() -> str:
     """'dual' 또는 'single' 을 결정.
 
-    우선순위: 환경변수 JARVIS_DISPLAY_MODE > config(ui.display_mode: auto/dual/single)
+    우선순위: 환경변수 MIVIS_DISPLAY_MODE > config(ui.display_mode: auto/dual/single)
               > 자동감지(모니터 수) > dual 폴백(현행 동작 보존).
     """
     # 1) 환경변수 — 자식 프로세스가 부모의 결정을 그대로 따르도록 함
-    env_mode = os.environ.get("JARVIS_DISPLAY_MODE", "").strip().lower()
+    env_mode = os.environ.get("MIVIS_DISPLAY_MODE", "").strip().lower()
     if env_mode in ("single", "dual"):
         return env_mode
 
@@ -152,15 +159,15 @@ def _resolve_display_mode() -> str:
 
 
 DISPLAY_MODE = _resolve_display_mode()
-os.environ["JARVIS_DISPLAY_MODE"] = DISPLAY_MODE
+os.environ["MIVIS_DISPLAY_MODE"] = DISPLAY_MODE
 log.info("Display 모드 — %s", DISPLAY_MODE)
 
 
 # ── 세컨드 스크린 ───────────────────────────────────────────────
 # 세컨드 UI 는 더 이상 별도 프로세스가 아니다. Electron(main.js)이 메인 창과 함께
 # 세컨드 BrowserWindow(main/static/second.html)를 직접 띄운다.
-#   · 설계서: JARVIS_세컨드스크린_요구사항설계서.md
-#   · 배치 모니터: 위 JARVIS_SECOND_DISPLAY 환경변수를 main.js 가 읽는다.
+#   · 설계서: MIVIS_세컨드스크린_요구사항설계서.md
+#   · 배치 모니터: 위 MIVIS_SECOND_DISPLAY 환경변수를 main.js 가 읽는다.
 #   · 구 PyQt5 보조 UI(visualize_screen)를 기동하던 코드는 제거됐다.
 #     visualize_screen/ 디렉터리 자체는 별도 저장소라 그대로 남겨 둔다(기동만 안 함).
 
@@ -259,7 +266,7 @@ def _start_bdi_edu() -> "subprocess.Popen | None":
     """BDI_edu uvicorn 서버를 별도 프로세스로 기동.
 
     EDU Chat iframe (http://127.0.0.1:8000/chat) 의 백엔드.
-    실패해도 메인 JARVIS 는 계속 진행 (Main Chat 만 동작).
+    실패해도 메인 MIVIS 는 계속 진행 (Main Chat 만 동작).
     """
     if not BDI_EDU_DIR.exists():
         log.warning("BDI_edu 디렉토리 없음 — EDU Chat 비활성")
@@ -340,13 +347,13 @@ def _find_electron() -> str:
 
 def main() -> None:
     """메인 진입점 — Electron(메인 UI + 세컨드 스크린) + BDI_edu 기동."""
-    # 로깅을 최우선 초기화 — 이후 서브프로세스 기동 로그가 jarvis.log 에 기록되도록.
+    # 로깅을 최우선 초기화 — 이후 서브프로세스 기동 로그가 mivis.log 에 기록되도록.
     if not logging.getLogger().handlers:
         logging.basicConfig(
             level=logging.INFO,
             format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
             handlers=[
-                logging.FileHandler('jarvis.log', encoding='utf-8'),
+                logging.FileHandler('mivis.log', encoding='utf-8'),
                 logging.StreamHandler(),
             ],
         )
@@ -365,7 +372,7 @@ def main() -> None:
     except Exception as e:
         log.warning("BDI_edu 기동 실패: %s", e)
 
-    # ── Electron (메인 UI + 세컨드 스크린. JARVIS WS 백엔드는 main.js 가 spawn) ──
+    # ── Electron (메인 UI + 세컨드 스크린. MIVIS WS 백엔드는 main.js 가 spawn) ──
     env = os.environ.copy()
     env.pop("ELECTRON_RUN_AS_NODE", None)   # Electron 이 Node 로 실행되지 않도록 필수
     log.info("Electron 기동: %s (cwd=%s)", electron_bin, ELECTRON_DIR)
@@ -375,10 +382,10 @@ def main() -> None:
         electron = subprocess.Popen([electron_bin, "."], cwd=str(ELECTRON_DIR), env=env)
         electron.wait()   # 창이 닫힐 때까지(또는 EXIT) 블로킹
     except KeyboardInterrupt:
-        print("\nJARVIS(Electron) 중단됨.")
+        print("\nMIVIS(Electron) 중단됨.")
     except Exception as e:
         print(f"\n오류 발생: {e}")
-        print("자세한 내용은 jarvis.log 파일을 확인하세요.")
+        print("자세한 내용은 mivis.log 파일을 확인하세요.")
         traceback.print_exc()
     finally:
         try:

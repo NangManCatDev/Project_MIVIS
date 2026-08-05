@@ -434,7 +434,7 @@ h1 {{ margin-top:0; }}
 .bar > span {{ display:block; height:100%; background:#667eea; }}
 .timer {{ font-weight:700; color:#dc2626; }}
 </style>
-<link rel="stylesheet" href="/static/jarvis-theme.css">
+<link rel="stylesheet" href="/static/mivis-theme.css">
 <link rel="stylesheet" href="/static/light-theme.css">
 <link rel="stylesheet" href="/static/topbar-unify.css">
 </head>

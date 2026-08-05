@@ -1,12 +1,12 @@
-# JARVIS 데스크톱 UI 교체 요구사항 설계서
+# MIVIS 데스크톱 UI 교체 요구사항 설계서
 
 | 항목 | 내용 |
 |---|---|
 | 문서 버전 | 0.1 (초안) |
 | 작성일 | 2026-08-05 |
-| 대상 제품 | PROJECT_JAVIS — 데스크톱 AI 어시스턴트 |
+| 대상 제품 | PROJECT_MIVIS — 데스크톱 AI 어시스턴트 |
 | 대체 대상 | 기존 Electron 렌더러 UI 전체 |
-| 기준 프로토타입 | `jarvis_v16.html` |
+| 기준 프로토타입 | `mivis_v16.html` |
 | 런타임 | Electron (Chromium 렌더러 + Node 메인) |
 
 ---

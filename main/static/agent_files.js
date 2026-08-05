@@ -1,5 +1,5 @@
 /**
- * JARVIS — AI 에이전트 파일 워크스페이스 (로컬 파일 읽기 시각화).
+ * MIVIS — AI 에이전트 파일 워크스페이스 (로컬 파일 읽기 시각화).
  *
  * 웹 에이전트(agent_browser.js)의 로컬 파일판. AI 가 list_directory / read_file 도구를
  * 호출하면 백엔드(agent_tools.py)가 _send 로 아래 함수들을 호출해, 한 탭 안에서

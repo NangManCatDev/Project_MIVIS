@@ -17,7 +17,7 @@ function sub(channel) {
     };
 }
 
-contextBridge.exposeInMainWorld('jarvisSecond', {
+contextBridge.exposeInMainWorld('mivisSecond', {
     // ── 수신 (IPC-01 지표 브로드캐스트 / IPC-02·04 캐릭터·세션) ──
     onStats: sub('second:stats'),
     onChar: sub('second:char'),
@@ -45,7 +45,7 @@ contextBridge.exposeInMainWorld('jarvisSecond', {
     setPivot: function (on) { ipcRenderer.send('second:pivot', !!on); },
     backToMain: function () { ipcRenderer.send('second:back-to-main'); },
     openSettings: function () { ipcRenderer.send('second:open-settings'); },
-    exit: function () { ipcRenderer.send('jarvis-exit'); },
+    exit: function () { ipcRenderer.send('mivis-exit'); },
 
     // ── IPC-05 창 상태 영속 ──
     getState: function () { return ipcRenderer.invoke('second:get-state'); },

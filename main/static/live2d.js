@@ -1,5 +1,5 @@
 /**
- * JARVIS 메인 UI — Live2D 무대 (FR-STG-01 ~ 06)
+ * MIVIS 메인 UI — Live2D 무대 (FR-STG-01 ~ 06)
  *
  * 세컨드 UI(visualize_screen)가 live2d-py 로 네이티브 렌더하던 것을, 메인 UI 에서는
  * 웹 런타임으로 그린다. 스택:
@@ -411,7 +411,7 @@
             var img = stageImg(activeStage());
             if (!img) return;
             var m = /([^/]+)\.png(?:\?.*)?$/.exec(img.getAttribute('src') || '');
-            if (m) window.JarvisLive2D.setExpression(m[1]);
+            if (m) window.MivisLive2D.setExpression(m[1]);
         };
         var img = stageImg(activeStage());
         if (img) {
@@ -476,7 +476,7 @@
     }
 
     // ── 외부 API ────────────────────────────────────────────────────────────
-    window.JarvisLive2D = {
+    window.MivisLive2D = {
         /** Live2D 가 실제로 그려지고 있는가. false 면 캐릭터 이미지가 화면을 담당한다. */
         active: function () { return !!state.ready; },
         /** 못 켜진 이유(진단용). */

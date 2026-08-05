@@ -1,17 +1,17 @@
 """
-JARVIS TTS 팩 생성 스크립트
+MIVIS TTS 팩 생성 스크립트
 사용법: python build_tts_pack.py
 
 경량 배포(Electron + torch 없는 backend exe, pyttsx3)에 '고품질 음성(GPT-SoVITS)'을
 원하는 사용자만 추가할 수 있게, backend.py 를 그대로 돌릴 수 있는 '완전한 Python 환경 팩'을
-만든다. 결과: dist_tts/JavisTTS/ (zip 으로 배포 — 호스팅은 추후).
+만든다. 결과: dist_tts/MivisTTS/ (zip 으로 배포 — 호스팅은 추후).
 
 왜 .venv 통째인가:
   GPT-SoVITS 추론은 torch 빌드에 민감하다(+cu128 필수, +cpu satisfied 함정). 사용자 PC 의
   임의 torch 에 의존하면 깨지므로, '현재 검증된 .venv'를 통째 복사해 버전을 고정한다
   (= 개발자가 실제로 쓰는 그 버전). torch==2.9.1+cu128 등.
 
-구성(JavisTTS/):
+구성(MivisTTS/):
   python/        ← 현 .venv 통째(python.exe + torch + 전체 deps)
   GPT-SoVITS/    ← 추론 필수 하위만(코어+pretrained, v2Pro 가중치, tools)
   TTS_Models/    ← 캐릭터 음성 모델
@@ -19,8 +19,8 @@ JARVIS TTS 팩 생성 스크립트
   backend.py     ← 진입(electron_poc/backend.py 사본)
   config.json    ← (있으면 사본 — 런타임엔 앱 config 가 우선이지만 단독 실행 대비)
 
-런타임: main.js 가 이 팩을 감지하면 JavisTTS/python/python.exe 로 JavisTTS/backend.py 를
-실행한다(frozen 아님 → backend.py 의 ROOT=__file__.parent.parent=JavisTTS, sys.path 에 추가).
+런타임: main.js 가 이 팩을 감지하면 <팩>/python/python.exe 로 <팩>/backend.py 를
+실행한다(frozen 아님 → backend.py 의 ROOT=__file__.parent.parent=<팩>, sys.path 에 추가).
 """
 import shutil
 import subprocess
@@ -29,7 +29,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 VENV = ROOT / ".venv"
-OUT = ROOT / "dist_tts" / "JavisTTS"
+
+# 팩 폴더 이름. 앱 이름이 JARVIS 이던 시절 만든 팩은 'JavisTTS' 다 — 수 GB 라 다시 만들게
+# 하지 않고, 이미 있으면 그 자리를 계속 쓴다(신규 생성만 새 이름).
+# main/app.py PACK_NAMES · electron_poc/main.js PACK_NAMES 와 같은 순서.
+_PACK_NAMES = ("MivisTTS", "JavisTTS")
+_DIST = ROOT / "dist_tts"
+OUT = next((_DIST / n for n in _PACK_NAMES if (_DIST / n).exists()), _DIST / _PACK_NAMES[0])
 
 # GPT-SoVITS 추론 필수 하위(화이트리스트). venv311·logs·TEMP·token.json·db 등 거대/민감
 # 항목은 제외(이전 onedir 빌드에서 검증한 목록과 동일).
@@ -73,7 +79,7 @@ def build():
                     print(f"  보존: {name} ({len(keep[name]) / 1024:.0f} KB)")
                 except Exception as e:
                     print(f"  경고: {name} 보존 실패 — {e}")
-        print("이전 dist_tts/JavisTTS 정리 ...", flush=True)
+        print(f"이전 {OUT.relative_to(ROOT)} 정리 ...", flush=True)
         shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True, exist_ok=True)
     for name, blob in keep.items():
@@ -84,10 +90,10 @@ def build():
             print(f"  경고: {name} 복원 실패 — {e}")
 
     print("=" * 56)
-    print("JavisTTS 팩 생성 시작 (현 .venv 통째 — 버전 고정)")
+    print(f"{OUT.name} 팩 생성 시작 (현 .venv 통째 — 버전 고정)")
     print("=" * 56)
 
-    # 1) .venv 통째 → JavisTTS/python/
+    # 1) .venv 통째 → <팩>/python/
     _copytree(VENV, OUT / "python", ".venv → python/")
 
     # 2) GPT-SoVITS 추론 필수 하위
@@ -117,7 +123,7 @@ def build():
 
     print("\n팩 생성 완료: %s" % OUT)
     print("배포: 이 폴더를 zip 해서 전달(호스팅은 추후). 사용자는 압축을 풀고 앱 설정에서")
-    print("'고품질 음성 설치 → 폴더 선택'으로 JavisTTS 폴더를 지정하면 됩니다.")
+    print(f"'고품질 음성 설치 → 폴더 선택'으로 {OUT.name} 폴더를 지정하면 됩니다.")
 
 
 def _verify_and_lock(py: Path):

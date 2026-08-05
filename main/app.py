@@ -1,5 +1,5 @@
 """
-JARVIS 메인 애플리케이션
+MIVIS 메인 애플리케이션
 LLM 기반 대화형 음성 인터페이스
 """
 import logging
@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 import os
 
 # 메인 GUI 백엔드(ws/webview)는 initialize_gui 에서 lazy 선택한다(아래).
-# 선택 우선순위: 환경변수 JARVIS_GUI > config.json 의 ui.gui_backend > 기본 'webview'.
+# 선택 우선순위: 환경변수 MIVIS_GUI > config.json 의 ui.gui_backend > 기본 'webview'.
 # ws(Electron/WebSocket)가 production 경로, webview(pywebview)는 Electron 없이 직접 실행하는 폴백.
 from .voice import VoiceRecognition, VoiceSynthesis
 from .llm_client import create_llm_client, LLMClient
@@ -29,6 +29,11 @@ from .voice_agent import VoiceAgent, DEFAULT_TTS_SYSTEM_PROMPT
 from .event_based_trigger import EventBasedTrigger
 from .usage_tracker import UsageTracker
 from . import state_paths
+
+# 고품질 음성(GPT-SoVITS) 팩 폴더 이름. 앞이 우선 — 옛 이름은 앱 이름이 JARVIS 이던 시절
+# 배포본이다. 팩은 수 GB 라 다시 받게 할 수 없어 계속 인식한다.
+# electron_poc/main.js 의 PACK_NAMES 와 반드시 같은 순서로 유지할 것.
+PACK_NAMES = ("MivisTTS", "JavisTTS")
 
 # BDI Belief 추출용 프롬프트(별도 cheap 호출). 캐릭터 말투 금지 — 건조한 사실만, JSON 으로.
 BELIEF_EXTRACT_PROMPT = (
@@ -161,8 +166,8 @@ _AGENT_READING_INSTRUCTION = """
 때도 마찬가지). 허용된 폴더인데도 읽지 않고 되묻는 일은 없어야 한다."""
 
 
-class JarvisApp:
-    """JARVIS 메인 애플리케이션"""
+class MivisApp:
+    """MIVIS 메인 애플리케이션"""
     
     def __init__(self, config_path: str = "config.json", ipc_queue=None,
                  single_mode: bool = False, to_vs_queue=None):
@@ -206,7 +211,7 @@ class JarvisApp:
                 level=logging.INFO,
                 format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
                 handlers=[
-                    logging.FileHandler('jarvis.log', encoding='utf-8'),
+                    logging.FileHandler('mivis.log', encoding='utf-8'),
                     logging.StreamHandler()
                 ]
             )
@@ -269,7 +274,7 @@ class JarvisApp:
         # 무거운 서비스 초기화 완료 신호 — 로딩 코디네이터가 이걸 기다린 뒤 로딩을 종료.
         self._services_ready = threading.Event()
 
-        self.logger.info("JARVIS 애플리케이션 초기화 완료")
+        self.logger.info("MIVIS 애플리케이션 초기화 완료")
 
     def set_startup_coordinator(self, coordinator: Callable) -> None:
         """로딩 화면 코디네이터 등록. initialize() 전에 호출해야 한다."""
@@ -422,14 +427,14 @@ class JarvisApp:
         무거운 서비스 초기화는 initialize_services() 에서 백그라운드로 진행.
         """
         try:
-            backend = (os.environ.get("JARVIS_GUI", "").strip().lower()
+            backend = (os.environ.get("MIVIS_GUI", "").strip().lower()
                        or str(self.config.get("ui", {}).get("gui_backend", "")).strip().lower()
                        or "webview")
             if backend == "ws":
-                from .ws_gui import JarvisWsGUI as GUICls
+                from .ws_gui import MivisWsGUI as GUICls
                 self.logger.info("GUI 백엔드: ws (Electron/WebSocket)")
             else:
-                from .webview_gui import JarvisWebGUI as GUICls
+                from .webview_gui import MivisWebGUI as GUICls
                 self.logger.info("GUI 백엔드: webview (pywebview)")
             self.gui = GUICls(
                 self.config,
@@ -1206,7 +1211,7 @@ class JarvisApp:
         
         if not api_key:
             if show_message and self.gui:
-                self.gui.add_jarvis_message("LLM API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해주세요.")
+                self.gui.add_mivis_message("LLM API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해주세요.")
             return
         
         provider = llm_config.get("provider", "openai")
@@ -1260,7 +1265,7 @@ class JarvisApp:
             else:
                 self.logger.warning("LLM 클라이언트 초기화 실패")
                 if show_message and self.gui:
-                    self.gui.add_jarvis_message("LLM 연결에 실패했습니다. 설정에서 API 키를 확인해주세요.")
+                    self.gui.add_mivis_message("LLM 연결에 실패했습니다. 설정에서 API 키를 확인해주세요.")
         except Exception as e:
             self.logger.error(f"LLM 클라이언트 초기화 오류: {e}")
     
@@ -1282,7 +1287,7 @@ class JarvisApp:
             self._process_user_message(text, cid)
         else:
             if self.gui:
-                self.gui.add_jarvis_message("LLM이 초기화되지 않았습니다.")
+                self.gui.add_mivis_message("LLM이 초기화되지 않았습니다.")
 
     def _process_user_message(self, message: str, conversation_id: str = None):
         """사용자 메시지 처리"""
@@ -1390,7 +1395,7 @@ class JarvisApp:
                 full_response[0] += chunk
                 if self.gui:
                     if len(full_response[0]) == len(chunk):   # 첫 청크
-                        self.gui.start_jarvis_message_streaming(cid)
+                        self.gui.start_mivis_message_streaming(cid)
                         if not streaming_started[0]:
                             self._push_visualize("llm_streaming", {"phase": "start"})
                             streaming_started[0] = True
@@ -1496,12 +1501,12 @@ class JarvisApp:
             elif not response:
                 if self.gui:
                     self.gui.set_thinking(False)
-                    self.gui.add_jarvis_message("응답 생성에 실패했습니다.")
+                    self.gui.add_mivis_message("응답 생성에 실패했습니다.")
         except Exception as e:
             self.logger.error(f"LLM 통신 오류: {e}")
             if self.gui:
                 self.gui.set_thinking(False)
-                self.gui.add_jarvis_message("응답 생성 중 오류가 발생했습니다.")
+                self.gui.add_mivis_message("응답 생성 중 오류가 발생했습니다.")
         finally:
             # start 를 발행했으면 반드시 end 를 균형있게 발행 (예외/실패 경로 포함).
             if streaming_started[0]:
@@ -2206,21 +2211,21 @@ class JarvisApp:
             self._process_user_message(text, cid)
         else:
             if self.gui:
-                self.gui.add_jarvis_message("LLM이 초기화되지 않았습니다.")
+                self.gui.add_mivis_message("LLM이 초기화되지 않았습니다.")
 
     
     def _toggle_listening(self):
         """음성 인식 토글"""
         if not self.voice_recognition:
             if self.gui:
-                self.gui.add_jarvis_message("음성 인식이 초기화되지 않았습니다.")
+                self.gui.add_mivis_message("음성 인식이 초기화되지 않았습니다.")
             return
         
         # 초기화가 안 되어 있으면 시도
         if not hasattr(self.voice_recognition, 'recognizer'):
             if not self.voice_recognition.initialize():
                 if self.gui:
-                    self.gui.add_jarvis_message("음성 인식 초기화에 실패했습니다. 마이크를 확인해주세요.")
+                    self.gui.add_mivis_message("음성 인식 초기화에 실패했습니다. 마이크를 확인해주세요.")
                 return
         
         if self.is_listening:
@@ -2233,7 +2238,7 @@ class JarvisApp:
                     self.gui.set_listening(True)
             else:
                 if self.gui:
-                    self.gui.add_jarvis_message("음성 인식 시작에 실패했습니다.")
+                    self.gui.add_mivis_message("음성 인식 시작에 실패했습니다.")
     
     @property
     def is_listening(self):
@@ -2389,7 +2394,7 @@ class JarvisApp:
     # ─── 고품질 음성(GPT-SoVITS) 설치 상태 ─────────────────────────────────────
     @staticmethod
     def _is_valid_tts_pack(d) -> bool:
-        """폴더 d 가 유효한 TTS 팩(JavisTTS)인지 — python(venv)·backend.py·GPT-SoVITS 가
+        """폴더 d 가 유효한 TTS 팩(MivisTTS)인지 — python(venv)·backend.py·GPT-SoVITS 가
         있어야 main.js 가 그 python 으로 backend 를 띄울 수 있다.
         venv python 은 python/Scripts/python.exe(표준), 루트도 폴백 허용."""
         try:
@@ -2401,7 +2406,8 @@ class JarvisApp:
 
     def _tts_pack_dir(self) -> Optional[Path]:
         """현재 인식되는 TTS 팩 위치(없으면 None). main.js findTtsPack 과 같은 우선순위:
-        config.tts.pack_dir → 기본위치(앱 루트의 dist_tts/JavisTTS 또는 exe 옆 tts/JavisTTS)."""
+        config.tts.pack_dir → 기본위치(앱 루트의 dist_tts/<팩> 또는 exe 옆 tts/<팩>).
+        옛 이름 'JavisTTS' 팩(이름 변경 전 배포본)도 후보로 남긴다 — main.js PACK_NAMES 와 동일."""
         candidates = []
         user_dir = (self.config.get("tts", {}) or {}).get("pack_dir")
         if user_dir:
@@ -2409,8 +2415,9 @@ class JarvisApp:
         try:
             from .voice import _app_root
             root = _app_root()
-            candidates.append(root / "tts" / "JavisTTS")        # 배포(exe 옆) 기본
-            candidates.append(root / "dist_tts" / "JavisTTS")   # 개발 기본
+            for name in PACK_NAMES:
+                candidates.append(root / "tts" / name)        # 배포(exe 옆) 기본
+                candidates.append(root / "dist_tts" / name)   # 개발 기본
         except Exception:
             pass
         for d in candidates:
@@ -2421,7 +2428,7 @@ class JarvisApp:
     def _tts_install_status(self) -> dict:
         """설정창 'TTS 설치' 버튼용 — 고품질 음성(GPT-SoVITS) 팩 설치 상태.
 
-        설치 = 유효한 TTS 팩(JavisTTS: python+backend+GPT-SoVITS)이 인식되는 것.
+        설치 = 유효한 TTS 팩(MivisTTS: python+backend+GPT-SoVITS)이 인식되는 것.
         팩은 자체 torch 2.9.1+cu128 등 검증 버전을 들고 있어, 인식되면 재시작 시 main.js 가
         팩 python 으로 backend 를 띄워 GPT-SoVITS TTS 가 동작한다."""
         try:
@@ -2434,7 +2441,7 @@ class JarvisApp:
                 "message": (("고품질 음성 팩이 설치되어 있습니다: %s\n"
                              "재시작하면 적용됩니다." % pack) if installed else
                             "고품질 음성(GPT-SoVITS) 팩이 없습니다. 현재는 기본 음성(pyttsx3)으로 "
-                            "동작합니다. 팩(JavisTTS) 폴더를 받은 뒤 아래 '설치'로 폴더를 지정하세요."),
+                            "동작합니다. 팩(MivisTTS) 폴더를 받은 뒤 아래 '설치'로 폴더를 지정하세요."),
             }
         except Exception as e:
             self.logger.error("tts_install_status 오류: %s", e)
@@ -2449,7 +2456,7 @@ class JarvisApp:
                 return {"ok": False, "error": "폴더 경로가 비었습니다."}
             if not self._is_valid_tts_pack(d):
                 return {"ok": False, "error": (
-                    "유효한 TTS 팩 폴더가 아닙니다. JavisTTS 폴더(python/Scripts/python.exe, "
+                    "유효한 TTS 팩 폴더가 아닙니다. MivisTTS 폴더(python/Scripts/python.exe, "
                     "backend.py, GPT-SoVITS 포함)를 선택하세요.")}
             self.config.setdefault("tts", {})["pack_dir"] = str(Path(d))
             # 디스크에 저장(재시작 후에도 유지). _on_settings_save 의 저장 경로 재사용.
@@ -2520,14 +2527,14 @@ class JarvisApp:
                 # 초기화 성공 여부는 _initialize_llm 내부에서 로깅됨
                 if self.llm_client:
                     if self.gui:
-                        self.gui.add_jarvis_message(f"설정이 저장되었고 LLM이 재연결되었습니다. (프롬프트: {prompt_name})")
+                        self.gui.add_mivis_message(f"설정이 저장되었고 LLM이 재연결되었습니다. (프롬프트: {prompt_name})")
                 else:
                     if self.gui:
-                        self.gui.add_jarvis_message("설정이 저장되었지만 LLM 연결에 실패했습니다.")
+                        self.gui.add_mivis_message("설정이 저장되었지만 LLM 연결에 실패했습니다.")
             else:
                 self.llm_client = None
                 if self.gui:
-                    self.gui.add_jarvis_message("설정이 저장되었습니다. (LLM API 키가 설정되지 않았습니다)")
+                    self.gui.add_mivis_message("설정이 저장되었습니다. (LLM API 키가 설정되지 않았습니다)")
             
             # 음성 설정 업데이트
             voice_config = self.config.get("voice", {})
@@ -2600,7 +2607,7 @@ class JarvisApp:
         except Exception as e:
             self.logger.error(f"설정 저장 실패: {e}")
             if self.gui:
-                self.gui.add_jarvis_message(f"설정 저장 중 오류가 발생했습니다: {e}")
+                self.gui.add_mivis_message(f"설정 저장 중 오류가 발생했습니다: {e}")
     
     def start(self):
         """애플리케이션 시작.
@@ -2835,7 +2842,7 @@ class JarvisApp:
                 if m["role"] == "user":
                     self.gui.add_user_message_instant(m["content"], ts)
                 else:
-                    self.gui.add_jarvis_message_instant(m["content"], ts)
+                    self.gui.add_mivis_message_instant(m["content"], ts)
 
             # LLM 컨텍스트 시드 — 이 세션의 history 에 마지막 CONTEXT_N개(모델이 실제 보는 범위).
             sess = self._session(cid)
@@ -2866,9 +2873,9 @@ class JarvisApp:
             # GUI에 메시지 표시(해당 세션 탭에)
             if self.gui:
                 if cid:
-                    self.gui.add_jarvis_message(final_message, conversation_id=cid)
+                    self.gui.add_mivis_message(final_message, conversation_id=cid)
                 else:
-                    self.gui.add_jarvis_message(final_message)
+                    self.gui.add_mivis_message(final_message)
 
             # 능동발화를 그 세션 history 에도 기록(다음 턴 컨텍스트 일관성).
             sess = self._sessions.get(cid) if cid else None
@@ -2905,7 +2912,7 @@ class JarvisApp:
         gui.close() 호출 시 Electron 이 종료되고, run.py 가 BDI_edu 서브프로세스
         정리까지 책임진다. (세컨드 스크린은 Electron 창이라 함께 닫힌다.)
         """
-        self.logger.info("EXIT 버튼 클릭 — JARVIS 전체 종료 요청")
+        self.logger.info("EXIT 버튼 클릭 — MIVIS 전체 종료 요청")
         try:
             if self.gui:
                 self.gui.close()
@@ -2932,7 +2939,7 @@ class JarvisApp:
 
     def shutdown(self):
         """애플리케이션 종료"""
-        self.logger.info("JARVIS 종료 중...")
+        self.logger.info("MIVIS 종료 중...")
         
         if self.voice_recognition:
             self.voice_recognition.stop_listening()
@@ -2956,5 +2963,5 @@ class JarvisApp:
         if self.gui:
             self.gui.close()
 
-        self.logger.info("JARVIS 종료 완료")
+        self.logger.info("MIVIS 종료 완료")
 

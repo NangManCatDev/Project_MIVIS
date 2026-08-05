@@ -1,5 +1,5 @@
 /**
- * JARVIS 세컨드 스크린 — 기기 목록 · 상세 · 유형별 컨트롤 (§3.1 ~ §3.3)
+ * MIVIS 세컨드 스크린 — 기기 목록 · 상세 · 유형별 컨트롤 (§3.1 ~ §3.3)
  *
  * 요구사항 대응
  *   FR-DEV-01  연결 상태별 그룹 분리 + 개수
@@ -12,7 +12,7 @@
  *   FR-DTL-01~07  상세·컨트롤·기기정보·기기로그·뷰전환·단일 액션·3중 피드백
  *
  * ── 데이터 소스 (어댑터 seam) ──
- * 기기 목록/명령은 window.jarvisSecond.deviceList() / deviceCommand() 로 백엔드에
+ * 기기 목록/명령은 window.mivisSecond.deviceList() / deviceCommand() 로 백엔드에
  * 요청한다. 백엔드에 장치 어댑터가 없으면({ok:false}) **데모 4종**으로 폴백하고
  * 상단에 그 사실을 표시한다. 설계서 §1.3 비목표 — 프로토콜 스택은 구현하지 않는다.
  */
@@ -21,7 +21,7 @@
 window.JS2 = window.JS2 || {};
 
 (function () {
-    var bridge = function () { return window.jarvisSecond || null; };
+    var bridge = function () { return window.mivisSecond || null; };
 
     var SENSOR_HISTORY = 60;      // 센서 추이 그래프에 보관할 표본 수
 

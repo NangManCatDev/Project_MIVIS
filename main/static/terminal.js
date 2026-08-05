@@ -1,5 +1,5 @@
 /**
- * JARVIS — 하단 CONSOLE (실제 명령 실행 터미널)
+ * MIVIS — 하단 CONSOLE (실제 명령 실행 터미널)
  *
  * 입력 줄에서 명령을 치고 Enter → Python(JsApi.term_run)이 PowerShell 로 실행하고
  * 출력 + 실행 후 디렉터리(cwd)를 돌려준다. cwd 는 여기서 보관해 매 호출 전달하므로
@@ -99,8 +99,8 @@
         });
 
         // Tab 자동완성 (포커스 이동 차단 + PowerShell 완성)
-        if (window.jarvisAttachComplete) {
-            window.jarvisAttachComplete(inp, {
+        if (window.mivisAttachComplete) {
+            window.mivisAttachComplete(inp, {
                 getCwd: function () { return cwd; },
                 writeOut: function (t, c) { write(t, c); },
             });
@@ -115,7 +115,7 @@
             if (a && a.term_init) {
                 a.term_init().then(function (res) {
                     if (res && res.cwd) setCwd(res.cwd);
-                    write('JARVIS Console (PowerShell) — 명령을 입력하세요. (clear: 화면 정리)', 'term-banner');
+                    write('MIVIS Console (PowerShell) — 명령을 입력하세요. (clear: 화면 정리)', 'term-banner');
                 });
             }
         });
