@@ -989,7 +989,7 @@ class JarvisApp:
             
             # 위치 서비스 초기화
             location_service = LocationService(
-                db_path="jarvis_state.db",
+                db_path=self.state_db_path(),
                 default_location=location_config.get("default_location"),
                 home_location=location_config.get("home_location"),
                 work_location=location_config.get("work_location"),
@@ -1609,16 +1609,20 @@ class JarvisApp:
 
     # ─── 사용 기록 (FR-PNL-08 최근 프로젝트 / FR-PNL-09 자주 연 항목) ──────────
 
-    def _init_usage_tracker(self) -> None:
-        """사용 기록 추적기 생성 + 설정 폴더로 시드.
+    def state_db_path(self) -> str:
+        """앱 상태 SQLite 의 **절대경로**. 모든 추적기가 이걸 쓴다.
 
-        DB 경로는 **절대경로**로 고정한다. GPT-SoVITS 초기화가 프로세스 cwd 를 자기 폴더로
-        바꾸기 때문에, 상대경로로 열면 DB 가 GPT-SoVITS/ 아래에 생기는 일이 실제로 있었다.
-        config.json 옆에 두면 어느 cwd 에서 열든 같은 파일을 본다.
+        상대경로("jarvis_state.db")로 열면 안 되는 이유: GPT-SoVITS 초기화가 프로세스 cwd 를
+        자기 폴더로 바꾸기 때문에, 그 뒤에 열리는 DB 는 GPT-SoVITS/ 아래에 생긴다.
+        실제로 대화 기록이 그쪽에 쌓이고 있었다. config.json 옆으로 고정하면 어느 cwd 에서
+        열든 같은 파일을 본다.
         """
+        return str(Path(self.config_path).resolve().parent / "jarvis_state.db")
+
+    def _init_usage_tracker(self) -> None:
+        """사용 기록 추적기 생성 + 설정 폴더로 시드."""
         try:
-            db = Path(self.config_path).resolve().parent / "jarvis_state.db"
-            self.usage = UsageTracker(str(db))
+            self.usage = UsageTracker(self.state_db_path())
             # 'AI 파일 접근' 허용 루트로 시드 — 사용자가 직접 지정한 폴더라
             # '내 작업 폴더' 신호로 가장 확실하다. 첫 실행에도 패널이 비지 않는다.
             roots = (self.config.get("agent_fs", {}) or {}).get("allowed_roots", []) or []
@@ -2597,7 +2601,7 @@ class JarvisApp:
         
         try:
             # 1. 대화 상태 추적기 초기화
-            self.state_tracker = ConversationStateTracker()
+            self.state_tracker = ConversationStateTracker(self.state_db_path())
 
             # 1b. 활성 대화(세션) 확정 — 가장 최근 활성 대화를 잇거나, 없으면 새로 만든다.
             convs = self.state_tracker.list_conversations(include_archived=False)
@@ -2611,7 +2615,7 @@ class JarvisApp:
             self.logger.info(f"활성 대화 세션(기본): {self._active_cid}")
 
             # 2. 사용자 모드 관리자 초기화
-            self.user_mode_manager = UserModeManager()
+            self.user_mode_manager = UserModeManager(self.state_db_path())
 
             # 3. 발화 결정 엔진 초기화 (활성 세션 getter 주입 → 능동발화를 활성 탭에 귀속)
             self.utterance_engine = UtteranceDecisionEngine(

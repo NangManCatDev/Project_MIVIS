@@ -418,6 +418,21 @@ Cargo.toml · go.mod · pom.xml · build.gradle · CMakeLists.txt · .vscode · 
 키는 **전체 경로**다(예전엔 탭 라벨이라 서로 다른 프로젝트의 `main.js` 두 개가 한 항목으로
 합쳐졌다). 표시는 파일명 + 아래에 부모 폴더, 경로는 방송 모드에서 가려진다.
 
+### 상태 DB 위치 (중요)
+
+대화 기록·세션·사용 기록은 전부 `jarvis_state.db` **한 파일**에 들어간다. 경로는
+**config.json 옆**으로 절대경로 고정이다(`JarvisApp.state_db_path()`).
+
+상대경로로 열면 안 된다 — GPT-SoVITS 초기화가 프로세스 cwd 를 자기 폴더로 바꿔서,
+그 뒤에 열리는 DB 가 `GPT-SoVITS/` 아래에 생긴다. 실제로 대화 기록이 그쪽에 쌓이고 있었다.
+`ConversationStateTracker` · `UserModeManager` · `LocationService` · `UsageTracker` 넷 다
+같은 절대경로를 받는다.
+
+TTS 팩이 설치돼 있으면 앱은 팩 폴더에서 돌므로 DB 도 거기 있다
+(`dist_tts/JavisTTS/jarvis_state.db`). `build_tts_pack.py` 의 전체 빌드는 팩 폴더를
+`rmtree` 하는데, 그때 이 DB 는 **보존했다가 되돌려 놓는다** — 안 그러면 팩을 다시 빌드할 때마다
+대화 기록이 날아간다.
+
 ### 수집 지점
 
 | 신호 | 어디서 |

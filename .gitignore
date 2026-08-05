@@ -151,3 +151,6 @@ main/static/live2d/
 # Cubism Core for Web: Live2D 사 독점 라이선스라 재배포 불가.
 #   live2d.com 의 "Cubism SDK for Web" → Core/live2dcubismcore.min.js 를 여기에 둔다.
 main/static/vendor/live2d/live2dcubismcore.min.js
+
+# 상태 DB 백업(수동 병합 시 생성) — 개인 대화 기록이므로 커밋하지 않는다
+_db_backup_*/

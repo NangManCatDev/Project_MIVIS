@@ -59,11 +59,29 @@ def build():
         print(f"오류: .venv 를 찾을 수 없습니다: {VENV}")
         sys.exit(1)
 
-    # 이전 산출물 정리
+    # 이전 산출물 정리.
+    # ⚠ 팩 폴더에는 앱 상태(jarvis_state.db — 대화 기록·세션·사용 기록)가 config.json 옆에
+    #   같이 산다. rmtree 로 그냥 지우면 **대화 기록이 통째로 날아간다.** 살려 두었다가
+    #   새 팩에 되돌려 놓는다.
+    keep = {}
     if OUT.exists():
+        for name in ("jarvis_state.db",):
+            f = OUT / name
+            if f.exists():
+                try:
+                    keep[name] = f.read_bytes()
+                    print(f"  보존: {name} ({len(keep[name]) / 1024:.0f} KB)")
+                except Exception as e:
+                    print(f"  경고: {name} 보존 실패 — {e}")
         print("이전 dist_tts/JavisTTS 정리 ...", flush=True)
         shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True, exist_ok=True)
+    for name, blob in keep.items():
+        try:
+            (OUT / name).write_bytes(blob)
+            print(f"  복원: {name}")
+        except Exception as e:
+            print(f"  경고: {name} 복원 실패 — {e}")
 
     print("=" * 56)
     print("JavisTTS 팩 생성 시작 (현 .venv 통째 — 버전 고정)")
