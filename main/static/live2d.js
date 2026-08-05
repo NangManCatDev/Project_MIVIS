@@ -98,9 +98,22 @@
             expressions: ['angry', 'baozhen', 'cry', 'qizi1', 'qizi2', 'white eyes'],
             motions: ['Scene1', 'haoqi', 'keshui', 'linghun', 'qizi', 'yaotou', 'zhentou'],
             // 앱 감정(characters/<이름>/<감정>.png) → 이 모델의 표정 이름.
-            // 확신하는 것만 넣었다. 나머지는 기본 표정을 쓴다 —
-            // 콘솔에서 JarvisLive2D.setExpression('qizi1') 처럼 직접 확인하고 채우면 된다.
-            emotions: { sad: 'cry', unamused: 'angry', flustered: 'baozhen' }
+            // 파일 이름과 실제 얼굴이 꽤 다르다 — 6종을 실제로 렌더해 보고 정한 매핑이다:
+            //   angry      눈 크게 뜨고 볼 홍조 + 뒤에 어두운 기운  → 당황
+            //   baozhen    눈 감고 입 살짝 벌림, 편안함             → 차분
+            //   cry        눈 감고 눈썹 처짐                        → 슬픔
+            //   qizi1      반쯤 감은 눈, 무표정                     → 시큰둥
+            //   qizi2      눈 크고 또렷, 밝음                       → 기쁨
+            //   white eyes 동공 없는 흰 눈(전형적 충격 표현)         → 놀람
+            // 마음에 안 들면 이 객체만 고치면 된다. 무대 좌측 표정 스트립에서 바로 눌러 볼 수 있다.
+            emotions: {
+                flustered: 'angry',
+                calm: 'baozhen',
+                sad: 'cry',
+                unamused: 'qizi1',
+                happy: 'qizi2',
+                surprised: 'white eyes'
+            }
         }
     };
 
@@ -318,6 +331,7 @@
         var apply = function () {
             var chip = document.getElementById('stage-char');
             if (chip) chip.textContent = prof.displayName + ' · ' + (prof.role || 'OPERATOR');
+            claimTools();
         };
         apply();
         var prev = window.setCharacter;
@@ -328,6 +342,52 @@
                 return r;
             };
         }
+    }
+
+    /** FR-STG-07 표정 프리셋 스트립 — Live2D 가 화면을 담당하면 **모델이 실제로 가진 표정**을
+     *  띄운다. shell.js 는 characters/<이름> 프리셋의 감정(정적 이미지용)으로 채우는데,
+     *  그건 모델에 없는 이름이라 눌러도 아무 일이 안 일어난다.
+     *  덤으로 매핑을 채울 때 콘솔을 안 열고 여기서 바로 눌러 볼 수 있다. */
+    function claimTools() {
+        var wrap = document.getElementById('stage-tools');
+        var prof = state.profile;
+        if (!wrap || !prof || !prof.expressions || !prof.expressions.length) return;
+
+        wrap.textContent = '';
+        var cap = document.createElement('span');
+        cap.className = 'cap';
+        cap.textContent = '표정';
+        wrap.appendChild(cap);
+
+        var mk = function (name, label, title) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'tl';
+            b.textContent = label;
+            b.title = title;
+            b.setAttribute('aria-label', '표정: ' + title);
+            b.setAttribute('aria-pressed', 'false');
+            b.addEventListener('click', function () {
+                applyExpression(name);
+                Array.prototype.forEach.call(wrap.querySelectorAll('.tl'), function (x) {
+                    x.setAttribute('aria-pressed', 'false');
+                });
+                b.setAttribute('aria-pressed', 'true');
+            });
+            wrap.appendChild(b);
+            return b;
+        };
+
+        mk(null, '기본', '기본 표정으로 되돌리기').setAttribute('aria-pressed', 'true');
+        prof.expressions.forEach(function (e) {
+            mk(e, e.replace(/[^a-zA-Z0-9가-힣]/g, '').slice(0, 2), e);
+        });
+    }
+
+    /** 모델 표정 직접 적용(매핑 거치지 않음). name 이 없으면 기본 표정으로. */
+    function applyExpression(name) {
+        if (!state.model) return;
+        try { state.model.expression(name || undefined); } catch (e) { /* 없는 표정 */ }
     }
 
     // ── 셸 상태 관찰 (chat.js / shell.js 를 건드리지 않는다) ──────────────────
@@ -439,9 +499,14 @@
          *  매핑이 없으면 이름 그대로 시도하고, 그것도 없으면 조용히 무시(기본 표정 유지). */
         setExpression: function (name) {
             if (!state.model || !name) return;
-            var mapped = (state.emotionMap && state.emotionMap[name]) || null;
-            if (!mapped && state.emotionMap && Object.keys(state.emotionMap).length) return;
-            try { state.model.expression(mapped || name); } catch (e) { /* 없는 표정 */ }
+            var map = state.emotionMap;
+            if (map && Object.keys(map).length) {
+                // 매핑에 없는 감정(neutral·talk·smug 등)은 **기본 표정으로 되돌린다**.
+                // 그대로 두면 직전 표정이 계속 남아 대화 내내 울고 있는 얼굴이 된다.
+                applyExpression(map[name] || null);
+                return;
+            }
+            applyExpression(name);             // 프로필 없는 모델 — 이름 그대로 시도
         },
 
         /** 이 모델이 실제로 가진 표정 이름들(매핑을 채울 때 콘솔에서 확인용). */

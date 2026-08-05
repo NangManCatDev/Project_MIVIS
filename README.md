@@ -461,12 +461,17 @@ NFR-PRF-01 "Live2D 60fps 유지" vs NFR-MOT-04 "유휴 시 CPU 3% 초과 금지"
 셋 다 잡아야 실제로 걸린다.
 
 많은 배포 모델이 `model3.json` 에 표정·모션·눈깜빡임 그룹을 비워 둔다. `live2d.js` 가 로드
-시점에 **메모리에서** 채우므로 모델 파일을 고칠 필요는 없다. 표정 이름 매핑은
-`live2d.js` 의 `PROFILES` 에 있고, 콘솔에서 확인할 수 있다:
+시점에 **메모리에서** 채우므로 모델 파일을 고칠 필요는 없다.
+
+표정은 **무대 좌측 스트립에서 바로 눌러 볼 수 있다** — Live2D 가 켜져 있으면 그 스트립이
+캐릭터 프리셋의 감정 대신 **모델이 실제로 가진 표정**으로 채워진다.
+앱 감정 → 모델 표정 매핑은 `live2d.js` 의 `PROFILES[<모델>].emotions` 한 곳에 있다.
+
+진단이 필요하면(앱 안 콘솔 패널은 PowerShell 이다 — JS 는 DevTools `Ctrl+Shift+I`):
 
 ```js
 JarvisLive2D.active()            // 실제로 그려지고 있는가
 JarvisLive2D.reason()            // 아니라면 이유
 JarvisLive2D.expressions()       // 이 모델이 가진 표정 이름들
-JarvisLive2D.setExpression('cry')
+JarvisLive2D.setExpression('sad')
 ```
