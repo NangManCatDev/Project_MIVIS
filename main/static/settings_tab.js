@@ -15,7 +15,7 @@
     'use strict';
 
     var SETTINGS_PANE = 'pane-settings';
-    var TAB_LABEL = 'SETTINGS';
+    var TAB_LABEL = '설정';
 
     // settings_get_config 로 받아둔 최신 전체 config 스냅샷. 저장 시 이 위에 변경분을 머지.
     var _fullConfig = null;

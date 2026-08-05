@@ -248,7 +248,7 @@ function formatMessage(text) {
     Object.keys(mapPlaceholders).forEach(function (mapId) {
         var info = mapPlaceholders[mapId];
         var mapHtml =
-            '<div class="map-title">📍 ' + escapeHtml(info.title) + '</div>' +
+            '<div class="map-title">' + escapeHtml(info.title) + '</div>' +
             '<div class="map-embed" id="' + mapId + '" ' +
             'data-lat="' + info.lat + '" ' +
             'data-lng="' + info.lng + '" ' +
@@ -537,7 +537,11 @@ function toPlainTextFast(text) {
 }
 
 // 대화 로그에 한 줄 추가. 반환: 생성된 엔트리 element (스트리밍 갱신용)
+// 무대 안 로그 오버레이와 5열 '대화 기록' 패널(FR-PNL-10) 양쪽에 넣는다.
 function appendLog(role, rawText) {
+    if (window.__jarvisLiveLog) {
+        try { window.__jarvisLiveLog(role, rawText); } catch (e) { /* noop */ }
+    }
     var body = activeLogBody();
     if (!body) return null;
     var entry = document.createElement('div');
@@ -701,6 +705,7 @@ window.addJarvisMessage = function (htmlText, timestamp, cid) {
     b.type();
     appendLog('jarvis', ex.text);
     if (ex.emotion) setEmotion(ex.emotion);
+    tabUnread(cid);
     scrollToBottom();
 };
 
@@ -748,8 +753,17 @@ window.addHistoryDivider = function (label, cid) {
     area.appendChild(d);
 };
 
+// 탭 상태 점(FR-TAB-02) — shell.js 가 제공. 없으면 조용히 넘어간다.
+function tabBusy(cid, on) {
+    if (window.__jarvisTabBusy) { try { window.__jarvisTabBusy(cid, on); } catch (e) { /* noop */ } }
+}
+function tabUnread(cid) {
+    if (window.__jarvisTabUnread) { try { window.__jarvisTabUnread(cid); } catch (e) { /* noop */ } }
+}
+
 window.startJarvisStreaming = function (messageId, cid) {
     var s = sess(cid);
+    tabBusy(cid, true);
     s.streamingId = messageId;
     s.streamingBuffer = '';
     if (s.activeBubble) s.activeBubble.finish();
@@ -785,6 +799,8 @@ window.finishStreaming = function (messageId, cid) {
     s.streamingId = null;
     s.streamingBuffer = '';
     s.activeBubble = null;
+    tabBusy(cid, false);
+    tabUnread(cid);     // 비활성 탭이면 미확인 표시 (활성 탭이면 shell.js 가 무시)
 };
 
 // 대화 로그 패널 토글 (우측 상단 🗒 LOG 버튼)
@@ -859,6 +875,8 @@ window.clearConversation = function (cid) {
     if (area) area.innerHTML = '';
     var logBody = activeLogBody();
     if (logBody) logBody.innerHTML = '';
+    tabBusy(cid, false);
+    if (window.__jarvisClearLiveLog) window.__jarvisClearLiveLog();
 };
 
 // 로딩 화면 종료 — Main UI / Second UI 가 모두 준비되면 Python(run.py 코디네이터)이 호출.

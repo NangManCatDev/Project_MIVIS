@@ -3,6 +3,7 @@
 ## 1. GPT-SoVITS 프로젝트 설치
 
 ### 방법 1: GitHub에서 클론
+
 ```bash
 # RVC-Boss 버전 (권장)
 git clone https://github.com/RVC-Boss/GPT-SoVITS.git
@@ -14,6 +15,7 @@ cd GPT-SoVits
 ```
 
 ### 방법 2: 이미 설치되어 있는 경우
+
 GPT-SoVITS 프로젝트가 다른 위치에 있다면, 그 경로를 기억해두세요.
 
 ## 2. 의존성 설치
@@ -48,6 +50,7 @@ GPT-SoVITS 프로젝트의 `pretrained_models` 디렉토리에 다음 모델들�
 ### 방법 1: 자동 실행 스크립트 사용 (권장)
 
 이 프로젝트 루트에서:
+
 ```bash
 python start_gpt_sovits_server.py
 ```
@@ -57,11 +60,13 @@ python start_gpt_sovits_server.py
 ### 방법 2: 수동 실행
 
 GPT-SoVITS 프로젝트 디렉토리로 이동:
+
 ```bash
 cd GPT-SoVITS
 ```
 
 API 서버 실행:
+
 ```bash
 # api.py가 있는 경우
 python api.py
@@ -73,6 +78,7 @@ python server/app.py
 ### 방법 3: 직접 경로 지정
 
 GPT-SoVITS 프로젝트가 특정 위치에 있다면:
+
 ```bash
 cd C:\path\to\GPT-SoVITS
 python api.py
@@ -81,6 +87,7 @@ python api.py
 ## 5. 서버 확인
 
 서버가 성공적으로 실행되면:
+
 - 기본 포트: `http://localhost:9880`
 - API 엔드포인트: `http://localhost:9880/tts`
 
@@ -105,17 +112,20 @@ python api.py
 ## 문제 해결
 
 ### 서버가 시작되지 않는 경우
+
 1. Python 버전 확인 (3.10 이상 권장)
 2. 모든 의존성이 설치되었는지 확인
 3. 포트 9880이 사용 중인지 확인
 4. 모델 파일 경로가 올바른지 확인
 
 ### 연결 오류가 발생하는 경우
+
 1. API 서버가 실행 중인지 확인
 2. 포트 번호가 일치하는지 확인 (`config.json`의 `api_url`)
 3. 방화벽 설정 확인
 
 ### 모델 로드 오류
+
 1. `TTS_Models/frieren` 경로가 올바른지 확인
 2. 모델 파일이 존재하는지 확인:
    - `logs_s2_v2Pro/G_*.pth` (GPT 모델)
@@ -125,5 +135,3 @@ python api.py
 
 - GPT-SoVITS GitHub: https://github.com/RVC-Boss/GPT-SoVITS
 - GPT-SoVITS 문서: 프로젝트의 README.md 참고
-
-

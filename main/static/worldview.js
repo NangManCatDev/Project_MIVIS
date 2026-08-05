@@ -82,7 +82,7 @@
             // 외곽 림
             ctx.beginPath();
             ctx.arc(cx, cy, R * 1.04, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(57,197,187,0.16)';
+            ctx.strokeStyle = 'rgba(180,166,247,0.20)';
             ctx.lineWidth = dpr;
             ctx.stroke();
 
@@ -92,7 +92,7 @@
                 var pr = project(dots[i], cp, sp);
                 if (pr[2] <= 0) continue;
                 var a = 0.22 + pr[2] * 0.62;
-                ctx.fillStyle = 'rgba(126,237,234,' + a.toFixed(3) + ')';
+                ctx.fillStyle = 'rgba(180,166,247,' + a.toFixed(3) + ')';
                 ctx.fillRect(pr[0] - s, pr[1] - s, s * 2, s * 2);
             }
 
@@ -114,7 +114,7 @@
                     ctx.beginPath();
                     ctx.moveTo(p0[0], p0[1]);
                     ctx.quadraticCurveTo(qx, qy, pk[0], pk[1]);
-                    ctx.strokeStyle = 'rgba(57,197,187,' + (0.10 + 0.12 * pulse).toFixed(3) + ')';
+                    ctx.strokeStyle = 'rgba(180,166,247,' + (0.12 + 0.14 * pulse).toFixed(3) + ')';
                     ctx.lineWidth = dpr;
                     ctx.stroke();
                 }
@@ -128,12 +128,12 @@
                 var glow = (primary ? 7 : 5) * dpr * (0.7 + 0.3 * pulse);
                 ctx.beginPath();
                 ctx.arc(pp[0], pp[1], glow, 0, Math.PI * 2);
-                ctx.fillStyle = primary ? 'rgba(255,107,157,' + (0.12 + 0.13 * pulse).toFixed(3) + ')'
-                                        : 'rgba(57,197,187,' + (0.10 + 0.10 * pulse).toFixed(3) + ')';
+                ctx.fillStyle = primary ? 'rgba(247,180,155,' + (0.14 + 0.15 * pulse).toFixed(3) + ')'
+                                        : 'rgba(180,166,247,' + (0.10 + 0.10 * pulse).toFixed(3) + ')';
                 ctx.fill();
                 ctx.beginPath();
                 ctx.arc(pp[0], pp[1], (primary ? 3.2 : 2.2) * dpr, 0, Math.PI * 2);
-                ctx.fillStyle = primary ? '#FF6B9D' : '#7EEDEA';
+                ctx.fillStyle = primary ? '#F7B49B' : '#B4A6F7';
                 ctx.fill();
             }
         }

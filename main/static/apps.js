@@ -1,48 +1,70 @@
 /**
- * JARVIS — SYSTEM 패널 하단 APPS 런처
+ * JARVIS — 빠른 도구 (FR-PNL-07)
  *
  * 버튼은 아래 JARVIS_APPS 배열로 관리됩니다. 앱을 추가하려면:
- *   1) 이 배열에 { id, label, icon } 한 줄 추가
- *   2) 백엔드 main/webview_gui.py 의 _APPS 에 같은 id 로 실행 경로 추가
- * (현재는 외부 앱 실행. Qt 이식 후 launchApp 만 "인앱 탭 열기"로 바꾸면 됨)
+ *   1) 이 배열에 { id, label, icon, tone } 한 줄 추가 (icon 은 아래 APP_ICON 키)
+ *   2) 외부 실행이라면 백엔드 main/webview_gui.py 의 _APPS 에 같은 id 로 실행 경로 추가
+ *
+ * 아이콘은 라인아트 SVG 로 통일 — 이모지/스큐어모픽 혼용 금지 (설계서 NFR-VIS-03, P-6).
  */
 'use strict';
 
+// 라인아트 아이콘 — shell.js / fs_browser.js 와 같은 계열(stroke 1.7, 24 그리드).
+window.JARVIS_ICONS = window.JARVIS_ICONS || {};
+window.JARVIS_ICONS.apps = {
+    globe:   '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/>',
+    term:    '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
+    chat:    '<path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-5.6A8 8 0 0 1 13 4a8 8 0 0 1 8 8Z"/>',
+    gear:    '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/>',
+    archive: '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/>',
+    user:    '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    app:     '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'
+};
+
 // type:'browser' → 인앱 브라우저 탭(<webview>). type:'terminal' → 인앱 터미널 탭.
 // type:'action' → 내부 동작(window[action]() 호출, 외부 실행 아님). 그 외 → 외부 앱 실행(open_app).
+// tone: 타일 아이콘 색 — 파스텔 6색 중 하나 (NFR-VIS-02 패널별 고유 색).
 window.JARVIS_APPS = [
-    { id: 'chrome', label: 'Chrome', icon: '🌐', type: 'browser', url: 'https://www.google.com' },
-    { id: 'terminal', label: 'Terminal', icon: '🖥', type: 'terminal' },
+    { id: 'chrome', label: 'Chrome', icon: 'globe', tone: 'sky', type: 'browser', url: 'https://www.google.com' },
+    { id: 'terminal', label: '터미널', icon: 'term', tone: 'mint', type: 'terminal' },
     // Discord 웹앱 — 인앱 브라우저 탭(persist 세션이라 로그인 유지). 데스크톱 앱 대신 웹 클라이언트.
-    { id: 'discord', label: 'Discord', icon: '💬', type: 'browser', url: 'https://discord.com/app' },
-    // 설정 — 상단 툴바에서 PANEL 로 이동. 클릭 시 설정 탭(settings_tab.js) 열기.
-    { id: 'settings', label: 'Settings', icon: '⚙', type: 'action', action: 'handleSettings' },
-    // 대화 보관소 — 보관(닫은)·활성 대화 목록. 다시 열기/삭제. (archive_panel.js)
-    { id: 'archive', label: '보관소', icon: '🗂', type: 'action', action: 'openArchive' },
+    { id: 'discord', label: 'Discord', icon: 'chat', tone: 'lav', type: 'browser', url: 'https://discord.com/app' },
+    // 설정 — 클릭 시 설정 탭(settings_tab.js) 열기.
+    { id: 'settings', label: '설정', icon: 'gear', tone: 'butter', type: 'action', action: 'handleSettings' },
+    // 대화 기록 — 검색·요약·전문·컨텍스트 (archive_panel.js 기록 오버레이).
+    { id: 'archive', label: '대화 기록', icon: 'archive', tone: 'peach', type: 'action', action: 'openHistory' },
     // 캐릭터 생성/편집 — 기본정보·감정이미지·TTS학습·참조오디오 마법사. (char_create_tab.js)
-    { id: 'char_create', label: '캐릭터 생성/편집', icon: '👤', type: 'action', action: 'handleCharacterCreate' },
-    // 예) { id: 'code', label: 'VS Code', icon: '🧩' },               // 외부 실행
-    // 예) { id: 'yt', label: 'YouTube', icon: '▶', type: 'browser', url: 'https://www.youtube.com' },
+    { id: 'char_create', label: '캐릭터', icon: 'user', tone: 'rose', type: 'action', action: 'handleCharacterCreate' },
+    // 예) { id: 'code', label: 'VS Code', icon: 'app', tone: 'sky' },   // 외부 실행
 ];
 
 (function () {
     function api() { return (window.pywebview && window.pywebview.api) || null; }
 
+    function iconSvg(key) {
+        var set = window.JARVIS_ICONS.apps;
+        var path = set[key] || set.app;
+        return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" ' +
+               'stroke-linecap="round" stroke-linejoin="round">' + path + '</svg>';
+    }
+
     function render() {
         var grid = document.getElementById('app-launcher');
         if (!grid) return;
-        grid.innerHTML = '';
+        grid.textContent = '';
         (window.JARVIS_APPS || []).forEach(function (app) {
             var t = document.createElement('button');
-            t.className = 'fs-tile app-tile';
+            t.type = 'button';
+            t.className = 'app-tile';
             t.title = app.label;
 
             var ico = document.createElement('div');
-            ico.className = 'fs-ico';
-            ico.textContent = app.icon || '▥';
+            ico.className = 'ai_';
+            if (app.tone) ico.style.setProperty('--tone', 'var(--' + app.tone + ')');
+            ico.innerHTML = iconSvg(app.icon);   // 신뢰된 정적 SVG (위 APP_ICON 상수)
 
             var lbl = document.createElement('div');
-            lbl.className = 'fs-label';
+            lbl.className = 'lb';
             lbl.textContent = app.label;
 
             t.appendChild(ico);
@@ -69,19 +91,20 @@ window.JARVIS_APPS = [
             return;
         }
 
-        // 브라우저 앱 → 중앙 셸에 인앱 브라우저 탭 (Electron <webview>)
+        // 브라우저 앱 → 무대에 인앱 브라우저 탭 (Electron <webview>)
         if (app && app.type === 'browser' && typeof window.openBrowserTab === 'function') {
             window.openBrowserTab(app.url || 'https://www.google.com', app.label || 'Browser');
             return;
         }
 
-        // 터미널 앱 → 중앙 셸에 인앱 터미널 탭 (PowerShell, 독립 세션)
+        // 터미널 앱 → 무대에 인앱 터미널 탭 (PowerShell, 독립 세션)
         if (app && app.type === 'terminal' && typeof window.openTerminalTab === 'function') {
             window.openTerminalTab(app.label || 'Terminal');
             return;
         }
 
-        // 그 외(또는 pywebview 백엔드: browser_* 없음) → 외부 앱 실행 폴백
+        // 그 외(또는 pywebview 백엔드: browser_* 없음) → 외부 앱 실행 폴백.
+        // 설계서 §6.3: 외부 프로세스는 탭을 만들지 않는 '런처 동작'이다.
         if (!a || !a.open_app) return;
         if (el) el.classList.add('launching');
         a.open_app(id).then(function (res) {

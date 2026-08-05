@@ -22,26 +22,55 @@
         wav: 'audio', mp3: 'audio', ogg: 'audio', flac: 'audio', m4a: 'audio', aac: 'audio',
         mp4: 'video', webm: 'video', mov: 'video', mkv: 'video', avi: 'video', m4v: 'video',
     };
-    // 확장자 → 그리드 아이콘 (표시용 — 기능 유무와 별개)
+    // 확장자 → 그리드 아이콘 종류 키 (아래 FS_ICON). 라인아트 단일 계열 — 이모지 금지.
     var FILE_ICONS = {
         // 미디어
-        png: '🖼', jpg: '🖼', jpeg: '🖼', gif: '🖼', webp: '🖼', bmp: '🖼', svg: '🖼', ico: '🖼',
-        wav: '🎵', mp3: '🎵', ogg: '🎵', flac: '🎵', m4a: '🎵', aac: '🎵',
-        mp4: '🎬', webm: '🎬', mov: '🎬', mkv: '🎬', avi: '🎬', m4v: '🎬',
+        png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image',
+        bmp: 'image', svg: 'image', ico: 'image',
+        wav: 'audio', mp3: 'audio', ogg: 'audio', flac: 'audio', m4a: 'audio', aac: 'audio',
+        mp4: 'video', webm: 'video', mov: 'video', mkv: 'video', avi: 'video', m4v: 'video',
         // 문서
-        pdf: '📕', md: '📝', markdown: '📝', txt: '📄', log: '📄',
-        // 압축 (아이콘만 — 전용 기능 없음)
-        zip: '🗜', rar: '🗜', '7z': '🗜', tar: '🗜', gz: '🗜', tgz: '🗜', bz2: '🗜', xz: '🗜',
+        pdf: 'pdf', md: 'doc', markdown: 'doc', txt: 'doc', log: 'doc',
+        // 압축
+        zip: 'zip', rar: 'zip', '7z': 'zip', tar: 'zip', gz: 'zip', tgz: 'zip', bz2: 'zip', xz: 'zip',
         // 코드
-        py: '🐍', pyw: '🐍',
-        js: '📜', mjs: '📜', cjs: '📜', ts: '📜', jsx: '📜', tsx: '📜', vue: '📜',
-        c: '📜', h: '📜', cpp: '📜', hpp: '📜', cc: '📜', cs: '📜', java: '📜', go: '📜',
-        rs: '📜', rb: '📜', php: '📜', lua: '📜', kt: '📜', swift: '📜', dart: '📜', sql: '📜', r: '📜',
-        sh: '📜', bash: '📜', zsh: '📜', ps1: '📜', bat: '📜', cmd: '📜',
-        html: '🌐', htm: '🌐',
-        css: '🎨', scss: '🎨', sass: '🎨', less: '🎨',
-        json: '⚙', yaml: '⚙', yml: '⚙', toml: '⚙', ini: '⚙', cfg: '⚙', conf: '⚙', xml: '⚙', env: '⚙',
+        py: 'code', pyw: 'code',
+        js: 'code', mjs: 'code', cjs: 'code', ts: 'code', jsx: 'code', tsx: 'code', vue: 'code',
+        c: 'code', h: 'code', cpp: 'code', hpp: 'code', cc: 'code', cs: 'code', java: 'code', go: 'code',
+        rs: 'code', rb: 'code', php: 'code', lua: 'code', kt: 'code', swift: 'code', dart: 'code',
+        sql: 'code', r: 'code',
+        sh: 'code', bash: 'code', zsh: 'code', ps1: 'code', bat: 'code', cmd: 'code',
+        html: 'web', htm: 'web',
+        css: 'style', scss: 'style', sass: 'style', less: 'style',
+        json: 'cfg', yaml: 'cfg', yml: 'cfg', toml: 'cfg', ini: 'cfg', cfg: 'cfg',
+        conf: 'cfg', xml: 'cfg', env: 'cfg',
     };
+
+    // 라인아트 아이콘 — apps.js / shell.js 와 같은 계열(24 그리드, stroke 1.7).
+    var FS_ICON = {
+        home:   '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/>',
+        up:     '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>',
+        folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+        file:   '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/>',
+        doc:    '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
+        pdf:    '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M9 17v-4h1.4a1.3 1.3 0 0 1 0 2.6H9"/>',
+        image:  '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m4 18 5-5 4 4 3-3 4 4"/>',
+        audio:  '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>',
+        video:  '<rect x="2" y="5" width="14" height="14" rx="2"/><path d="m16 10 6-3v10l-6-3Z"/>',
+        zip:    '<path d="M6 3h12a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M11 3v3M13 6v3M11 9v3M13 12v3"/>',
+        code:   '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/>',
+        web:    '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/>',
+        style:  '<circle cx="12" cy="12" r="9"/><circle cx="9" cy="9.5" r="1.3"/><circle cx="15" cy="9.5" r="1.3"/><circle cx="9.5" cy="15" r="1.3"/>',
+        cfg:    '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/>',
+        star:   '<path d="m12 3 2.6 5.6 6.1.8-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6L3.3 9.4l6.1-.8Z"/>',
+        trash:  '<path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/>'
+    };
+    // 신뢰된 정적 마크업만 조립한다 — 사용자 입력(파일명)은 절대 여기로 오지 않는다.
+    function fsSvg(kind) {
+        return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" ' +
+               'stroke-linecap="round" stroke-linejoin="round">' +
+               (FS_ICON[kind] || FS_ICON.file) + '</svg>';
+    }
 
     function extOf(name) {
         var m = /\.([^.\\/]+)$/.exec(String(name || ''));
@@ -49,7 +78,7 @@
     }
     function mediaKind(name) { return MEDIA_EXT[extOf(name)] || ''; }
     function isPdf(name) { return extOf(name) === 'pdf'; }
-    function iconForFile(name) { return FILE_ICONS[extOf(name)] || '📄'; }
+    function iconForFile(name) { return FILE_ICONS[extOf(name)] || 'file'; }
     // 로컬 경로 → file:// URL (Electron 렌더러는 file:// 페이지라 file:// 미디어를 직접 로드)
     function fileUrl(p) {
         var s = String(p).replace(/\\/g, '/');
@@ -101,7 +130,7 @@
 
         var ico = document.createElement('div');
         ico.className = 'fs-ico';
-        ico.textContent = opts.icon;
+        ico.innerHTML = fsSvg(opts.icon);
 
         var label = document.createElement('div');
         label.className = 'fs-label';
@@ -124,12 +153,12 @@
 
         // 네비게이션 타일(홈/상위)은 검색 중에도 항상 표시
         grid.appendChild(makeTile({
-            icon: '⌂', label: '홈', cls: 'nav', title: fs.home,
+            icon: 'home', label: '홈', cls: 'nav', title: fs.home,
             onClick: function () { fsLoad(fs.home); }
         }));
         if (fs.parent) {
             grid.appendChild(makeTile({
-                icon: '⬆', label: '상위', cls: 'nav', title: fs.parent,
+                icon: 'up', label: '상위', cls: 'nav', title: fs.parent,
                 onClick: function () { fsLoad(fs.parent); }
             }));
         }
@@ -142,7 +171,7 @@
 
         entries.forEach(function (e) {
             var tileOpts = {
-                icon: e.is_dir ? '📁' : iconForFile(e.name),
+                icon: e.is_dir ? 'folder' : iconForFile(e.name),
                 label: e.name,
                 cls: e.is_dir ? 'dir' : 'file',
                 tip: e.name,                 // 호버 시 잘리지 않은 전체 이름 표시
@@ -197,6 +226,8 @@
         if (window.__onPaneChange) { try { window.__onPaneChange(pid); } catch (e) { /* noop */ } }
     }
     window.activatePane = activatePane;   // browser.js 등에서 탭 전환에 재사용
+    // shell.js '최근 프로젝트' 항목 클릭 → 파일 패널을 그 폴더로 이동.
+    window.jarvisFsOpen = function (path) { fsLoad(path || ''); };
 
     function entryByPane(pid) {
         for (var k in tabs) { if (tabs[k].id === pid) return tabs[k]; }
@@ -395,7 +426,7 @@
         status.className = 'ed-status';
         var saveBtn = document.createElement('button');
         saveBtn.className = 'toolbar-btn';
-        saveBtn.textContent = '💾 저장';
+        saveBtn.textContent = '저장';
         saveBtn.title = '저장 (Ctrl+S)';
         var viewBtn = null;        // .md 전용 편집/읽기 토글 (라벨은 setMdMode 에서)
         if (isMd) {
@@ -476,12 +507,12 @@
                     ta.style.display = 'none';
                     preview.style.display = 'block';
                     preview.scrollTop = 0;
-                    viewBtn.textContent = '✏ 편집';
+                    viewBtn.textContent = '편집';
                     viewBtn.title = '편집 모드 (소스 보기)';
                 } else {
                     preview.style.display = 'none';
                     ta.style.display = '';
-                    viewBtn.textContent = '👁 읽기';
+                    viewBtn.textContent = '읽기';
                     viewBtn.title = '읽기 모드 (마크다운 미리보기)';
                 }
             };
@@ -501,7 +532,7 @@
         a.fs_save(entry.path, entry.ta.value).then(function (res) {
             if (res && res.ok) {
                 markDirty(entry, false);
-                setStatus(entry.status, '저장됨 ✓', 'ok');
+                setStatus(entry.status, '저장됨', 'ok');
             } else {
                 setStatus(entry.status, (res && res.error) || '저장 실패', 'err');
             }
@@ -546,7 +577,8 @@
         el.innerHTML = '';
         var head = document.createElement('div');
         head.className = 'fs-fav-head';
-        head.textContent = '★ 즐겨찾기';
+        head.innerHTML = fsSvg('star');
+        head.appendChild(document.createTextNode('즐겨찾기'));
         el.appendChild(head);
         if (!favorites.length) {
             var empty = document.createElement('div');
@@ -561,9 +593,9 @@
             b.title = f.path;
             var ico = document.createElement('span');
             ico.className = 'fav-ico';
-            ico.textContent = '📁';
+            ico.innerHTML = fsSvg('folder');
             var lbl = document.createElement('span');
-            lbl.className = 'fav-label';
+            lbl.className = 'fav-name';
             lbl.textContent = f.name || f.path;
             b.appendChild(ico);
             b.appendChild(lbl);

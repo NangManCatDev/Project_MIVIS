@@ -1,359 +1,415 @@
-/* archive_panel.js — 대화 보관소(오버레이 모달).
+/* archive_panel.js — 기록 오버레이 (FR-HIS).
  *
- * APPS 의 '보관소' 타일(apps.js, action:'openArchive') → window.openArchive() 로 연다.
- * list_conversations(include_archived=true) 로 전체 대화를 받아 활성/보관 두 묶음으로 보여준다.
+ * 구 '대화 보관소' 모달을 설계서 §4.7 의 기록 오버레이로 교체한 것. 전체 화면 위에
+ * 모달로 뜨고, 좌측은 검색·필터·날짜 그룹이 붙은 세션 목록, 우측은 제목 + 요약 + 전문이다.
  *
- * - 활성 대화 행 클릭/[열기] → 이미 탭이 있으면 활성화, 없으면 openChatTab(복원 포함).
- * - 보관 대화 [다시 열기] → reopen_conversation(보관 해제 + 세션 복구) → openChatTab + 버블 렌더.
- * - [삭제] → 확인 후 delete_conversation(완전 삭제, 복구 불가). 활성/기본 대화는 백엔드가 거부.
+ *   FR-HIS-01  H / 헤더 버튼으로 진입, Esc 로 종료
+ *   FR-HIS-02  좌측: 검색 + 필터(전체/열림/보관/컨텍스트) + 날짜 그룹
+ *   FR-HIS-03  우측: 제목 + 자동 요약 + 전문
+ *   FR-HIS-04  액션 4종: 이어서 대화 / 컨텍스트 토글 / 내보내기 / 삭제
+ *   FR-HIS-05  컨텍스트 토글은 '활성 탭' 기준 (shell.js 의 JarvisPins 가 탭별로 보관)
  *
- * 모달은 한 개만 존재(다시 열면 재사용). 채팅 pane/탭은 chat_tab.js 가 관리.
+ * 전문은 peek_conversation(읽기 전용)으로 가져온다 — reopen_conversation 은 보관을
+ * 풀어버리므로 훑어보기용으로 쓰면 안 된다.
  */
 (function () {
     'use strict';
 
     function api() { return (window.pywebview && window.pywebview.api) ? window.pywebview.api : null; }
-    var MAIN_CID = window.MAIN_CID || 'main';
+    function $(id) { return document.getElementById(id); }
+    function el(tag, cls, text) {
+        var e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text != null) e.textContent = text;
+        return e;
+    }
+    function pins() { return window.JarvisPins || null; }
 
-    var _overlay = null;     // 모달 루트(지연 생성)
-    var _listEl = null;      // 목록 컨테이너
-    var _defaultCid = null;  // MAIN CHAT(pane-shell)에 묶인 대화 — 새 탭 만들지 않고 전환만.
+    var _root = null;         // 오버레이 루트(지연 생성)
+    var _list = [];           // list_conversations 결과
+    var _defaultCid = null;
+    var _sel = null;          // 선택된 대화 메타
+    var _filter = 'all';      // all | open | archived | context
+    var _query = '';
+    var _cache = {};          // cid → messages (peek 결과 캐시, 검색에도 재사용)
 
-    // ─── ISO → 'M/D HH:MM' (목록 표시용). 실패 시 원문 일부. ─────────────────────
+    // ─── 시간 포맷 / 날짜 그룹 ───────────────────────────────────────────────
+    function p2(n) { return (n < 10 ? '0' : '') + n; }
+    function parse(iso) { var d = new Date(iso); return isNaN(d.getTime()) ? null : d; }
+
+    function dayGroup(iso) {
+        var d = parse(iso);
+        if (!d) return '날짜 없음';
+        var today = new Date(); today.setHours(0, 0, 0, 0);
+        var t = new Date(d); t.setHours(0, 0, 0, 0);
+        var diff = Math.round((today - t) / 86400000);
+        if (diff <= 0) return '오늘';
+        if (diff === 1) return '어제';
+        if (diff < 7) return diff + '일 전';
+        if (diff < 30) return '이번 달';
+        return d.getFullYear() + '년 ' + (d.getMonth() + 1) + '월';
+    }
     function fmtWhen(iso) {
-        if (!iso) return '';
-        var d = new Date(iso);
-        if (isNaN(d.getTime())) return String(iso).slice(0, 16);
-        function p(n) { return (n < 10 ? '0' : '') + n; }
-        return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+        var d = parse(iso);
+        if (!d) return '';
+        return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
     }
 
-    // 해당 대화 탭이 이미 열려 있나? (chat_tab.js 의 pane id 규칙)
-    function tabOpen(cid) { return !!document.getElementById('pane-chat-' + cid); }
-
-    // ─── 모달 DOM(1회 생성) ──────────────────────────────────────────────────────
-    function ensureOverlay() {
-        if (_overlay) return _overlay;
-        var ov = document.createElement('div');
-        ov.id = 'archive-overlay';
-        ov.className = 'archive-overlay hidden';
-
-        var modal = document.createElement('div');
-        modal.className = 'archive-modal';
-
-        var head = document.createElement('div');
-        head.className = 'archive-head';
-        var title = document.createElement('span');
-        title.className = 'archive-title';
-        title.textContent = '🗂  대화 보관소';
-        var close = document.createElement('button');
-        close.className = 'archive-close';
-        close.textContent = '×';
-        close.title = '닫기';
-        close.addEventListener('click', closeArchive);
-        head.appendChild(title);
-        head.appendChild(close);
-
-        _listEl = document.createElement('div');
-        _listEl.className = 'archive-list';
-
-        modal.appendChild(head);
-        modal.appendChild(_listEl);
-        ov.appendChild(modal);
-
-        // 배경(모달 바깥) 클릭 → 닫기
-        ov.addEventListener('click', function (ev) { if (ev.target === ov) closeArchive(); });
-
-        document.body.appendChild(ov);
-        _overlay = ov;
-        return ov;
+    function tabOpen(cid) {
+        if (cid && cid === _defaultCid) return true;      // MAIN 대화는 항상 열려 있다
+        return !!$('pane-chat-' + cid);
     }
 
-    // ─── 한 대화 행 ──────────────────────────────────────────────────────────────
-    function makeRow(c) {
-        var isDefault = (c.id === _defaultCid);
-        var row = document.createElement('div');
-        row.className = 'archive-row' + (c.archived ? ' archived' : ' active');
+    // ─── 오버레이 DOM (1회 생성) ─────────────────────────────────────────────
+    function ensureRoot() {
+        if (_root) return _root;
 
-        var main = document.createElement('div');
-        main.className = 'archive-row-main';
+        var root = el('div', 'hist');
+        root.id = 'history-overlay';
+        root.setAttribute('role', 'dialog');
+        root.setAttribute('aria-modal', 'true');
+        root.setAttribute('aria-label', '대화 기록');
 
-        // 제목(+ MAIN CHAT 배지). 제목 영역은 인라인 이름 변경으로 교체될 수 있다.
-        var name = document.createElement('div');
-        name.className = 'archive-row-title';
-        name.textContent = c.title || '대화';
-        if (isDefault) {
-            var badge = document.createElement('span');
-            badge.className = 'archive-badge';
-            badge.textContent = 'MAIN';
-            name.appendChild(document.createTextNode(' '));
-            name.appendChild(badge);
-        }
-
-        // 메타: 상태 · 턴 수 · 갱신시각
-        var meta = document.createElement('div');
-        meta.className = 'archive-row-meta';
-        var bits = [c.archived ? '보관됨' : '활성'];
-        if (c.turn_count) bits.push(c.turn_count + '턴');
-        bits.push(fmtWhen(c.updated_at));
-        meta.textContent = bits.join(' · ');
-
-        main.appendChild(name);
-        main.appendChild(meta);
-
-        // 요약/미리보기 — 첫 사용자 메시지(주제 단서) + belief 사실(파악된 것).
-        if (c.preview) {
-            var pv = document.createElement('div');
-            pv.className = 'archive-row-preview';
-            pv.textContent = '“' + c.preview + '”';
-            main.appendChild(pv);
-        }
-        var facts = c.belief_facts || [];
-        if (facts.length) {
-            var bf = document.createElement('div');
-            bf.className = 'archive-row-beliefs';
-            var more = (c.belief_count && c.belief_count > facts.length)
-                ? (' +' + (c.belief_count - facts.length)) : '';
-            bf.textContent = '🧠 ' + facts.join(' · ') + more;
-            main.appendChild(bf);
-        }
-
-        var actions = document.createElement('div');
-        actions.className = 'archive-row-actions';
-
-        var openBtn = document.createElement('button');
-        openBtn.className = 'archive-btn';
-        openBtn.textContent = c.archived ? '다시 열기'
-            : (isDefault ? 'MAIN 으로' : (tabOpen(c.id) ? '전환' : '열기'));
-        openBtn.addEventListener('click', function (ev) {
-            ev.stopPropagation();
-            openConversation(c);
+        // ── 좌: 검색 + 필터 + 목록 ──
+        var L = el('div', 'hsL');
+        var q = el('input', 'hsQ');
+        q.id = 'hist-q';
+        q.type = 'search';
+        q.placeholder = '제목·요약·대화 내용 검색…';
+        q.autocomplete = 'off';
+        q.addEventListener('input', function () { _query = q.value.trim().toLowerCase(); renderList(); });
+        // Esc 는 전역 핸들러가 오버레이를 닫는다. 검색어가 있으면 먼저 지운다.
+        q.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Escape' && q.value) {
+                ev.stopPropagation(); q.value = ''; _query = ''; renderList();
+            }
         });
-        actions.appendChild(openBtn);
 
-        // 이름 변경(✎) — MAIN 포함 모든 대화 허용(MAIN 은 배지로 식별되므로 이름은 자유).
-        var renameBtn = document.createElement('button');
-        renameBtn.className = 'archive-btn';
-        renameBtn.textContent = '✎ 이름';
-        renameBtn.title = '이름 변경';
-        renameBtn.addEventListener('click', function (ev) {
-            ev.stopPropagation();
-            startRename(c, name, row);
-        });
-        actions.appendChild(renameBtn);
-
-        // 삭제 — MAIN CHAT(기본) 대화는 삭제 불가(빈 화면 방지, 백엔드도 거부) → 버튼 숨김.
-        if (!isDefault) {
-            var delBtn = document.createElement('button');
-            delBtn.className = 'archive-btn danger';
-            delBtn.textContent = '삭제';
-            delBtn.addEventListener('click', function (ev) {
-                ev.stopPropagation();
-                deleteConversation(c, row);
+        var F = el('div', 'hsF');
+        [['all', '전체'], ['open', '열림'], ['archived', '보관됨'], ['context', '컨텍스트']]
+            .forEach(function (pair) {
+                var b = el('button', null, pair[1]);
+                b.type = 'button';
+                b.dataset.f = pair[0];
+                b.setAttribute('aria-pressed', pair[0] === 'all' ? 'true' : 'false');
+                b.addEventListener('click', function () {
+                    _filter = pair[0];
+                    Array.prototype.forEach.call(F.children, function (x) {
+                        x.setAttribute('aria-pressed', x.dataset.f === _filter ? 'true' : 'false');
+                    });
+                    renderList();
+                });
+                F.appendChild(b);
             });
-            actions.appendChild(delBtn);
-        }
 
-        row.appendChild(main);
-        row.appendChild(actions);
-        // 행 본문 클릭 = 열기(버튼/입력 편집 중 제외)
-        main.addEventListener('click', function (ev) {
-            if (row.classList.contains('renaming')) return;
-            openConversation(c);
-        });
-        return row;
+        var ul = el('div', 'hsList');
+        ul.id = 'hist-list';
+        L.appendChild(q); L.appendChild(F); L.appendChild(ul);
+
+        // ── 우: 제목 + 요약 + 전문 ──
+        var R = el('div', 'hsR');
+        var H = el('div', 'hsH');
+        var h2 = el('h2', null, '대화를 선택하세요');
+        var sm = el('span', 'sm', '');
+        H.appendChild(h2); H.appendChild(sm);
+
+        var A = el('div', 'hsA');
+        var bResume = el('button', null, '이어서 대화'); bResume.type = 'button';
+        var bCtx = el('button', null, '컨텍스트에 추가'); bCtx.type = 'button';
+        var bExport = el('button', null, '내보내기'); bExport.type = 'button';
+        var bDel = el('button', 'danger', '삭제'); bDel.type = 'button';
+        [bResume, bCtx, bExport, bDel].forEach(function (b) { b.disabled = true; A.appendChild(b); });
+
+        bResume.addEventListener('click', function () { if (_sel) resume(_sel); });
+        bCtx.addEventListener('click', function () { if (_sel) toggleContext(_sel); });
+        bExport.addEventListener('click', function () { if (_sel) exportMd(_sel); });
+        bDel.addEventListener('click', function () { if (_sel) remove(_sel); });
+
+        var B = el('div', 'hsB');
+        B.id = 'hist-body';
+
+        var X = el('button', 'hsX', '✕');
+        X.type = 'button';
+        X.title = '닫기 (Esc)';
+        X.setAttribute('aria-label', '닫기');
+        X.addEventListener('click', close);
+
+        R.appendChild(H); R.appendChild(A); R.appendChild(B); R.appendChild(X);
+        root.appendChild(L); root.appendChild(R);
+        document.body.appendChild(root);
+
+        _root = root;
+        _root._ui = { h2: h2, sm: sm, body: B, list: ul, q: q, filters: F,
+                      resume: bResume, ctx: bCtx, exp: bExport, del: bDel };
+        return root;
     }
 
-    // 인라인 이름 변경 — 제목을 input 으로 바꾸고 Enter/blur 저장, Esc 취소.
-    // 한글 IME 주의: 조합(composition) 중에는 Enter 가 '글자 확정'용이라 가로채면 안 되고,
-    // 조합 도중 blur(알탭/한영전환)로 닫으면 조합 중간 글자가 저장돼 깨진다. composing 플래그로 방어.
-    function startRename(c, nameEl, row) {
-        if (row.classList.contains('renaming')) return;
-        row.classList.add('renaming');
-        var input = document.createElement('input');
-        input.type = 'text';
-        input.className = 'archive-rename-input';
-        input.value = c.title || '';
-        input.maxLength = 80;
-        nameEl.style.display = 'none';
-        nameEl.parentNode.insertBefore(input, nameEl);
-        // 포커스만(자동 select 제거 — 일부 IME 에서 첫 조합이 씹히는 원인이 됨). 끝으로 커서.
-        input.focus();
-        try { var n = input.value.length; input.setSelectionRange(n, n); } catch (e) { /* noop */ }
+    // ─── 목록 ────────────────────────────────────────────────────────────────
+    function matches(c) {
+        if (_filter === 'open' && (c.archived || !tabOpen(c.id))) return false;
+        if (_filter === 'archived' && !c.archived) return false;
+        if (_filter === 'context') {
+            var P = pins();
+            if (!P || !P.has(c.id)) return false;
+        }
+        if (!_query) return true;
 
-        var done = false;
-        var composing = false;     // IME 조합 진행 중?
-        var blurPending = false;    // blur 가 떴는데 아직 닫지 못함(조합 끝나면 닫는다)
-        function finish(save) {
-            if (done) return; done = true;
-            var newTitle = input.value.trim();
-            if (input.parentNode) input.parentNode.removeChild(input);
-            nameEl.style.display = '';
-            row.classList.remove('renaming');
-            if (save && newTitle && newTitle !== (c.title || '')) {
-                commitRename(c, newTitle, nameEl);
+        var hay = [c.title || '', c.preview || ''].concat(c.belief_facts || []).join(' ').toLowerCase();
+        if (hay.indexOf(_query) >= 0) return true;
+        // 이미 열어본(캐시된) 대화는 전문까지 검색 대상 (FR-SES-11).
+        var msgs = _cache[c.id];
+        if (msgs) {
+            for (var i = 0; i < msgs.length; i++) {
+                if (String(msgs[i].content || '').toLowerCase().indexOf(_query) >= 0) return true;
             }
         }
-        input.addEventListener('compositionstart', function () { composing = true; });
-        input.addEventListener('compositionend', function () {
-            composing = false;
-            // 조합 중 blur(알탭/한영전환)로 미뤄둔 닫기가 있으면 이제 닫는다.
-            if (blurPending) { blurPending = false; finish(true); }
+        return false;
+    }
+
+    function renderList() {
+        var ui = _root && _root._ui;
+        if (!ui) return;
+        var box = ui.list;
+        box.textContent = '';
+
+        var rows = _list.filter(matches);
+        if (!rows.length) {
+            box.appendChild(el('div', 'hs-empty',
+                _query ? '“' + ui.q.value.trim() + '” 와 일치하는 대화가 없습니다' : '표시할 대화가 없습니다'));
+            return;
+        }
+
+        // 최근 순 → 날짜 그룹
+        rows.sort(function (a, b) { return String(b.updated_at || '').localeCompare(String(a.updated_at || '')); });
+        var lastG = null;
+        rows.forEach(function (c) {
+            var g = dayGroup(c.updated_at);
+            if (g !== lastG) {
+                lastG = g;
+                var gh = el('div', 'hsG');
+                gh.appendChild(el('span', null, g));
+                gh.appendChild(el('i'));
+                box.appendChild(gh);
+            }
+            box.appendChild(rowOf(c));
         });
-        input.addEventListener('keydown', function (ev) {
-            // 조합 중 Enter/Esc 는 IME 가 먹어야 함(글자 확정/조합 취소) — finish 로 가로채지 않고 양보.
-            // 단 조합 중이라도 전역 Esc 핸들러로 새서 모달이 닫히지 않게 전파만 막는다.
-            if (composing || ev.isComposing || ev.keyCode === 229) {
-                if (ev.key === 'Escape' || ev.key === 'Process') ev.stopPropagation();
+    }
+
+    function rowOf(c) {
+        var b = el('button', 'hsI');
+        b.type = 'button';
+        if (_sel && _sel.id === c.id) b.setAttribute('aria-current', 'true');
+        b.appendChild(el('div', 't', c.title || '대화'));
+
+        var m = el('div', 'm');
+        if (c.id === _defaultCid) m.appendChild(el('span', null, 'MAIN'));
+        m.appendChild(el('span', c.archived ? 'arch' : null, c.archived ? '보관됨' : '활성'));
+        if (c.turn_count) m.appendChild(el('span', null, c.turn_count + '턴'));
+        m.appendChild(el('span', null, fmtWhen(c.updated_at)));
+        var P = pins();
+        if (P && P.has(c.id)) m.appendChild(el('span', 'pinned', '컨텍스트'));
+        b.appendChild(m);
+
+        b.addEventListener('click', function () { select(c); });
+        return b;
+    }
+
+    // ─── 상세 ────────────────────────────────────────────────────────────────
+    function select(c) {
+        _sel = c;
+        var ui = _root._ui;
+        ui.h2.textContent = c.title || '대화';
+        ui.sm.textContent = [(c.archived ? '보관됨' : '활성'),
+            (c.turn_count ? c.turn_count + '턴' : ''), fmtWhen(c.updated_at)]
+            .filter(Boolean).join(' · ');
+
+        // 액션 활성화 — MAIN/활성 대화는 백엔드가 삭제를 거부하므로 버튼도 잠근다.
+        ui.resume.disabled = false;
+        ui.ctx.disabled = false;
+        ui.exp.disabled = false;
+        ui.del.disabled = (c.id === _defaultCid);
+        syncCtxButton();
+
+        renderList();   // 선택 하이라이트
+        renderDetail(c);
+    }
+
+    function syncCtxButton() {
+        var ui = _root._ui, P = pins();
+        if (!_sel || !P) return;
+        var on = P.has(_sel.id);
+        ui.ctx.textContent = on ? '컨텍스트에서 빼기' : '컨텍스트에 추가';
+        ui.ctx.classList.toggle('on', on);
+    }
+
+    function renderDetail(c) {
+        var body = _root._ui.body;
+        body.textContent = '';
+
+        // ── 자동 요약 (FR-SES-10) ──
+        // 요약 파이프라인이 아직 없어 백엔드는 첫 사용자 메시지(preview)와 belief 사실만
+        // 준다. 없는 요약을 지어내지 않고 '요약 대기'로 표시한다.
+        var s = el('div', 'hsS');
+        s.appendChild(el('b', null, '요약'));
+        var facts = c.belief_facts || [];
+        if (c.preview || facts.length) {
+            if (c.preview) s.appendChild(el('div', null, '“' + c.preview + '”'));
+            if (facts.length) {
+                var more = (c.belief_count && c.belief_count > facts.length)
+                    ? ' 외 ' + (c.belief_count - facts.length) + '건' : '';
+                s.appendChild(el('div', null, '파악한 정보: ' + facts.join(' · ') + more));
+            }
+        } else {
+            s.appendChild(el('div', null, '요약 대기'));
+        }
+        body.appendChild(s);
+
+        // ── 전문 ──
+        var hold = el('div', 'hs-empty', '전문을 불러오는 중…');
+        body.appendChild(hold);
+
+        function paint(msgs) {
+            if (_sel !== c) return;                 // 그 사이 다른 대화를 골랐으면 버린다
+            if (hold.parentNode) hold.remove();
+            if (!msgs || !msgs.length) {
+                body.appendChild(el('div', 'hs-empty', '기록된 메시지가 없습니다'));
                 return;
             }
-            // stopPropagation: Esc 가 문서 전역 핸들러까지 가서 보관소 모달을 통째로 닫지 않게.
-            if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); finish(true); }
-            else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish(false); }
-        });
-        // blur 저장 — 조합 중 blur 면 중간값 저장을 피해 미뤘다가, 조합이 끝나면(또는 타임아웃 백스톱)
-        // 반드시 닫는다. (Windows/Chromium 에서 조합 포기 시 compositionend 가 안 뜰 수 있어 stuck 방지.)
-        input.addEventListener('blur', function () {
-            blurPending = true;
-            setTimeout(function () {
-                if (blurPending) { blurPending = false; composing = false; finish(true); }
-            }, 0);
-        });
-        // 입력 클릭이 행-열기로 새지 않게.
-        input.addEventListener('click', function (ev) { ev.stopPropagation(); });
+            msgs.forEach(function (m) {
+                var isUser = m.role === 'user';
+                var row = el('div', 'hsMsg ' + (isUser ? 'user' : 'jarvis'));
+                row.appendChild(el('span', 'who', isUser ? '나' : ((window.vn && window.vn.charName) || 'JARVIS')));
+                var what = el('div', 'what');
+                // chat.js 의 formatMessage 는 DOMPurify 정화를 거친 HTML 을 돌려준다.
+                if (window.formatMessage) what.innerHTML = window.formatMessage(m.content);
+                else what.textContent = m.content;
+                row.appendChild(what);
+                body.appendChild(row);
+            });
+        }
+
+        if (_cache[c.id]) { paint(_cache[c.id]); return; }
+        var a = api();
+        if (!a || !a.peek_conversation) {
+            hold.textContent = '전문을 불러올 수 없습니다 (백엔드 미연결)';
+            return;
+        }
+        a.peek_conversation(c.id).then(function (res) {
+            if (!res || !res.ok) { hold.textContent = (res && res.error) || '전문을 불러오지 못했습니다'; return; }
+            _cache[c.id] = res.messages || [];
+            paint(_cache[c.id]);
+        }).catch(function () { hold.textContent = '전문을 불러오지 못했습니다'; });
     }
 
-    function commitRename(c, newTitle, nameEl) {
-        var a = api();
-        if (!a || !a.rename_conversation) return;
-        a.rename_conversation(c.id, newTitle).then(function (res) {
-            if (res && res.ok) {
-                c.title = res.title || newTitle;
-                // 제목 갱신 — rename 대상은 기본 대화가 아니라 배지 없음(자식=텍스트노드 1개).
-                // 안전하게: 첫 자식이 텍스트노드면 그 값만, 아니면 통째로 textContent.
-                var fc = nameEl.firstChild;
-                if (fc && fc.nodeType === 3) { fc.nodeValue = c.title; }
-                else { nameEl.textContent = c.title; }
-                // 열린 탭 라벨도 동기화.
-                var tabLbl = document.querySelector('.shell-tab[data-pane="pane-chat-' + c.id + '"] .tab-label');
-                if (tabLbl) tabLbl.textContent = c.title;
-            } else {
-                window.alert((res && res.error) || '이름을 바꿀 수 없습니다.');
-            }
+    // ─── 액션 4종 (FR-HIS-04) ────────────────────────────────────────────────
+    function resume(c) {
+        if (window.openSessionById) window.openSessionById(c.id);
+        close();
+    }
+
+    // FR-HIS-05: 토글 대상은 '활성 탭'. JarvisPins 가 탭(cid)별로 따로 보관한다.
+    function toggleContext(c) {
+        var P = pins();
+        if (!P) return;
+        P.toggle(c.id);
+        syncCtxButton();
+        renderList();
+    }
+
+    function exportMd(c) {
+        function build(msgs) {
+            var out = ['# ' + (c.title || '대화'), ''];
+            if (c.updated_at) out.push('- 최근 갱신: ' + c.updated_at);
+            if (c.turn_count) out.push('- 턴 수: ' + c.turn_count);
+            out.push('', '---', '');
+            (msgs || []).forEach(function (m) {
+                out.push('**' + (m.role === 'user' ? '나' : 'JARVIS') + '**' +
+                    (m.ts ? ' _(' + m.ts + ')_' : ''), '', String(m.content || ''), '');
+            });
+            var blob = new Blob([out.join('\n')], { type: 'text/markdown;charset=utf-8' });
+            var url = URL.createObjectURL(blob);
+            var a = document.createElement('a');
+            a.href = url;
+            a.download = (c.title || '대화').replace(/[\\/:*?"<>|]/g, '_') + '.md';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+        }
+        if (_cache[c.id]) { build(_cache[c.id]); return; }
+        var api_ = api();
+        if (!api_ || !api_.peek_conversation) return;
+        api_.peek_conversation(c.id).then(function (res) {
+            if (res && res.ok) { _cache[c.id] = res.messages || []; build(_cache[c.id]); }
         }).catch(function () { /* noop */ });
     }
 
-    // 활성 대화 열기 / 보관 대화 다시 열기.
-    function openConversation(c) {
-        // 기본 대화(MAIN CHAT) → 새 탭이 아니라 pane-shell 로 전환.
-        if (c.id === _defaultCid && !c.archived) {
-            if (window.activatePane) window.activatePane('pane-shell');
-            closeArchive();
-            return;
-        }
-        if (c.archived) {
-            var a = api();
-            if (!a || !a.reopen_conversation) return;
-            a.reopen_conversation(c.id).then(function (res) {
-                if (!res || !res.ok) { return; }
-                // 새 pane 을 만든 경우에만 복원 렌더(이미 열린 탭이면 중복 방지).
-                var created = window.openChatTab ? window.openChatTab(res.id, res.title) : false;
-                if (created && window.renderRestoredMessages) {
-                    window.renderRestoredMessages(res.id, res.messages);
-                }
-                closeArchive();
-            }).catch(function () { /* noop */ });
-        } else {
-            // 활성 대화: 이미 탭이 있으면 활성화, 없으면 열고 메시지 복원.
-            if (tabOpen(c.id)) {
-                if (window.activatePane) window.activatePane('pane-chat-' + c.id);
-                closeArchive();
-                return;
-            }
-            var a2 = api();
-            if (a2 && a2.reopen_conversation) {
-                a2.reopen_conversation(c.id).then(function (res) {
-                    if (!res || !res.ok) return;
-                    var created = window.openChatTab ? window.openChatTab(res.id, res.title) : false;
-                    if (created && window.renderRestoredMessages) {
-                        window.renderRestoredMessages(res.id, res.messages);
-                    }
-                    closeArchive();
-                }).catch(function () { /* noop */ });
-            }
-        }
-    }
-
-    function deleteConversation(c, row) {
-        if (!window.confirm('"' + (c.title || '대화') + '" 을(를) 완전히 삭제할까요?\n대화 내용과 학습된 정보(belief)가 모두 사라지며 복구할 수 없습니다.')) {
-            return;
-        }
+    // FR-SES-05: 삭제는 기록 오버레이에서만 + 확인 다이얼로그
+    function remove(c) {
+        if (!window.confirm('“' + (c.title || '대화') +
+            '” 을(를) 완전히 삭제할까요?\n대화 내용과 학습된 정보(belief)가 모두 사라지며 복구할 수 없습니다.')) return;
         var a = api();
         if (!a || !a.delete_conversation) return;
         a.delete_conversation(c.id).then(function (res) {
-            if (res && res.ok) {
-                if (row && row.parentNode) row.parentNode.removeChild(row);
-                refresh();   // 묶음 헤더 카운트 갱신
-            } else {
-                window.alert((res && res.error) || '삭제할 수 없습니다.');
-            }
+            if (!res || !res.ok) { window.alert((res && res.error) || '삭제할 수 없습니다.'); return; }
+            delete _cache[c.id];
+            _sel = null;
+            var ui = _root._ui;
+            ui.h2.textContent = '대화를 선택하세요';
+            ui.sm.textContent = '';
+            ui.body.textContent = '';
+            [ui.resume, ui.ctx, ui.exp, ui.del].forEach(function (b) { b.disabled = true; });
+            refresh();
         }).catch(function () { /* noop */ });
     }
 
-    // ─── 목록 새로고침 ────────────────────────────────────────────────────────────
+    // ─── 새로고침 ────────────────────────────────────────────────────────────
     function refresh() {
-        if (!_listEl) return;
         var a = api();
+        var ui = _root._ui;
         if (!a || !a.list_conversations) {
-            _listEl.innerHTML = '<div class="archive-empty">백엔드에 연결할 수 없습니다.</div>';
+            ui.list.textContent = '';
+            ui.list.appendChild(el('div', 'hs-empty', '백엔드에 연결할 수 없습니다'));
             return;
         }
-        _listEl.innerHTML = '<div class="archive-empty">불러오는 중…</div>';
         a.list_conversations(true).then(function (res) {
-            var list = (res && res.conversations) || [];
+            _list = (res && res.conversations) || [];
             _defaultCid = (res && res.default_cid) || null;
-            _listEl.innerHTML = '';
-            if (!list.length) {
-                _listEl.innerHTML = '<div class="archive-empty">대화가 없습니다.</div>';
-                return;
-            }
-            var active = list.filter(function (c) { return !c.archived; });
-            var archived = list.filter(function (c) { return c.archived; });
-            if (active.length) {
-                _listEl.appendChild(section('활성 대화 (' + active.length + ')'));
-                active.forEach(function (c) { _listEl.appendChild(makeRow(c)); });
-            }
-            if (archived.length) {
-                _listEl.appendChild(section('보관된 대화 (' + archived.length + ')'));
-                archived.forEach(function (c) { _listEl.appendChild(makeRow(c)); });
-            }
+            renderList();
+            if (window.refreshSessionPanel) window.refreshSessionPanel();
         }).catch(function () {
-            _listEl.innerHTML = '<div class="archive-empty">목록을 불러오지 못했습니다.</div>';
+            ui.list.textContent = '';
+            ui.list.appendChild(el('div', 'hs-empty', '목록을 불러오지 못했습니다'));
         });
     }
 
-    function section(label) {
-        var h = document.createElement('div');
-        h.className = 'archive-section';
-        h.textContent = label;
-        return h;
-    }
-
-    // ─── 공개 API ────────────────────────────────────────────────────────────────
-    window.openArchive = function () {
-        ensureOverlay();
-        _overlay.classList.remove('hidden');
-        refresh();
-    };
-    function closeArchive() {
-        if (_overlay) _overlay.classList.add('hidden');
-    }
-    window.closeArchive = closeArchive;
-
-    // ESC 로 닫기
-    document.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Escape' && _overlay && !_overlay.classList.contains('hidden')) {
-            closeArchive();
+    // ─── 열기 / 닫기 (FR-HIS-01) ─────────────────────────────────────────────
+    function open(filter) {
+        ensureRoot();
+        if (filter) {
+            _filter = filter;
+            Array.prototype.forEach.call(_root._ui.filters.children, function (x) {
+                x.setAttribute('aria-pressed', x.dataset.f === _filter ? 'true' : 'false');
+            });
         }
-    });
+        document.body.dataset.hist = '1';
+        refresh();
+        setTimeout(function () { try { _root._ui.q.focus(); } catch (e) { /* noop */ } }, 0);
+    }
+    function close() {
+        if (!_root) return;
+        document.body.dataset.hist = '0';
+        // 포커스를 오버레이 안에 남기지 않는다(닫힌 요소에 포커스가 남으면 키 입력이 샌다).
+        var input = document.getElementById('chat-input');
+        if (input && !document.body.classList.contains('pane-no-input')) {
+            try { input.focus({ preventScroll: true }); } catch (e) { /* noop */ }
+        }
+    }
+
+    window.openHistory = open;
+    window.closeHistory = close;
+    // 구 이름 유지 — apps.js 의 '보관소' 타일(action:'openArchive')이 그대로 동작한다.
+    window.openArchive = function () { open(); };
+    window.closeArchive = close;
+
 })();

@@ -21,7 +21,7 @@
     'use strict';
 
     var BDI_PANE = 'pane-bdi';
-    var TAB_LABEL = 'BDI';
+    var TAB_LABEL = 'BDI 상태';
     var _tabCreated = false;
     var _cid = null;          // 현재 BDI 탭이 보고 있는 세션(null=활성). 무대 🧠 버튼이 pane 별로 넘긴다.
     var _returnPane = 'pane-shell';   // BDI 를 연 직전의 채팅 pane — '← 채팅' 으로 여기로 복귀.

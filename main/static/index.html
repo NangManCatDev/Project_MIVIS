@@ -4,176 +4,248 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>JARVIS - Just A Rather Very Intelligent System</title>
+    <!-- 디자인 토큰(:root) — 세컨드 스크린(second.html)과 공유하는 정본. style.css 보다 먼저. -->
+    <link rel="stylesheet" href="tokens.css">
     <link rel="stylesheet" href="style.css">
     <link rel="stylesheet" href="leaflet.css">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
 </head>
-<body class="mode-main">
+<!-- data-* 셸 상태 — shell.js 가 관리하고 CSS 가 읽는다.
+     state: idle|listening|thinking|speaking (FR-STG-06) · dock: 하단 독 펼침 · hist: 기록 오버레이 -->
+<body class="mode-main" data-state="idle" data-dock="1" data-hist="0">
+
     <!-- ─── 로딩 화면 (Main UI + Second UI 가 모두 준비될 때까지 표시) ─── -->
     <div id="loading-screen">
         <div class="loading-inner">
-            <div class="loading-logo">♪&nbsp;&nbsp;J.A.R.V.I.S</div>
+            <div class="loading-logo">J.A.R.V.I.S</div>
             <div class="loading-spinner"></div>
             <div class="loading-text">시스템을 준비하는 중…</div>
         </div>
     </div>
 
-    <!-- ════════════════════════════════════════════════════════════════
-         eDEX-UI 스타일 3-컬럼 셸. 좌/우 패널은 "외형 전용" placeholder 이며
-         값/그래프는 추후 실데이터(시스템 모니터·네트워크)로 연결한다.
-         시계만 동작(맨 아래 스크립트). 채팅 기능은 중앙 .stage 에 그대로 보존.
-         ════════════════════════════════════════════════════════════════ -->
-    <div id="app">
+    <!-- ════════════════════════════════════════════════════════════════════════
+         5열 셸 — JARVIS_UI_요구사항설계서.md §3 정보구조.
+           252 / 236 / 1fr / 264 / 264 (gap 8) · 하단 독 306px · 최소 해상도 1920 (D-1)
+         탭 스트립은 타이틀바로 올라왔지만 #shell-tabs / .shell-tab[data-pane] /
+         window.activatePane 계약은 그대로다 — 기존 탭 소비자(fs_browser·settings_tab·
+         bdi_tab·char_create_tab·browser·terminal_tab·agent_*·chat_tab)가 무수정 동작한다.
+         ════════════════════════════════════════════════════════════════════════ -->
+    <div class="app">
 
-        <!-- ───────────── 좌측 패널: SYSTEM(상) + APPS(하) ───────────── -->
-        <aside class="panel panel-left">
-            <span class="bracket br-tl"></span><span class="bracket br-tr"></span>
-            <span class="bracket br-bl"></span><span class="bracket br-br"></span>
+        <!-- ───────────── 타이틀바 ───────────── -->
+        <header class="bar">
+            <span class="lg">J.A.R.V.I.S</span>
 
-            <!-- ── 상단 절반: SYSTEM ── -->
-            <div class="panel-half">
-                <div class="section-bar"><span>PANEL</span><i></i><span>SYSTEM</span></div>
+            <!-- 모드 세그먼트 (Main Chat / EDU Chat) -->
+            <div class="mode-seg" role="tablist" aria-label="채팅 모드">
+                <button id="btn-mode-main" class="seg-btn active" onclick="setMode('main')" role="tab" aria-selected="true">메인</button>
+                <button id="btn-mode-edu" class="seg-btn" onclick="setMode('edu')" role="tab" aria-selected="false">학습</button>
+            </div>
 
-                <!-- 시계 (live) -->
-                <div class="sys-clock" id="edex-clock">00:00:00</div>
-                <div class="sys-date"  id="edex-date">----.--.--</div>
+            <!-- 세션·앱 탭 스트립 (FR-TAB-01). + 버튼은 CSS order 로 항상 맨 뒤. -->
+            <div id="shell-tabs" class="tabz" role="tablist" aria-label="열린 탭">
+                <button class="shell-tab active" data-pane="pane-shell" role="tab" aria-selected="true">
+                    <span class="tab-type" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-5.6A8 8 0 0 1 13 4a8 8 0 0 1 8 8Z"/></svg></span>
+                    <span class="tab-label">메인 대화</span>
+                    <span class="tab-dot" aria-hidden="true"></span>
+                </button>
+                <button id="btn-new-chat" class="tabadd" title="새 대화 (Ctrl+T)" aria-label="새 대화" type="button">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+                </button>
+            </div>
 
-                <!-- 시스템 정보 (placeholder) -->
-                <div class="kv-grid">
-                    <div class="kv-cell"><span class="k">TYPE</span><span class="v" id="sys-type">--</span></div>
-                    <div class="kv-cell"><span class="k">NODE</span><span class="v sensitive-value" id="sys-node">--</span></div>
-                    <div class="kv-cell"><span class="k">UPTIME</span><span class="v" id="sys-uptime">--:--:--</span></div>
-                    <div class="kv-cell"><span class="k">POWER</span><span class="v">AC</span></div>
-                </div>
+            <!-- 탭 오버플로 드롭다운 (FR-TAB-05) — 8개 초과 시 shell.js 가 노출 -->
+            <div class="tabmore-wrap">
+                <button id="tab-overflow" class="tabmore" type="button" aria-haspopup="true" aria-expanded="false" hidden>
+                    <span id="tab-overflow-count">0</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <div id="tab-overflow-menu" class="tabmore-menu" hidden></div>
+            </div>
 
-                <div class="panel-scroll">
-                    <div class="panel-block">
-                        <div class="block-title">CPU USAGE <span class="block-val" id="cpu-val"></span></div>
-                        <svg class="sparkline" viewBox="0 0 100 40" preserveAspectRatio="none">
-                            <polyline id="cpu-spark" points="0,40 100,40"/>
+            <div class="sp"></div>
+
+            <!-- 상태칩 -->
+            <span class="st" id="status-area">
+                <span id="status-dot" class="dot-online">●</span>
+                <span id="status-text">ONLINE</span>
+            </span>
+
+            <!-- Main 모드 툴바 -->
+            <div id="toolbar-main" class="mode-toolbar">
+                <button class="wb" id="btn-broadcast" onclick="handleBroadcast()" title="방송 모드 — IP·위치 등 민감 정보 가리기" aria-label="방송 모드">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4"/><circle cx="12" cy="12" r="1.8"/></svg>
+                    <span id="broadcast-label" class="sr-only">방송 모드</span>
+                </button>
+                <button class="wb" id="btn-reset" onclick="handleReset()" title="대화 초기화" aria-label="대화 초기화">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4.5V10h5.5"/></svg>
+                </button>
+                <button class="wb single-only" onclick="handleToggleView()" title="대시보드 보기" aria-label="대시보드 보기">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+                </button>
+            </div>
+
+            <!-- EDU 모드 툴바 -->
+            <div id="toolbar-edu" class="mode-toolbar">
+                <button class="wb" onclick="handleEduTutor()" title="튜터 채팅" aria-label="튜터 채팅">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-5.6A8 8 0 0 1 13 4a8 8 0 0 1 8 8Z"/></svg>
+                </button>
+                <button class="wb" onclick="handleEduPdf()" title="PDF 학습" aria-label="PDF 학습">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></svg>
+                </button>
+                <button class="wb" onclick="handleEduHistory()" title="학습 기록" aria-label="학습 기록">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+                </button>
+                <button class="wb" onclick="handleEduPrompt()" title="프롬프트 관리" aria-label="프롬프트 관리">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                </button>
+                <button class="wb" onclick="handleEduDb()" title="DB 상태" aria-label="DB 상태">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
+                </button>
+                <button class="wb single-only" onclick="handleToggleView()" title="대시보드 보기" aria-label="대시보드 보기">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+                </button>
+            </div>
+
+            <span class="bar-div" aria-hidden="true"></span>
+
+            <button class="wb" id="btn-history" title="대화 기록 (H)" aria-label="대화 기록">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 12a9 9 0 1 0 2.6-6.4"/><path d="M3 4.5V10h5.5"/><path d="M12 8v4.5l3 1.8"/></svg>
+            </button>
+            <button class="wb" onclick="handleSettings()" title="설정" aria-label="설정">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg>
+            </button>
+            <button class="wb x" id="btn-exit" onclick="handleExit()" title="JARVIS 전체 종료" aria-label="종료">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+        </header>
+
+        <!-- ───────────── 5열 본문 ───────────── -->
+        <div class="main">
+
+            <!-- ── 1열: 시스템 / 리소스 / 지금 듣는 중 ── -->
+            <div class="col col-1">
+                <section class="pnl" style="--acc:var(--butter)">
+                    <div class="hd">시스템<em class="mono" id="sys-type">—</em></div>
+                    <div class="bd bd-tight">
+                        <div class="clk mono" id="edex-clock">--:--:--<small id="edex-date">----.--.--</small></div>
+                        <div class="kvs">
+                            <div class="kv"><span class="k">가동 시간</span><span class="v mono" id="sys-uptime">—</span></div>
+                            <div class="kv"><span class="k">노드</span><span class="v mono sensitive-value" id="sys-node">—</span></div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="pnl pnl-grow" style="--acc:var(--peach)">
+                    <div class="hd">리소스</div>
+                    <div class="bd">
+                        <div class="lbl">CPU<span class="mono" id="cpu-val">—</span></div>
+                        <svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
+                            <polyline id="cpu-spark" points=""/>
+                        </svg>
+                        <div class="lbl">메모리<span class="mono" id="mem-text">—</span></div>
+                        <div class="segs" id="mem-segs" aria-hidden="true"></div>
+                        <div class="lbl">상위 프로세스</div>
+                        <div class="proc-list" id="proc-list">
+                            <div class="proc-row proc-head"><span>이름</span><span>CPU</span><span>MEM</span></div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- 지금 듣는 중 (FR-PNL-03) — 미디어 소스 연동 전까지 빈 상태.
+                     빈 바 대신 안내 문구 (P-2 재발 방지). -->
+                <section class="pnl" style="--acc:var(--rose)">
+                    <div class="hd">지금 듣는 중</div>
+                    <div class="bd bd-tight">
+                        <div class="empty" id="music-empty">재생 중인 음악 없음</div>
+                    </div>
+                </section>
+            </div>
+
+            <!-- ── 2열: 네트워크 / 대화 세션 ── -->
+            <div class="col col-2">
+                <section class="pnl" style="--acc:var(--lav)">
+                    <div class="hd">네트워크<em class="mono" id="net-ping">—</em></div>
+                    <div class="bd bd-tight">
+                        <div class="globe-wrap">
+                            <canvas id="worldview-canvas"></canvas>
+                        </div>
+                        <div class="kvs">
+                            <div class="kv"><span class="k">상태</span><span class="v" id="net-state">—</span></div>
+                            <div class="kv"><span class="k">IPv4</span><span class="v mono sensitive-value" id="net-ipv4">—</span></div>
+                            <div class="kv"><span class="k">인터페이스</span><span class="v mono sensitive-value" id="net-iface">—</span></div>
+                            <div class="kv"><span class="k">좌표</span><span class="v mono sensitive-value" id="worldview-ll">—</span></div>
+                        </div>
+                        <div class="lbl">트래픽<span class="mono"><span id="net-up">—</span> · <span id="net-down">—</span></span></div>
+                        <svg class="spark spark-sm" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
+                            <polyline id="net-spark" points=""/>
                         </svg>
                     </div>
-                    <div class="panel-block">
-                        <div class="block-title">MEMORY</div>
-                        <div class="gauge"><span id="mem-bar" style="width:0%"></span></div>
-                        <div class="gauge-row"><span>USED</span><span id="mem-text">-- / -- GiB</span></div>
-                    </div>
-                    <div class="panel-block">
-                        <div class="block-title">TOP PROCESSES</div>
-                        <div class="proc-list" id="proc-list">
-                            <div class="proc-row proc-head"><span>NAME</span><span>CPU</span><span>MEM</span></div>
-                        </div>
-                    </div>
-                </div>
+                </section>
+
+                <!-- 대화 세션 (FR-SES-07/08) — shell.js 가 채운다 -->
+                <section class="pnl pnl-grow" style="--acc:var(--mint)">
+                    <div class="hd">대화 세션<button class="mr" id="btn-session-new" type="button">+ 새 대화</button></div>
+                    <div class="bd" id="session-list"><div class="empty">대화를 시작하면 여기에 쌓입니다</div></div>
+                </section>
             </div>
 
-            <!-- ── 하단 절반: APPS 런처 (앱 추가는 static/apps.js 의 JARVIS_APPS) ── -->
-            <div class="panel-half">
-                <div class="section-bar"><span>PANEL</span><i></i><span>APPS</span></div>
-                <div class="app-grid" id="app-launcher"></div>
-            </div>
-        </aside>
-
-        <!-- ───────────── 중앙: MAIN SHELL (채팅 — 기존 기능 보존) ───────────── -->
-        <section class="stage">
-            <!-- 헤더 -->
-            <div id="header">
-                <div id="header-left">
-                    <div id="logo">♪   J.A.R.V.I.S</div>
-                    <!-- 모드 세그먼트 (Main Chat / EDU Chat 토글) -->
-                    <div class="mode-seg" role="tablist">
-                        <button id="btn-mode-main" class="seg-btn active" onclick="setMode('main')" role="tab" aria-selected="true">Main Chat</button>
-                        <button id="btn-mode-edu"  class="seg-btn"        onclick="setMode('edu')"  role="tab" aria-selected="false">EDU Chat</button>
-                    </div>
-                    <div id="status-area">
-                        <span id="status-dot" class="dot-online">●</span>
-                        <span id="status-text">ONLINE</span>
-                    </div>
-                </div>
-                <div id="header-right">
-                    <!-- Main 모드 툴바 -->
-                    <div id="toolbar-main" class="mode-toolbar">
-                        <button class="toolbar-btn" id="btn-voice" onclick="handleVoice()" title="음성 인식">
-                            🎤 <span id="voice-label">음성 인식 시작</span>
+            <!-- ── 3열: 무대 (Live2D 슬롯 + 입력바) ── -->
+            <section class="pnl stage" style="--acc:var(--peach)">
+                <!-- 무대 상단: 상태 4종 (색+텍스트 병기, NFR-VIS-05) -->
+                <div class="stage-top">
+                    <span class="chip chip-state" id="stage-state" aria-live="polite">
+                        <span class="chip-dot" aria-hidden="true"></span><span id="stage-state-text">대기</span>
+                    </span>
+                    <span class="chip" id="stage-char">YUUKA · OPERATOR</span>
+                    <div class="tg">
+                        <button id="vn-log-toggle" onclick="toggleConversationLog()" title="대화 로그" aria-label="대화 로그">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5h16M4 10h16M4 15h10"/></svg>
                         </button>
-                        <button class="toolbar-btn" id="btn-broadcast" onclick="handleBroadcast()" title="방송 모드 — IP·위치 등 민감 정보 가리기">
-                            📡 <span id="broadcast-label">방송 모드</span>
+                        <button id="vn-bdi-btn" onclick="handleStageBdi()" title="이 대화의 BDI 상태" aria-label="BDI 상태">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 4a4 4 0 0 0-4 4 3.5 3.5 0 0 0-1 6.9V17a3 3 0 0 0 5 2.2A3 3 0 0 0 17 17v-2.1A3.5 3.5 0 0 0 16 8a4 4 0 0 0-4-4Z"/><path d="M12 4v16"/></svg>
                         </button>
-                        <button class="toolbar-btn" id="btn-reset" onclick="handleReset()" title="대화 초기화">🔄</button>
-                        <button class="toolbar-btn" id="btn-bdi" onclick="handleBdi()" title="BDI 디버그">🧠</button>
-                        <button class="toolbar-btn single-only" onclick="handleToggleView()" title="대시보드 보기">🖥 대시보드</button>
-                        <button class="toolbar-btn exit-btn" id="btn-exit" onclick="handleExit()" title="JARVIS 전체 종료">⏻ EXIT</button>
-                    </div>
-                    <!-- EDU 모드 툴바 -->
-                    <div id="toolbar-edu" class="mode-toolbar">
-                        <button class="toolbar-btn" onclick="handleEduTutor()"   title="튜터 채팅">💬 튜터</button>
-                        <button class="toolbar-btn" onclick="handleEduPdf()"     title="PDF 학습">📄 PDF</button>
-                        <button class="toolbar-btn" onclick="handleEduHistory()" title="학습 기록">📊 기록</button>
-                        <button class="toolbar-btn" onclick="handleEduPrompt()"  title="프롬프트 관리">📝 프롬프트</button>
-                        <button class="toolbar-btn" onclick="handleEduDb()"      title="DB 상태">🐞 DB</button>
-                        <button class="toolbar-btn single-only" onclick="handleToggleView()" title="대시보드 보기">🖥 대시보드</button>
-                        <button class="toolbar-btn exit-btn" onclick="handleExit()" title="JARVIS 전체 종료">⏻ EXIT</button>
                     </div>
                 </div>
-            </div>
 
-            <!-- 터미널 탭 바 (MAIN CHAT + 열린 파일 탭, fs_browser.js 가 파일 탭 추가) -->
-            <div id="shell-tabs" role="tablist">
-                <button class="shell-tab active" data-pane="pane-shell" role="tab">
-                    <span class="tab-label">MAIN CHAT</span>
-                </button>
-                <button id="btn-new-chat" class="shell-tab tab-add" title="새 대화" type="button">+</button>
-            </div>
+                <!-- 무대 좌측 툴 스트립 (FR-STG-07) — 표정 프리셋. shell.js 가 캐릭터 표정으로 채운다. -->
+                <div class="tools" id="stage-tools" role="group" aria-label="표정 프리셋"></div>
 
-            <!-- 탭 콘텐츠 영역 -->
-            <div id="panes">
-                <!-- MAIN CHAT = 말풍선 채팅 + 우측 캐릭터 무대 (긴 응답은 버블 안에서 페이지 분할) -->
-                <div id="pane-shell" class="pane active">
-                    <!-- 무대: 배경 위에 채팅(좌) + 캐릭터(우) -->
-                    <div id="vn-stage">
-                        <!-- 캐릭터(우측) — 표정은 chat.js 가 감정 태그에 따라 src 교체 -->
-                        <img id="vn-char" src="characters/Yuuka/neutral.png" alt="" draggable="false">
+                <!-- 탭 콘텐츠 영역 — 모든 pane(채팅·파일·설정·BDI·브라우저·터미널)이 여기 -->
+                <div id="panes">
+                    <!-- 메인 대화 pane. chat_tab.js 가 #vn-stage 를 복제해 새 세션 pane 을 만든다. -->
+                    <div id="pane-shell" class="pane active">
+                        <div id="vn-stage">
+                            <img id="vn-char" src="characters/Yuuka/neutral.png" alt="" draggable="false">
 
-                        <!-- 우측 상단: 이 대화(탭)의 BDI 보기 + 대화 로그 토글 -->
-                        <button id="vn-bdi-btn" onclick="handleStageBdi()" title="이 대화의 BDI 상태">🧠 BDI</button>
-                        <button id="vn-log-toggle" onclick="toggleConversationLog()" title="대화 로그">🗒 LOG</button>
-                        <div id="vn-log-panel" class="hidden">
-                            <div id="vn-log-head">
-                                <span>대화 로그</span>
-                                <button id="vn-log-close" onclick="toggleConversationLog()" title="닫기">✕</button>
-                            </div>
-                            <div id="vn-log-body"></div>
-                        </div>
-
-                        <!-- 말풍선 채팅 (좌측, 캐릭터를 피해 배치 / 스크롤) -->
-                        <div id="chat-scroll">
-                            <div id="chat-area" role="log" aria-live="polite"></div>
-                            <!-- 생각 중 인디케이터 -->
-                            <div id="thinking-indicator" class="hidden">
-                                <div class="thinking-bubble">
-                                    <span class="thinking-dot"></span>
-                                    <span class="thinking-dot"></span>
-                                    <span class="thinking-dot"></span>
+                            <div id="chat-scroll">
+                                <div id="chat-area" role="log" aria-live="polite"></div>
+                                <div id="thinking-indicator" class="hidden">
+                                    <div class="thinking-bubble">
+                                        <span class="thinking-dot"></span>
+                                        <span class="thinking-dot"></span>
+                                        <span class="thinking-dot"></span>
+                                    </div>
                                 </div>
                             </div>
-                        </div>
 
-                        <!-- 우하단: OPERATOR 패널 (캐릭터 식별) -->
-                        <div id="vn-operator">
-                            <div class="op-name">JARVIS</div>
-                            <div class="op-role">OPERATOR</div>
+                            <!-- 무대 내 대화 로그 오버레이 (세션별) -->
+                            <div id="vn-log-panel" class="hidden">
+                                <div id="vn-log-head">
+                                    <span>대화 로그</span>
+                                    <button id="vn-log-close" onclick="toggleConversationLog()" title="닫기" aria-label="닫기">✕</button>
+                                </div>
+                                <div id="vn-log-body"></div>
+                            </div>
                         </div>
                     </div>
-                </div>
-                <!-- 파일 편집기 페인은 fs_browser.js 가 동적으로 추가 -->
-
                 <!-- ─── SETTINGS 탭 패널 (settings_tab.js 가 채우고 열고 닫음) ─── -->
                 <div id="pane-settings" class="pane settings-pane">
                     <div class="settings-bar">
-                        <span class="settings-title">⚙ 설정</span>
+                        <span class="settings-title">설정</span>
                         <span class="ed-spacer"></span>
                         <span id="settings-status" class="ed-status"></span>
-                        <button id="settings-save-btn" class="toolbar-btn">💾 저장</button>
+                        <button id="settings-save-btn" class="toolbar-btn">저장</button>
                     </div>
                     <div class="settings-scroll">
 
@@ -377,10 +449,10 @@
                 <div id="pane-bdi" class="pane settings-pane">
                     <div class="settings-bar">
                         <button id="bdi-back-btn" class="toolbar-btn" title="채팅으로 돌아가기">← 채팅</button>
-                        <span class="settings-title">🧠 BDI</span>
+                        <span class="settings-title">BDI 상태</span>
                         <span class="ed-spacer"></span>
                         <span id="bdi-status" class="ed-status"></span>
-                        <button id="bdi-refresh-btn" class="toolbar-btn">🔄 새로고침</button>
+                        <button id="bdi-refresh-btn" class="toolbar-btn">새로고침</button>
                     </div>
                     <div class="settings-scroll">
                         <section class="settings-section">
@@ -429,7 +501,7 @@
                 <!-- ─── 캐릭터 생성/편집 탭 패널 (char_create_tab.js) — TTS 학습 흡수 ─── -->
                 <div id="pane-char-create" class="pane settings-pane">
                     <div class="settings-bar">
-                        <span class="settings-title">👤 캐릭터 생성/편집</span>
+                        <span class="settings-title">캐릭터 생성/편집</span>
                         <span class="ed-spacer"></span>
                         <span id="charcreate-status" class="ed-status"></span>
                     </div>
@@ -454,7 +526,7 @@
                                 <textarea id="cc-systemprompt" class="settings-input" rows="6" placeholder="캐릭터 성격·말투…"></textarea></label>
                             <label class="settings-field"><span class="settings-label">TTS 시스템 프롬프트</span>
                                 <textarea id="cc-ttssystemprompt" class="settings-input" rows="3" placeholder="음성 에이전트(일본어 대사)용 — 선택"></textarea></label>
-                            <div class="tts-row"><button id="cc-save-basic" class="toolbar-btn">💾 기본정보 저장</button></div>
+                            <div class="tts-row"><button id="cc-save-basic" class="toolbar-btn">기본정보 저장</button></div>
                         </section>
 
                         <!-- STEP 1b: 말투 예시(few-shot) -->
@@ -464,7 +536,7 @@
                             <div id="cc-examples-list"></div>
                             <div class="tts-row">
                                 <button id="cc-example-add" class="toolbar-btn">＋ 예시 추가</button>
-                                <button id="cc-examples-save" class="toolbar-btn">💾 예시 저장</button>
+                                <button id="cc-examples-save" class="toolbar-btn">예시 저장</button>
                             </div>
                         </section>
 
@@ -474,7 +546,7 @@
                             <p class="settings-hint">9개 표정 PNG(neutral·calm·talk·happy·smug·surprised·flustered·unamused·sad)가 든 폴더 경로를 지정하면 캐릭터 폴더로 복사합니다.</p>
                             <label class="settings-field"><span class="settings-label">이미지 폴더</span>
                                 <input type="text" id="cc-img-src" class="settings-input" placeholder="C:\\...\\images"></label>
-                            <div class="tts-row"><button id="cc-img-import" class="toolbar-btn">📁 가져오기</button></div>
+                            <div class="tts-row"><button id="cc-img-import" class="toolbar-btn">폴더에서 가져오기</button></div>
                             <div id="cc-img-result" class="cc-badges" hidden></div>
                         </section>
 
@@ -491,7 +563,7 @@
                             <label class="settings-field"><span class="settings-label">.list 파일 경로</span>
                                 <input type="text" id="tts-list-path" class="settings-input" placeholder="C:\\...\\transcript.list"></label>
                             <div class="tts-row">
-                                <button id="tts-validate-btn" class="toolbar-btn">🔍 검증</button>
+                                <button id="tts-validate-btn" class="toolbar-btn">검증</button>
                                 <span id="tts-cuda-badge" class="tts-badge"></span>
                             </div>
                             <div id="tts-validate-result" class="tts-validate-result" hidden></div>
@@ -527,8 +599,8 @@
                             </div>
 
                             <div class="tts-row">
-                                <button id="tts-start-btn" class="toolbar-btn">▶ 학습 시작</button>
-                                <button id="tts-stop-btn" class="toolbar-btn" disabled>■ 중지</button>
+                                <button id="tts-start-btn" class="toolbar-btn">학습 시작</button>
+                                <button id="tts-stop-btn" class="toolbar-btn" disabled>중지</button>
                             </div>
 
                             <div class="tts-progress-wrap">
@@ -546,8 +618,8 @@
                             <label class="settings-field"><span class="settings-label">SoVITS(epoch)</span>
                                 <select id="tts-apply-sovits" class="settings-input"></select></label>
                             <div class="tts-row">
-                                <button id="tts-refresh-btn" class="toolbar-btn">↻ 목록 새로고침</button>
-                                <button id="tts-apply-btn" class="toolbar-btn">✓ TTS 적용</button>
+                                <button id="tts-refresh-btn" class="toolbar-btn">목록 새로고침</button>
+                                <button id="tts-apply-btn" class="toolbar-btn">TTS 적용</button>
                             </div>
                         </section>
 
@@ -557,107 +629,137 @@
                             <p class="settings-hint">감정 하위폴더(neutral/ calm/ …)에 3~10초 wav 가 든 부모 폴더를 지정하면 ref_audio/로 복사합니다.</p>
                             <label class="settings-field"><span class="settings-label">ref_audio 부모 폴더</span>
                                 <input type="text" id="cc-ref-src" class="settings-input" placeholder="C:\\...\\ref_audio"></label>
-                            <div class="tts-row"><button id="cc-ref-import" class="toolbar-btn">📁 가져오기</button></div>
+                            <div class="tts-row"><button id="cc-ref-import" class="toolbar-btn">폴더에서 가져오기</button></div>
                             <div id="cc-ref-result" class="cc-badges" hidden></div>
                         </section>
 
                         <!-- 최종: 활성화 -->
                         <section class="settings-section tts-wizard-step">
-                            <div class="settings-section-title">✅ 캐릭터 적용</div>
+                            <div class="settings-section-title">캐릭터 적용</div>
                             <p class="settings-hint">이 캐릭터를 화면·프롬프트·음성에 즉시 적용합니다.</p>
-                            <div class="tts-row"><button id="cc-activate" class="toolbar-btn">👤 캐릭터 적용/활성화</button></div>
+                            <div class="tts-row"><button id="cc-activate" class="toolbar-btn">캐릭터 적용/활성화</button></div>
                         </section>
                     </div>
                 </div>
+                </div>
+
+                <!-- 입력 영역 (FR-INP-01) — 무대 내부, 모든 채팅 pane 이 공유.
+                     비채팅 pane 에선 body.pane-no-input 으로 숨김. -->
+                <div id="input-area">
+                    <div class="inp">
+                        <button class="ctxb" id="btn-context" type="button" title="컨텍스트로 물린 대화 (기록 오버레이)" aria-label="컨텍스트">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m10 13 1.5 1.5a3.5 3.5 0 0 0 5-.1l3-3a3.5 3.5 0 0 0-5-5L13 7.5"/><path d="M14 11l-1.5-1.5a3.5 3.5 0 0 0-5 .1l-3 3a3.5 3.5 0 0 0 5 5L11 16.5"/></svg>
+                            <b class="mono" id="ctx-count">0</b>
+                        </button>
+                        <textarea
+                            id="chat-input"
+                            placeholder="메시지를 입력하세요…  (Enter 전송 · Shift+Enter 줄바꿈)"
+                            rows="1"
+                            onkeydown="handleInputKeydown(event)"
+                            oninput="autoResize(this)"
+                        ></textarea>
+                        <button class="ib" id="btn-quick" type="button" title="빠른 작업" aria-label="빠른 작업" aria-expanded="false">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z"/></svg>
+                        </button>
+                        <button class="ib" id="btn-voice" onclick="handleVoice()" title="음성 입력 (Space 2회 · Esc 중단)" aria-label="음성 입력" aria-pressed="false">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+                            <span id="voice-label" class="sr-only">음성 인식 시작</span>
+                        </button>
+                        <button class="ib snd" id="send-btn" onclick="handleSend()" title="전송 (Enter)" aria-label="전송">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 12h15M13 6l6 6-6 6"/></svg>
+                        </button>
+                    </div>
+                    <div class="qpop" id="quick-pop" hidden></div>
+                </div>
+
+                <!-- EDU Chat (BDI_edu uvicorn 임베드, 첫 활성화 시 src 설정) -->
+                <iframe id="edu-frame" src="about:blank" allow="clipboard-write; microphone" title="EDU Chat"></iframe>
+            </section>
+
+            <!-- ── 4열: 오늘의 일정 / 추천 작업 / 빠른 도구 ── -->
+            <div class="col col-4">
+                <section class="pnl" style="--acc:var(--mint)">
+                    <div class="hd">오늘의 일정<em class="mono" id="agenda-count">—</em></div>
+                    <div class="bd bd-tight" id="agenda-list">
+                        <div class="empty">캘린더가 연결되지 않았습니다</div>
+                    </div>
+                </section>
+
+                <section class="pnl" style="--acc:var(--butter)">
+                    <div class="hd">추천 작업</div>
+                    <div class="bd bd-tight" id="suggest-list">
+                        <div class="empty">추천할 작업이 아직 없습니다</div>
+                    </div>
+                </section>
+
+                <!-- 빠른 도구 (FR-PNL-07) — apps.js 의 JARVIS_APPS 로 렌더 -->
+                <section class="pnl pnl-grow" style="--acc:var(--sky)">
+                    <div class="hd">빠른 도구</div>
+                    <div class="bd">
+                        <div class="appg" id="app-launcher"></div>
+                    </div>
+                </section>
             </div>
 
-            <!-- 입력 영역 — 모든 채팅 페인(MAIN CHAT + pane-chat-*)이 공유. #panes 의 형제로
-                 두어 어떤 페인이 활성이든 항상 존재한다. 비채팅 페인에선 body.pane-no-input 으로 숨김. -->
-            <div id="input-area">
-                <textarea
-                    id="chat-input"
-                    placeholder="메시지를 입력하세요…  (Enter 전송 · Shift+Enter 줄바꿈)"
-                    rows="1"
-                    onkeydown="handleInputKeydown(event)"
-                    oninput="autoResize(this)"
-                ></textarea>
-                <button id="send-btn" onclick="handleSend()" title="전송">✈ 전송</button>
+            <!-- ── 5열: 최근 프로젝트 / 자주 연 항목 / 대화 기록 ── -->
+            <div class="col col-5">
+                <section class="pnl" style="--acc:var(--lav)">
+                    <div class="hd">최근 프로젝트</div>
+                    <div class="bd bd-tight" id="recent-projects">
+                        <div class="empty">최근 연 폴더가 없습니다</div>
+                    </div>
+                </section>
+
+                <section class="pnl" style="--acc:var(--peach)">
+                    <div class="hd">자주 연 항목<button class="mr" id="btn-frequent-clear" type="button">비우기</button></div>
+                    <div class="bd bd-tight" id="frequent-list">
+                        <div class="empty">아직 기록이 없습니다</div>
+                    </div>
+                </section>
+
+                <!-- 대화 기록 (FR-PNL-10) — 활성 세션 라이브 tail. chat.js appendLog 가 밀어넣는다. -->
+                <section class="pnl pnl-grow" style="--acc:var(--mint)">
+                    <div class="hd">대화 기록<em class="mono" id="live-log-count">0</em></div>
+                    <div class="bd" id="live-log">
+                        <div class="empty">대화를 시작하면 여기에 쌓입니다</div>
+                    </div>
+                </section>
             </div>
 
-            <!-- ─── EDU Chat 영역 (BDI_edu uvicorn 임베드, 첫 활성화 시 src 설정) ─── -->
-            <iframe id="edu-frame" src="about:blank" allow="clipboard-write; microphone" title="EDU Chat"></iframe>
+        </div>
+
+        <!-- ───────────── 하단 독: 파일 + 콘솔 (D 로 접기) ───────────── -->
+        <section class="dock">
+            <section class="pnl" id="fs-pane" style="--acc:var(--butter)">
+                <div class="hd">파일<em class="mono" id="fs-path">~</em>
+                    <button class="mr dock-fold" id="btn-dock-fold" type="button" title="하단 독 접기 (D)">접기</button>
+                </div>
+                <div class="fsw">
+                    <input id="fs-search" class="fsq" type="text" autocomplete="off" spellcheck="false"
+                           placeholder="이 폴더에서 검색…  (Esc 지우기)">
+                    <div class="fsb">
+                        <div class="fsn" id="fs-fav"></div>
+                        <div class="fsg" id="fs-grid"></div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="pnl" id="term-pane" style="--acc:var(--sky)">
+                <div class="hd">콘솔<em class="mono" id="term-cwd">—</em></div>
+                <div class="consw">
+                    <div class="term-output" id="term-output"></div>
+                    <div class="term-inputline">
+                        <span class="term-prompt" id="term-prompt">PS&gt;</span>
+                        <input id="term-input" class="term-input" type="text" autocomplete="off"
+                               spellcheck="false" placeholder="명령을 입력하고 Enter  (clear: 화면 정리)">
+                    </div>
+                </div>
+            </section>
         </section>
-
-        <!-- ───────────── 우측 패널: NETWORK ───────────── -->
-        <aside class="panel panel-right">
-            <span class="bracket br-tl"></span><span class="bracket br-tr"></span>
-            <span class="bracket br-bl"></span><span class="bracket br-br"></span>
-
-            <div class="section-bar"><span>PANEL</span><i></i><span>NETWORK</span></div>
-
-            <!-- 네트워크 상태 (placeholder) -->
-            <div class="panel-block">
-                <div class="block-title">NETWORK STATUS</div>
-                <div class="kv-grid">
-                    <div class="kv-cell"><span class="k">STATE</span><span class="v online" id="net-state">--</span></div>
-                    <div class="kv-cell"><span class="k">PING</span><span class="v" id="net-ping">-- ms</span></div>
-                    <div class="kv-cell"><span class="k">IPv4</span><span class="v sensitive-value" id="net-ipv4">--</span></div>
-                    <div class="kv-cell"><span class="k">IFACE</span><span class="v sensitive-value" id="net-iface">--</span></div>
-                </div>
-            </div>
-
-            <!-- 월드뷰 — 점 글로브 (GLOBAL NETWORK MAP, worldview.js) -->
-            <div class="panel-block">
-                <div class="block-title">WORLD VIEW<span class="block-sub">GLOBAL NETWORK MAP</span></div>
-                <div class="globe-wrap">
-                    <canvas id="worldview-canvas"></canvas>
-                </div>
-                <div class="globe-meta">
-                    <span class="k">ENDPOINT LAT/LON</span>
-                    <span class="v sensitive-value" id="worldview-ll">--</span>
-                </div>
-            </div>
-
-            <!-- 네트워크 트래픽 (placeholder) -->
-            <div class="panel-block">
-                <div class="block-title">NETWORK TRAFFIC</div>
-                <svg class="sparkline" viewBox="0 0 100 40" preserveAspectRatio="none">
-                    <polyline id="net-spark" points="0,40 100,40"/>
-                </svg>
-                <div class="gauge-row"><span id="net-up">▲ UP --</span><span id="net-down">▼ DOWN --</span></div>
-            </div>
-        </aside>
 
     </div>
 
-    <!-- ─── 하단 도크: FILESYSTEM(좌) + CONSOLE(우) ─── -->
-    <section id="bottom-dock">
-        <!-- 좌: 파일 탐색기 (클릭 시 중앙 셸에 탭으로 열림) -->
-        <div class="dock-pane" id="fs-pane">
-            <span class="bracket br-tl"></span><span class="bracket br-tr"></span>
-            <span class="bracket br-bl"></span><span class="bracket br-br"></span>
-            <div class="section-bar"><span>FILESYSTEM</span><i></i><span id="fs-path">~</span></div>
-            <input id="fs-search" class="fs-search" type="text" autocomplete="off" spellcheck="false"
-                   placeholder="이 폴더에서 검색… (Esc: 지우기)">
-            <div class="fs-body">
-                <div class="fs-fav" id="fs-fav"></div>
-                <div class="fs-grid" id="fs-grid"></div>
-            </div>
-        </div>
-
-        <!-- 우: 실제 명령을 실행하는 콘솔(터미널) -->
-        <div class="dock-pane" id="term-pane">
-            <span class="bracket br-tl"></span><span class="bracket br-tr"></span>
-            <span class="bracket br-bl"></span><span class="bracket br-br"></span>
-            <div class="section-bar"><span>CONSOLE</span><i></i><span id="term-cwd"></span></div>
-            <div class="term-output" id="term-output"></div>
-            <div class="term-inputline">
-                <span class="term-prompt" id="term-prompt">PS&gt;</span>
-                <input id="term-input" class="term-input" type="text" autocomplete="off"
-                       spellcheck="false" placeholder="명령을 입력하고 Enter (clear: 화면 정리)">
-            </div>
-        </div>
-    </section>
+    <!-- 기록 오버레이(FR-HIS)는 archive_panel.js 가 지연 생성한다. -->
 
     <!-- JS 라이브러리 -->
     <script src="marked.min.js"></script>
@@ -681,23 +783,6 @@
     <script src="sysmon.js"></script>
     <script src="landdots.js"></script>
     <script src="worldview.js"></script>
-
-    <!-- ── eDEX 패널 장식: 라이브 시계 (나머지 값은 추후 실데이터 연결) ── -->
-    <script>
-    (function () {
-        var W = ['일', '월', '화', '수', '목', '금', '토'];
-        function pad(n) { return String(n).padStart(2, '0'); }
-        function tick() {
-            var d = new Date();
-            var c = document.getElementById('edex-clock');
-            var t = document.getElementById('edex-date');
-            if (c) c.textContent = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
-            if (t) t.textContent = d.getFullYear() + '.' + pad(d.getMonth() + 1) + '.' + pad(d.getDate())
-                                 + ' (' + W[d.getDay()] + ')';
-        }
-        tick();
-        setInterval(tick, 1000);
-    })();
-    </script>
+    <script src="shell.js"></script>
 </body>
 </html>

@@ -1,0 +1,110 @@
+/* ════════════════════════════════════════════════════════════════════════════
+   JARVIS — 디자인 토큰 (정본 / single source of truth)
+
+   두 화면이 **같은 파일을 링크**한다. 값을 복사하지 않는다.
+     · 메인 UI      : main/static/index.html   → tokens.css + style.css
+     · 세컨드 스크린 : main/static/second.html  → tokens.css + second.css
+
+   근거:
+     JARVIS_UI_요구사항설계서.md          §5.2 NFR-VIS-02 파스텔 6색 · D-7 = 피치·버터(따뜻)
+     JARVIS_세컨드스크린_요구사항설계서.md §4.1 NFR-TKN "메인 UI 구현본과 동일 토큰을 공유해야
+                                          함. 세컨드 스크린이 별도 톤을 갖는 것을 금지함."
+                                          → 파일 공유로 구조적으로 강제한다(색 추출 검증 통과).
+
+   전체 표·변경 절차: PALETTE.md (레포 루트)
+   ════════════════════════════════════════════════════════════════════════════ */
+
+:root {
+    /* ── 표면 (따뜻한 뉴트럴 다크) ── */
+    --bg:    #12100F;
+    --s0:    #1A1715;   /* 카드 */
+    --s1:    #221E1B;   /* 카드 위 요소 */
+    --s2:    #2C2723;   /* 강조 표면 */
+    --line:  #332C27;
+    --line2: #463D36;
+
+    /* ── 텍스트 (NFR-A11Y-01: 본문 4.5:1 이상) ──
+       --tx3 는 --s0 대비 5.3:1 — 구 팔레트의 --text-dim(2.1:1)을 대체한다. */
+    --tx:    #F3ECE6;
+    --tx2:   #B6A79C;
+    --tx3:   #998A7E;
+
+    /* ── 파스텔 6색 (패널별 고유 색) ── */
+    --peach:  #F7B49B;
+    --butter: #F7DA95;
+    --rose:   #F49AB8;
+    --mint:   #7FE7D0;
+    --lav:    #B4A6F7;
+    --sky:    #8FD3F4;
+
+    /* 기조색 — D-7 = 피치 */
+    --ai: var(--peach);
+    --me: var(--lav);
+
+    /* ── 상태색 (NFR-VIS-04: 상태 표현 전용, 평상시 UI 사용 금지) ── */
+    --ok:   #6FCF97;
+    --warn: #E8B84B;
+    --dang: #E4695F;
+
+    /* ── RGB 삼원색 (알파 합성용) ──
+       세컨드 스크린 §4.1 "강조 배경 알파 0.13 기준" 을 rgba() 로 쓰려면 채널 값이 필요하다.
+       위 hex 와 반드시 같은 색이어야 한다 — hex 를 바꾸면 여기도 같이 바꾼다. */
+    --peach-rgb:  247, 180, 155;
+    --butter-rgb: 247, 218, 149;
+    --rose-rgb:   244, 154, 184;
+    --mint-rgb:   127, 231, 208;
+    --lav-rgb:    180, 166, 247;
+    --sky-rgb:    143, 211, 244;
+    --ok-rgb:     111, 207, 151;
+    --warn-rgb:   232, 184,  75;
+    --dang-rgb:   228, 105,  95;
+    --ai-rgb:     var(--peach-rgb);
+
+    /* 강조 배경 알파 (§4.1) */
+    --a-soft: .13;
+    --a-hard: .22;
+
+    /* ── 타이포 (NFR-TYP-02: 한글 sans / 숫자·경로·코드 mono) ──
+       데스크톱 오프라인 앱이라 CDN 웹폰트를 쓰지 않는다 — 설치돼 있으면 쓰고
+       없으면 OS 폰트로 폴백. */
+    --sans: 'Pretendard Variable', 'Pretendard', 'Noto Sans KR', 'Segoe UI',
+            'Malgun Gothic', '맑은 고딕', system-ui, sans-serif;
+    --mono: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'D2Coding',
+            'DejaVu Sans Mono', 'Courier New', monospace;
+
+    /* ── 형태 (NFR-VIS-01) ── */
+    --r:   14px;   /* 카드 */
+    --r2:  10px;   /* 컨트롤 */
+    --pill: 999px;
+    --gap: 8px;
+
+    /* ── 모션 (NFR-MOT-02: 오버슈트 이징) ── */
+    --ease: cubic-bezier(.34, 1.56, .64, 1);
+    --ease2: cubic-bezier(.22, .9, .28, 1);
+
+    /* ════ 레거시 토큰 별칭 ════
+       기존 컴포넌트 CSS(설정·BDI·캐릭터 탭·브라우저 페인 등 217개 var 참조)와
+       bdi_tab.js / char_create_tab.js 가 이 이름으로 색을 읽는다. 새 팔레트로
+       재지정해 두면 그쪽이 무수정으로 새 톤을 따라온다. 새 코드에서는 쓰지 말 것. */
+    --bg-deep:     var(--bg);
+    --bg-base:     var(--s0);
+    --glass-bg:    var(--s0);
+    --glass-bdr:   var(--line);
+    --glass-bdr2:  var(--line2);
+    --glass-shine: rgba(255, 255, 255, .04);
+    --teal:        var(--peach);
+    --teal-dim:    #4A342A;
+    --pink:        var(--rose);
+    --text-h1:     var(--tx);
+    --text-body:   var(--tx2);
+    --text-dim:    var(--tx3);
+    --s-ok:        var(--ok);
+    --s-err:       var(--dang);
+    --s-init:      var(--butter);
+    --font-mono:   var(--mono);
+    --radius-lg:   var(--r);
+    --radius-sm:   var(--r2);
+    --header-h:    44px;
+    --input-h:     52px;
+    --panel-w:     252px;
+}
