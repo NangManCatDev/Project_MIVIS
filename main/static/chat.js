@@ -356,7 +356,8 @@ function createMessageRow(role, htmlContent, ts) {
     if (isUser) {
         var avatar = document.createElement('div');
         avatar.className = 'avatar';
-        avatar.textContent = '나';
+        // 라이브 버블과 복원 버블이 모두 이 함수를 지난다 — 한 곳만 고치면 둘 다 반영된다.
+        paintUserAvatar(avatar);
         row.appendChild(avatar);
     }
 
@@ -468,6 +469,47 @@ function setEmotion(name) {
     }
 }
 
+// ─── 사용자 프로필 (Python _push_user_to_gui → setUserProfile) ───────────────
+// 채팅 버블 아바타·이름과 다른 화면(shell.js 로그, archive_panel.js 기록)이 같은 값을
+// 봐야 하므로 여기 한 곳에 두고 window 로 내보낸다. chat.js 상단은 전역 스코프다.
+var mivisUser = { name: '', callName: '', job: '', avatarUrl: '', hasAvatar: false };
+
+/** 화면에 사용자를 가리킬 때 쓸 이름. 이름이 없으면 예전처럼 '나'. */
+function userLabel() { return mivisUser.name || '나'; }
+window.userLabel = userLabel;
+window.mivisUser = mivisUser;
+
+window.setUserProfile = function (u) {
+    if (!u) return;
+    mivisUser.name = u.name || '';
+    mivisUser.callName = u.callName || '';
+    mivisUser.job = u.job || '';
+    mivisUser.avatarUrl = u.hasAvatar ? (u.avatarUrl || '') : '';
+    mivisUser.hasAvatar = !!u.hasAvatar;
+    // 이미 그려진 버블도 갱신한다 — 아바타를 바꿨는데 지난 말풍선만 옛 얼굴이면 어색하다.
+    var rows = document.querySelectorAll('.message-row.user-row .avatar');
+    Array.prototype.forEach.call(rows, function (av) { paintUserAvatar(av); });
+    if (window.MivisRefreshProfileCard) window.MivisRefreshProfileCard();
+    if (window.MivisRefreshAvatarPreview) window.MivisRefreshAvatarPreview();   // 설정 탭 미리보기
+};
+
+/** 아바타 원 하나를 현재 프로필로 칠한다. 이미지가 없거나 깨지면 이니셜로 되돌린다. */
+function paintUserAvatar(box) {
+    if (!box) return;
+    box.textContent = '';
+    if (!mivisUser.avatarUrl) { box.textContent = userLabel().slice(0, 1); return; }
+    var im = document.createElement('img');
+    im.className = 'avatar-img';
+    im.alt = '';
+    // 파일이 지워졌거나 못 읽으면 깨진 아이콘 대신 글자로 — 캐릭터 얼굴(:391)이
+    // onerror 를 빠뜨려 깨진 아이콘이 그대로 나오는 실수를 여기서 반복하지 않는다.
+    im.onerror = function () { box.textContent = userLabel().slice(0, 1); };
+    // src 는 setAttribute 로만. 경로가 사용자 입력에서 오고 이 페이지엔 CSP 가 없다.
+    im.setAttribute('src', mivisUser.avatarUrl);
+    box.appendChild(im);
+}
+window.paintUserAvatar = paintUserAvatar;
+
 // 캐릭터 프리셋 전환 (Python set_character → 이미지 베이스/이름/표정 교체).
 // preset: { name, displayName, charDir|imageBase, emotions[], default } 또는 문자열(폴더명).
 window.setCharacter = function (preset) {
@@ -548,7 +590,7 @@ function appendLog(role, rawText) {
     entry.className = 'vn-log-entry ' + (role === 'user' ? 'user' : 'mivis');
     var who = document.createElement('span');
     who.className = 'who';
-    who.textContent = (role === 'user' ? '나' : vn.name) + ':';
+    who.textContent = (role === 'user' ? userLabel() : vn.name) + ':';
     var what = document.createElement('span');
     what.className = 'what';
     what.innerHTML = formatMessage(rawText);
@@ -902,6 +944,80 @@ window.handleToggleView = function () {
         window.pywebview.api.on_toggle_view();
     }
 };
+
+// ─── 입력창에 프로그램으로 글을 넣는 유일한 통로 ─────────────────────────────
+//
+// 기억 카드의 '대화에 넣기', 빠른 작업 상용구가 여기를 지난다.
+// **직접 input.value = ... 하지 말 것.** 이 함수가 감당하는 네 가지가 있고,
+// 하나만 빠져도 증상이 제각각으로 나타난다.
+//
+//  1) 한글 조합 중 대입 금지.
+//     조합 중(compositionstart~end)에 value 를 갈아치우면 IME 가 들고 있던 미완성
+//     음절이 갈 곳을 잃어 입력이 stuck 된다. 확정될 때까지 미룬다. 조합을 Esc 로
+//     포기하면 compositionend 가 안 오는 경우가 있어 타임아웃 백스톱을 함께 둔다.
+//     (이 저장소의 기존 IME 방어는 전부 '키/blur 를 가로챌 때' 용이다 —
+//      '프로그램이 value 를 덮어쓸 때' 방어는 여기가 처음이다.)
+//  2) 입력창이 안 보이는 상태. 지식/작업실/도구 뷰에서는 #input-area 가 display:none 이고,
+//     display:none 요소의 focus() 는 무동작이다 — 글자만 조용히 쌓이고 사용자는 모른다.
+//     그래서 대화 뷰로 먼저 돌려놓는다. 아예 입력창이 없는 상태(비채팅 pane·EDU)는 거절한다.
+//  3) 이어 붙이기가 기본. 사용자가 치던 문장을 말없이 날리지 않는다.
+//     통째로 갈아 끼우려면 {replace:true} 를 명시해야 한다.
+//  4) autoResize + 커서 끝. 프로그램 대입은 input 이벤트를 안 띄우므로
+//     인라인 oninput="autoResize(this)" 가 돌지 않아 한 줄로 눌린 채 남는다.
+//
+// 반환값은 **실제로 넣었는가** 다. false 면 부르는 쪽이 사용자에게 알려야 한다.
+(function () {
+    var composing = false, pending = null, backstop = 0;
+
+    function flush() {
+        if (backstop) { clearTimeout(backstop); backstop = 0; }
+        var fn = pending; pending = null; composing = false;
+        if (fn) { try { fn(); } catch (e) { /* noop */ } }
+    }
+    function bindIme(input) {
+        if (input.__mivisImeBound) return;
+        input.__mivisImeBound = true;
+        input.addEventListener('compositionstart', function () { composing = true; });
+        input.addEventListener('compositionend', function () { composing = false; flush(); });
+    }
+
+    window.insertIntoChatInput = function (text, opts) {
+        text = String(text == null ? '' : text).trim();
+        if (!text) return false;
+        opts = opts || {};
+
+        // (2) 입력창이 아예 없는 화면 — 넣어 봐야 보이지 않는다.
+        if (document.body.classList.contains('pane-no-input')) return false;
+        if (document.body.classList.contains('mode-edu')) return false;
+        if (document.body.getAttribute('data-cview') !== 'chat' && window.setChatView) {
+            window.setChatView('chat');
+        }
+        var input = document.getElementById('chat-input');
+        if (!input || input.disabled) return false;
+        bindIme(input);
+
+        var put = function () {
+            var cur = input.value;
+            // (3) 비어 있으면 그대로, 아니면 줄바꿈으로 잇는다.
+            input.value = (opts.replace || !cur.trim())
+                ? text
+                : (cur.replace(/\s+$/, '') + '\n' + text);
+            if (window.autoResize) window.autoResize(input);       // (4)
+            try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); }
+            var end = input.value.length;
+            try { input.setSelectionRange(end, end); } catch (e) { /* noop */ }
+        };
+
+        if (composing) {                                            // (1)
+            pending = put;
+            if (backstop) clearTimeout(backstop);
+            backstop = setTimeout(flush, 400);
+            return true;
+        }
+        put();
+        return true;
+    };
+})();
 
 // ─── 입력 핸들러 ────────────────────────────────────────────────────────────
 window.handleSend = function () {

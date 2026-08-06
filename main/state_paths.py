@@ -63,6 +63,24 @@ def state_db_path() -> Path:
     return state_dir() / DB_FILE_NAME
 
 
+def user_dir() -> Path:
+    """사용자 개인 자료(아바타 등). 상태 폴더와 같은 이유로 여기다 —
+    팩 폴더에 두면 build_tts_pack.py 전체 재빌드가 통째로 지우고,
+    레포 안에 두면 개인 사진이 git status 에 뜬다."""
+    d = state_dir() / "user"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        logger.warning("사용자 폴더 생성 실패(%s): %s", d, e)
+    return d
+
+
+def user_avatar_path() -> Path:
+    """확장자를 png 로 고정한다 — 렌더러가 캔버스로 축소해 png 로만 보내오므로
+    원본 확장자를 보존할 이유가 없고, 경로가 하나면 '있다/없다' 판정이 단순해진다."""
+    return user_dir() / "avatar.png"
+
+
 def _conversations(db: Path) -> int:
     """이전 대상 후보를 고를 때 쓰는 '내용물 크기' 척도."""
     try:

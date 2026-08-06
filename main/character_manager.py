@@ -133,6 +133,10 @@ class CharacterManager:
             "name": name,                                   # 폴더명(식별자)
             "displayName": meta.get("displayName") or name.upper(),
             "role": meta.get("role") or "OPERATOR",
+            # 이 캐릭터가 사용자를 부르는 말. 설정의 call_name 으로 런타임 치환할 때
+            # **무엇을 찾을지** 를 캐릭터가 스스로 선언한다(blind replace 방지).
+            # 선언이 없으면 치환하지 않는다 — 엉뚱한 단어를 건드리는 것보다 낫다.
+            "userHonorific": meta.get("userHonorific") or "",
             "prompt": meta.get("prompt") or "",             # system_prompt/<prompt>.txt (인라인 본문 없을 때 폴백)
             # 인라인 시스템 프롬프트 본문. 있으면 prompt 이름보다 우선(파일 의존 제거).
             "systemPrompt": meta.get("systemPrompt") or "",
