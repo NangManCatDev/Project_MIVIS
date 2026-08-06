@@ -24,6 +24,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'char_create_save', 'char_activate',
   'char_load_examples', 'char_save_examples',
   'bdi_get_state', 'bdi_get_last_trace', 'bdi_save_beliefs',
+  'user_avatar',
   'create_conversation', 'list_conversations',
   'reopen_conversation', 'delete_conversation', 'rename_conversation',
   'peek_conversation',   // 기록 오버레이 전문 미리보기(읽기 전용)
@@ -31,18 +32,31 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   // 세컨드 렌더러가 데모 기기로 폴백한다.
   'second_device_list', 'second_device_command',
   'second_device_pair_scan', 'second_device_pair_add',   // FR-DEV-05 페어링
-  'usage_list', 'usage_clear'];                          // FR-PNL-08/09 사용 기록
-const IPC_METHODS = ['get_map_client_id', 'fs_list', 'fs_read', 'fs_save',
-  'term_init', 'term_run', 'term_complete', 'open_app', 'open_url_external', 'sys_stats'];
+  'usage_list', 'usage_clear',
+  'calendar_today', 'memory_graph', 'weather',
+  'google_status', 'google_connect', 'google_signout',
+  'tasks_list', 'tasks_set_done', 'tasks_add'];                          // FR-PNL-08/09 사용 기록
+const IPC_METHODS = ['get_map_client_id', 'list_displays', 'fs_list', 'fs_read', 'fs_save',
+  'term_init', 'term_run', 'term_complete', 'open_app', 'open_url_external', 'sys_stats',
+  'os_notify'];   // FR-NTF-06 창 비활성 시 OS 알림
 
 // ── Python WebSocket ──
 var ws = null, wsReady = false, sendQueue = [];
 // JS→Py 요청-응답: reqId → {resolve, reject, timer}. Py 가 {__resp,reqId,result} 로 답한다.
 var jsReqSeq = 0, jsPending = {};
 var JS_REQ_TIMEOUT = 15000;
+// 사람이 다이얼로그를 붙잡고 있는 호출은 15초로 못 끊는다 — pick_folder 는 백엔드에서
+// 최대 5분을 기다린다(webview_gui). 짧게 끊으면 Promise 만 먼저 죽고 사용자가 고른 경로는
+// 버려진다. 메서드별 예외를 둔다.
+var JS_REQ_TIMEOUT_LONG = 300000;
+var LONG_METHODS = { pick_folder: 1 };
 function connectWS() {
   try {
-    ws = new WebSocket('ws://127.0.0.1:' + WS_PORT + '/ws');
+    // 토큰은 메인 프로세스가 이 실행에서 만들어 env 로 물려준다(main.js WS_TOKEN).
+    var _tok = '';
+    try { _tok = (process.env.MIVIS_WS_TOKEN || '').trim(); } catch (e) { _tok = ''; }
+    ws = new WebSocket('ws://127.0.0.1:' + WS_PORT + '/ws' +
+                       (_tok ? ('?token=' + encodeURIComponent(_tok)) : ''));
     ws.onopen = function () {
       wsReady = true;
       sendQueue.forEach(function (m) { ws.send(m); });
@@ -110,7 +124,7 @@ function wsRequest(method, args) {
         delete jsPending[reqId];
         reject(new Error(method + ' 응답 시간 초과'));
       }
-    }, JS_REQ_TIMEOUT);
+    }, LONG_METHODS[method] ? JS_REQ_TIMEOUT_LONG : JS_REQ_TIMEOUT);
     jsPending[reqId] = { resolve: resolve, reject: reject, timer: timer };
     var m = JSON.stringify({ method: method, args: args, reqId: reqId });
     if (wsReady && ws) ws.send(m); else sendQueue.push(m);
@@ -212,6 +226,13 @@ ipcRenderer.on('second:py-request', function (e, req) {
 // IPC-03 세컨드에서 발생한 기기 이벤트 → Python(대화 컨텍스트)
 ipcRenderer.on('second:device-event', function (e, payload) {
   wsSend('on_second_event', [payload || {}]);
+});
+
+// 창 활성 여부 — OS 알림 게이트(FR-NTF-06)가 쓴다. document.hasFocus() 는 <webview> 안에
+// 포커스가 있을 때 false 를 돌려주므로 창 자체의 상태를 메인에서 받아 둔다.
+window.__mivisWinFocused = true;
+ipcRenderer.on('win:focus', function (e, focused) {
+  window.__mivisWinFocused = !!focused;
 });
 
 // 설정 열기 요청(세컨드 상단바) → 메인 UI 의 설정 탭.

@@ -6,11 +6,16 @@ import sys
 import threading
 import queue
 import random
+import time
 from typing import Optional, Callable, List, Dict, Tuple
 import logging
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# 립싱크 엔벨로프 창 길이(ms). 엔벨로프 생성과 재생 위치 인덱싱이
+# **같은 값**을 써야 입이 어긋나지 않는다.
+WIN_MS = 25
 
 
 def _app_root() -> Path:
@@ -165,6 +170,21 @@ def _sort_by_epoch(names: List[str]) -> List[str]:
     return sorted(names, key=lambda n: (_epoch_of(n), n))
 
 
+def _latest_export(export_dir, pattern: str):
+    """export 폴더에서 최신 epoch 가중치 하나. 없으면 None.
+
+    '자동(최신)' 의 뜻은 **콤보에 뜨는 목록의 마지막** 이어야 한다 — 사용자가 콤보에서
+    보는 것과 자동이 고르는 것이 다르면 "왜 내가 학습한 모델이 안 쓰이지" 가 된다.
+    """
+    try:
+        if not export_dir.exists():
+            return None
+        names = _sort_by_epoch([f.name for f in export_dir.glob(pattern)])
+        return (export_dir / names[-1]) if names else None
+    except Exception:
+        return None
+
+
 def scan_model_files(model_path) -> Dict[str, List[str]]:
     """캐릭터의 GPT(ckpt) / SoVITS(pth) export 가중치 목록을 반환.
 
@@ -192,7 +212,13 @@ def scan_model_files(model_path) -> Dict[str, List[str]]:
 class VoiceRecognition:
     """음성 인식 (Speech-to-Text)"""
     
-    def __init__(self):
+    def __init__(self, language: str = "ko-KR"):
+        """language: 인식 언어 코드(config 의 voice.language). 예: ko-KR, ja-JP, en-US.
+
+        예전엔 이 인자가 없어 recognize_google 호출부에 'ko-KR' 이 박혀 있었다 —
+        설정 화면의 '음성 언어' 는 저장만 되고 아무도 읽지 않는 죽은 스위치였다.
+        """
+        self.language = (language or "ko-KR").strip() or "ko-KR"
         self.is_listening = False
         self.callback: Optional[Callable[[str], None]] = None
         self._recognition_thread: Optional[threading.Thread] = None
@@ -256,7 +282,7 @@ class VoiceRecognition:
                 
                 try:
                     # Google Speech Recognition 사용
-                    text = self.recognizer.recognize_google(audio, language='ko-KR')
+                    text = self.recognizer.recognize_google(audio, language=self.language)
                     logger.info(f"음성 인식 결과: {text}")
                     
                     if self.callback:
@@ -287,7 +313,7 @@ class VoiceRecognition:
                 logger.debug("음성 대기 중...")
                 audio = self.recognizer.listen(source, timeout=5, phrase_time_limit=10)
             
-            text = self.recognizer.recognize_google(audio, language='ko-KR')
+            text = self.recognizer.recognize_google(audio, language=self.language)
             logger.info(f"음성 인식 결과: {text}")
             return text
         except sr.UnknownValueError:
@@ -344,6 +370,13 @@ class VoiceSynthesis:
         self._prompt_text = None
         self._original_cwd = None
         self._pygame_initialized = False
+
+        # ── 재생 레벨 콜백 (FR-AUD-03 / FR-STG-04) ──
+        # 이 클래스는 GUI 를 모른다(순환 참조 방지). app.py 가 콜백을 꽂아 렌더러로 넘긴다.
+        # 값은 0~1. 재생이 끝나거나 끊기면 0 을 한 번 보낸다 — 안 보내면 입이 열린 채 얼어붙는다.
+        self._level_cb = None
+        self._level_last = -1.0
+        self._level_at = 0.0
         self._tts_lock = threading.Lock()    # 합성/재생 직렬화 — 동시 발화 시 음성 섞임 방지
         self._interrupt = threading.Event()  # set 되면 진행 중 합성/재생 중단 (barge-in)
         # lazy/백그라운드 initialize 지원: speak() 가 이 이벤트로 완료 대기
@@ -440,9 +473,14 @@ class VoiceSynthesis:
             gpt_export_dir = root_dir / GPT_EXPORT_DIR
             sovits_export_dir = root_dir / SOVITS_EXPORT_DIR
 
-            # GPT 모델 찾기
-            #  - 지정 파일(self._gpt_file): export 폴더(GPT_weights_v2Pro)에서 해석.
-            #  - 자동: 기존대로 logs_s1_v2Pro/ckpt 의 최신 ckpt(무회귀).
+            # GPT 모델 찾기 — 지정 → 자동(export 최신) → 자동(학습 체크포인트) 순.
+            #
+            # ⚠ '자동' 은 **콤보에 뜨는 목록과 같은 폴더**를 봐야 한다. 예전엔 자동이
+            #   logs_s1_v2Pro/ckpt(학습 중간 체크포인트)를 봐서, 사용자가 학습해 export 한
+            #   가중치(Yuuka-e25.ckpt)를 놔두고 epoch=24-step=525.ckpt 를 쓰고 있었다.
+            #   "콤보에는 e25 가 보이는데 실제로는 다른 게 로드된다" 는 상태였다.
+            #   export 가 하나도 없는 설치(학습만 하고 export 안 함)를 위해 logs 폴백은 남긴다.
+            char_name = model_path.name
             gpt_model_ckpt_dir = model_path / "logs_s1_v2Pro" / "ckpt"
             gpt_model = None
             if self._gpt_file:
@@ -452,11 +490,17 @@ class VoiceSynthesis:
                     logger.info(f"GPT 모델 선택(지정/export): {gpt_model.name}")
                 else:
                     logger.warning(f"지정한 GPT 파일이 없어 자동 선택합니다: {self._gpt_file}")
+            if gpt_model is None:
+                gpt_model = _latest_export(gpt_export_dir, f"{char_name}-*.ckpt")
+                if gpt_model is not None:
+                    logger.info(f"GPT 모델 발견(자동/export 최신): {gpt_model.name}")
             if gpt_model is None and gpt_model_ckpt_dir.exists():
                 ckpt_files = list(gpt_model_ckpt_dir.glob("*.ckpt"))
                 if ckpt_files:
-                    gpt_model = sorted(ckpt_files, key=lambda x: x.name)[-1]  # 가장 최신 파일
-                    logger.info(f"GPT 모델 발견(자동): {gpt_model.name}")
+                    # export 가 없을 때만. 이름 정렬이라 G_9 > G_10 역전이 가능하지만
+                    # 이 폴더는 보통 파일이 하나뿐이라 그대로 둔다.
+                    gpt_model = sorted(ckpt_files, key=lambda x: x.name)[-1]
+                    logger.info(f"GPT 모델 발견(자동/학습 체크포인트): {gpt_model.name}")
 
             if gpt_model is None:
                 logger.error(f"GPT 모델 파일을 찾을 수 없습니다: {gpt_model_ckpt_dir}")
@@ -464,9 +508,7 @@ class VoiceSynthesis:
                 os.chdir(original_cwd)
                 return self._initialize_pyttsx3()
 
-            # SoVITS 모델 찾기
-            #  - 지정 파일(self._sovits_file): export 폴더(SoVITS_weights_v2Pro)에서 해석.
-            #  - 자동: 기존대로 logs_s2_v2Pro 의 최신 G_*.pth(무회귀).
+            # SoVITS 모델 찾기 — GPT 와 같은 규칙(지정 → export 최신 → 학습 체크포인트).
             sovits_model_dir = model_path / "logs_s2_v2Pro"
             sovits_model = None
             if self._sovits_file:
@@ -476,10 +518,14 @@ class VoiceSynthesis:
                     logger.info(f"SoVITS 모델 선택(지정/export): {sovits_model.name}")
                 else:
                     logger.warning(f"지정한 SoVITS 파일이 없어 자동 선택합니다: {self._sovits_file}")
+            if sovits_model is None:
+                sovits_model = _latest_export(sovits_export_dir, f"{char_name}_*.pth")
+                if sovits_model is not None:
+                    logger.info(f"SoVITS 모델 발견(자동/export 최신): {sovits_model.name}")
             if sovits_model is None and sovits_model_dir.exists():
                 sovits_files = list(sovits_model_dir.glob("G_*.pth"))
                 if sovits_files:
-                    sovits_model = sorted(sovits_files, key=lambda x: x.name)[-1]  # 가장 최신 파일
+                    sovits_model = sorted(sovits_files, key=lambda x: x.name)[-1]
                     logger.info(f"SoVITS 모델 발견(자동): {sovits_model.name}")
 
             if sovits_model is None:
@@ -785,6 +831,63 @@ class VoiceSynthesis:
             return True
         return self.initialize()
 
+    def set_level_callback(self, callback):
+        """재생 중 오디오 레벨(0~1) 콜백. VoiceRecognition.set_callback 과 같은 방식이다.
+
+        호출은 **TTS 재생 스레드**에서 일어난다. 콜백에서 예외가 나면 재생 루프가 죽으므로
+        내부에서 전부 삼킨다. 초당 수십 회 호출되니 콜백은 가벼워야 한다."""
+        self._level_cb = callback
+
+    def _emit_level(self, v: float, force: bool = False):
+        """레벨 전송 — 40ms 쓰로틀 + 값이 거의 같으면 생략.
+        10ms 재생 틱에서 그대로 보내면 초당 100건이 WS 로 나가 렌더러가 밀린다."""
+        cb = self._level_cb
+        if cb is None:
+            return
+        try:
+            v = 0.0 if v is None else max(0.0, min(1.0, float(v)))
+            now = time.time()
+            if not force:
+                if (now - self._level_at) < 0.04:
+                    return
+                if abs(v - self._level_last) < 0.02:
+                    return
+            self._level_at = now
+            self._level_last = v
+            cb(v)
+        except Exception:
+            pass          # 재생 스레드를 절대 죽이지 않는다
+
+    @staticmethod
+    def _rms_envelope(audio, sr: int, win_ms: int = 25):
+        """프래그먼트 → 창 단위 RMS 배열(0~1 정규화). 실패하면 None.
+
+        시간 인덱싱을 쓰므로 창 길이(ms)만 알면 pygame 의 get_pos()(ms)로 바로 찾을 수 있다
+        — 샘플 수로 인덱싱하면 frag_sr 이 mixer 주파수와 다를 때 립싱크가 어긋난다."""
+        try:
+            import numpy as np
+            a = np.asarray(audio, dtype=np.float32)
+            if a.ndim > 1:
+                a = a.mean(axis=1)
+            if a.size == 0 or sr <= 0:
+                return None
+            # int16 로 들어오면 -1~1 로 맞춘다
+            peak = float(np.max(np.abs(a))) or 1.0
+            if peak > 1.5:
+                a = a / 32768.0
+                peak = float(np.max(np.abs(a))) or 1.0
+            n = max(1, int(sr * win_ms / 1000))
+            pad = (-a.size) % n
+            if pad:
+                a = np.concatenate([a, np.zeros(pad, dtype=np.float32)])
+            rms = np.sqrt(np.mean(a.reshape(-1, n) ** 2, axis=1))
+            top = float(rms.max()) or 1.0
+            # 입 모양은 절대 음압이 아니라 '지금 얼마나 크게 말하나' 다 → 프래그먼트 내 정규화.
+            # 제곱근으로 눌러 작은 소리에서도 입이 조금 열리게 한다.
+            return (np.sqrt(rms / top)).tolist()
+        except Exception:
+            return None
+
     def speak(self, text: str, async_mode: bool = True, emotion: Optional[str] = None):
         """텍스트를 음성으로 변환하여 재생. emotion: 한국어 답변의 [emotion:xxx] 값(참조오디오 선택용)."""
         # 백그라운드에서 initialize 가 진행 중이면 완료 대기 (lazy loading 호환)
@@ -935,6 +1038,10 @@ class VoiceSynthesis:
 
                         if pygame_available:
                             try:
+                                # 재생 전에 창 단위 RMS 를 미리 계산해 둔다(FR-AUD-03 / FR-STG-04).
+                                # 재생 중에 계산하면 틱마다 배열을 훑어 CPU 를 먹는다.
+                                env = self._rms_envelope(audio_fragment, frag_sr, WIN_MS)
+
                                 # 메모리 버퍼로 재생 (파일 I/O 없음)
                                 buf = io.BytesIO()
                                 sf.write(buf, audio_fragment, frag_sr, format='WAV')
@@ -945,9 +1052,19 @@ class VoiceSynthesis:
                                     if self._interrupt.is_set():   # barge-in — 재생 즉시 중단
                                         pygame.mixer.music.stop()
                                         break
+                                    if env:
+                                        # get_pos() 는 재생 시작부터의 ms. 구현에 따라 -1 이
+                                        # 나올 수 있어 범위를 클램프한다(어긋나면 입만 이상해진다).
+                                        pos = pygame.mixer.music.get_pos()
+                                        idx = int(pos / WIN_MS) if pos and pos > 0 else 0
+                                        self._emit_level(env[min(max(idx, 0), len(env) - 1)])
                                     pygame.time.wait(10)
                             except Exception as e:
                                 logger.error(f"pygame fragment 재생 오류: {e}")
+                            finally:
+                                # 프래그먼트가 끝나거나 끊겼다 — 입을 닫는다.
+                                # 이걸 빼먹으면 마지막 레벨에서 입이 열린 채 얼어붙는다.
+                                self._emit_level(0.0, force=True)
                         else:
                             # pygame이 없으면 임시 파일 경유
                             import tempfile, subprocess, platform

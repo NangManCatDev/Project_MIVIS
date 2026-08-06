@@ -1,6 +1,6 @@
 // [PoC step-2] 우리 진짜 index.html 을 Electron 에 띄우고, window.pywebview.api 를
 // IPC→Node 로 제공해 파일탐색/콘솔이 실제 동작하는지 검증.
-const { app, BrowserWindow, ipcMain, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -18,6 +18,12 @@ const si = require('systeminformation');
 //       Chromium 이 관리하는 파일들과는 하위 폴더로 분리한다(같은 층에 두면 위험).
 //  2) 옛 폴더가 있고 새 폴더가 비어 있으면 **상태만** 한 번 옮긴다. 캐시류는 다시 만들어지므로
 //     복사하지 않는다(294MB 중 ~140MB 만 이동).
+// ELECTRON_RUN_AS_NODE=1 이면 require('electron') 이 app 없는 껍데기를 준다(순수 Node 모드).
+// 그 상태로는 창을 못 띄우므로 어차피 못 도는데, 여기서 죽으면 원인이 안 보인다 — 먼저 말한다.
+if (!app || typeof app.getPath !== 'function') {
+  console.error('[mivis] Electron app 객체가 없습니다. ELECTRON_RUN_AS_NODE 를 비우고 실행하세요.');
+  process.exit(1);
+}
 const APP_STATE_DIR = path.join(app.getPath('appData'), 'MIVIS');
 const USER_DATA = path.join(APP_STATE_DIR, 'electron');
 // 상태가 든 항목만. 나머지(Cache·Code Cache·GPUCache·Service Worker·Dictionaries·DIPS…)는
@@ -46,6 +52,9 @@ function _migrateUserData() {
   } catch (e) { console.warn('[userData] 이전 건너뜀:', e.message); }
 }
 app.setName('MIVIS');
+// Windows 는 AppUserModelID 가 없으면 토스트 알림을 띄우지 않는다(조용히 무시된다).
+// 패키징본은 electron-builder 가 appId 로 설정해 주지만 개발 실행에는 아무도 안 해 준다.
+if (process.platform === 'win32') app.setAppUserModelId('com.mivis.app');
 _migrateUserData();
 app.setPath('userData', USER_DATA);
 
@@ -60,7 +69,22 @@ function primaryIPv4() {
 }
 
 const PROBE = process.argv.includes('--probe');
-const WINDOWED = PROBE || process.argv.includes('--windowed');   // 그 외엔 풀스크린(키오스크)
+
+// ── UI 시각 검증용 스크린샷 모드 ────────────────────────────────────────────
+//   --shot            창을 띄우고 잠시 안정시킨 뒤 PNG 로 캡처하고 종료
+//   --shot-delay=N    캡처 전 대기(ms, 기본 9000 — 백엔드 초기화·첫 렌더 여유)
+//   --shot-dir=PATH   저장 폴더(기본 electron_poc/_shots)
+// UI 를 고칠 때마다 사람이 눈으로 보지 않고도 회귀를 잡기 위한 개발 도구다.
+// PROBE 와 달리 대화를 보내지 않으므로 짧고 부작용이 없다.
+const SHOT = process.argv.includes('--shot');
+const _argVal = (name, dflt) => {
+  const hit = process.argv.find((a) => a.startsWith(name + '='));
+  return hit ? hit.slice(name.length + 1) : dflt;
+};
+const SHOT_DELAY = parseInt(_argVal('--shot-delay', '9000'), 10) || 9000;
+const SHOT_DIR = _argVal('--shot-dir', path.join(__dirname, '_shots'));
+
+const WINDOWED = PROBE || SHOT || process.argv.includes('--windowed');   // 그 외엔 풀스크린(키오스크)
 
 // ── 세컨드 스크린 (MIVIS_세컨드스크린_요구사항설계서.md) ──
 // 기존 PyQt5 보조 UI(visualize_screen)를 대체하는 별도 BrowserWindow.
@@ -69,8 +93,14 @@ const WINDOWED = PROBE || process.argv.includes('--windowed');   // 그 외엔 �
 const NO_SECOND = PROBE || process.argv.includes('--no-second');
 const SECOND_ONLY = process.argv.includes('--second-only');
 // 디스플레이 인덱스: run.py 가 config.json(ui.second_display)을 읽어 환경변수로 넘긴다.
-const MAIN_DISPLAY = parseInt(process.env.MIVIS_MAIN_DISPLAY || '0', 10) || 0;
-const SECOND_DISPLAY = parseInt(process.env.MIVIS_SECOND_DISPLAY || '1', 10) || 1;
+// ⚠ `parseInt(...) || 1` 로 쓰지 말 것 — 0 이 falsy 라 **0번 모니터를 고를 수 없다.**
+//   숫자인지만 보고 0 을 그대로 살린다.
+function _dispIdx(raw, dflt) {
+  const v = parseInt(raw, 10);
+  return Number.isFinite(v) && v >= 0 ? v : dflt;
+}
+const MAIN_DISPLAY = _dispIdx(process.env.MIVIS_MAIN_DISPLAY, 0);
+const SECOND_DISPLAY = _dispIdx(process.env.MIVIS_SECOND_DISPLAY, 1);
 // 모니터가 하나뿐이면 두 창을 동시에 풀스크린으로 띄울 수 없다. run.py 가
 // MIVIS_DISPLAY_MODE=single 을 넘겨주면 세컨드를 **숨긴 채** 만들고 토글로만 전환한다
 // (구 PyQt 대시보드의 싱글모니터 동작을 그대로 이어받는다).
@@ -97,6 +127,41 @@ const STATIC = PACKAGED ? path.join(__dirname, 'main', 'static')
                         : path.join(REPO, 'main', 'static');
 const PROJECT_ROOT = REPO;
 const WS_PORT = 8137;
+// 이 실행에서만 유효한 WS 접속 토큰. 백엔드는 이 토큰 없이 붙는 연결을 거절한다 —
+// 없으면 같은 PC 의 아무 웹페이지가 ws://127.0.0.1:8137/ws 에 붙어 settings_get_config 로
+// 평문 API 키를 읽어갈 수 있다(WebSocket 은 CORS 를 안 받는다).
+// process.env 에 넣어 두면 백엔드(spawn env)와 렌더러(preload) 양쪽이 같은 값을 본다.
+const WS_TOKEN = require('crypto').randomBytes(24).toString('hex');
+process.env.MIVIS_WS_TOKEN = WS_TOKEN;
+
+// ⚠ 토큰을 도입한 뒤로 **잔여 백엔드가 치명적**이 됐다. 예전엔 새 렌더러가 옛 백엔드에
+//   그냥 붙어 (옛 코드로나마) 돌았지만, 이제 옛 백엔드는 옛 토큰만 알아서 새 렌더러를
+//   영원히 거절한다 = 앱이 먹통. 두 겹으로 막는다.
+//   ① 두 번째 인스턴스 자체를 막는다(아래 requestSingleInstanceLock).
+//   ② 그래도 남아 있는 orphan 은 백엔드를 띄우기 전에 정리한다(killPortOwner).
+function killPortOwner(port) {
+  // Windows 전용. netstat 으로 LISTENING 소유자를 찾아 종료한다.
+  // 이 포트는 우리 것이므로(8137 고정) 잡고 있는 건 이전 실행의 잔여 백엔드다.
+  try {
+    const { execSync } = require('child_process');
+    const out = execSync('netstat -ano -p tcp', { encoding: 'utf8', timeout: 5000 });
+    const pids = new Set();
+    out.split(/\r?\n/).forEach((line) => {
+      const m = line.match(/^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)/i);
+      if (m && Number(m[1]) === port) pids.add(m[2]);
+    });
+    pids.forEach((pid) => {
+      if (String(pid) === String(process.pid)) return;
+      console.log('[py] 잔여 백엔드 정리 pid=' + pid + ' (port ' + port + ')');
+      try { execSync('taskkill /PID ' + pid + ' /T /F', { timeout: 5000, stdio: 'ignore' }); }
+      catch (e) { console.warn('[py] 정리 실패 pid=' + pid, e && e.message); }
+    });
+    return pids.size > 0;
+  } catch (e) {
+    console.warn('[py] 포트 점유 검사 실패:', e && e.message);
+    return false;
+  }
+}
 const FS_MAX_EDIT_BYTES = 10 * 1024 * 1024;   // 편집기로 열 수 있는 최대 파일 크기(10MB)
 
 // ── TTS 팩(고품질 음성) 감지 ──────────────────────────────────────────────
@@ -108,15 +173,41 @@ const FS_MAX_EDIT_BYTES = 10 * 1024 * 1024;   // 편집기로 열 수 있는 최
 // 앱 이름이 JARVIS→MIVIS 로 바뀌기 전에 받은 팩은 폴더명이 'JavisTTS' 다. 팩은 수 GB 라
 // 사용자에게 다시 받게 할 수 없으므로 옛 이름도 계속 후보로 둔다(새 이름 우선).
 const PACK_NAMES = ['MivisTTS', 'JavisTTS'];
-function _readConfig() {
-  // config.json 위치: packaged=BACKEND_DIR, dev=REPO. 둘 다 시도.
-  for (const base of [BACKEND_DIR, REPO]) {
-    try {
-      const c = JSON.parse(fs.readFileSync(path.join(base, 'config.json'), 'utf8'));
-      if (c) return c;
-    } catch (e) { /* 다음 후보 */ }
+// ─── config.json 은 **한 파일** 이어야 한다 ───────────────────────────────
+// 백엔드는 팩 폴더 안에서 돌며 그 옆 config.json 에 쓴다(app.py 가 __file__ 기준으로 잡음).
+// 여기서 다른 파일을 읽으면 설정 화면에서 바꾼 값이 창 배치·지도 키에 영영 반영되지 않는다
+// — 실제로 레포 루트와 팩의 config 가 6주 넘게 갈라져 있었다.
+//
+// ⚠ 순환 주의: findTtsPack() 은 사용자가 지정한 tts.pack_dir 을 config 에서 읽는데,
+//   그 config 위치를 다시 팩으로 정하면 서로를 부른다. 그래서 '기본 위치만 보는'
+//   _defaultPackDir() 로 config 를 먼저 찾고, 사용자 지정 경로는 그 다음에 적용한다.
+function _defaultPackDir() {
+  for (const name of PACK_NAMES) {
+    const dir = PACKAGED ? path.join(process.resourcesPath, 'tts', name)
+                         : path.join(REPO, 'dist_tts', name);
+    try { if (fs.existsSync(path.join(dir, 'backend.py'))) return dir; } catch (e) { /* 다음 */ }
   }
-  return {};
+  return null;
+}
+
+function configPath() {
+  const cands = [];
+  const packDir = _defaultPackDir();
+  if (packDir) cands.push(path.join(packDir, 'config.json'));
+  cands.push(path.join(BACKEND_DIR, 'config.json'));
+  if (REPO !== BACKEND_DIR) cands.push(path.join(REPO, 'config.json'));
+  for (const p of cands) {
+    try { if (fs.existsSync(p)) return p; } catch (e) { /* 다음 후보 */ }
+  }
+  return path.join(REPO, 'config.json');
+}
+
+function _readConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(configPath(), 'utf8')) || {};
+  } catch (e) {
+    return {};
+  }
 }
 function findTtsPack() {
   const cfg = _readConfig();
@@ -144,7 +235,9 @@ let secondWin = null;
 // ── 세컨드 창 상태 영속 (IPC-05) ────────────────────────────────────────────
 // electron-store 를 새로 넣지 않고 userData 아래 JSON 한 장으로 처리한다
 // (의존성 추가 없이 같은 목적 달성 — 창 bounds·피벗·VRM 토글).
-const SECOND_STATE_DEFAULT = { pivot: false, vrm: true, bounds: null, display: SECOND_DISPLAY };
+// display 기본값은 **null** 이어야 한다. 숫자로 두면 아래 '저장값 우선' 판정이 늘 참이 되어
+// second-window.json 이 설정값을 영구히 이긴다(실측: 그 파일의 display:1 이 계속 이겼다).
+const SECOND_STATE_DEFAULT = { pivot: false, vrm: true, bounds: null, display: null };
 let secondState = Object.assign({}, SECOND_STATE_DEFAULT);
 function secondStatePath() {
   try { return path.join(app.getPath('userData'), 'second-window.json'); } catch (e) { return null; }
@@ -178,6 +271,11 @@ function startBackend() {
     env.PYTHONIOENCODING = 'utf-8';     // cp949(한국어 Windows) stdout 인코딩 에러 방지
                                         // — GPT-SoVITS 가 출력하는 중국어 문자로 TTS 가 죽던 문제
     env.PYTHONUTF8 = '1';
+    // 이전 실행의 잔여 백엔드가 포트를 물고 있으면 새 토큰을 모르므로 반드시 치운다.
+    if (killPortOwner(WS_PORT)) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < 1500) { /* 포트가 풀릴 짧은 여유 */ }
+    }
     const pack = findTtsPack();
     if (pack) {
       // 고품질 음성 팩 설치됨: 팩의 python 으로 backend.py 실행 → torch+GPT-SoVITS 동작.
@@ -265,7 +363,92 @@ function createWindow() {
     try {
       if (!win.webContents.isDevToolsFocused()) win.webContents.focus();
     } catch (e) { /* noop */ }
+    sendMain('win:focus', true);
   });
+  // 렌더러의 document.hasFocus() 는 이 앱에서 못 믿는다 — 메인 창이 <webview> 브라우저 탭을
+  // 품고 있어 포커스가 그 안이나 DevTools 에 있으면 최상위 document 는 false 를 돌려준다.
+  // (사용자는 앱을 보고 있는데 '놓친 알림'이 뜬다.) 창 자체의 상태를 진실로 삼는다.
+  ['blur', 'hide', 'minimize'].forEach((ev) => win.on(ev, () => sendMain('win:focus', false)));
+  ['show', 'restore'].forEach((ev) => win.on(ev, () => sendMain('win:focus', win.isFocused())));
+
+  if (SHOT) {
+    // --shot-size=1920,1080 — D-1 목표 해상도에서 레이아웃을 검증하기 위해 창을 고정한다.
+    // 창 생성 직후 한 번 잡고 **캡처 직전에 다시 잡는다** — ready-to-show 이후의 배치
+    // 로직이 크기를 되돌리는 경우가 있어(실측) 한 번만으로는 보장되지 않는다.
+    const ss = _argVal('--shot-size', '');
+    const fixSize = () => {
+      if (!ss) return false;
+      const [sw, sh] = ss.split(',').map((n) => parseInt(n, 10));
+      if (!sw || !sh) return false;
+      const [cw, ch] = win.getContentSize();
+      if (cw === sw && ch === sh) return false;
+      win.setContentSize(sw, sh); win.center();
+      return true;
+    };
+    fixSize();
+    win.webContents.once('did-finish-load', () => {
+      setTimeout(async () => {
+        try {
+          fs.mkdirSync(SHOT_DIR, { recursive: true });
+          if (fixSize()) await new Promise((r) => setTimeout(r, 900));   // 되돌려졌으면 다시 잡고 재레이아웃 대기
+          // --shot-js="setChatView('work')"        캡처 직전 상태를 만든다(뷰 전환·모드 진입 등)
+          // --shot-js-file=PATH                    여러 줄 스크립트는 파일로 넘긴다
+          //   Windows 에서 electron.cmd(배치 래퍼)를 거치면 줄바꿈·따옴표가 든 인자가
+          //   깨져 "Script failed to execute" 가 난다. 긴 검증 스크립트는 파일 경로로.
+          const jsFile = _argVal('--shot-js-file', '');
+          let js = _argVal('--shot-js', '');
+          if (jsFile) {
+            try { js = fs.readFileSync(jsFile, 'utf8'); }
+            catch (e) { console.error('SHOT_JS_READ_FAIL', e && e.message); }
+          }
+          if (js) {
+            try { await win.webContents.executeJavaScript(js); }
+            catch (e) { console.error('SHOT_JS_FAIL', e && e.message); }
+            // 전환 애니메이션·비동기 로드가 끝날 시간. 스크립트가 setTimeout 으로
+            // 결과를 채우는 경우 --shot-js-wait 으로 늘린다.
+            await new Promise((r) => setTimeout(r, parseInt(_argVal('--shot-js-wait', '700'), 10) || 700));
+          }
+          const shots = [['main', win]];
+          if (secondWin && !secondWin.isDestroyed()) shots.push(['second', secondWin]);
+          for (const [name, w] of shots) {
+            const img = await w.webContents.capturePage();
+            const file = path.join(SHOT_DIR, name + '.png');
+            fs.writeFileSync(file, img.toPNG());
+            const sz = w.getContentSize();
+            console.log(`SHOT ${name} ${sz[0]}x${sz[1]} -> ${file}`);
+          }
+          // DOM 계약 스모크 — 그림만 봐서는 '조용히 죽은 모듈'을 못 잡는다.
+          // 재디자인 각 단계에서 탭 인프라·전역 함수·핵심 id 가 살아 있는지 확인한다.
+          const smoke = await win.webContents.executeJavaScript(`(function(){
+            var need = ['panes','shell-tabs','pane-shell','vn-stage','vn-char','chat-scroll',
+                        'chat-area','input-area','chat-input','pane-settings','pane-bdi',
+                        'pane-char-create','fs-grid','term-output','app-launcher',
+                        'worldview-canvas','stage-tools','loading-screen'];
+            var fns = ['activatePane','handleSend','setCharacter','addMivisMessage',
+                       'startMivisStreaming','finishStreaming','setThinking','bdiUpdate',
+                       'launchApp','handleSettings','toggleConversationLog'];
+            var r = { missingIds: need.filter(function(i){ return !document.getElementById(i); }),
+                      missingFns: fns.filter(function(f){ return typeof window[f] !== 'function'; }),
+                      tabs: document.querySelectorAll('#shell-tabs .shell-tab').length,
+                      panes: document.querySelectorAll('#panes .pane').length,
+                      activePane: (document.querySelector('#panes .pane.active')||{}).id || null,
+                      bodyClass: document.body.className,
+                      errors: (window.__shotErrors||[]) };
+            var g = function(s){ var e=document.querySelector(s); if(!e) return null;
+                                 var b=e.getBoundingClientRect();
+                                 return Math.round(b.width)+'x'+Math.round(b.height); };
+            r.geom = { bar:g('.bar'), lcol:g('.lcol'), stage:g('.stage'), main:g('.main'),
+                       dock:g('.dock'), colTM:g('.col-tm'), colWG:g('.col-wg'),
+                       chat:g('#chat-scroll'), char:g('#vn-char') };
+            return r;
+          })()`);
+          fs.writeFileSync(path.join(SHOT_DIR, 'smoke.json'), JSON.stringify(smoke, null, 2));
+          console.log('SMOKE ' + JSON.stringify(smoke));
+        } catch (e) { console.error('SHOT_FAIL', e && e.message); }
+        app.quit();
+      }, SHOT_DELAY);
+    });
+  }
 
   if (PROBE) {
     win.webContents.once('did-finish-load', () => {
@@ -297,7 +480,13 @@ function createSecondWindow() {
   if (NO_SECOND) return;
   if (secondWin && !secondWin.isDestroyed()) { secondWin.focus(); return; }
 
-  const idx = (secondState.display != null) ? secondState.display : SECOND_DISPLAY;
+  // 설정(=env)이 저장된 창 위치보다 우선한다. 사용자가 설정에서 모니터를 바꿨는데
+  // 예전에 창을 끌어다 놓은 기록이 이기면 "바꿔도 안 바뀐다" 가 된다.
+  // env 가 없을 때만(개발자가 안 넘긴 경우) 저장값으로 되돌아간다.
+  const envHas = process.env.MIVIS_SECOND_DISPLAY != null &&
+                 String(process.env.MIVIS_SECOND_DISPLAY).trim() !== '';
+  const idx = envHas ? SECOND_DISPLAY
+                     : ((secondState.display != null) ? secondState.display : SECOND_DISPLAY);
   const area = displayArea(idx);
   // 저장된 bounds 가 지금 붙어 있는 모니터 안에 들어올 때만 복원한다(모니터를 뺐다 껴도 안전).
   const saved = secondState.bounds;
@@ -603,11 +792,36 @@ ipcMain.on('second:back-to-main', () => {
 });
 
 // ─── window.pywebview.api 대체 IPC 핸들러 ───
-ipcMain.handle('api:get_map_client_id', () => {
+// 설정 화면이 **실제 모니터 목록**을 받아 고를 수 있게 한다.
+// 예전엔 렌더러가 저장값으로 옵션 개수를 지어내(Math.max(main+1, vis+1, 2)) 모니터가
+// 3대여도 2개만 떴고, 이름도 '디스플레이 1/2' 뿐이라 어느 화면인지 알 수 없었다.
+ipcMain.handle('api:list_displays', () => {
   try {
-    const c = JSON.parse(fs.readFileSync(path.join(REPO, 'config.json'), 'utf8'));
-    return (c.naver && c.naver.client_id) || '';
-  } catch (e) { return ''; }
+    const all = screen.getAllDisplays();
+    const pri = screen.getPrimaryDisplay();
+    return {
+      ok: true,
+      displays: all.map((d, i) => ({
+        index: i,
+        label: d.label || '',
+        width: d.size.width,
+        height: d.size.height,
+        x: d.bounds.x,
+        y: d.bounds.y,
+        scale: d.scaleFactor,
+        primary: d.id === pri.id,
+      })),
+    };
+  } catch (e) {
+    return { ok: false, displays: [], error: String(e && e.message || e) };
+  }
+});
+
+ipcMain.handle('api:get_map_client_id', () => {
+  // 백엔드와 같은 config 를 본다 — 예전엔 REPO 를 직접 읽어, 설정에서 키를 바꿔도
+  // 지도만 옛 키를 쓰고 있었다(configPath 주석 참고).
+  const c = _readConfig();
+  return (c.naver && c.naver.client_id) || '';
 });
 ['on_ready', 'on_voice_toggle', 'on_reset', 'on_open_bdi_debug',
  'on_open_settings', 'on_exit', 'on_toggle_view'].forEach(m => ipcMain.handle('api:' + m, () => {}));
@@ -674,6 +888,28 @@ ipcMain.handle('api:fs_save', (e, p, content) => {
 // IPC-01: 수집은 startSampler() 하나뿐이다. 여기서는 캐시만 돌려준다 — 메인 UI 의
 // sysmon.js 가 2.5초마다 불러도 systeminformation 이 다시 돌지 않는다(중복 폴링 금지).
 ipcMain.handle('api:sys_stats', () => statsCache || { ok: false, error: 'not sampled yet' });
+
+// ── OS 알림 (FR-NTF-06) ──────────────────────────────────────────────────
+// 창이 비활성일 때만 띄운다. 판단은 **메인 프로세스에서** 한다 — 렌더러의
+// document.hasFocus() 는 DevTools 가 열려 있거나 다른 창이 위에 있을 때 실제 창 상태와
+// 어긋난다. 클릭하면 창을 앞으로 가져온다(놓친 응답을 보러 온 것이므로).
+ipcMain.handle('api:os_notify', (e, title, body) => {
+  try {
+    if (!Notification.isSupported()) return { ok: false, error: 'unsupported' };
+    const focused = !!(mainWin && !mainWin.isDestroyed() && mainWin.isFocused());
+    if (focused) return { ok: true, skipped: 'focused' };
+    const n = new Notification({ title: String(title || 'MIVIS'), body: String(body || ''), silent: false });
+    n.on('click', () => {
+      if (!mainWin || mainWin.isDestroyed()) return;
+      if (mainWin.isMinimized()) mainWin.restore();
+      mainWin.show(); mainWin.focus();
+    });
+    n.show();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err && err.message };
+  }
+});
 
 // 콘솔 — Node child_process(PowerShell) 로 직접
 ipcMain.handle('api:term_init', () => ({ ok: true, cwd: PROJECT_ROOT }));

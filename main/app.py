@@ -29,6 +29,7 @@ from .voice_agent import VoiceAgent, DEFAULT_TTS_SYSTEM_PROMPT
 from .event_based_trigger import EventBasedTrigger
 from .usage_tracker import UsageTracker
 from . import state_paths
+from .memory_graph import build_graph as _build_memory_graph
 
 # 고품질 음성(GPT-SoVITS) 팩 폴더 이름. 앞이 우선 — 옛 이름은 앱 이름이 JARVIS 이던 시절
 # 배포본이다. 팩은 수 GB 라 다시 받게 할 수 없어 계속 인식한다.
@@ -200,6 +201,9 @@ class MivisApp:
                 self.config_path = Path(__file__).parent.parent / config_path
         else:
             self.config_path = p
+        # config.json 을 쓰는 경로가 넷이고(설정 저장·TTS 팩 등록·캐릭터 활성화·학습 적용)
+        # 설정 저장은 매번 새 스레드에서 돈다 — 락 없이는 서로를 덮어쓴다.
+        self._config_write_lock = threading.Lock()
         self.config = self._load_config()
 
         # 캐릭터 프리셋 관리자(이미지+프롬프트+TTS 묶음). config 의 ui.character 가 활성 캐릭터.
@@ -307,6 +311,11 @@ class MivisApp:
                 "window_height": 700,
                 "character": "Yuuka"
             },
+            # 기억 그래프(§3.5). uri 를 채우면 그쪽이 정본이 되고, 비어 있으면
+            # 앱이 이미 쌓아 둔 SQLite(대화·belief·사용 기록)에서 그래프를 만든다.
+            "memory_graph": {
+                "neo4j": {"uri": "", "user": "", "password": "", "database": ""}
+            },
             "calendar": {
                 "enabled": False,
                 "credentials_file": "credentials.json",
@@ -392,6 +401,21 @@ class MivisApp:
                 # (agent_workspace)는 코드에서 항상 포함되므로 여기엔 사용자가 설정창에서
                 # 추가한 폴더만 들어간다. 읽기 전용 — 쓰기/실행 능력은 코드에 없다.
                 "allowed_roots": []
+            },
+            "user": {
+                # 사용자가 설정 탭에 **직접 적는** 자기 정보. Belief 와 다른 층이다 —
+                # Belief 는 대화에서 자동 추출되고 conversation_id 별로 격리되지만,
+                # 이건 손으로 쓰고, 세션과 무관하며, 모든 턴에 실린다.
+                # ⚠ llm.* 안에 두면 안 된다 — 캐릭터를 바꾸면 _apply_character_to_config 가
+                #   그 섹션을 통째로 덮어쓰거나 pop 해서 사라진다. 그래서 최상위다.
+                #
+                # 필드를 3개로 묶은 이유: 하나 늘 때마다 마크업·fill·collect·렌더·매 턴 토큰
+                # 다섯 곳이 늘고, fill/collect 는 짝을 놓치면 조용히 값이 지워진다.
+                # 나이·성별·관심사 같은 건 구조가 필요 없다 — profile 이 정확히 그 용도다.
+                "name": "",        # 표시용 이름
+                "call_name": "",   # AI 가 나를 부를 호칭 (비면 캐릭터 기본값)
+                "job": "",         # 하는 일
+                "profile": ""      # 그 밖에 알아야 할 것 (자유 서술)
             }
         }
 
@@ -477,6 +501,17 @@ class MivisApp:
             # 사용 기록 (FR-PNL-08/09)
             self.gui.register_callback("usage_note", self._usage_note)
             self.gui.register_callback("usage_list", self._usage_list)
+            self.gui.register_callback("calendar_today", self._calendar_today)
+            self.gui.register_callback("memory_graph", self._memory_graph)
+            # 아바타가 바뀌면 JsApi 가 이걸 불러 화면 전체(버블·프로필 카드)를 갱신시킨다.
+            self.gui.register_callback("push_user_profile", self._push_user_to_gui)
+            self.gui.register_callback("weather", self._weather)
+            self.gui.register_callback("google_status", self._google_status)
+            self.gui.register_callback("google_connect", self._google_connect)
+            self.gui.register_callback("google_signout", self._google_signout)
+            self.gui.register_callback("tasks_list", self._tasks_list)
+            self.gui.register_callback("tasks_set_done", self._tasks_set_done)
+            self.gui.register_callback("tasks_add", self._tasks_add)
             self.gui.register_callback("usage_clear", self._usage_clear)
             # TTS 학습 탭
             self.gui.register_callback("tts_train_validate", self._tts_train_validate)
@@ -509,7 +544,8 @@ class MivisApp:
 
             # 음성 인식(STT) 초기화 — voice.enabled 기준.
             if self.config.get("voice", {}).get("enabled", True):
-                self.voice_recognition = VoiceRecognition()
+                self.voice_recognition = VoiceRecognition(
+                    language=self.config.get("voice", {}).get("language", "ko-KR"))
                 self.voice_recognition.set_callback(self._on_voice_recognized)
                 if self.voice_recognition.initialize():
                     self.logger.info("음성 인식 초기화 완료")
@@ -533,6 +569,7 @@ class MivisApp:
                     sovits_file=tts_config.get("sovits_file"),
                     ref_audio_dir=self._character_ref_audio_dir(),
                 )
+                self.voice_synthesis.set_level_callback(self._tts_level_event)
                 # TTS(특히 GPT-SoVITS) 모델 로딩이 ~10-15초 소요 → 백그라운드로 이동.
                 # 첫 speak() 호출 시 VoiceSynthesis 내부 이벤트로 완료 대기.
                 def _bg_init_tts() -> None:
@@ -565,6 +602,7 @@ class MivisApp:
 
             # 화면 캐릭터 프리셋 전달(준비 전이면 GUI 큐에 쌓였다 플러시됨)
             self._push_character_to_gui()
+            self._push_user_to_gui()
 
             self.logger.info("서비스 초기화 완료")
         except Exception as e:
@@ -679,6 +717,35 @@ class MivisApp:
         except Exception as e:
             self.logger.warning(f"캐릭터 화면 적용 실패: {e}")
 
+    def _push_user_to_gui(self) -> None:
+        """화면(JS)에 사용자 프로필 전달 — 이름·호칭·아바타 URL.
+
+        아바타 경로는 %APPDATA% 아래라 렌더러가 알 방법이 없다. 여기서 file:// 절대 URL 로
+        완성해 준다. 파일명이 늘 avatar.png 라 교체해도 브라우저가 옛 이미지를 캐시하므로
+        수정 시각을 쿼리로 붙인다.
+        """
+        if not self.gui or not hasattr(self.gui, "set_user_profile"):
+            return
+        u = self.config.get("user") or {}
+        url, has = "", False
+        try:
+            p = state_paths.user_avatar_path()
+            if p.exists() and p.stat().st_size > 0:
+                url = p.as_uri() + "?t=" + str(int(p.stat().st_mtime))
+                has = True
+        except Exception as e:
+            self.logger.debug("아바타 경로 확인 실패: %s", e)
+        try:
+            self.gui.set_user_profile({
+                "name": str(u.get("name") or ""),
+                "callName": self._user_call(),
+                "job": str(u.get("job") or ""),
+                "avatarUrl": url,
+                "hasAvatar": has,
+            })
+        except Exception as e:
+            self.logger.warning("사용자 프로필 화면 적용 실패: %s", e)
+
     def _load_character_few_shot(self) -> list:
         """활성 캐릭터 폴더의 examples.json 을 OpenAI/Anthropic messages 형식으로 로드.
 
@@ -716,6 +783,16 @@ class MivisApp:
                     out.append({"role": "user", "content": str(u)})
                 if a:
                     out.append({"role": "assistant", "content": str(a)})
+        # ③ 예시 대화 속 호칭도 바꾼다. **여기가 가장 중요하다** — few-shot 은 system 바로
+        #    뒤에 들어가고 history 트림을 면제받아 대화가 아무리 길어져도 매 턴 100% 전송된다.
+        #    시연은 지시보다 강한 신호라, 예시가 계속 옛 호칭으로 부르면 규칙 한 줄로는 못 이긴다.
+        call, old = self._user_call(), self._character_honorific()
+        if out and old and call != old:
+            total = 0
+            for m in out:
+                m["content"], c = self._sub_honorific(m["content"], old, call)
+                total += c
+            self.logger.info("호칭 치환(few-shot): '%s' → '%s' %d곳", old, call, total)
         if out:
             self.logger.info(f"캐릭터 '{preset['name']}' few-shot {len(out)}개 메시지 로드")
         return out
@@ -792,26 +869,22 @@ class MivisApp:
         """캘린더 서비스 초기화"""
         calendar_config = self.config.get("calendar", {})
         
-        # enabled가 false여도 token.json이 있으면 자동 활성화 (인증 완료 상태)
-        # frozen exe에서는 상대 경로를 exe 디렉토리 기준으로 해석
-        def _resolve_data_path(filename: str) -> Path:
-            p = Path(filename)
-            if p.is_absolute():
-                return p
-            if getattr(sys, "frozen", False):
-                return Path(sys.executable).parent / filename
-            return self.config_path.parent / filename
+        # enabled가 false여도 토큰이 있으면 자동 활성화 (인증 완료 상태)
+        token_file = str(self._resolve_data_path(calendar_config.get("token_file", "token.json")))
+        credentials_file = str(self._resolve_data_path(calendar_config.get("credentials_file", "credentials.json")))
 
-        token_file = str(_resolve_data_path(calendar_config.get("token_file", "token.json")))
-        credentials_file = str(_resolve_data_path(calendar_config.get("credentials_file", "credentials.json")))
-
+        # 인증 파일이 있으면 자동 활성화 — **단 한 번, 사용자가 아직 정하지 않았을 때만.**
+        # 예전엔 조건 없이 되켜서, 설정에서 끄고 저장해도 다음 초기화가 self.config 를
+        # 직접 True 로 바꿔 놓았다. 1.5초 뒤 재조회에 체크가 다시 켜져 보이고 다음 저장에
+        # True 로 굳었다 — 사용자가 끌 방법이 없었다.
         auto_enable = False
         if not calendar_config.get("enabled", False):
-            if Path(token_file).exists() and Path(credentials_file).exists():
-                # 인증 파일이 있으면 자동으로 활성화
+            if calendar_config.get("enabled_by_user") is True:
+                # 사용자가 화면에서 직접 끈 것 — 존중한다.
+                self.logger.debug("캘린더: 사용자가 껐으므로 자동 활성화하지 않습니다")
+            elif Path(token_file).exists() and Path(credentials_file).exists():
                 auto_enable = True
                 self.logger.info("인증 파일이 발견되어 캘린더를 자동으로 활성화합니다.")
-                # config에도 반영
                 calendar_config["enabled"] = True
 
         if not calendar_config.get("enabled", False) and not auto_enable:
@@ -819,14 +892,15 @@ class MivisApp:
             return
 
         try:
-            credentials_file = str(_resolve_data_path(calendar_config.get("credentials_file", "credentials.json")))
-            token_file = str(_resolve_data_path(calendar_config.get("token_file", "token.json")))
+            credentials_file = str(self._resolve_data_path(calendar_config.get("credentials_file", "credentials.json")))
+            token_file = str(self._resolve_data_path(calendar_config.get("token_file", "token.json")))
             update_interval = calendar_config.get("update_interval_minutes", 5)
             
             self.calendar_service = CalendarService(
                 credentials_file=credentials_file,
                 token_file=token_file,
-                update_interval_minutes=update_interval
+                update_interval_minutes=update_interval,
+                auth=self._google(),          # 할 일과 동의를 공유한다(§5.4)
             )
             
             if self.calendar_service.initialize():
@@ -995,6 +1069,16 @@ class MivisApp:
             )
             
             # 위치 서비스 초기화
+            # location.enabled 를 존중한다 — 예전엔 이 키를 읽는 코드가 없어 스위치가
+            # 장식이었다(실제 온오프는 naver.enabled 가 좌우했다).
+            if not location_config.get("enabled", True):
+                # 교통 서비스도 함께 내린다 — 위치 없이는 '지금 여기 기준' 이 성립하지 않고,
+                # 재저장 경로(_on_settings_save)의 비활성화 처리와 동작이 같아야 한다.
+                # 이게 없으면 '껐는데 낡은 위치로 계속 돈다' 는 비대칭이 생긴다.
+                self.logger.info("위치 서비스: 설정에서 꺼져 있어 초기화하지 않습니다")
+                self.location_service = None
+                self.transport_service = None
+                return
             location_service = LocationService(
                 db_path=self.state_db_path(),
                 default_location=location_config.get("default_location"),
@@ -1009,6 +1093,9 @@ class MivisApp:
                 default_lng=location_config.get("default_lng") or None,
             )
             
+            # 날씨 위젯(FR-WDG-01)도 이 좌표를 쓴다 — 지역 변수로 두면 접근할 수 없어 보관한다.
+            self.location_service = location_service
+
             # 교통 정보 서비스 초기화
             self.transport_service = TransportService(
                 naver_client=naver_client,
@@ -1226,6 +1313,16 @@ class MivisApp:
             system_prompt = self._wrap_system_prompt(prompt_text)
         else:
             system_prompt = self._load_system_prompt(prompt_name)
+
+        # ② 캐릭터 본문의 사용자 호칭을 설정값으로 바꾼다(런타임 전용 — config·preset 불변).
+        #    캐릭터가 preset.json 에 userHonorific 으로 자기 호칭을 선언한 경우에만 동작한다.
+        #    선언이 없는 캐릭터는 여기서 no-op 이고 최후미 강제 규칙(①)만 걸린다.
+        call = self._user_call()
+        old = self._character_honorific()
+        if old and call != old:
+            system_prompt, cnt = self._sub_honorific(system_prompt, old, call)
+            self._last_honorific_subs = cnt
+            self.logger.info("호칭 치환(본문): '%s' → '%s' %d곳", old, call, cnt)
         
         # BDI 적용 여부 확인 (디버깅용)
         bdi_applied = "[BDI 모델" in system_prompt
@@ -1411,12 +1508,19 @@ class MivisApp:
             belief_block = self._format_belief_block(cid) if cid else ""
             desire_block = self._format_desire_block(cid) if cid else ""
             intention_block = self._format_intention_block(cid) if cid else ""
+            # 사용자가 설정에 직접 적어 둔 자기 정보 — 세션 무관 전역이라 cid 게이트가 없다.
+            # 순서상 맨 앞: 정적 사실(누구인가) → 세션 사실(belief) → 목표(desire) →
+            # 이번 행동(intention) → 환경(second/usage) 으로 범위가 좁아진다.
+            profile_block = self._format_user_profile_block()
             # IPC-03: 세컨드 스크린 기기 이벤트도 같은 suffix 에 얹는다(세션 무관 전역 사실).
             second_block = self._format_second_events_block()
             # FR-PNL-08/09: 최근 작업 폴더·자주 여는 항목 — "요즘 뭐 했지?" 가 성립하게 한다.
-            usage_block = self.usage.summary_for_llm() if self.usage else ""
-            bdi_suffix = (belief_block + desire_block + intention_block
-                          + second_block + usage_block) or None
+            usage_block = self.usage.summary_for_llm(who=self._user_call()) if self.usage else ""
+            # 호칭 규칙은 **맨 뒤**다. system_suffix 는 시스템 프롬프트 뒤에 이어 붙으므로
+            # 여기가 프롬프트 전체의 꼬리 = 가장 최근 지시가 된다(recency).
+            call_rule_block = self._format_call_name_rule()
+            bdi_suffix = (profile_block + belief_block + desire_block + intention_block
+                          + second_block + usage_block + call_rule_block) or None
             beliefs_now = (self.state_tracker.get_beliefs(cid) if (self.state_tracker and cid) else {})
             if cid:
                 self._trace(cid, "belief_load",
@@ -1683,6 +1787,196 @@ class MivisApp:
         if self.usage:
             self.usage.clear(kind)
 
+    def _resolve_data_path(self, filename: str) -> Path:
+        """상대 경로를 앱 데이터 기준으로 푼다(credentials.json 등).
+
+        **여러 곳을 찾는다.** 실행 형태에 따라 config.json 옆이 정답이 아니기 때문이다 —
+        고품질 음성 팩이 설치돼 있으면 백엔드는 팩 안에서 돌고, 그 폴더에는 config.json 사본만
+        있지 credentials.json(비밀)은 없다. 게다가 팩 폴더는 재빌드 때 통째로 지워진다.
+
+        찾는 순서:
+          1. 절대경로면 그대로
+          2. %APPDATA%/MIVIS/  ← **권장 위치**. 팩 재빌드에도 안 지워지고 배포본에 안 섞인다
+          3. config.json 옆   (기존 동작)
+          4. frozen 이면 exe 폴더 / 아니면 레포 루트
+
+        하나도 없으면 2번을 돌려준다 — '어디에 두면 되는지' 를 가리키는 경로가 낫다.
+        """
+        p = Path(filename)
+        if p.is_absolute():
+            return p
+
+        candidates = [state_paths.state_dir() / filename,
+                      self.config_path.parent / filename]
+        if getattr(sys, "frozen", False):
+            candidates.append(Path(sys.executable).parent / filename)
+        else:
+            candidates.append(Path(__file__).resolve().parent.parent / filename)
+
+        for c in candidates:
+            try:
+                if c.exists():
+                    return c
+            except Exception:
+                pass
+        return candidates[0]
+
+    # ─── Google 계정 · 할 일 (§3.9 FR-TSK / §5.4) ─────────────────────────
+    # 캘린더와 스코프를 합쳐 **한 번만** 인증한다. 토큰은 DPAPI 로 암호화해 상태 폴더에 둔다.
+    # 인증은 블로킹이라 절대 자동으로 시작하지 않는다 — 사용자가 '연결' 을 눌러야 한다.
+
+    def _google(self):
+        if getattr(self, "_google_auth", None) is None:
+            from .google_auth import GoogleAuth
+            cal = self.config.get("calendar", {}) or {}
+            self._google_auth = GoogleAuth(
+                credentials_file=str(self._resolve_data_path(cal.get("credentials_file", "credentials.json"))),
+                legacy_token_file=str(self._resolve_data_path(cal.get("token_file", "token.json"))),
+            )
+        return self._google_auth
+
+    def _tasks(self):
+        if getattr(self, "_tasks_client", None) is None:
+            from .tasks_client import TasksClient
+            self._tasks_client = TasksClient(self._google())
+        return self._tasks_client
+
+    def _google_status(self) -> dict:
+        try:
+            return dict(self._google().status(), ok=True)
+        except Exception as e:
+            self.logger.error("google_status 오류: %s", e)
+            return {"ok": False, "connected": False, "error": str(e)}
+
+    def _google_connect(self) -> dict:
+        """동의 화면을 연다(시스템 브라우저). 즉시 반환하고 끝나면 렌더러에 알린다."""
+        try:
+            def done(st):
+                try:
+                    self.gui.push_js("mivisGoogleAuthDone", st)
+                except Exception:
+                    pass
+            return self._google().start_auth(on_done=done)
+        except Exception as e:
+            self.logger.error("google_connect 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def _google_signout(self) -> dict:
+        try:
+            self._tasks_client = None
+            return self._google().sign_out()
+        except Exception as e:
+            return {"ok": False, "reason": str(e)}
+
+    def _tasks_list(self, force: bool = False) -> dict:
+        try:
+            return self._tasks().list(force=bool(force))
+        except Exception as e:
+            self.logger.error("tasks_list 오류: %s", e)
+            return {"ok": False, "connected": False, "items": [], "reason": str(e)}
+
+    def _tasks_set_done(self, task_id: str = "", done: bool = True) -> dict:
+        try:
+            return self._tasks().set_done(str(task_id), bool(done))
+        except Exception as e:
+            return {"ok": False, "reason": str(e)}
+
+    def _tasks_add(self, title: str = "", due: str = "") -> dict:
+        try:
+            return self._tasks().add(str(title), due or None)
+        except Exception as e:
+            return {"ok": False, "reason": str(e)}
+
+    # ─── TTS 재생 레벨 (§3.12 FR-AUD-03 / §3.7 FR-STG-04) ─────────────────
+    # voice.py 가 재생 중 창 단위 RMS 를 밀어 준다. 렌더러는 이 값으로 오디오 패널
+    # 레벨 미터를 그리고, Live2D 입 모양을 움직인다(난수 근사 대체).
+    # 호출은 TTS 재생 스레드에서 초당 ~25회. 여기서 예외가 나면 재생이 죽으므로 전부 삼킨다.
+
+    def _tts_level_event(self, level: float) -> None:
+        try:
+            if self.gui:
+                self.gui.push_js("mivisAudioLevel", float(level))
+        except Exception:
+            pass
+
+    # ─── 날씨 (§3.11 FR-WDG-01) ────────────────────────────────────────────
+    # 좌표는 이미 있는 LocationService 에서 얻고, 값은 키가 필요 없는 Open-Meteo 에서
+    # 받는다(15분 캐싱은 WeatherClient 안). 실패하면 사유를 그대로 올려 보낸다 — P-2.
+
+    def _weather(self) -> dict:
+        try:
+            lat = lng = None
+            place = ""
+            svc = getattr(self, "location_service", None)
+            if svc:
+                try:
+                    loc, _acc, addr = svc.get_current_location()
+                    if loc:
+                        lat, lng, place = loc.lat, loc.lng, (addr or loc.address or "")
+                except Exception as e:
+                    self.logger.debug("weather: 위치 조회 실패 — %s", e)
+            if lat is None:
+                # 위치 서비스가 없거나 실패 — 설정의 기본 좌표로 폴백
+                loc_cfg = self.config.get("location", {}) or {}
+                lat = loc_cfg.get("default_lat")
+                lng = loc_cfg.get("default_lng")
+                place = loc_cfg.get("default_location") or ""
+            if lat is None or lng is None:
+                return {"ok": False, "reason": "위치를 알 수 없습니다 — 설정에서 기본 위치를 지정하세요"}
+
+            if getattr(self, "_weather_client", None) is None:
+                from .weather_client import WeatherClient
+                self._weather_client = WeatherClient()
+            return self._weather_client.get(float(lat), float(lng), place)
+        except Exception as e:
+            self.logger.error("weather 오류: %s", e)
+            return {"ok": False, "reason": "날씨를 가져오지 못했습니다"}
+
+    # ─── 기억 그래프 (§3.5 FR-KG) ──────────────────────────────────────────
+    # 노드/관계는 이미 쌓여 있는 상태 DB(대화·belief·desire·사용 기록)에서 만든다.
+    # Neo4j 를 세우면 config.memory_graph.neo4j.uri 만 채우면 그쪽이 정본이 된다.
+
+    def _memory_graph(self) -> dict:
+        try:
+            return _build_memory_graph(self.state_db_path(), self.config)
+        except Exception as e:
+            self.logger.error("memory_graph 오류: %s", e)
+            return {"ok": False, "source": "none", "nodes": [], "edges": [],
+                    "reason": "기억을 읽지 못했습니다"}
+
+    # ─── 캘린더 (FR-WDG-02/03, FR-STA 2순위) ───────────────────────────────
+    # CalendarService 는 이미 5분 캐싱으로 돌고 있었지만 LLM function 으로만 노출돼
+    # 있어 화면이 쓸 수 없었다. 읽기 전용 조회 하나만 브리지에 올린다.
+
+    @staticmethod
+    def _event_brief(ev: dict) -> dict:
+        """Google 이벤트 → 화면이 쓰는 최소 형태. 종일 일정은 start.date, 시간 일정은
+        start.dateTime 으로 온다(§5.4 주의) — 둘을 구분해 all_day 로 표시한다."""
+        start = (ev or {}).get("start", {}) or {}
+        iso = start.get("dateTime") or start.get("date") or ""
+        return {
+            "title": (ev.get("summary") or "(제목 없음)"),
+            "start": iso,
+            "all_day": ("dateTime" not in start),
+            "location": ev.get("location") or "",
+        }
+
+    def _calendar_today(self) -> dict:
+        """오늘 일정 + 다가오는 일정. 연동 안 됐으면 그 사실을 그대로 알린다
+        (화면이 빈 바 대신 사유를 쓸 수 있도록 — P-2)."""
+        svc = getattr(self, "calendar_service", None)
+        if not svc:
+            return {"ok": True, "connected": False, "today": [], "upcoming": [],
+                    "reason": "캘린더가 연결되지 않았습니다"}
+        try:
+            today = [self._event_brief(e) for e in (svc.get_today_events() or [])]
+            upcoming = [self._event_brief(e) for e in (svc.get_upcoming_events(3) or [])]
+            return {"ok": True, "connected": True, "today": today, "upcoming": upcoming}
+        except Exception as e:
+            self.logger.error("calendar_today 오류: %s", e)
+            return {"ok": False, "connected": False, "today": [], "upcoming": [],
+                    "reason": "캘린더를 읽지 못했습니다"}
+
     def _on_second_event(self, event: dict) -> None:
         """세컨드 스크린에서 기기를 조작/감지한 결과를 받아 둔다.
 
@@ -1723,6 +2017,167 @@ class MivisApp:
                 "\n(기기 상태 참고용입니다. 묻지 않으면 굳이 먼저 나열하지 마세요. "
                 "말투·성격은 당신의 캐릭터를 유지하세요.)")
 
+    # ── 사용자 호칭 ──────────────────────────────────────────────────────────
+    #
+    # 캐릭터 프리셋 본문이 사용자를 '선생님'이라고 34곳에서 못 박고 있고, few-shot 예시
+    # 6개도 전부 그렇게 부른다. **시연(few-shot)은 지시보다 강하다** — "민준님이라고 불러"를
+    # 프롬프트에 한 줄 더한다고 34+6 을 이기지 못한다. 그래서 세 겹으로 간다:
+    #   ① 프롬프트 최후미에 강제 규칙 1줄 (recency)
+    #   ② 캐릭터 본문의 호칭 토큰을 런타임 치환   ← _initialize_llm
+    #   ③ few-shot 예시의 호칭 토큰도 런타임 치환 ← _load_character_few_shot
+    # ②③ 은 **디스크를 건드리지 않는다.** preset.json 을 고치면 캐릭터 원본이 특정 사용자
+    # 호칭에 오염돼 재사용·배포가 불가능해지고, examples.json 은 git 미추적이라 복구도 안 된다.
+
+    _DEFAULT_CALL = "선생님"
+
+    def _character_honorific(self) -> str:
+        """캐릭터가 preset.json 에 선언한 '사용자를 부르는 말'. 없으면 빈 문자열.
+
+        blind 하게 '선생님'을 찾아 바꾸면 Yuuka 전용 하드코딩이 된다 — 캐릭터가 스스로
+        선언하게 한다. 선언이 없으면 치환하지 않는다(엉뚱한 단어를 건드리는 것보다 낫다).
+        """
+        try:
+            p = self._active_character() or {}
+            return str(p.get("userHonorific") or "").strip()
+        except Exception:
+            return ""
+
+    def _user_call(self) -> str:
+        """AI 가 사용자를 부를 호칭. 설정이 비면 캐릭터 기본값."""
+        try:
+            v = ((self.config.get("user") or {}).get("call_name") or "").strip()
+        except Exception:
+            v = ""
+        return v[:40] or self._DEFAULT_CALL
+
+    @classmethod
+    def _with_josa(cls, word: str, after_final: str, after_none: str) -> str:
+        """호칭 + 알맞은 조사. 블록 머리말을 f-string 으로 조립할 때 쓴다 —
+        '선생님이' 를 그대로 두고 호칭만 바꾸면 '대표이' 가 나온다(실측)."""
+        return word + (after_final if cls._has_final(word) else after_none)
+
+    @staticmethod
+    def _has_final(word: str) -> bool:
+        """한글 마지막 글자에 받침이 있는가. 조사 선택에 쓴다."""
+        if not word:
+            return False
+        ch = word[-1]
+        if not ("가" <= ch <= "힣"):
+            return True          # 영문·숫자로 끝나면 받침 있는 쪽(을/이/은)이 대체로 자연스럽다
+        return (ord(ch) - 0xAC00) % 28 != 0
+
+    # 받침 있는 말 뒤 → 받침 없는 말 뒤. 긴 것이 먼저다(이라고 를 이 보다 먼저 봐야 한다).
+    # ⚠ 인용조사 '이라고' 의 짝은 '가라고' 가 아니라 '라고' 다. 주격 '이'→'가' 규칙을
+    #   먼저 적용하면 '대표가라고' 가 나온다 — 실제 프리셋에 "선생님”이라고 가 3곳 있다.
+    _JOSA_AFTER_FINAL = [
+        ("이라고", "라고"), ("이라는", "라는"), ("이라서", "라서"), ("이라며", "라며"),
+        ("이란", "란"), ("이라", "라"), ("이야", "야"), ("이다", "다"),
+        ("이며", "며"), ("이랑", "랑"), ("으로", "로"),
+        ("을", "를"), ("은", "는"), ("과", "와"), ("이", "가"),
+    ]
+    # 호칭과 조사 사이에 낄 수 있는 것들 — 닫는 따옴표가 실제로 낀다("선생님”이라고).
+    _QUOTE_TAIL = "\"”'’」』)]"
+
+    @classmethod
+    def _sub_honorific(cls, text: str, old: str, new: str):
+        """호칭 토큰을 바꾸되 **뒤에 붙은 조사까지 맞춘다.**
+
+        '선생님'은 받침(ㅁ)이 있어 을/이/은 을 쓴다. 받침 없는 호칭(예: '대표', '지수')으로
+        그냥 치환하면 '대표을', '지수이' 같은 글이 프롬프트에 박힌다. 반대 방향도 마찬가지다.
+        호칭과 조사 사이에 닫는 따옴표가 끼는 경우까지 본다.
+
+        반환: (바뀐 텍스트, 치환 횟수)
+        """
+        if not text or not old or old == new:
+            return text, 0
+        cnt = text.count(old)
+        if not cnt:
+            return text, 0
+
+        old_fin, new_fin = cls._has_final(old), cls._has_final(new)
+        if old_fin == new_fin:
+            return text.replace(old, new), cnt      # 조사가 그대로 맞는다
+
+        # 받침 있음 → 없음이면 왼쪽을 오른쪽으로, 반대면 오른쪽을 왼쪽으로.
+        pairs = cls._JOSA_AFTER_FINAL if (old_fin and not new_fin) else \
+            [(b, a) for a, b in cls._JOSA_AFTER_FINAL]
+
+        import re as _re
+        tail = "([" + _re.escape(cls._QUOTE_TAIL) + "]*)"
+        alt = "|".join(_re.escape(a) for a, _ in pairs)
+        table = dict(pairs)
+
+        def _fix(m):
+            return new + m.group(1) + table[m.group(2)]
+
+        out = _re.sub(_re.escape(old) + tail + "(" + alt + ")", _fix, text)
+        return out.replace(old, new), cnt           # 조사가 안 붙은 나머지
+
+    def _format_call_name_rule(self) -> str:
+        """호칭 강제 규칙. **프롬프트 최후미**에 붙는다 —
+        system_suffix 는 시스템 프롬프트 뒤에 이어 붙으므로(llm_client), 이 블록이
+        프롬프트 전체의 꼬리가 되어 가장 최근 지시가 된다."""
+        call = self._user_call()
+        if call == self._DEFAULT_CALL:
+            return ""            # 기본값이면 캐릭터 본문과 같으니 규칙이 필요 없다
+        return ("\n\n[호칭 규칙 — 최우선]\n"
+                "사용자를 부를 때는 반드시 '" + call + "' 이라고 부른다. "
+                "캐릭터 설정이나 위 예시 대화에 다른 호칭이 남아 있어도 이 규칙이 우선한다.")
+
+    # 매 턴 전액 재전송되는 고정 비용이라 상한을 둔다. system 메시지는 history 와 달리
+    # 어떤 트림도 걸리지 않는다(llm_client 의 예산 트림은 history 전용) — 아무도 안 막는다.
+    # 입력 자체는 막지 않고 **보낼 때만** 자른다. 저장은 온전하니 사용자가 글을 잃지 않는다.
+    _USER_PROFILE_MAX_CHARS = 1500
+
+    _USER_FIELD_MAX_CHARS = 80          # 구조화 한 줄짜리 필드
+
+    def _format_user_profile_block(self) -> str:
+        """설정 탭에 사용자가 직접 적어 둔 자기 정보 블록.
+
+        세션 무관 전역이다 — 세컨드 스크린 기기 이벤트와 같은 성격이라 cid 게이트가 없다.
+        self.config 를 매 턴 새로 읽으므로 설정을 저장하면 **다음 턴부터 바로** 반영된다
+        (LLM 클라이언트 재초기화가 필요 없다 — api_key 가 비어 있어도 동작한다).
+        """
+        try:
+            u = self.config.get("user") or {}
+            if not isinstance(u, dict):
+                return ""
+        except Exception:
+            return ""
+
+        def one(key, limit=None):
+            v = str(u.get(key) or "").strip()
+            return v[:(limit or self._USER_FIELD_MAX_CHARS)]
+
+        name, job = one("name", 40), one("job")
+        free = str(u.get("profile") or "").strip()
+        if len(free) > self._USER_PROFILE_MAX_CHARS:
+            free = free[:self._USER_PROFILE_MAX_CHARS].rstrip() + " …(이하 생략)"
+
+        lines = []
+        if name:
+            lines.append("- 이름: " + name)
+        if job:
+            lines.append("- 하는 일: " + job)
+        if not lines and not free:
+            # ⚠ 반드시 빈 문자열. 호출부의 `or None` 이 '전 블록이 비었음'을 이걸로 판정해
+            #   suffix 자체를 생략한다. 머리말만 든 문자열을 돌려주면 매 턴 빈 껍데기가 간다.
+            #   빈 필드는 '미설정' 이라 쓰지 않고 줄 자체를 뺀다 — 없는 정보를 굳이 말할 이유가 없다.
+            return ""
+
+        body = "\n".join(lines)
+        if free:
+            # 자유 서술은 사용자가 쓴 산문이라 `- ` 불릿을 붙이지 않는다. 구조화 줄과
+            # 섞이지 않게 한 줄 띄운다.
+            body = (body + "\n\n" if body else "") + free
+
+        # 호칭에 조사를 직접 붙이지 말 것 — '선생님이' 를 그대로 두고 호칭만 갈면
+        # '대표이' 가 나온다(받침 없는 호칭에서 실측됨).
+        who = self._with_josa(self._user_call(), "이", "가")
+        return ("\n\n[" + who + " 직접 알려준 자기 정보]\n" + body +
+                "\n(" + who + " 설정에 직접 적어 둔 내용입니다. 항상 사실로 취급하되, "
+                "묻지 않으면 굳이 먼저 나열하지 마세요. 말투·성격은 당신의 캐릭터를 유지하세요.)")
+
     def _format_belief_block(self, conversation_id: str) -> str:
         """다음 턴 system_suffix 로 붙일 belief 블록(해당 세션). 사실만, 말투 지시 없음.
         에피소드(category=episode)도 포함해 '우리가 뭘 했었는지'를 LLM 이 참고하게 한다."""
@@ -1733,7 +2188,7 @@ class MivisApp:
         if not facts:
             return ""
         lines = "\n".join("- " + f["text"] for f in facts)
-        return ("\n\n[현재 파악한 선생님 상황]\n" + lines +
+        return ("\n\n[현재 파악한 " + self._user_call() + " 상황]\n" + lines +
                 "\n(위 정보는 사실 참고용입니다. 말투·성격은 당신의 캐릭터를 유지하세요.)")
 
     def _format_desire_block(self, conversation_id: str) -> str:
@@ -1747,7 +2202,7 @@ class MivisApp:
         if not items:
             return ""
         lines = "\n".join("- " + t for t in items)
-        return ("\n\n[선생님이 지금 이루려는 것]\n" + lines +
+        return ("\n\n[" + self._with_josa(self._user_call(), "이", "가") + " 지금 이루려는 것]\n" + lines +
                 "\n(답변이 이 목표를 향하도록 돕되, 말투·성격은 당신의 캐릭터를 유지하세요.)")
 
     def _format_intention_block(self, conversation_id: str) -> str:
@@ -1910,7 +2365,8 @@ class MivisApp:
                     "너는 AI 조수가 사용자에게 '먼저 말을 거는' 한 문장을 만든다.\n"
                     "아래 '하려는 행동'을, 사용자가 한동안 조용한 상황에서 자연스럽게 먼저 꺼내는\n"
                     "짧고 부담 없는 한 문장(한국어)으로 바꿔라. 한 문장만, 따옴표·설명 없이 출력.\n"
-                    "예: 행동='기술적 세부사항을 제공한다' → '선생님, 아까 그 프로젝트 더 깊이 들어가 볼까요?'"),
+                    "예: 행동='기술적 세부사항을 제공한다' → '"
+                    + self._user_call() + ", 아까 그 프로젝트 더 깊이 들어가 볼까요?'"),
                 user_content="하려는 행동: " + action,
                 max_tokens=80,
                 temperature=0.7,
@@ -2036,13 +2492,17 @@ class MivisApp:
                 mode = str(self.user_mode_manager.get_current_mode())
         except Exception:
             pass
-        # 실효 system 프롬프트 = 캐릭터 본문(+emotion 등) + 이 세션의 belief + desire + intention 블록.
+        # 실효 system 프롬프트 = 캐릭터 본문(+emotion 등) + 사용자 정보 + 이 세션의
+        # belief + desire + intention 블록. 사용자 정보를 빼면 "설정에 썼는데 여기엔
+        # 안 보인다" 는 오진을 부른다 — 실제로는 실려 나가고 있는데도.
         effective = ""
         try:
             if cid and self.llm_client and hasattr(self.llm_client, "_effective_system_prompt"):
                 effective = self.llm_client._effective_system_prompt(
-                    self._format_belief_block(cid) + self._format_desire_block(cid)
-                    + self._format_intention_block(cid))
+                    self._format_user_profile_block()
+                    + self._format_belief_block(cid) + self._format_desire_block(cid)
+                    + self._format_intention_block(cid)
+                    + self._format_call_name_rule())
         except Exception:
             pass
         last_decision = (self._sessions.get(cid, {}) if cid else {}).get("last_bdi_decision")
@@ -2376,9 +2836,7 @@ class MivisApp:
             tts_cfg["model_path"] = f"TTS_Models/{char}"
             tts_cfg["gpt_file"] = gpt_name
             tts_cfg["sovits_file"] = sov_name
-            import json
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=4, ensure_ascii=False)
+            self._write_config()
 
             # 런타임 hot-swap(파이프라인이 떠 있을 때만). 없으면 다음 speak 가 새 config 로 lazy 로드.
             swapped = False
@@ -2415,6 +2873,10 @@ class MivisApp:
         try:
             from .voice import _app_root
             root = _app_root()
+            # 백엔드가 **팩 안에서** 돌고 있으면 그 루트가 곧 팩이다. 이걸 후보에 안 넣어
+            # 설정 화면이 '고품질 음성 미설치' 로 뜨고 있었다(_is_valid_tts_pack 이
+            # 걸러주므로 팩이 아니면 그냥 지나간다).
+            candidates.append(root)
             for name in PACK_NAMES:
                 candidates.append(root / "tts" / name)        # 배포(exe 옆) 기본
                 candidates.append(root / "dist_tts" / name)   # 개발 기본
@@ -2459,10 +2921,8 @@ class MivisApp:
                     "유효한 TTS 팩 폴더가 아닙니다. MivisTTS 폴더(python/Scripts/python.exe, "
                     "backend.py, GPT-SoVITS 포함)를 선택하세요.")}
             self.config.setdefault("tts", {})["pack_dir"] = str(Path(d))
-            # 디스크에 저장(재시작 후에도 유지). _on_settings_save 의 저장 경로 재사용.
-            import json
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(self.config, f, indent=4, ensure_ascii=False)
+            # 디스크에 저장(재시작 후에도 유지).
+            self._write_config()
             self.logger.info("TTS 팩 경로 기록: %s", d)
             return {"ok": True, "pack_dir": str(Path(d)),
                     "message": "TTS 팩이 등록되었습니다. 재시작하면 고품질 음성이 적용됩니다."}
@@ -2485,9 +2945,7 @@ class MivisApp:
             ui["character"] = name
             ui["character_applied"] = ""          # 프리셋이 llm/tts 를 확실히 채우도록 강제
             self._apply_character_to_config()
-            import json
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=4, ensure_ascii=False)
+            self._write_config()
             self._push_character_to_gui()
             # 새 시스템 프롬프트 즉시 반영 위해 LLM 재init(_on_settings_save 꼬리와 동일 패턴)
             if self.config.get("llm", {}).get("api_key"):
@@ -2498,12 +2956,53 @@ class MivisApp:
             self.logger.error(f"_char_activate 오류: {e}")
             return {"ok": False, "error": str(e)}
 
+    def _write_config(self) -> None:
+        """config.json 을 **원자적으로** 쓴다. 직접 open(...,'w') 하지 말 것.
+
+        왜 원자적이어야 하나 — 쓰다 죽으면 파일이 잘리는데, 로더(_load_config)는 파싱
+        실패를 삼키고 **기본 config 를 돌려준다.** 그러면 API 키·네이버 시크릿·사용자
+        프로필이 전부 빈 값이 된 채로 앱이 뜨고, 그 상태에서 한 번만 저장하면 원본이
+        영구 소멸한다. character_manager.save_preset 은 이미 tmp→os.replace 로 이걸
+        피하고 있었는데 정작 config.json 만 맨 쓰기였다.
+
+        왜 락이 필요한가 — 쓰는 곳이 넷이고 settings_save 는 스레드로 던져진다
+        (webview_gui). 겹치면 한쪽이 다른 쪽의 갱신을 통째로 덮어쓴다.
+        """
+        import json
+        import os
+        with self._config_write_lock:
+            path = Path(self.config_path)
+            tmp = path.with_name(path.name + ".tmp")
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.config, f, indent=4, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())      # 교체 전에 내용이 디스크에 닿게 한다
+                os.replace(tmp, path)         # 원자적 — 실패해도 옛 파일이 온전히 남는다
+            except Exception:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
+                raise
+
     def _on_settings_save(self, new_config: Dict[str, Any]):
         """설정 저장 콜백"""
         try:
             import json
             # 현재 설정 업데이트
             self.config = new_config
+            # GUI 는 **생성 시점의 dict 를 계속 들고 있다**(webview_gui/ws_gui 가 __init__
+            # 에서 한 번 대입하고 끝). 위 한 줄은 재바인딩이라 그쪽에 전달되지 않는다.
+            # 동기화하지 않으면 settings_get_config 가 저장 이전 스냅샷을 돌려주고,
+            # 설정창이 1.5초 뒤 그 값으로 폼을 되채운 다음 사용자가 다른 항목을 저장하는
+            # 순간 방금 넣은 값이 조용히 사라진다. (기존 모든 설정 필드에 있던 버그다.)
+            if self.gui:
+                try:
+                    self.gui.config = self.config
+                except Exception:
+                    pass
 
             # 활성 캐릭터 프리셋을 config(프롬프트/TTS)에 먼저 반영한 뒤 저장한다.
             # (설정창이 ui.character 만 바꿔도 프롬프트·TTS 가 따라오고, 그 동기화 결과가
@@ -2511,11 +3010,11 @@ class MivisApp:
             self._apply_character_to_config()
 
             # 캐릭터 반영이 끝난 최종 config 를 디스크에 저장
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=4, ensure_ascii=False)
+            self._write_config()
 
             # 화면 캐릭터 전달
             self._push_character_to_gui()
+            self._push_user_to_gui()
 
             # LLM 클라이언트 재초기화
             llm_config = self.config.get("llm", {})
@@ -2568,6 +3067,9 @@ class MivisApp:
                 sovits_file=tts_config.get("sovits_file"),
                 ref_audio_dir=self._character_ref_audio_dir(),
             )
+            # 재초기화에서도 반드시 다시 꽂는다 — 빠뜨리면 '설정을 한 번 저장하면
+            # 레벨 미터와 립싱크가 조용히 죽는' 재현 어려운 버그가 된다.
+            self.voice_synthesis.set_level_callback(self._tts_level_event)
             if self.voice_synthesis.initialize():
                 self.logger.info(f"TTS 재초기화 완료 ({tts_type})")
             else:
@@ -2604,10 +3106,29 @@ class MivisApp:
                     self.transport_service = None
             
             self.logger.info("설정 저장 완료")
+            self._push_settings_result(True, "저장됐습니다")
         except Exception as e:
             self.logger.error(f"설정 저장 실패: {e}")
             if self.gui:
                 self.gui.add_mivis_message(f"설정 저장 중 오류가 발생했습니다: {e}")
+            # 설정 화면에도 알린다 — 채팅 버블만 띄우면 설정 탭을 보고 있는 사용자는
+            # 그걸 못 보고, 화면에는 '저장됨 ✓' 만 남아 실패를 성공으로 오해한다.
+            self._push_settings_result(False, str(e))
+
+    def _push_settings_result(self, ok: bool, message: str) -> None:
+        """저장의 **진짜** 결말을 설정 화면으로 보낸다.
+
+        settings_save 브리지는 콜백을 스레드로 던지고 즉시 {ok:True} 를 돌려준다 —
+        그 ok 는 '접수' 이지 '기록' 이 아니다. 디스크 쓰기가 실패해도 화면은 성공으로
+        보였고, 1.5초 뒤 재조회가 메모리의 새 값을 되비춰 성공처럼 굳었다.
+        재시작하면 통째로 사라지는데 그때까지 아무도 모른다.
+        """
+        if not self.gui or not hasattr(self.gui, "settings_saved"):
+            return
+        try:
+            self.gui.settings_saved({"ok": bool(ok), "message": str(message or "")})
+        except Exception as e:
+            self.logger.debug("설정 결과 푸시 실패: %s", e)
     
     def start(self):
         """애플리케이션 시작.

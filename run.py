@@ -39,7 +39,30 @@ log = logging.getLogger(__name__)
 ROOT          = Path(__file__).resolve().parent
 BDI_EDU_DIR   = ROOT / "BDI_edu"
 ELECTRON_DIR  = ROOT / "electron_poc"
-CONFIG_PATH   = ROOT / "config.json"
+
+# 고품질 음성 팩 폴더 이름(앞이 우선). electron_poc/main.js 의 PACK_NAMES 와 같아야 한다.
+_PACK_NAMES = ("MivisTTS", "JavisTTS")
+
+
+def _effective_config_path() -> Path:
+    """**백엔드가 실제로 읽고 쓰는** config.json.
+
+    백엔드(backend.py)는 팩 폴더 안에서 돌고, MivisApp 은 config 를
+    `Path(__file__).parent.parent / "config.json"` 으로 잡는다 — 즉 팩이 깔려 있으면
+    정본은 `dist_tts/<pack>/config.json` 이지 레포 루트가 아니다.
+
+    런처가 레포 루트만 보던 탓에 두 파일이 갈라져 있었다(실측: 6주 차이). 설정 화면에서
+    디스플레이를 바꿔도 런처는 옛 파일을 읽어 아무 일이 없었다. 여기 한 곳에서 정해
+    Electron(main.js configPath)과 같은 파일을 가리키게 한다.
+    """
+    for name in _PACK_NAMES:
+        p = ROOT / "dist_tts" / name / "config.json"
+        if p.exists():
+            return p
+    return ROOT / "config.json"
+
+
+CONFIG_PATH   = _effective_config_path()
 BDI_EDU_HOST  = "127.0.0.1"
 BDI_EDU_PORT  = 8000
 

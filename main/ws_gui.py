@@ -16,8 +16,10 @@ WS 전송은 uvicorn asyncio 루프에서 일어나야 하므로 run_coroutine_t
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
+import os
 import queue
 import threading
 import tkinter as tk
@@ -55,6 +57,8 @@ _WS_RETURN = {
     "settings_list_tts_models", "settings_list_tts_files",
     # 설정창 'AI 파일 접근' — OS 폴더 선택창(경로 문자열만 반환).
     "pick_folder",
+    # 사용자 아바타 저장/삭제/조회. 파일 선택은 렌더러가 하고 여기는 바이트만 받는다.
+    "user_avatar",
     # TTS 학습 탭(요청-응답). 진행은 push(_send)라 여기 없음.
     "tts_train_validate_dataset", "tts_train_check_env", "tts_train_defaults",
     "tts_train_start", "tts_train_stop", "tts_train_status", "tts_train_apply",
@@ -75,6 +79,9 @@ _WS_RETURN = {
     "second_device_pair_scan", "second_device_pair_add",   # FR-DEV-05 페어링
     # 사용 기록 조회/비우기 (FR-PNL-08/09)
     "usage_list", "usage_clear",
+    "calendar_today", "memory_graph", "weather",
+    "google_status", "google_connect", "google_signout",
+    "tasks_list", "tasks_set_done", "tasks_add",
 }
 
 
@@ -118,8 +125,35 @@ class MivisWsGUI:
             self._app = FastAPI()
             gui = self
 
+            # ── 접속 허용 검사 ──────────────────────────────────────────────
+            # 이 WS 는 settings_get_config 로 **config 전체(=평문 API 키)** 를 돌려준다.
+            # WebSocket 은 CORS 적용을 안 받으므로, 인증이 없으면 같은 PC 에서 열린
+            # 아무 웹페이지가 ws://127.0.0.1:8137/ws 에 붙어 키를 읽어갈 수 있다.
+            #
+            # 토큰은 Electron 이 기동할 때 만들어 자식 프로세스 env 로 넘긴다. 토큰이
+            # 설정되지 않은 실행(개발자가 backend.py 를 직접 띄운 경우)은 예전처럼 통과시킨다
+            # — 그 판단은 그 사람 몫이고, 여기서 막으면 개발 경로가 죽는다.
+            expected = (os.environ.get("MIVIS_WS_TOKEN") or "").strip()
+
             @self._app.websocket("/ws")
             async def _ws(websocket: WebSocket):   # noqa: ANN001
+                # ① Origin — 렌더러는 file:// 페이지라 Origin 이 없거나 'null' 이다.
+                #    브라우저 탭에서 온 http(s) Origin 은 정상 경로가 아니다.
+                origin = (websocket.headers.get("origin") or "").strip().lower()
+                if origin and origin != "null" and not origin.startswith("file:"):
+                    logger.warning("WS 접속 거부(Origin=%s)", origin[:60])
+                    await websocket.close(code=1008)
+                    return
+                # ② 토큰
+                if expected:
+                    got = (websocket.query_params.get("token") or "").strip()
+                    # compare_digest 는 str 에 비ASCII 가 섞이면 TypeError 를 던진다 —
+                    # 거절해야 할 요청이 500 + 트레이스백이 되어 버린다. 바이트로 비교한다.
+                    if not hmac.compare_digest(got.encode("utf-8", "ignore"),
+                                               expected.encode("utf-8")):
+                        logger.warning("WS 접속 거부(토큰 불일치)")
+                        await websocket.close(code=1008)
+                        return
                 await websocket.accept()
                 gui._loop = asyncio.get_running_loop()
                 gui._conn = websocket
@@ -291,6 +325,24 @@ class MivisWsGUI:
             logger.warning("set_character: preset 직렬화 불가 — 무시: %s", e)
             return
         self._send("setCharacter", preset)
+
+    def settings_saved(self, result: dict):
+        """설정 저장의 최종 결과를 설정 화면으로. settings_save 의 반환값은 '접수' 일 뿐이다."""
+        try:
+            json.dumps(result, ensure_ascii=False)
+        except Exception as e:
+            logger.warning("settings_saved: 직렬화 불가 — 무시: %s", e)
+            return
+        self._send("settingsSaved", result)
+
+    def set_user_profile(self, profile: dict):
+        """화면에 사용자 프로필 전달(이름·호칭·아바타 URL). set_character 와 같은 경로."""
+        try:
+            json.dumps(profile, ensure_ascii=False)
+        except Exception as e:
+            logger.warning("set_user_profile: 직렬화 불가 — 무시: %s", e)
+            return
+        self._send("setUserProfile", profile)
 
     def bdi_update(self, state: dict):
         """BDI 상태 변경을 렌더러로 푸시(BDI 탭 라이브 갱신)."""

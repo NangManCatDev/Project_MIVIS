@@ -189,6 +189,76 @@ class JsApi:
             return {"ok": False, "error": result["error"], "path": ""}
         return {"ok": True, "path": result.get("path", "")}
 
+    def user_avatar(self, action: str = "status", data_url: str = "") -> dict:
+        """사용자 아바타 파일 관리. action = status | set | clear
+
+        **파일 선택 다이얼로그는 여기 없다.** 렌더러의 <input type="file"> 이 고르고,
+        캔버스로 256px 정사각 PNG 로 줄여 data URL 로 보내온다. 이유 셋:
+          · pick_folder 식 Tk 다이얼로그는 최대 300초 블로킹인데 브리지 요청 타임아웃은
+            15초다(preload.js). 사용자가 탐색기에서 헤매면 Promise 가 먼저 죽는다.
+          · Electron 32+ 에서 File.path 가 제거돼 경로를 받아올 수 없다(현재 42).
+          · 아바타는 28~34px 로 그려진다. 원본 사진을 그대로 두는 건 낭비고,
+            줄여서 받으면 Pillow 의존도 크기 상한 걱정도 없어진다.
+
+        저장 위치는 %APPDATA%/MIVIS/user/avatar.png — 팩 폴더 밖이라 전체 재빌드에 살아남고,
+        레포 밖이라 개인 사진이 git status 에 뜨지 않는다.
+        """
+        import base64
+        try:
+            from . import state_paths
+        except ImportError:
+            import state_paths
+        path = state_paths.user_avatar_path()
+
+        def _status():
+            try:
+                if path.exists() and path.stat().st_size > 0:
+                    return {"ok": True, "exists": True, "path": str(path),
+                            "stamp": int(path.stat().st_mtime)}
+            except Exception as e:
+                return {"ok": False, "exists": False, "error": str(e)}
+            return {"ok": True, "exists": False, "path": str(path), "stamp": 0}
+
+        try:
+            if action == "clear":
+                if path.exists():
+                    path.unlink()
+                self._notify_user_profile()
+                return {"ok": True, "exists": False, "path": str(path), "stamp": 0}
+
+            if action == "set":
+                head, _, b64 = (data_url or "").partition(",")
+                if "base64" not in head or not b64:
+                    return {"ok": False, "error": "이미지 형식을 알 수 없습니다"}
+                blob = base64.b64decode(b64, validate=False)
+                if len(blob) > 4 * 1024 * 1024:
+                    return {"ok": False, "error": "이미지가 너무 큽니다"}
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # 원자적 교체 — 쓰다 죽어도 옛 아바타가 남는다(preset 저장과 같은 방식).
+                tmp = path.with_suffix(".tmp")
+                tmp.write_bytes(blob)
+                tmp.replace(path)
+                self._notify_user_profile()
+                return _status()
+
+            return _status()
+        except Exception as e:
+            logger.warning("아바타 처리 실패(%s): %s", action, e)
+            return {"ok": False, "error": str(e)}
+
+    def _notify_user_profile(self) -> None:
+        """아바타가 바뀌었으니 화면 전체를 갱신하라고 앱에 알린다.
+
+        브리지 응답만으로 끝내지 않는 이유 — 아바타를 보는 곳이 설정 미리보기 하나가
+        아니다(채팅 버블·프로필 카드). 배포는 이미 있는 푸시 경로가 맡는다.
+        JsApi 는 앱을 직접 참조하지 않는다 — 콜백으로만 닿는다."""
+        try:
+            cb = self._gui.callbacks.get("push_user_profile")
+            if cb:
+                cb()
+        except Exception as e:
+            logger.debug("사용자 프로필 푸시 실패: %s", e)
+
     # ─── BDI 탭 브리지 ────────────────────────────────────────────────────────
     def bdi_get_state(self, conversation_id: str = None) -> dict:
         """BDI 탭 초기 로드용 — 해당(없으면 활성) 세션의 Belief/Desire/Intention + 실효 프롬프트.
@@ -558,6 +628,110 @@ class JsApi:
         except Exception as e:
             logger.error("usage_list 오류: %s", e)
             return {"ok": False, "projects": [], "frequent": [], "error": str(e)}
+
+    def google_status(self) -> dict:
+        """Google 연결 상태 (§5.4). 인증을 시작하지 않는다."""
+        cb = self._gui.callbacks.get("google_status")
+        if not cb:
+            return {"ok": False, "reason": "사용할 수 없습니다"}
+        try:
+            return cb() or {"ok": False}
+        except Exception as e:
+            logger.error("google_status 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def google_connect(self) -> dict:
+        """동의 화면 열기 — 시스템 브라우저. 즉시 반환."""
+        cb = self._gui.callbacks.get("google_connect")
+        if not cb:
+            return {"ok": False, "reason": "사용할 수 없습니다"}
+        try:
+            return cb() or {"ok": False}
+        except Exception as e:
+            logger.error("google_connect 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def google_signout(self) -> dict:
+        """저장된 토큰 삭제."""
+        cb = self._gui.callbacks.get("google_signout")
+        if not cb:
+            return {"ok": False, "reason": "사용할 수 없습니다"}
+        try:
+            return cb() or {"ok": False}
+        except Exception as e:
+            logger.error("google_signout 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def tasks_list(self, force: bool = False) -> dict:
+        """내 할 일 목록 (FR-TSK-01)."""
+        cb = self._gui.callbacks.get("tasks_list")
+        if not cb:
+            return {"ok": False, "reason": "사용할 수 없습니다"}
+        try:
+            return cb(force) or {"ok": False}
+        except Exception as e:
+            logger.error("tasks_list 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def tasks_set_done(self, task_id: str = '', done: bool = True) -> dict:
+        """완료 토글 → 구글 반영 (FR-TSK-03)."""
+        cb = self._gui.callbacks.get("tasks_set_done")
+        if not cb:
+            return {"ok": False, "reason": "사용할 수 없습니다"}
+        try:
+            return cb(task_id, done) or {"ok": False}
+        except Exception as e:
+            logger.error("tasks_set_done 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def tasks_add(self, title: str = '', due: str = '') -> dict:
+        """할 일 추가."""
+        cb = self._gui.callbacks.get("tasks_add")
+        if not cb:
+            return {"ok": False, "reason": "사용할 수 없습니다"}
+        try:
+            return cb(title, due) or {"ok": False}
+        except Exception as e:
+            logger.error("tasks_add 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def weather(self) -> dict:
+        """현재 날씨 + 오늘 최고/최저 + 미세먼지 (FR-WDG-01).
+        키가 필요 없는 Open-Meteo 를 쓰며 실패 시 ok=False 와 사유를 준다."""
+        cb = self._gui.callbacks.get("weather")
+        if not cb:
+            return {"ok": False, "reason": "날씨를 사용할 수 없습니다"}
+        try:
+            return cb() or {"ok": False, "reason": "날씨를 가져오지 못했습니다"}
+        except Exception as e:
+            logger.error("weather 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def memory_graph(self) -> dict:
+        """기억 그래프 노드/관계 (§3.5). {ok, source, nodes[], edges[], truncated}"""
+        cb = self._gui.callbacks.get("memory_graph")
+        if not cb:
+            return {"ok": False, "source": "none", "nodes": [], "edges": [],
+                    "reason": "기억 그래프를 사용할 수 없습니다"}
+        try:
+            return cb() or {"ok": False, "source": "none", "nodes": [], "edges": []}
+        except Exception as e:
+            logger.error("memory_graph 오류: %s", e)
+            return {"ok": False, "source": "none", "nodes": [], "edges": [], "reason": str(e)}
+
+    def calendar_today(self) -> dict:
+        """오늘 일정 + 다가오는 일정 (FR-WDG-02/03). 연동 안 됐으면 connected=False 와
+        사유를 함께 준다 — 화면이 빈 바 대신 문구를 쓸 수 있도록(P-2)."""
+        cb = self._gui.callbacks.get("calendar_today")
+        if not cb:
+            return {"ok": False, "connected": False, "today": [], "upcoming": [],
+                    "reason": "캘린더가 연결되지 않았습니다"}
+        try:
+            return cb() or {"ok": False, "connected": False, "today": [], "upcoming": []}
+        except Exception as e:
+            logger.error("calendar_today 오류: %s", e)
+            return {"ok": False, "connected": False, "today": [], "upcoming": [],
+                    "reason": str(e)}
 
     def usage_clear(self, kind: str = "") -> dict:
         """'비우기' 버튼. kind 가 비면 전부 삭제."""
@@ -1107,6 +1281,24 @@ class MivisWebGUI:
             logger.warning("set_character: preset 직렬화 불가 — 무시: %s", e)
             return
         self._call_js(f"setCharacter({payload})")
+
+    def settings_saved(self, result: Dict[str, Any]):
+        """설정 저장의 최종 결과를 설정 화면으로. settings_save 의 반환값은 '접수' 일 뿐이다."""
+        try:
+            payload = json.dumps(result, ensure_ascii=False)
+        except Exception as e:
+            logger.warning("settings_saved: 직렬화 불가 — 무시: %s", e)
+            return
+        self._call_js(f"settingsSaved({payload})")
+
+    def set_user_profile(self, profile: Dict[str, Any]):
+        """화면에 사용자 프로필 전달(이름·호칭·아바타 URL). set_character 와 같은 경로."""
+        try:
+            payload = json.dumps(profile, ensure_ascii=False)
+        except Exception as e:
+            logger.warning("set_user_profile: 직렬화 불가 — 무시: %s", e)
+            return
+        self._call_js(f"setUserProfile({payload})")
 
     def bdi_update(self, state: Dict[str, Any]):
         """BDI 상태 변경을 렌더러로 푸시(BDI 탭 라이브 갱신)."""

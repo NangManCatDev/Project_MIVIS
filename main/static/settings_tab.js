@@ -61,6 +61,32 @@
         setTimeout(function () { whenApiMethodReady(methodName, cb, tries - 1); }, 100);
     }
 
+    // 저장의 진짜 결말을 기다리는 중인가. settings_save 의 즉시 반환을 성공으로 믿지 않는다.
+    var _savePending = false, _saveBackstop = 0;
+    // loadAndFill 이 끝난 **뒤에** 띄울 문구. 재조회가 상태줄을 비우므로(doLoad 성공 시
+    // setStatus('','')) 여기 맡기지 않으면 '저장됨 ✓' 가 즉시 지워진다.
+    var _statusAfterLoad = null;
+    // mergeAdvanced 가 저장 도중 발견한 경고. 저장 결과와 함께 보여준다(즉시 띄우면 덮인다).
+    var _warnAfterSave = null;
+
+    /** 백엔드가 저장을 끝내면 부른다(Py→JS 푸시 settingsSaved). */
+    window.settingsSaved = function (r) {
+        if (_saveBackstop) { clearTimeout(_saveBackstop); _saveBackstop = 0; }
+        if (!_savePending) return;          // 우리가 시작한 저장이 아니면 무시
+        _savePending = false;
+        if (r && r.ok) {
+            // 재조회가 끝난 뒤에 띄운다 — 먼저 띄우면 '불러오는 중…' 에 덮인다.
+            _statusAfterLoad = _warnAfterSave
+                ? { msg: '저장됨 ✓ — ' + _warnAfterSave, kind: 'warn' }
+                : { msg: '저장됨 ✓', kind: 'ok' };
+            _warnAfterSave = null;
+            loadAndFill();                  // 백엔드가 캐릭터 묶음을 반영했을 수 있다
+        } else {
+            setStatus('저장 실패: ' + ((r && r.message) || '알 수 없음'), 'err');
+            // 실패했으면 다시 채우지 않는다 — 폼에 남은 사용자 입력이 마지막 사본이다.
+        }
+    };
+
     function setStatus(msg, kind) {
         var el = $('settings-status');
         if (!el) return;
@@ -95,6 +121,10 @@
         tab.addEventListener('click', function (ev) {
             if (ev.target === close) return;
             activate();
+            // 탭을 떠나 있는 동안 다른 화면이 config 를 바꿨을 수 있다(캐릭터 활성화·
+            // TTS 팩 등록·학습 적용). 다시 읽지 않으면 낡은 사본이 다음 저장에 실려
+            // 그 변경을 통째로 되돌린다.
+            loadAndFill();
         });
         close.addEventListener('click', function (ev) {
             ev.stopPropagation();
@@ -148,7 +178,10 @@
             fillLocation(_fullConfig);
             fillUi(_fullConfig);
             fillAgentFs(_fullConfig);
-            setStatus('', '');
+            fillUserProfile(_fullConfig);
+            applyNaverGate();
+            if (_statusAfterLoad) { setStatus(_statusAfterLoad.msg, _statusAfterLoad.kind); _statusAfterLoad = null; }
+            else setStatus('', '');
             _gotConfig = true;
             _maybeFillTts();
         }).catch(function () { setStatus('config 로드 오류', 'err'); });
@@ -225,6 +258,9 @@
             if (!dir) return;   // 취소
             setStatus('팩 등록 중…', '');
             a.tts_set_pack(dir).then(function (res) {
+                // 백엔드가 tts.pack_dir 을 config 에 썼다 — 우리가 든 사본은 이제 낡았다.
+                // 갱신하지 않으면 다음 '저장' 이 낡은 클론으로 팩 등록을 되돌린다.
+                invalidateConfig();
                 if (!res || !res.ok) {
                     setStatus('팩 등록 실패: ' + ((res && res.error) || '알 수 없음'), 'err');
                     var msgEl = $('tts-install-msg'); if (msgEl && res && res.error) msgEl.textContent = res.error;
@@ -243,6 +279,123 @@
         if ($('set-apikey')) $('set-apikey').value = llm.api_key || '';
         if ($('set-prompt')) $('set-prompt').value = llm.system_prompt || '';
         refreshPromptPreview();
+    }
+
+    /** 다른 브리지(TTS 팩 등록·캐릭터 활성화·학습 적용)가 config 를 바꿨을 때
+     *  우리가 들고 있는 사본을 버리고 다시 받아 온다.
+     *
+     *  save() 는 _fullConfig 를 통째로 클론해 그 위에 폼 값을 얹는 방식이라(그래서 폼에
+     *  없는 키가 보존된다), 사본이 낡으면 **그 사이 다른 경로가 쓴 값을 되돌려 버린다.**
+     *  실제로 고품질 음성 팩을 등록한 뒤 설정을 저장하면 등록이 사라졌다. */
+    function invalidateConfig() {
+        var a = api();
+        if (!a || typeof a.settings_get_config !== 'function') return;
+        a.settings_get_config().then(function (res) {
+            if (res && res.ok && res.config) _fullConfig = res.config;
+        }).catch(function () { /* 실패하면 다음 loadAndFill 이 고쳐 준다 */ });
+    }
+
+    // 다른 탭(캐릭터 생성·TTS 학습)이 config 를 바꿨을 때 부른다. 모듈 밖에서도 닿아야 한다.
+    window.MivisInvalidateSettingsConfig = invalidateConfig;
+
+    function fillUserProfile(cfg) {
+        var u = cfg.user || {};
+        _setVal('set-user-name', u.name || '');
+        _setVal('set-user-callname', u.call_name || '');
+        _setVal('set-user-job', u.job || '');
+        _setVal('set-user-profile', u.profile || '');
+        refreshAvatarPreview();
+    }
+
+    // 백엔드가 아바타를 바꿔 푸시하면 chat.js 가 이걸 불러 설정 미리보기도 맞춘다.
+    // (푸시는 채팅 버블·프로필 카드까지 함께 갱신한다 — 아바타를 보는 곳이 셋이다.)
+    window.MivisRefreshAvatarPreview = function () { refreshAvatarPreview(); };
+
+    // ─── 사용자 아바타 ────────────────────────────────────────────────────────
+    //
+    // 파일 선택은 **렌더러가** 한다(<input type="file">). 백엔드에 Tk 다이얼로그를 띄우지
+    // 않는 이유: 그쪽은 최대 300초 블로킹인데 브리지 요청 타임아웃은 15초라, 사용자가
+    // 탐색기에서 오래 고르면 Promise 가 먼저 죽는다. 여기서 고르면 브리지는 바이트만
+    // 받으므로 즉시 끝난다.
+    //
+    // 보내기 전에 캔버스로 256px 정사각으로 줄인다 — 실제로 28~34px 로 그려지는 그림에
+    // 수 MB 사진을 보관할 이유가 없고, 백엔드에 이미지 라이브러리 의존도 생기지 않는다.
+    var AV_SIZE = 256;
+
+    function refreshAvatarPreview() {
+        var box = $('user-av-prev');
+        if (!box) return;
+        var u = window.mivisUser || {};
+        box.textContent = '';
+        if (u.avatarUrl) {
+            var im = document.createElement('img');
+            im.alt = '';
+            im.onerror = function () { box.textContent = (u.name || '나').slice(0, 1); };
+            im.setAttribute('src', u.avatarUrl);
+            box.appendChild(im);
+        } else {
+            box.textContent = ((u.name || $('set-user-name') && $('set-user-name').value) || '나').slice(0, 1);
+        }
+    }
+
+    /** 고른 이미지를 정사각으로 잘라 축소한 PNG data URL 로 만든다. */
+    function shrinkToSquare(file, cb) {
+        var reader = new FileReader();
+        reader.onerror = function () { cb(null, '이미지를 읽지 못했습니다'); };
+        reader.onload = function () {
+            var img = new Image();
+            img.onerror = function () { cb(null, '이미지 형식을 알 수 없습니다'); };
+            img.onload = function () {
+                try {
+                    // 가운데를 정사각으로 잘라낸다 — 원형 마스크에 들어가므로
+                    // 비율을 억지로 늘리면 얼굴이 일그러진다.
+                    var side = Math.min(img.width, img.height);
+                    var sx = (img.width - side) / 2, sy = (img.height - side) / 2;
+                    var cv = document.createElement('canvas');
+                    cv.width = cv.height = AV_SIZE;
+                    var g = cv.getContext('2d');
+                    g.drawImage(img, sx, sy, side, side, 0, 0, AV_SIZE, AV_SIZE);
+                    cb(cv.toDataURL('image/png'), null);
+                } catch (e) { cb(null, '이미지를 변환하지 못했습니다'); }
+            };
+            img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+    }
+
+    function initAvatar() {
+        var pick = $('set-user-avatar-pick'), clear = $('set-user-avatar-clear'),
+            file = $('set-user-avatar-file');
+        if (!pick || !file) return;
+
+        pick.addEventListener('click', function () { file.value = ''; file.click(); });
+        file.addEventListener('change', function () {
+            var f = file.files && file.files[0];
+            if (!f) return;                       // 취소는 조용히
+            setStatus('이미지 변환 중…', '');
+            shrinkToSquare(f, function (dataUrl, err) {
+                if (!dataUrl) { setStatus(err || '이미지 처리 실패', 'err'); return; }
+                var a = api();
+                if (!a || typeof a.user_avatar !== 'function') {
+                    setStatus('아바타 기능을 쓸 수 없습니다', 'err'); return;
+                }
+                a.user_avatar('set', dataUrl).then(function (r) {
+                    if (!r || !r.ok) { setStatus((r && r.error) || '아바타 저장 실패', 'err'); return; }
+                    setStatus('아바타를 적용했습니다', 'ok');
+                    // 화면 갱신은 백엔드의 setUserProfile 푸시가 한다(버블·프로필 카드까지).
+                }).catch(function (e) { setStatus('아바타 저장 오류: ' + e, 'err'); });
+            });
+        });
+
+        if (clear) {
+            clear.addEventListener('click', function () {
+                var a = api();
+                if (!a || typeof a.user_avatar !== 'function') return;
+                a.user_avatar('clear').then(function () {
+                    setStatus('아바타를 지웠습니다', 'ok');
+                }).catch(function () { setStatus('아바타 삭제 오류', 'err'); });
+            });
+        }
     }
 
     function fillCharacterOptions() {
@@ -296,7 +449,14 @@
     // (TTS 는 voice 하위가 아니라 최상위 tts. 저장 변환 규칙은 _on_settings_save 와 일치.)
 
     function _setChecked(id, val) { var el = $(id); if (el) el.checked = !!val; }
-    function _setVal(id, val) { var el = $(id); if (el) el.value = (val == null ? '' : val); }
+    function _setVal(id, val) {
+        var el = $(id);
+        if (!el) return;
+        // 지금 사용자가 그 칸에 쓰고 있으면 건드리지 않는다. 저장 뒤 자동 재조회가
+        // 조합 중인 한글을 통째로 날려 버린 적이 있다(설정 폼엔 IME 방어가 없다).
+        if (el === document.activeElement) return;
+        el.value = (val == null ? '' : val);
+    }
 
     function fillVoice(cfg) {
         var tts = cfg.tts || {};
@@ -410,6 +570,25 @@
         _setVal('set-search-secret', s.client_secret || '');
     }
 
+    /** 지도 API(naver.enabled)가 마스터 게이트다 — 꺼져 있으면 검색 API 3필드와
+     *  위치 5필드가 백엔드에서 아예 초기화되지 않는다(_initialize_transport 조기 return).
+     *  화면에서는 독립 스위치처럼 보여서 "켰는데 왜 안 되지" 가 된다. 종속을 눈에 보이게.
+     */
+    function applyNaverGate() {
+        var on = _checked('set-naver-enabled');
+        ['set-search-enabled', 'set-search-id', 'set-search-secret',
+         'set-loc-enabled', 'set-loc-gps', 'set-loc-default',
+         'set-loc-home', 'set-loc-work'].forEach(function (id) {
+            var el = $(id);
+            if (!el) return;
+            el.disabled = !on;
+            var row = el.closest ? el.closest('.settings-field') : null;
+            if (row) row.classList.toggle('gsv-disabled', !on);
+        });
+        var h = $('hint-loc-gate');
+        if (h) h.hidden = on;
+    }
+
     function fillLocation(cfg) {
         var l = cfg.location || {};
         _setChecked('set-loc-enabled', l.enabled !== false);  // 기본 true
@@ -423,23 +602,68 @@
     function fillUi(cfg) {
         var u = cfg.ui || {};
         var main = (u.main_display != null) ? u.main_display : 0;
-        var vis = (u.visualize_display != null) ? u.visualize_display : 1;
-        var n = Math.max(main + 1, vis + 1, 2);
-        ['set-ui-main-display', 'set-ui-vis-display'].forEach(function (id) {
-            var sel = $(id);
-            if (!sel) return;
-            sel.innerHTML = '';
-            for (var i = 0; i < n; i++) {
-                var opt = document.createElement('option');
-                opt.value = String(i);
-                opt.textContent = '디스플레이 ' + (i + 1);
-                sel.appendChild(opt);
+        // second_display 가 정본, visualize_display 는 구 PyQt5 시절 값 이관용 폴백(run.py 와 동일 규칙).
+        var vis = (u.second_display != null) ? u.second_display
+                : ((u.visualize_display != null) ? u.visualize_display : 1);
+        fillDisplayOptions(main, vis);
+    }
+
+    /** 디스플레이 콤보를 **실제 모니터 목록**으로 채운다.
+     *
+     *  예전에는 저장값으로 개수를 지어냈다(Math.max(main+1, vis+1, 2)) — OS 에 묻지 않으니
+     *  모니터가 3대여도 2개만 뜨고, 3번째를 고르려면 config.json 을 손으로 고쳐야 하는
+     *  자기참조 구조였다. 모니터가 1대여도 2개가 뜨고 고르면 조용히 주모니터로 폴백했다.
+     *  이름도 '디스플레이 1/2' 뿐이라 어느 화면인지 알 수 없었다.
+     *
+     *  브리지가 없거나 실패하면 옛 방식으로 물러난다 — 콤보가 비는 것보다는 낫다.
+     */
+    function fillDisplayOptions(main, vis) {
+        var a = api();
+        var put = function (list) {
+            ['set-ui-main-display', 'set-ui-vis-display'].forEach(function (id) {
+                var sel = $(id);
+                if (!sel) return;
+                sel.innerHTML = '';
+                list.forEach(function (d) {
+                    var opt = document.createElement('option');
+                    opt.value = String(d.index);
+                    opt.textContent = d.text;
+                    sel.appendChild(opt);
+                });
+            });
+            // ⚠ _setVal 은 포커스된 칸을 건드리지 않는다(사용자 입력 보호). 그런데 여기서는
+            //   방금 option 을 전부 새로 만들었으므로 값을 되돌리지 않으면 select 가 첫 항목
+            //   (=0번 모니터)으로 떨어진다 — 가드를 우회해 직접 복원한다.
+            var _m = $('set-ui-main-display'), _v = $('set-ui-vis-display');
+            if (_m) _m.value = String(main);
+            if (_v) _v.value = String(vis);
+        };
+
+        var fallback = function () {
+            var n = Math.max(main + 1, vis + 1, 2), out = [];
+            for (var i = 0; i < n; i++) out.push({ index: i, text: '디스플레이 ' + (i + 1) });
+            put(out);
+        };
+
+        if (!a || typeof a.list_displays !== 'function') { fallback(); return; }
+        a.list_displays().then(function (r) {
+            var ds = (r && r.ok && r.displays) ? r.displays : [];
+            if (!ds.length) { fallback(); return; }
+            put(ds.map(function (d) {
+                // 이름·해상도·위치를 다 보여 준다 — 이게 없으면 어느 화면인지 못 고른다.
+                var name = d.label || ('디스플레이 ' + (d.index + 1));
+                return {
+                    index: d.index,
+                    text: (d.index + 1) + '. ' + name + '  ' + d.width + '×' + d.height +
+                          '  @(' + d.x + ',' + d.y + ')' + (d.primary ? '  · 주 모니터' : '')
+                };
+            }));
+            // 저장값이 지금 없는 모니터를 가리키면(모니터를 뺐다) 사용자에게 알린다.
+            var has = function (i) { return ds.some(function (d) { return d.index === i; }); };
+            if (!has(main) || !has(vis)) {
+                setStatus('저장된 디스플레이 번호가 지금 연결된 모니터(' + ds.length + '대)에 없습니다', 'warn');
             }
-        });
-        _setVal('set-ui-main-display', String(main));
-        _setVal('set-ui-vis-display', String(vis));
-        _setVal('set-ui-width', (u.window_width != null) ? u.window_width : 1000);
-        _setVal('set-ui-height', (u.window_height != null) ? u.window_height : 700);
+        }).catch(fallback);
     }
 
     // ─── AI 파일 접근(읽기 화이트리스트) ──────────────────────────────────────
@@ -529,8 +753,13 @@
         } else if (preset.systemPrompt && $('set-prompt-preview')) {
             $('set-prompt-preview').value = '';   // 본문 캐릭터면 읽기전용 미리보기는 비움
         }
-        if (preset.ttsSystemPrompt != null && $('set-tts-prompt')) {
-            $('set-tts-prompt').value = preset.ttsSystemPrompt;
+        // 칸과 baseline 은 **항상 같은 값**이어야 한다. 한쪽만 두면 changed 가 오검출되어
+        //   이전 캐릭터의 TTS 프롬프트가 지금 캐릭터의 preset.json 에 써진다(실측).
+        //   그래서 비었어도 그대로 반영한다.
+        //   ⚠ 그러면 config.tts.system_prompt 가 ''로 덮일 수 있는데, 그건 여기가 아니라
+        //     collect 에서 막는다(빈 칸이면 config 값을 건드리지 않는다).
+        if ($('set-tts-prompt')) {
+            $('set-tts-prompt').value = preset.ttsSystemPrompt || '';
         }
         // 저장 시 '바뀐 것만 preset.json 에 쓰기' 위해 디스크 기준값을 기록.
         _charBaseline = {
@@ -539,6 +768,9 @@
             role: preset.role || '',
             systemPrompt: preset.systemPrompt || '',
             ttsSystemPrompt: preset.ttsSystemPrompt || '',
+            // 위 changed 비교가 이 값을 쓴다. 인라인 본문이 있으면 프롬프트 파일은 안 쓰이므로
+            // collectCharFields 도 그때 ''를 담는다(같은 규칙이어야 비교가 맞다).
+            prompt: preset.systemPrompt ? '' : (preset.prompt || ''),
             ttsModel: preset.ttsModel || '',
         };
     }
@@ -567,6 +799,15 @@
 
     // ─── 고급 섹션 → next config 머지(모든 변환은 Tkinter _on_save 와 동일) ────
     function _num(v, dflt) { var n = parseInt(v, 10); return isNaN(n) ? dflt : n; }
+
+    /** 숫자 필드를 범위로 가둔다 — 화면의 min= 은 이 페이지에 <form> 이 하나도 없어
+     *  강제되지 않는다(브라우저 검증은 폼 제출 때만 돈다). */
+    function _numClamp(v, dflt, lo, hi) {
+        var x = _num(v, dflt);
+        if (lo != null && x < lo) x = lo;
+        if (hi != null && x > hi) x = hi;
+        return x;
+    }
     function _checked(id) { var el = $(id); return el ? !!el.checked : undefined; }
     function _value(id) { var el = $(id); return el ? el.value : undefined; }
 
@@ -582,11 +823,25 @@
         if ($('set-tts-enabled')) next.tts.enabled = _checked('set-tts-enabled');
         // voice_agent: gpt-sovits 일 때만 체크값, 아니면 강제 false
         next.tts.voice_agent = (ttsType === 'gpt-sovits') ? _checked('set-tts-voice-agent') : false;
-        if ($('set-tts-prompt')) next.tts.system_prompt = (_value('set-tts-prompt') || '').trim();
+        // 빈 칸으로 기존 값을 지우지 않는다 — 캐릭터에 ttsSystemPrompt 가 없으면 칸이 비는데,
+        // 그걸 그대로 쓰면 사용자가 config 에 넣어 둔 음성 프롬프트가 소멸한다.
+        // 비우고 싶으면 캐릭터 프리셋 쪽에서 관리한다(그쪽은 빈 값도 그대로 저장된다).
+        var _tp = $('set-tts-prompt') ? (_value('set-tts-prompt') || '').trim() : null;
+        if (_tp) next.tts.system_prompt = _tp;
         if (ttsType === 'gpt-sovits') {
             // model_path: 선택 모델명 → _ttsModelPaths, 없으면 ""
             var mName = _value('set-tts-model');
-            next.tts.model_path = (mName && _ttsModelPaths[mName]) ? _ttsModelPaths[mName] : '';
+            if (mName && _ttsModelPaths[mName]) {
+                next.tts.model_path = _ttsModelPaths[mName];
+            } else if (!_ttsModels.length) {
+                // 모델 목록을 못 받았다(스캔 실패·브리지 15초 타임아웃). 이때 '' 로 쓰면
+                // 저장만 눌러도 model_path 가 사라지고 백엔드가 기본 모델로 폴백해
+                // 캐릭터 음성이 조용히 바뀐다 → 클론에 있던 값을 그대로 둔다.
+                // 여기서 바로 띄우면 곧 이어지는 '저장 중…' 에 덮인다 — 저장이 끝난 뒤 보여준다.
+                _warnAfterSave = '음성 모델 목록을 못 불러와 모델 경로는 그대로 두었습니다';
+            } else {
+                next.tts.model_path = '';
+            }
             // 센티넬/빈값 → "" (자동 최신).
             next.tts.gpt_file = _fileOrAuto(_value('set-tts-gpt'));
             next.tts.sovits_file = _fileOrAuto(_value('set-tts-sovits'));
@@ -596,10 +851,19 @@
 
         // calendar
         next.calendar = next.calendar || {};
-        if ($('set-cal-enabled')) next.calendar.enabled = _checked('set-cal-enabled');
+        if ($('set-cal-enabled')) {
+            next.calendar.enabled = _checked('set-cal-enabled');
+            // 백엔드가 '인증 파일이 있으면 자동 활성화' 를 하는데, 사용자가 직접 끈 것을
+            // 되켜면 안 된다. 화면에서 저장했다는 사실 자체를 남겨 그 판단 근거로 쓴다.
+            next.calendar.enabled_by_user = true;
+        }
         if ($('set-cal-credentials')) next.calendar.credentials_file = _value('set-cal-credentials') || 'credentials.json';
         if ($('set-cal-token')) next.calendar.token_file = _value('set-cal-token') || 'token.json';
-        if ($('set-cal-interval')) next.calendar.update_interval_minutes = _num(_value('set-cal-interval'), 5);
+        // 0·음수를 넣으면 CalendarService 의 sleep 루프가 타이트해져 CPU 를 태우고
+        // Google API 를 쉬지 않고 호출한다. 화면의 min="1" 은 강제되지 않으므로 여기서 가둔다.
+        if ($('set-cal-interval')) {
+            next.calendar.update_interval_minutes = _numClamp(_value('set-cal-interval'), 5, 1, 1440);
+        }
 
         // naver / naver_search
         next.naver = next.naver || {};
@@ -627,14 +891,37 @@
 
         // ui (gui_backend/display_mode/character* 는 클론 보존)
         next.ui = next.ui || {};
-        if ($('set-ui-width')) next.ui.window_width = _num(_value('set-ui-width'), 1000);
-        if ($('set-ui-height')) next.ui.window_height = _num(_value('set-ui-height'), 700);
-        if ($('set-ui-main-display')) next.ui.main_display = _num(_value('set-ui-main-display'), 0);
-        if ($('set-ui-vis-display')) next.ui.visualize_display = _num(_value('set-ui-vis-display'), 1);
+        // ⚠ 콤보에 선택지가 없으면(모니터를 뽑아 저장값이 목록에 없음) _value 가 '' 를 준다.
+        //   그걸 _num 의 기본값으로 떨어뜨리면 **사용자가 고른 적 없는 0/1 로 조용히 덮인다.**
+        //   빈 값이면 클론에 있던 값을 그대로 둔다.
+        var _md = $('set-ui-main-display') ? _value('set-ui-main-display') : null;
+        if (_md !== null && _md !== '') next.ui.main_display = _num(_md, 0);
+        if ($('set-ui-vis-display')) {
+            // run.py 는 ui.second_display 를 정본으로 읽고 visualize_display 는 구 PyQt5
+            // 시절 값 이관용 폴백이다. 폴백 키만 쓰면 정본이 생기는 순간 이 드롭다운이
+            // 영구 무효가 되므로 **둘 다** 쓴다.
+            var _raw = _value('set-ui-vis-display');
+            if (_raw !== '' && _raw != null) {
+                var _vd = _num(_raw, 1);
+                next.ui.second_display = _vd;
+                next.ui.visualize_display = _vd;
+            }
+        }
 
         // agent_fs (AI 읽기 화이트리스트) — UI 에서 편집한 폴더 목록을 그대로 반영.
         next.agent_fs = next.agent_fs || {};
         next.agent_fs.allowed_roots = _agentRoots.slice();
+
+        // 사용자 정보 — 양끝 공백만 털고 줄바꿈은 살린다(사용자가 쓴 서식이 곧 내용이다).
+        // ⚠ 이 블록과 fillUserProfile 은 **짝** 이다. 채우기 없이 이것만 있으면 설정 탭을
+        //   열고 아무거나 저장하는 순간 빈 textarea 값이 프로필을 덮어써 사라진다.
+        //   아바타는 여기 없다 — config 가 아니라 파일 존재로 판정한다. config 에 넣으면
+        //   '아바타 선택(백엔드가 config 수정) → 사용자가 저장(낡은 클론이 되돌림)' 경합이 생긴다.
+        next.user = next.user || {};
+        if ($('set-user-name')) next.user.name = (_value('set-user-name') || '').trim();
+        if ($('set-user-callname')) next.user.call_name = (_value('set-user-callname') || '').trim();
+        if ($('set-user-job')) next.user.job = (_value('set-user-job') || '').trim();
+        if ($('set-user-profile')) next.user.profile = (_value('set-user-profile') || '').trim();
     }
 
     function _fileOrAuto(v) { return (!v || v === TTS_FILE_AUTO_SENTINEL) ? '' : v; }
@@ -665,6 +952,9 @@
             fields.role !== b.role ||
             fields.systemPrompt !== b.systemPrompt ||
             fields.ttsSystemPrompt !== b.ttsSystemPrompt ||
+            // prompt(프롬프트 파일 콤보)가 빠져 있었다 — 콤보만 바꾸면 changed=false 라
+            // preset.json 이 안 써지고, 나중에 캐릭터를 재적용할 때 옛 값이 되살아났다.
+            fields.prompt !== b.prompt ||
             (fields.ttsModel != null && fields.ttsModel !== b.ttsModel);
         return { name: name, fields: fields, changed: changed };
     }
@@ -737,11 +1027,20 @@
                 // 백엔드 저장(_on_settings_save)은 TTS/LLM 재초기화를 포함해 수 초 걸릴 수 있고
                 // 백그라운드 스레드에서 돈다. 캐릭터 묶음 반영 결과를 폼에 되비추기 위해
                 // 잠깐 뒤 한 번 재조회한다(경쟁 회피용 지연).
-                setStatus('저장됨 ✓ (적용 중…)', 'ok');
-                setTimeout(function () {
+                // ⚠ 여기서 '저장됨 ✓' 라고 단정하지 않는다 — settings_save 의 ok 는
+                //   '스레드를 띄웠다' 는 뜻이지 '디스크에 썼다' 가 아니다. 진짜 결말은
+                //   백엔드가 settingsSaved 푸시로 알려 준다(_push_settings_result).
+                setStatus('저장 중…', '');
+                _savePending = true;
+                // 푸시가 안 오는 경우(구 백엔드·푸시 유실)를 대비한 백스톱.
+                if (_saveBackstop) clearTimeout(_saveBackstop);
+                _saveBackstop = setTimeout(function () {
+                    if (!_savePending) return;
+                    _savePending = false;
+                    // 성공 경로와 같은 방식 — loadAndFill 이 상태줄을 비우므로 나중에 띄운다.
+                    _statusAfterLoad = { msg: '저장 요청은 보냈지만 결과를 못 받았습니다', kind: 'warn' };
                     loadAndFill();
-                    setStatus('저장됨 ✓', 'ok');
-                }, 1500);
+                }, 20000);
             });
         }
 
@@ -773,6 +1072,30 @@
         }
     }
 
+    /** 방금 펼친 본문을 스크롤 포트 안으로 들인다.
+     *
+     *  설정 스크롤 영역은 화면보다 짧다(실측 872px 포트에 1343px 내용). 아래쪽 섹션을
+     *  펼치면 본문이 접힌 선 아래에서 열려 화면에는 아무 변화가 없다 — 캐럿 회전 말고는
+     *  피드백이 없어서 "안 펼쳐졌다"로 읽힌다. 실측: '고급 설정'은 본문 1171px 중 0px 만
+     *  보였고 'AI 파일 접근'은 173px 중 71px 이었다.
+     *
+     *  본문이 포트보다 크면 아무리 스크롤해도 다 못 담으므로, 그때는 헤더를 맨 위로 붙여
+     *  본문을 최대한 보여 준다(끝을 맞추면 헤더가 화면 밖으로 밀려난다).
+     */
+    function revealAcc(head, body) {
+        var port = head.closest && head.closest('.settings-scroll');
+        if (!port) return;
+        var pr = port.getBoundingClientRect();
+        var br = body.getBoundingClientRect();
+        if (br.top >= pr.top && br.bottom <= pr.bottom) return;   // 이미 다 보인다
+        var hr = head.getBoundingClientRect();
+        if (hr.height + br.height > pr.height) {
+            port.scrollTop += (hr.top - pr.top) - 6;              // 헤더를 위로
+        } else {
+            port.scrollTop += (br.bottom - pr.bottom) + 10;       // 끝만 살짝 들인다
+        }
+    }
+
     // ─── 외부 진입점 ─────────────────────────────────────────────────────────
     function openSettingsTab() {
         ensureTab();
@@ -787,6 +1110,9 @@
         if ($('set-character')) $('set-character').addEventListener('change', onCharacterChange);
         if ($('set-prompt')) $('set-prompt').addEventListener('change', refreshPromptPreview);
         if ($('set-agentfs-add')) $('set-agentfs-add').addEventListener('click', addAgentRoot);
+        // 지도 API 를 켜고 끄면 종속 필드(검색·위치)를 즉시 흐리게/되살린다.
+        if ($('set-naver-enabled')) $('set-naver-enabled').addEventListener('change', applyNaverGate);
+        initAvatar();
 
         // 아코디언 헤더: 클릭 시 펼침/접힘(aria-expanded + body[hidden] 토글).
         var heads = document.querySelectorAll('.settings-acc-head');
@@ -796,6 +1122,8 @@
                 this.setAttribute('aria-expanded', open ? 'false' : 'true');
                 var body = $(this.dataset.acc);
                 if (body) body.hidden = open;
+                // 펼칠 때만 화면에 들인다. 접을 때 스크롤을 건드리면 보던 자리가 튄다.
+                if (!open && body) revealAcc(this, body);
             });
         }
 

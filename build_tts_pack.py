@@ -69,9 +69,12 @@ def build():
     # ⚠ 팩 폴더에는 앱 상태(jarvis_state.db — 대화 기록·세션·사용 기록)가 config.json 옆에
     #   같이 산다. rmtree 로 그냥 지우면 **대화 기록이 통째로 날아간다.** 살려 두었다가
     #   새 팩에 되돌려 놓는다.
+    #   config.json 도 마찬가지다 — 백엔드가 **여기 있는 파일**을 정본으로 읽고 쓴다
+    #   (app.py 가 __file__ 기준으로 잡는다). 지우면 API 키·사용자 정보·디스플레이 설정이
+    #   레포 루트의 낡은 사본으로 되돌아간다.
     keep = {}
     if OUT.exists():
-        for name in ("jarvis_state.db",):
+        for name in ("jarvis_state.db", "config.json"):
             f = OUT / name
             if f.exists():
                 try:
@@ -111,9 +114,13 @@ def build():
     _copytree(ROOT / "system_prompt", OUT / "system_prompt", "system_prompt")
     shutil.copy2(ROOT / "electron_poc" / "backend.py", OUT / "backend.py")
     print("  복사: backend.py")
-    if (ROOT / "config.json").exists():
+    # config.json 은 **없을 때만** 씨앗을 넣는다. 위 keep 으로 되살아났으면 그게 정본이므로
+    # 절대 덮어쓰지 않는다(덮어쓰면 그동안의 설정이 통째로 사라진다).
+    if not (OUT / "config.json").exists() and (ROOT / "config.json").exists():
         shutil.copy2(ROOT / "config.json", OUT / "config.json")
-        print("  복사: config.json")
+        print("  복사: config.json (신규)")
+    elif (OUT / "config.json").exists():
+        print("  유지: config.json (기존 설정 보존)")
 
     # 4) 버전 핀 검증 + lock 기록
     py = OUT / "python" / "Scripts" / "python.exe"
