@@ -102,7 +102,7 @@ python build_exe.py
 └───────────────────────────────────────────────────────────────┘
 ```
 
-설계서: `MIVIS_UI_요구사항설계서.md`
+설계서: `MIVIS_메인UI_요구사항설계서_v1.1.md`
 
 ### 세컨드 스크린 — 감시·제어 중심 (`main/static/second.html`)
 
@@ -127,7 +127,7 @@ python build_exe.py
 - 두 화면은 `main/static/tokens.css` 를 **함께 링크**해 색·형태 토큰을 공유한다 → `PALETTE.md`
 - 단축키: `L` 로그 · `D` 기기 · `P` 피벗 · `V` VRM · `/` 로그 검색
 
-설계서: `MIVIS_세컨드스크린_요구사항설계서.md`
+설계서: `MIVIS_메인UI_요구사항설계서_v1.1.md §1.2`
 
 > 세컨드 스크린은 2026-08-05 이전까지 PyQt5 앱(`visualize_screen/`)이었다. 지금은 Electron 창이
 > 그 자리를 대신하며 `run.py` 는 PyQt 쪽을 더 이상 기동하지 않는다. `visualize_screen/` 디렉터리는
@@ -460,6 +460,141 @@ Linux   : $XDG_DATA_HOME/MIVIS/state.db   (기본 ~/.local/share/MIVIS)
 
 ---
 
+## 외부 연동 · 무엇이 실측인가
+
+없는 값을 지어내지 않는다(설계서 P-2). 아래 표가 "지금 화면에 뜨는 숫자가 진짜인가"의 답이다.
+
+| 기능 | 상태 | 근거 |
+|------|------|------|
+| 날씨·미세먼지 | **실데이터** | Open-Meteo (API 키 불필요). 좌표는 `location_service`, 15분 캐싱 — `main/weather_client.py` |
+| 캘린더 | **실데이터** | 기존 `CalendarService` 를 `calendar_today()` 로 노출. 미연동이면 그 사실을 표시 |
+| TTS 재생 레벨 | **실데이터** | `voice.py` 가 재생 중 25ms 창 RMS 를 푸시 → 오디오 미터 + 립싱크 |
+| 웹 소리 감지·제목·음소거·볼륨 | **실동작** | `<webview>` 의 `media-started-playing` / `isCurrentlyAudible()` / `getTitle()` / `setAudioMuted()` + 페이지 내 `element.volume` — `main/static/audio_sources.js` |
+| 웹 소리 **레벨 미터** | **실측** | 페이지 안에서 `captureStream()` + `AnalyserNode` 로 RMS. 렌더러가 캡처하는 게 아니라 **그 페이지가 자기 소리를 본다** |
+| 덕킹 (FR-AUD-04) | **실동작** | 말하는 동안 웹 소리를 **음소거**. 사용자가 직접 끈 소스는 안 건드리고, 끝나면 복원 |
+| OS 알림 (FR-NTF-06) | **동작** | Electron `Notification`. 창이 비활성일 때만 |
+| 기억 그래프 | **실데이터** | 대화·belief·사용 기록에서 노드 생성 — 아래 절 |
+| iframe 안 플레이어 | 부분 | `executeJavaScript` 는 최상위 프레임에서만 돈다 → 볼륨·미터가 안 닿는다. 그때만 음소거로 물러나고 화면에도 그렇게 쓴다 |
+| Google Tasks | 없음 | `tasks` 스코프 추가 시 기존 토큰이 무효화되므로 §5.4 PKCE·safeStorage 이관과 한 판에 해야 한다 |
+
+### Google 연동 (§5.4)
+
+**캘린더와 할 일이 동의를 한 번만 받는다.** 스코프를 합쳐 `google_auth.GoogleAuth` 가
+전담하고 같은 토큰을 나눠 쓴다. 따로 인증하면 사용자가 동의 화면을 두 번 본다.
+
+| 설계서 §5.4 요구 | 구현 |
+|---|---|
+| 시스템 브라우저 + 임베디드 웹뷰 금지 | `run_local_server(open_browser=True)` → `webbrowser` 로 기본 브라우저 |
+| PKCE | `google-auth-oauthlib` 1.2+ 가 기본 적용(`autogenerate_code_verifier=True`) — 끄지 않는다 |
+| loopback | `port=0` 임시 포트 |
+| 토큰 암호화 | `secure_store`(Windows DPAPI) — `safeStorage` 가 내부적으로 쓰는 것과 같은 보호 |
+| 스코프 | `calendar.readonly` + `tasks` |
+
+**왜 `safeStorage` 가 아니라 DPAPI 인가.** 토큰을 읽고 쓰는 쪽은 Python 인데 `safeStorage` 는
+Electron(JS) API 다. 매번 IPC 로 왕복시키면 백엔드가 렌더러에 의존하게 되고 백엔드 단독
+실행에서는 아예 못 쓴다. `safeStorage` 가 Windows 에서 실제로 하는 일이 DPAPI 이므로 같은
+보호를 Python 에서 직접 부른다(`ctypes` 만 사용, 추가 의존성 없음).
+
+> 한계를 분명히: DPAPI 는 **같은 사용자로 로그인한 프로세스**라면 복호화할 수 있다
+> (`safeStorage` 도 마찬가지다). 막는 것은 "디스크에 평문으로 남아 백업·동기화·실수로
+> 새어 나가는 것" 이다.
+
+**부팅 중에 로그인 창을 띄우지 않는다.** 예전 캘린더 코드는 토큰이 없으면 초기화 도중
+곧바로 브라우저를 열었다 — 상주 앱이 시작하자마자 그러면 놀랍고, 그 사이 초기화가 멈춘다.
+지금은 저장된 토큰이 있을 때만 조용히 붙고, 실제 로그인은 사용자가 **'연결' 을 눌렀을 때만**
+별도 스레드에서 일어난다.
+
+**동의 화면(OAuth consent screen)도 설정해야 한다.** 클라이언트가 살아 있어도 여기서 막히면
+`403 access_denied` 가 뜨고, 이번에도 **리다이렉트가 오지 않아** 앱에서는 '시간 초과' 로만 보인다.
+
+| 게시 상태 | 되는가 | 주의 |
+|---|---|---|
+| 테스트 + 테스트 사용자에 내 계정 있음 | ✔ | **refresh token 이 7일 후 만료** → 매주 재로그인 |
+| 테스트 + 테스트 사용자에 없음 | ✘ | `403 access_denied` |
+| 프로덕션(미검증) | ✔ | 미검증 경고 화면이 한 번 뜨지만 본인 계정은 사용 가능. **7일 만료 없음** |
+
+Calendar·Tasks 는 민감한 스코프라 프로덕션 검증을 정식으로 받으려면 심사가 필요하다. 개인용
+이라면 검증 없이 프로덕션으로 게시하는 쪽이 7일 만료를 피할 수 있어 낫다.
+프로젝트에서 **Google Calendar API** 와 **Google Tasks API** 를 사용 설정하는 것도 잊지 말 것.
+
+**클라이언트가 죽었으면 브라우저를 열기 전에 잡는다.** Google Cloud 콘솔에서 OAuth
+클라이언트를 지우면 그 `credentials.json` 으로는 동의 화면 대신 `401 deleted_client` 페이지가
+뜨고 **리다이렉트가 오지 않는다** — loopback 서버는 타임아웃까지 몇 분을 조용히 기다리고
+사용자는 앱이 멈춘 줄 안다. 그래서 로그인 전에 토큰 엔드포인트를 잘못된 refresh_token 으로
+한 번 두드려 구분한다:
+
+| 응답 | 뜻 |
+|---|---|
+| `400 invalid_grant` | 토큰만 틀림 = **클라이언트는 정상** → 로그인 진행 |
+| `401 deleted_client` / `invalid_client` | 클라이언트가 삭제·비활성 → 브라우저를 열지 않고 즉시 사유 표시 |
+| 네트워크 오류 | 판단 보류 — 막지 않는다(오프라인이라고 로그인을 못 하게 하면 안 된다) |
+
+실측 0.4초 안에 판정된다. 상태에 `project` 와 `client_id` 끝자리를 실어 **어느 클라이언트가
+문제인지** 콘솔에서 바로 대조할 수 있게 했다.
+
+**`credentials.json` 은 `%APPDATA%\MIVIS\` 에 둔다.** 고품질 음성 팩이 설치돼 있으면
+백엔드가 팩 안에서 돌고 그 폴더에는 `config.json` 사본만 있다. 게다가 팩 폴더는 재빌드 때
+통째로 지워진다. 상태 폴더에 두면 두 문제가 다 없고 배포본에도 안 섞인다.
+(찾는 순서: 절대경로 → 상태 폴더 → `config.json` 옆 → exe/레포 루트)
+
+### 오디오 패널이 소스별로 아는 것 (§3.12)
+
+"Electron 에서 재생되는 **모든 소리**가 대상" 이라는 설계 문구를 문자 그대로 지킨다.
+소스마다 알 수 있는 게 다르므로 **아는 것만** 보여 준다.
+
+| | 재생 여부 | 제목 | 음소거 | 볼륨 | 레벨(파형) |
+|---|---|---|---|---|---|
+| TTS 음성 | ✔ | — | — | — | **✔** Python 이 RMS 푸시 |
+| 웹뷰 탭 (YouTube 등) | ✔ | ✔ | ✔ | ✔ 드래그 | **✔** 페이지 내 AnalyserNode |
+
+**"렌더러가 캡처할 수 없다" 는 벽이 아니었다.** 캡처하려 하지 말고 **페이지 안에서 코드를
+돌리면** 된다 — 그 페이지가 자기 소리를 보는 것이라 크로스 오리진 제약이 없다.
+볼륨(`element.volume`)도, 파형(`captureStream()` + `AnalyserNode`)도 같은 원리다.
+
+`createMediaElementSource` 는 쓰지 않는다. 그건 요소 출력을 AudioContext 로 **재라우팅**해서
+컨텍스트가 죽으면 소리가 아예 끊기고 되돌릴 수도 없다. `captureStream()` 은 **병렬 탭**이라
+원래 출력 경로를 건드리지 않는다(실측: 미터가 도는 동안 `isCurrentlyAudible()` 계속 true).
+
+### 립싱크가 진짜인 이유 (FR-STG-04)
+
+렌더러는 TTS 오디오를 **캡처할 수 없다** — Python 프로세스의 mixer 가 재생하기 때문이다.
+그래서 반대로 **Python 이 밀어 준다**: 재생 직전 프래그먼트(numpy 배열)에서 25ms 창 RMS
+엔벨로프를 만들고, `pygame.mixer.music.get_pos()` 로 재생 위치를 **시간(ms) 기준** 인덱싱해
+40ms 쓰로틀로 보낸다. 렌더러는 `window.mivisAudioLevel(v)` 로 받아 미터와 `setMouth()` 에 쓴다.
+
+- 샘플 수가 아니라 시간으로 인덱싱한다 — `frag_sr` 이 mixer 주파수와 다르면 입이 어긋난다.
+- 레벨이 들어오는 동안은 `body.speaking` 게이트보다 **우선**한다. 그 플래그는 chat.js 타자기가
+  좌우해서 정작 음성이 나가는 구간엔 이미 false 다(가장 놓치기 쉬운 실패 모드).
+- 소스가 끊기면 300ms 뒤 입이 스스로 닫힌다. 안 그러면 마지막 값에서 얼어붙는다.
+- `VoiceSynthesis` 생성 지점이 **두 곳**(부팅·`reload_config`)이라 콜백을 양쪽에 꽂는다.
+  한쪽을 빠뜨리면 "설정을 한 번 저장하면 립싱크가 조용히 죽는" 버그가 된다.
+
+## 기억 그래프 (§3.5)
+
+대화 패널의 **지식 탭**에 3D 그래프로 뜬다. 노드 유형 5종(대화·개념·프로젝트·문서·인물),
+크기는 연결 수 비례. **데이터는 이미 쌓여 있는 상태 DB 에서 만든다** — 별도 서버가 필요 없다.
+
+| 노드 | 출처 |
+|------|------|
+| 대화 | `conversations` |
+| 개념 | `session_state` 의 `beliefs:<cid>` / `desires:<cid>` |
+| 프로젝트·문서 | `usage_items` (frecency 사용 기록) |
+| 인물 | `main/static/characters/<이름>/` + 사용자 |
+
+관계는 참여 · 언급 · **함께 나옴**(같은 대화에 등장) · 관련 · 포함 · 작업이다. "함께 나옴" 이
+없으면 개념이 대화에만 매달린 별 모양이 되어 기억이 어떻게 이어지는지 안 보인다.
+3D 좌표는 FR-KG-03 대로 **force layout** 으로 렌더러가 잡는다(임베딩을 쓰지 않는다).
+
+**Neo4j 로 바꾸려면** `config.json` 의 `memory_graph.neo4j.uri` 만 채우면 된다. 연결되면
+그쪽이 정본이 되고, 실패하면 로컬 기억으로 되돌아가면서 **그 사실을 화면에 표시한다**
+(조용히 폴백하면 어느 데이터를 보고 있는지 알 수 없다).
+
+```json
+"memory_graph": { "neo4j": { "uri": "bolt://localhost:7687", "user": "neo4j", "password": "…" } }
+```
+
+구현: `main/memory_graph.py`(공급자) · `main/static/memory_graph.js`(투영·상호작용).
+
 ## Live2D (선택 기능)
 
 메인 UI 무대에 Live2D 아바타를 띄울 수 있다. **없어도 앱은 정상 동작한다** — 그 경우
@@ -519,7 +654,7 @@ cp -r visualize_screen/models/live2d/huohuo main/static/live2d/
 |---|---|
 | FR-STG-01 렌더링 | pixi-live2d-display(Cubism 4/5), 무대 캔버스 |
 | FR-STG-02 시선 추적 | 마우스 위치 → `model.focus()` |
-| FR-STG-04 립싱크 | 발화 중 `ParamMouthOpenY` 근사 구동. TTS 는 Python 이 재생해 렌더러에 PCM 이 없다 — RMS 소스가 생기면 `MivisLive2D.setMouth(0~1)` 로 교체 |
+| FR-STG-04 립싱크 | **실측 RMS 구동.** 렌더러는 PCM 을 캡처할 수 없어(Python 이 재생) 반대로 `voice.py` 가 25ms 창 RMS 를 밀어 준다 → `MivisLive2D.setMouth(0~1)`. pygame 이 없는 폴백 경로에서만 기존 난수 근사 |
 | FR-STG-05 아이들 | 모델의 motion3 를 Idle 그룹으로 등록 + 눈깜빡임 파라미터 자동 주입 |
 | FR-STG-06 상태 | `body[data-state]` 관찰 (chat.js·shell.js 무수정) |
 
