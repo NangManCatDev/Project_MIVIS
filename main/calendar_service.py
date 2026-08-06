@@ -31,6 +31,9 @@ class CalendarService:
         self.update_interval = update_interval_minutes * 60  # 초 단위로 변환
         self.events_cache: List[Dict[str, Any]] = []
         self.last_update: Optional[datetime] = None
+        # 마지막 조회 실패 사유(사람이 읽는 문장). None 이면 정상.
+        # 빈 캐시만으로는 '일정이 없다' 와 '못 읽었다' 를 구분할 수 없어서 따로 든다.
+        self.last_error: Optional[str] = None
         self.update_thread: Optional[threading.Thread] = None
         self.running = False
         self.lock = threading.Lock()
@@ -82,9 +85,22 @@ class CalendarService:
                 self.events_cache = events
                 self.last_update = datetime.now()
             logger.info(f"일정 업데이트 완료: {len(events)}개")
-            return True
+            # 클라이언트가 예외를 삼키고 []를 돌려주므로 여기 except 로는 못 잡는다.
+            # 사유는 클라이언트가 들고 있다 — 그대로 물려받는다.
+            self.last_error = getattr(self.client, "last_error", None)
+            return self.last_error is None
         except Exception as e:
             logger.error(f"일정 업데이트 실패: {e}")
+            # ⚠ 사유를 버리면 안 된다. 여기서 삼키면 캐시가 빈 채로 남고, 화면과 LLM 은
+            #   그걸 "일정이 없다" 로 읽는다 — 실제로 Calendar API 가 꺼져 있는데도
+            #   "가장 가까운 예정 일정은 현재 없습니다" 라고 답하고 있었다.
+            try:
+                from .tasks_client import explain_api_error
+                self.last_error = explain_api_error(
+                    e, api_label="Google Calendar API", scope_hint="calendar",
+                    fallback="일정을 가져오지 못했습니다")
+            except Exception:
+                self.last_error = "일정을 가져오지 못했습니다"
             return False
     
     def get_events(self, time_min: Optional[datetime] = None,

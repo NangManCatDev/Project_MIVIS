@@ -25,6 +25,8 @@ class GoogleCalendarClient:
         self.credentials_file = Path(credentials_file)
         self.token_file = Path(token_file)
         self.service = None
+        # 마지막 조회 실패 사유(사람이 읽는 문장). None 이면 정상.
+        self.last_error = None
         self.auth = auth
     
     def initialize(self) -> bool:
@@ -140,12 +142,23 @@ class GoogleCalendarClient:
             events = events_result.get('items', [])
             logger.info(f"캘린더 이벤트 {len(events)}개 조회 완료 (전체)")
             
+            self.last_error = None
             return events
-            
+
         except Exception as e:
             logger.error(f"캘린더 이벤트 조회 실패: {e}")
+            # ⚠ 빈 리스트로 삼키면 위층은 '일정이 없다' 와 구분할 수 없다. 사유를 남긴다 —
+            #   실제로 Calendar API 가 프로젝트에서 꺼져 있었는데(403 accessNotConfigured)
+            #   화면도 LLM 도 "일정이 없습니다" 라고 답하고 있었다.
+            try:
+                from .tasks_client import explain_api_error
+                self.last_error = explain_api_error(
+                    e, api_label="Google Calendar API", scope_hint="calendar",
+                    fallback="일정을 가져오지 못했습니다")
+            except Exception:
+                self.last_error = "일정을 가져오지 못했습니다"
             return []
-    
+
     def format_event(self, event: Dict[str, Any]) -> str:
         """
         이벤트를 자연어 형태로 포맷팅

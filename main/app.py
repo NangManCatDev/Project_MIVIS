@@ -913,6 +913,16 @@ class MivisApp:
             self.logger.error(f"캘린더 서비스 초기화 오류: {e}")
             self.calendar_service = None
     
+    def _calendar_block_reason(self) -> Optional[str]:
+        """캘린더를 못 읽고 있으면 그 사유. 정상이면 None.
+
+        ⚠ 빈 목록을 그대로 넘기면 LLM 이 "일정이 없습니다" 라고 단정한다. 실제로
+        Calendar API 가 프로젝트에서 꺼져 있었는데(403 accessNotConfigured) 화면도
+        LLM 도 '일정 없음' 이라고 답하고 있었다 — 사용자는 API 문제를 영영 모른다.
+        """
+        svc = getattr(self, "calendar_service", None)
+        return getattr(svc, "last_error", None) if svc else None
+
     def _register_calendar_functions(self):
         """캘린더 조회 함수를 LLM에 등록"""
         if not self.calendar_service or not self.llm_client:
@@ -921,18 +931,27 @@ class MivisApp:
         # 오늘 일정 조회 함수
         def get_today_events() -> str:
             """오늘의 일정을 조회합니다."""
+            _why = self._calendar_block_reason()
+            if _why:
+                return "캘린더를 조회할 수 없습니다: " + _why
             events = self.calendar_service.get_today_events()
             return self.calendar_service.format_events_for_llm(events)
         
         # 이번 주 일정 조회 함수
         def get_week_events() -> str:
             """이번 주의 일정을 조회합니다."""
+            _why = self._calendar_block_reason()
+            if _why:
+                return "캘린더를 조회할 수 없습니다: " + _why
             events = self.calendar_service.get_week_events()
             return self.calendar_service.format_events_for_llm(events)
         
         # 이번 달 일정 조회 함수
         def get_month_events() -> str:
             """이번 달의 일정을 조회합니다."""
+            _why = self._calendar_block_reason()
+            if _why:
+                return "캘린더를 조회할 수 없습니다: " + _why
             events = self.calendar_service.get_month_events()
             return self.calendar_service.format_events_for_llm(events)
         
@@ -945,6 +964,9 @@ class MivisApp:
                 end_date: 종료 날짜 (YYYY-MM-DD 형식)
             """
             from datetime import datetime
+            _why = self._calendar_block_reason()
+            if _why:
+                return "캘린더를 조회할 수 없습니다: " + _why
             try:
                 time_min = datetime.strptime(start_date, "%Y-%m-%d")
                 time_max = datetime.strptime(end_date, "%Y-%m-%d")
@@ -1969,6 +1991,12 @@ class MivisApp:
             return {"ok": True, "connected": False, "today": [], "upcoming": [],
                     "reason": "캘린더가 연결되지 않았습니다"}
         try:
+            # 못 읽고 있는 중이면 빈 목록 대신 사유를 올린다 — 위젯이 "오늘 일정이
+            # 없습니다" 라고 쓰면 사용자는 API 가 꺼진 걸 영영 모른다(P-2).
+            why = getattr(svc, "last_error", None)
+            if why:
+                return {"ok": False, "connected": True, "today": [], "upcoming": [],
+                        "reason": why}
             today = [self._event_brief(e) for e in (svc.get_today_events() or [])]
             upcoming = [self._event_brief(e) for e in (svc.get_upcoming_events(3) or [])]
             return {"ok": True, "connected": True, "today": today, "upcoming": upcoming}
@@ -2154,11 +2182,25 @@ class MivisApp:
         if len(free) > self._USER_PROFILE_MAX_CHARS:
             free = free[:self._USER_PROFILE_MAX_CHARS].rstrip() + " …(이하 생략)"
 
+        # 집·회사는 location 섹션에 있지만 성격은 이름·직업과 같다 — '항상 참인 사실'.
+        # 이게 없으면 AI 가 "집이 어디냐" 에 답하지 못한다. 실제로 설정에 집 주소를
+        # 넣어 뒀는데도 "선생님의 집 주소를 알고 있지 않습니다" 라고 답했다.
+        # (교통 도구는 destination 만 받을 뿐, 그 장소가 어디인지는 알려 주지 않는다.)
+        loc = self.config.get("location") or {}
+        if not isinstance(loc, dict):
+            loc = {}
+        home = str(loc.get("home_location") or "").strip()[:self._USER_FIELD_MAX_CHARS]
+        work = str(loc.get("work_location") or "").strip()[:self._USER_FIELD_MAX_CHARS]
+
         lines = []
         if name:
             lines.append("- 이름: " + name)
         if job:
             lines.append("- 하는 일: " + job)
+        if home:
+            lines.append("- 집: " + home)
+        if work:
+            lines.append("- 회사: " + work)
         if not lines and not free:
             # ⚠ 반드시 빈 문자열. 호출부의 `or None` 이 '전 블록이 비었음'을 이걸로 판정해
             #   suffix 자체를 생략한다. 머리말만 든 문자열을 돌려주면 매 턴 빈 껍데기가 간다.

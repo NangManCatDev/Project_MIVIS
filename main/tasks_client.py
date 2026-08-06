@@ -193,11 +193,15 @@ class TasksClient:
             return {"ok": False, "reason": "구글에 추가하지 못했습니다"}
 
 
-def explain_api_error(e) -> str:
-    """구글 API 오류를 **다음에 할 일**로 바꾼다.
+def explain_api_error(e, api_label: str = "Google Tasks API",
+                      scope_hint: str = "tasks",
+                      fallback: str = "할 일을 가져오지 못했습니다") -> str:
+    """구글 API 오류를 **다음에 할 일**로 바꾼다. 캘린더도 같이 쓴다.
 
     가장 흔한 것이 'API 를 프로젝트에서 켜지 않음' 인데, 그대로 두면 화면에는 그냥
-    목록이 비어 보인다 — 사용자는 할 일이 없는 줄 안다. 사유와 해결 위치를 그대로 보여 준다.
+    목록이 비어 보인다 — 사용자는 일정/할 일이 없는 줄 안다. 사유와 해결 위치를 그대로 준다.
+    (실제로 캘린더가 이 상태였다: 403 accessNotConfigured 인데 화면·LLM 모두
+     "일정이 없습니다" 라고 답하고 있었다.)
     """
     msg = str(e)
     if "accessNotConfigured" in msg or "has not been used in project" in msg:
@@ -205,13 +209,13 @@ def explain_api_error(e) -> str:
         m = re.search(r"project[ =](\d+)", msg)
         if m:
             proj = m.group(1)
-        return ("Google Tasks API 가 이 프로젝트에서 꺼져 있습니다"
+        return (api_label + " 가 이 프로젝트에서 꺼져 있습니다"
                 + (" (project " + proj + ")" if proj else "")
-                + " — 콘솔에서 'Google Tasks API' 를 사용 설정한 뒤 새로고침하세요")
+                + " — 콘솔에서 '" + api_label + "' 를 사용 설정한 뒤 새로고침하세요")
     if "insufficient" in msg.lower() or "insufficientPermissions" in msg:
-        return "권한이 부족합니다 — 다시 연결해 tasks 권한에 동의해 주세요"
+        return "권한이 부족합니다 — 다시 연결해 " + scope_hint + " 권한에 동의해 주세요"
     if "invalid_grant" in msg or "Token has been expired" in msg:
         return "로그인이 만료되었습니다 — 다시 연결해 주세요"
     if "quota" in msg.lower():
         return "구글 API 할당량을 초과했습니다 — 잠시 후 다시 시도하세요"
-    return "할 일을 가져오지 못했습니다"
+    return fallback
