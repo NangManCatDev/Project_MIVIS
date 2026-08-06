@@ -18,14 +18,16 @@ class CalendarService:
     
     def __init__(self, credentials_file: str = "credentials.json", 
                  token_file: str = "token.json",
-                 update_interval_minutes: int = 5):
+                 update_interval_minutes: int = 5,
+                 auth=None):
         """
         Args:
             credentials_file: 구글 OAuth 인증 정보 파일 경로
             token_file: 저장된 토큰 파일 경로
             update_interval_minutes: 자동 업데이트 주기 (분)
+            auth: 공용 GoogleAuth — 할 일과 **같은 동의**를 나눠 쓴다(§5.4)
         """
-        self.client = GoogleCalendarClient(credentials_file, token_file)
+        self.client = GoogleCalendarClient(credentials_file, token_file, auth=auth)
         self.update_interval = update_interval_minutes * 60  # 초 단위로 변환
         self.events_cache: List[Dict[str, Any]] = []
         self.last_update: Optional[datetime] = None

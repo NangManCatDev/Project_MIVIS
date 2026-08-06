@@ -311,7 +311,7 @@ class UsageTracker:
             logger.debug("usage clear 실패: %s", e)
 
     # ── LLM 컨텍스트 ────────────────────────────────────────────────────────
-    def summary_for_llm(self, projects: int = 3, files: int = 3) -> str:
+    def summary_for_llm(self, projects: int = 3, files: int = 3, who: str = "선생님") -> str:
         """다음 턴 system_suffix 에 붙일 '요즘 작업' 블록.
 
         이게 이 모듈을 백엔드로 옮긴 가장 큰 이유다 — 화면에만 있으면 AI 는 모른다.
@@ -327,7 +327,7 @@ class UsageTracker:
                 lines.append("- 최근 작업 폴더: " + ", ".join(p["name"] for p in ps))
             if fs:
                 lines.append("- 자주 여는 항목: " + ", ".join(f["name"] for f in fs))
-            return ("\n\n[선생님의 최근 작업 맥락]\n" + "\n".join(lines) +
+            return ("\n\n[" + (who or "선생님") + "의 최근 작업 맥락]\n" + "\n".join(lines) +
                     "\n(참고용입니다. 묻지 않으면 먼저 나열하지 마세요. 경로가 필요하면 물어보세요.)")
         except Exception:
             return ""

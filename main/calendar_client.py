@@ -14,68 +14,42 @@ logger = logging.getLogger(__name__)
 class GoogleCalendarClient:
     """구글 캘린더 API 클라이언트"""
     
-    def __init__(self, credentials_file: str = "credentials.json", token_file: str = "token.json"):
+    def __init__(self, credentials_file: str = "credentials.json", token_file: str = "token.json",
+                 auth=None):
         """
         Args:
             credentials_file: 구글 OAuth 인증 정보 파일 경로
-            token_file: 저장된 토큰 파일 경로
+            token_file: 옛 평문 토큰 경로(있으면 암호화해 이전만 하고 더는 쓰지 않는다)
+            auth: 공용 GoogleAuth. 캘린더와 할 일이 **같은 동의**를 나눠 쓰기 위해 주입한다.
         """
         self.credentials_file = Path(credentials_file)
         self.token_file = Path(token_file)
         self.service = None
-        self._scopes = ['https://www.googleapis.com/auth/calendar.readonly']
+        self.auth = auth
     
     def initialize(self) -> bool:
-        """구글 캘린더 클라이언트 초기화"""
+        """구글 캘린더 클라이언트 초기화.
+
+        인증은 **google_auth.GoogleAuth 가 전담**한다(§5.4). 캘린더와 할 일이 스코프를 합쳐
+        한 번만 동의를 받고 같은 토큰(DPAPI 암호화)을 나눠 쓴다.
+
+        ⚠ 여기서 **브라우저를 열지 않는다.** 예전 코드는 토큰이 없으면 부팅 중에 곧바로
+        run_local_server 로 로그인 창을 띄웠다 — 상주 앱이 시작하자마자 브라우저를 여는 것은
+        놀랍고, 그 사이 초기화가 멈춘다. 저장된 토큰이 있을 때만 붙고, 없으면 조용히
+        False 를 돌려준다. 실제 로그인은 사용자가 화면에서 '연결' 을 눌렀을 때만 일어난다.
+        """
         try:
-            from google.auth.transport.requests import Request
-            from google.oauth2.credentials import Credentials
-            from google_auth_oauthlib.flow import InstalledAppFlow
             from googleapiclient.discovery import build
-            from googleapiclient.errors import HttpError
-            
-            creds = None
-            
-            # 저장된 토큰이 있는지 확인
-            if self.token_file.exists():
-                try:
-                    creds = Credentials.from_authorized_user_file(str(self.token_file), self._scopes)
-                except Exception as e:
-                    logger.warning(f"저장된 토큰 로드 실패: {e}")
-            
-            # 토큰이 없거나 유효하지 않으면 새로 인증
-            if not creds or not creds.valid:
-                if creds and creds.expired and creds.refresh_token:
-                    # 토큰 갱신 시도
-                    try:
-                        creds.refresh(Request())
-                        logger.info("토큰 갱신 완료")
-                    except Exception as e:
-                        logger.warning(f"토큰 갱신 실패: {e}")
-                        creds = None
-                
-                if not creds:
-                    # 새로 인증
-                    if not self.credentials_file.exists():
-                        logger.error(f"인증 정보 파일을 찾을 수 없습니다: {self.credentials_file}")
-                        logger.error("Google Cloud Console에서 OAuth 2.0 클라이언트 ID를 다운로드하여 credentials.json으로 저장하세요.")
-                        return False
-                    
-                    flow = InstalledAppFlow.from_client_secrets_file(
-                        str(self.credentials_file), self._scopes)
-                    creds = flow.run_local_server(port=0)
-                    logger.info("OAuth 인증 완료")
-                
-                # 토큰 저장
-                with open(self.token_file, 'w') as token:
-                    token.write(creds.to_json())
-                logger.info(f"토큰 저장 완료: {self.token_file}")
-            
-            # 서비스 빌드
-            self.service = build('calendar', 'v3', credentials=creds)
+
+            creds = self._auth().credentials(interactive=False)
+            if not creds:
+                logger.info("Google 계정이 아직 연결되지 않았습니다 — 캘린더는 대기 상태입니다")
+                return False
+
+            self.service = build('calendar', 'v3', credentials=creds, cache_discovery=False)
             logger.info("구글 캘린더 API 클라이언트 초기화 완료")
             return True
-            
+
         except ImportError as e:
             logger.error(f"구글 API 라이브러리가 설치되지 않았습니다: {e}")
             logger.error("pip install google-auth google-auth-oauthlib google-auth-httplib2 google-api-python-client")
@@ -83,7 +57,15 @@ class GoogleCalendarClient:
         except Exception as e:
             logger.error(f"구글 캘린더 클라이언트 초기화 실패: {e}")
             return False
-    
+
+    def _auth(self):
+        """공용 인증 객체. app.py 가 만들어 넘겨 줬으면 그것을 쓰고, 아니면 직접 만든다
+        (백엔드 단독 실행·테스트 대비)."""
+        if self.auth is None:
+            from .google_auth import GoogleAuth
+            self.auth = GoogleAuth(str(self.credentials_file), str(self.token_file))
+        return self.auth
+
     def get_events(self, time_min: Optional[datetime] = None, 
                    time_max: Optional[datetime] = None,
                    max_results: int = 100) -> List[Dict[str, Any]]:
