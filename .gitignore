@@ -160,3 +160,6 @@ electron_poc/_shots/
 
 # Cygwin/MSYS 크래시 덤프
 *.stackdump
+
+# VS Code Counter 리포트 출력
+.VSCodeCounter/
