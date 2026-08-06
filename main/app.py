@@ -3026,7 +3026,14 @@ class MivisApp:
                 # 초기화 성공 여부는 _initialize_llm 내부에서 로깅됨
                 if self.llm_client:
                     if self.gui:
-                        self.gui.add_mivis_message(f"설정이 저장되었고 LLM이 재연결되었습니다. (프롬프트: {prompt_name})")
+                        # ⚠ 프롬프트 파일 이름을 그대로 찍으면 거짓말이 된다 — 캐릭터
+                        #   인라인 본문(llm.system_prompt_text)이 있으면 그게 항상 이기고
+                        #   이 이름은 쓰이지 않는다(_initialize_llm 의 분기).
+                        #   "(프롬프트: bdi_template)" 을 보고 콤보가 먹은 줄 알게 된다.
+                        _inline = bool((self.config.get("llm", {}) or {}).get("system_prompt_text"))
+                        _which = "캐릭터 본문" if _inline else f"프롬프트 파일: {prompt_name}"
+                        self.gui.add_mivis_message(
+                            f"설정이 저장되었고 LLM이 재연결되었습니다. ({_which})")
                 else:
                     if self.gui:
                         self.gui.add_mivis_message("설정이 저장되었지만 LLM 연결에 실패했습니다.")

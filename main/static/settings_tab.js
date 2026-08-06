@@ -180,6 +180,7 @@
             fillAgentFs(_fullConfig);
             fillUserProfile(_fullConfig);
             applyNaverGate();
+            applyPromptGate();
             if (_statusAfterLoad) { setStatus(_statusAfterLoad.msg, _statusAfterLoad.kind); _statusAfterLoad = null; }
             else setStatus('', '');
             _gotConfig = true;
@@ -574,6 +575,22 @@
      *  위치 5필드가 백엔드에서 아예 초기화되지 않는다(_initialize_transport 조기 return).
      *  화면에서는 독립 스위치처럼 보여서 "켰는데 왜 안 되지" 가 된다. 종속을 눈에 보이게.
      */
+    /** 캐릭터 인라인 본문이 있으면 '프롬프트(파일)' 콤보는 **아무 효과가 없다**.
+     *  백엔드가 system_prompt_text 를 먼저 보고 있으면 파일 로드를 건너뛴다.
+     *  그런데 화면에서는 고를 수 있게 열려 있어서 "골랐는데 왜 안 바뀌지" 가 된다.
+     *  종속을 눈에 보이게 한다(naver 게이트와 같은 방식). */
+    function applyPromptGate() {
+        var body = $('set-char-systemprompt');
+        var sel = $('set-prompt');
+        if (!sel) return;
+        var inline = !!(body && (body.value || '').trim());
+        sel.disabled = inline;
+        var row = sel.closest ? sel.closest('.settings-field') : null;
+        if (row) row.classList.toggle('gsv-disabled', inline);
+        var hint = $('hint-prompt-gate');
+        if (hint) hint.hidden = !inline;
+    }
+
     function applyNaverGate() {
         var on = _checked('set-naver-enabled');
         ['set-search-enabled', 'set-search-id', 'set-search-secret',
@@ -761,6 +778,7 @@
         if ($('set-tts-prompt')) {
             $('set-tts-prompt').value = preset.ttsSystemPrompt || '';
         }
+        applyPromptGate();
         // 저장 시 '바뀐 것만 preset.json 에 쓰기' 위해 디스크 기준값을 기록.
         _charBaseline = {
             name: preset.name,
@@ -1112,6 +1130,8 @@
         if ($('set-agentfs-add')) $('set-agentfs-add').addEventListener('click', addAgentRoot);
         // 지도 API 를 켜고 끄면 종속 필드(검색·위치)를 즉시 흐리게/되살린다.
         if ($('set-naver-enabled')) $('set-naver-enabled').addEventListener('change', applyNaverGate);
+        // 본문을 지우거나 채우면 프롬프트 콤보의 유효/무효가 즉시 바뀐다.
+        if ($('set-char-systemprompt')) $('set-char-systemprompt').addEventListener('input', applyPromptGate);
         initAvatar();
 
         // 아코디언 헤더: 클릭 시 펼침/접힘(aria-expanded + body[hidden] 토글).
