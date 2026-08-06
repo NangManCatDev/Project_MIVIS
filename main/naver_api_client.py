@@ -17,12 +17,34 @@ logger = logging.getLogger(__name__)
 class NaverAPIClient:
     """네이버 지도 API 클라이언트"""
     
-    # API 엔드포인트
-    GEOCODING_URL = "https://naveropenapi.apigw.ntruss.com/map-geocode/v2/geocode"
-    LOCAL_SEARCH_URL = "https://openapi.naver.com/v1/search/local.json"
-    DIRECTIONS_DRIVING_URL = "https://naveropenapi.apigw.ntruss.com/map-direction/v1/driving"
-    DIRECTIONS_WALKING_URL = "https://naveropenapi.apigw.ntruss.com/map-direction/v1/walking"
-    DIRECTIONS_TRANSIT_URL = "https://naveropenapi.apigw.ntruss.com/map-direction/v1/transit"
+    # ── API 엔드포인트 ──────────────────────────────────────────────────────
+    #
+    # 호스트가 naveropenapi → maps 로 바뀌었다. 네이버가 지도 API 를 **신규 Maps 콘솔**
+    # 세대(ncpKeyId)로 옮기면서 옛 호스트는 구독이 있는 키만 받는다. 지금 키로 실측하면
+    # 옛 호스트는 전부 401 errorCode 210 "A subscription to the API is required" 이고,
+    # 새 호스트는 **같은 헤더 그대로** 200 이다(2026-08-07 실측).
+    #   naveropenapi.apigw.ntruss.com/map-geocode/v2/geocode  → 401 210
+    #   maps.apigw.ntruss.com/map-geocode/v2/geocode          → 200 status=OK
+    # 헤더(X-NCP-APIGW-API-KEY-ID / -KEY)는 그대로다 — 바뀐 건 호스트뿐이다.
+    # 지도 JS(chat.js)는 이미 신규 세대(oapi.map.naver.com + ncpKeyId)를 쓰고 있었고,
+    # 이 REST 클라이언트만 남아 있었다.
+    MAPS_HOST = "https://maps.apigw.ntruss.com"
+
+    GEOCODING_URL = MAPS_HOST + "/map-geocode/v2/geocode"
+    REVERSE_GEOCODING_URL = MAPS_HOST + "/map-reversegeocode/v2/gc"   # 실측 200(현재 미사용)
+    LOCAL_SEARCH_URL = "https://openapi.naver.com/v1/search/local.json"   # 개발자센터(별도 제품)
+    DIRECTIONS_DRIVING_URL = MAPS_HOST + "/map-direction/v1/driving"
+    # 경로 탐색 옵션. **응답의 route 키가 이 값과 같은 이름으로 온다**
+    # (trafast → route.trafast / traoptimal → route.traoptimal / tracomfort → …).
+    # 요청과 응답에 다른 이름을 적어 두면 KeyError 가 난다 — 실제로 그랬다.
+    DRIVING_OPTION = "trafast"        # 최단 시간
+
+    # ⚠ 도보·대중교통은 **네이버가 제공하지 않는다.** 아래 URL 은 예전부터 존재한 적이 없고
+    #   호스트를 옮겨도 404 다(실측: walking 404, transit 404 errorCode 300 "URL not found").
+    #   Directions 는 자동차 경로만 있다. 상수를 지우지 않고 남겨 두는 이유는 호출부가
+    #   참조하고 있어서다 — 대신 호출부가 요청을 보내기 전에 미지원으로 끊는다.
+    DIRECTIONS_WALKING_URL = MAPS_HOST + "/map-direction/v1/walking"   # 존재하지 않음(404)
+    DIRECTIONS_TRANSIT_URL = MAPS_HOST + "/map-direction/v1/transit"   # 존재하지 않음(404)
     
     def __init__(self, client_id: str, client_secret: str, 
                  search_client_id: Optional[str] = None, 
@@ -274,28 +296,43 @@ class NaverAPIClient:
         params = {
             "start": f"{start.lng},{start.lat}",
             "goal": f"{end.lng},{end.lat}",
-            "option": "trafast"  # 최단 시간
+            "option": self.DRIVING_OPTION
         }
-        
+
         if departure_time:
             params["departure_time"] = departure_time.strftime("%Y%m%d%H%M")
-        
+
         data = self._make_request(self.DIRECTIONS_DRIVING_URL, params, {})
-        
-        if not data or "route" not in data or not data["route"]["traoptimal"]:
+
+        # ⚠ 응답의 route 키는 **요청한 option 과 같은 이름**이다(trafast → route.trafast).
+        #   예전엔 trafast 로 요청하고 traoptimal 로 읽어 KeyError 가 났다. 옛 호스트가
+        #   401 을 주던 동안은 여기까지 오지 않아 드러나지 않던 버그다.
+        #   두 곳에 따로 적지 말 것 — DRIVING_OPTION 하나에서 파생시킨다.
+        routes = (data or {}).get("route", {}).get(self.DRIVING_OPTION) if data else None
+        if not routes:
             return None
-        
-        route = data["route"]["traoptimal"][0]
+
+        route = routes[0]
         summary = route["summary"]
         
         distance = summary.get("distance", 0)
         duration = summary.get("duration", 0)
         
-        # 경로 단계 추출
+        # 경로 단계 추출 — DTO 주석대로 "단계별 **설명**" 이다.
+        #
+        # 예전엔 path 를 2중으로 돌며 좌표를 문자열로 넣었는데 두 가지가 틀렸다.
+        #   ① path 는 leg 의 배열이 아니라 [lng, lat] 쌍이 **평평하게** 늘어선 배열이다
+        #      (실측 935개). 그래서 안쪽 루프의 step 이 float 이 되어 step[0] 에서 죽었다.
+        #      옛 호스트가 401 을 주던 동안은 여기까지 오지 않아 드러나지 않았다.
+        #   ② 설령 돌았어도 좌표 10쌍은 사람에게도 LLM 에게도 쓸모가 없다.
+        # 응답의 guide 가 사람이 읽는 안내문("'세종대로' 방면으로 우회전")을 준다.
         steps = []
-        for leg in route.get("path", []):
-            for step in leg:
-                steps.append(f"({step[0]}, {step[1]})")
+        for g in route.get("guide", []):
+            text = (g.get("instructions") or "").strip()
+            if not text:
+                continue
+            d = g.get("distance")
+            steps.append(f"{text} ({d}m)" if isinstance(d, (int, float)) and d else text)
         
         route_info = RouteInfoDTO(
             distance_meters=distance,
@@ -323,15 +360,22 @@ class NaverAPIClient:
     
     def get_walking_route(self, start: LocationDTO, end: LocationDTO) -> Optional[TransportResultDTO]:
         """
-        도보 경로 조회
-        
+        도보 경로 조회 — **네이버가 제공하지 않는다.** 항상 None.
+
+        Directions 는 자동차 경로만 있다. map-direction/v1/walking 은 옛 호스트에도
+        새 호스트에도 없다(2026-08-07 실측 404). 요청을 보내 봐야 404 를 받고 재시도까지
+        도는 낭비라 여기서 끊는다. 아래 본문은 네이버가 도보를 열어 주면 되살릴 수 있게
+        남겨 둔다(그때 이 두 줄만 지우면 된다).
+
         Args:
             start: 출발지
             end: 목적지
-            
+
         Returns:
-            TransportResultDTO 또는 None
+            항상 None
         """
+        logger.info("도보 경로: 네이버 Directions 가 지원하지 않습니다(자동차 경로만 제공)")
+        return None
         params = {
             "start": f"{start.lng},{start.lat}",
             "goal": f"{end.lng},{end.lat}"
@@ -375,16 +419,21 @@ class NaverAPIClient:
     def get_transit_route(self, start: LocationDTO, end: LocationDTO,
                          departure_time: Optional[datetime] = None) -> Optional[TransportResultDTO]:
         """
-        대중교통 경로 조회
-        
+        대중교통 경로 조회 — **네이버가 제공하지 않는다.** 항상 None.
+
+        get_walking_route 와 같은 사정이다. map-direction/v1/transit 은 실측 404
+        (errorCode 300 "URL not found"). 아래 본문은 되살릴 수 있게 남겨 둔다.
+
         Args:
             start: 출발지
             end: 목적지
             departure_time: 출발 시간 (arrival_time은 역산으로 변환 후 호출)
-            
+
         Returns:
-            TransportResultDTO 또는 None
+            항상 None
         """
+        logger.info("대중교통 경로: 네이버 Directions 가 지원하지 않습니다(자동차 경로만 제공)")
+        return None
         params = {
             "start": f"{start.lng},{start.lat}",
             "goal": f"{end.lng},{end.lat}",
