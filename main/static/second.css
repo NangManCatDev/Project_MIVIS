@@ -10,7 +10,12 @@
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
-html { font-size: 16px; }              /* NFR-TYP-01 본문 16px */
+/* 루트 고정값 — 이 화면의 글자 크기는 전부 rem 이라 여기 하나가 손잡이다.
+   메인 UI(style.css)와 **같은 값**으로 맞춘다. 두 화면이 같은 tokens.css 를 쓰는데
+   글자 크기만 다르면 한 톤으로 안 보인다.
+   16 → 18px: 세컨드는 다른 모니터에서 곁눈질하는 화면이라 오히려 더 커야 한다.
+   ⚠ 이 값을 바꾸면 아래 --lg2-h 도 같이 확인할 것(로그 행이 잘린다). */
+html { font-size: 18px; }
 html, body { height: 100%; }
 
 body {
@@ -282,11 +287,17 @@ body[data-link="off"] .linkchip .d { background: var(--warn); }
 .logspacer { position: relative; width: 100%; }
 .logwin { position: absolute; top: 0; left: 0; right: 0; will-change: transform; }
 
+/* 로그 행 높이 — **가상 스크롤의 기준값**이다. second_log.js 가 스페이서 높이·
+   스크롤 위치·translateY 를 전부 이 값으로 계산한다.
+   예전엔 CSS 와 JS 에 30 이 따로 적혀 있고 주석으로 "반드시 일치" 라고만 해 뒀는데,
+   루트 폰트를 올리자 곧바로 어긋나 행이 잘렸다. 이제 JS 가 이 변수를 읽는다 —
+   숫자는 여기 한 곳에만 있다. */
+:root { --lg2-h: 34px; }
 .lg2 {
     display: grid; grid-template-columns: 74px 62px minmax(0, 1fr);
     gap: 10px; padding: 5px 8px; border-radius: 8px;
     font-family: var(--mono); font-size: .813rem; align-items: baseline;
-    height: 30px; overflow: hidden;
+    height: var(--lg2-h); overflow: hidden;
 }
 .lg2:hover { background: var(--s1); }
 .lg2 .t { color: var(--tx3); font-size: .75rem; }

@@ -21,7 +21,17 @@ window.JS2 = window.JS2 || {};
 
 (function () {
     var MAX = 5000;          // FR-LOG-08 링버퍼 상한 (D-4: 세션 한정)
-    var ROW_H = 30;          // .lg2 고정 높이 — CSS 와 반드시 일치
+    // .lg2 행 높이 — **CSS(--lg2-h)가 정본**이다. 여기 숫자를 다시 적지 않는다.
+    // 두 곳에 적어 두면 글자 크기를 바꿀 때 반드시 어긋나고, 가상 스크롤이라
+    // 어긋나면 행이 잘리거나 스크롤 위치가 밀린다(실제로 그렇게 됐었다).
+    var ROW_H = (function () {
+        try {
+            var v = parseFloat(getComputedStyle(document.documentElement)
+                .getPropertyValue('--lg2-h'));
+            if (isFinite(v) && v > 0) return v;
+        } catch (e) { /* 폴백 */ }
+        return 34;
+    })();
     var OVERSCAN = 6;
 
     var LEVELS = {
