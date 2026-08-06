@@ -278,7 +278,7 @@
             msgs.forEach(function (m) {
                 var isUser = m.role === 'user';
                 var row = el('div', 'hsMsg ' + (isUser ? 'user' : 'mivis'));
-                row.appendChild(el('span', 'who', isUser ? '나' : ((window.vn && window.vn.charName) || 'MIVIS')));
+                row.appendChild(el('span', 'who', isUser ? (window.userLabel ? window.userLabel() : '나') : ((window.vn && window.vn.charName) || 'MIVIS')));
                 var what = el('div', 'what');
                 // chat.js 의 formatMessage 는 DOMPurify 정화를 거친 HTML 을 돌려준다.
                 if (window.formatMessage) what.innerHTML = window.formatMessage(m.content);
@@ -323,7 +323,7 @@
             if (c.turn_count) out.push('- 턴 수: ' + c.turn_count);
             out.push('', '---', '');
             (msgs || []).forEach(function (m) {
-                out.push('**' + (m.role === 'user' ? '나' : 'MIVIS') + '**' +
+                out.push('**' + (m.role === 'user' ? (window.userLabel ? window.userLabel() : '나') : 'MIVIS') + '**' +
                     (m.ts ? ' _(' + m.ts + ')_' : ''), '', String(m.content || ''), '');
             });
             var blob = new Blob([out.join('\n')], { type: 'text/markdown;charset=utf-8' });

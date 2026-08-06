@@ -382,8 +382,25 @@
     // ════════════════════ 표정 프리셋 툴 스트립 (FR-STG-07) ════════════════════
     var EMO_LABEL = {
         neutral: '기본', calm: '차분', talk: '대화', happy: '기쁨', smug: '득의',
-        surprised: '놀람', flustered: '당황', unamused: '시큰둥', sad: '슬픔'
+        surprised: '놀람', flustered: '당황', unamused: '시큰둥', sad: '슬픔',
+        // Live2D 모델이 자기 표정 이름을 그대로 노출하는 경우(HuoHuo 등). 이 이름들이
+        // 라벨 없이 오면 영문 앞 2글자로 잘려 'qi / qi' 처럼 구분이 안 됐다.
+        angry: '당황', baozhen: '차분', cry: '슬픔',
+        qizi1: '시큰둥', qizi2: '기쁨', 'white eyes': '놀람'
     };
+
+    /** 스트립은 46px 폭이라 두 글자만 들어간다. 한글 2자는 그대로 쓰고, 라벨이 없어
+     *  잘라 쓴 결과가 겹치면 뒤에 번호를 붙여 서로 구분되게 한다. */
+    function shortLabels(list) {
+        var seen = {}, out = [];
+        list.forEach(function (e) {
+            var full = EMO_LABEL[e] || e;
+            var s = full.slice(0, 2);
+            seen[s] = (seen[s] || 0) + 1;
+            out.push({ key: e, full: full, short: seen[s] > 1 ? s.slice(0, 1) + seen[s] : s });
+        });
+        return out;
+    }
 
     function renderTools() {
         var wrap = $('stage-tools');
@@ -391,8 +408,10 @@
         if (!wrap || !vn || !vn.emotions) return;
         wrap.textContent = '';
         wrap.appendChild(el('span', 'cap', '표정'));
+        var labels = {};
+        shortLabels(vn.emotions).forEach(function (o) { labels[o.key] = o; });
         vn.emotions.forEach(function (e) {
-            var b = el('button', 'tl', (EMO_LABEL[e] || e).slice(0, 2));
+            var b = el('button', 'tl', labels[e].short);
             b.type = 'button';
             b.title = EMO_LABEL[e] || e;
             b.setAttribute('aria-label', '표정: ' + (EMO_LABEL[e] || e));
@@ -478,13 +497,15 @@
     ];
 
     function initQuick() {
-        var btn = $('btn-quick'), pop = $('quick-pop'), input = $('chat-input');
+        var btn = $('btn-quick'), pop = $('quick-pop');
         if (!btn || !pop) return;
         QUICK.forEach(function (q) {
             var b = el('button', 'q', q);
             b.type = 'button';
             b.addEventListener('click', function () {
-                if (input) { input.value = q; input.focus(); if (window.autoResize) window.autoResize(input); }
+                // 상용구는 치던 문장을 대체한다(그게 '빠른 작업'의 뜻이다) — replace:true.
+                // 직접 value 를 건드리지 않는 이유는 chat.js insertIntoChatInput 주석 참고.
+                if (window.insertIntoChatInput) window.insertIntoChatInput(q, { replace: true });
                 pop.hidden = true;
                 btn.setAttribute('aria-expanded', 'false');
             });
@@ -875,7 +896,7 @@
         var em = box.querySelector('.empty');
         if (em) em.remove();
         var row = el('div', 'ln ' + (role === 'user' ? 'me' : 'ai'));
-        row.appendChild(el('span', 'who', role === 'user' ? '나' : ((window.vn && window.vn.charName) || 'MIVIS')));
+        row.appendChild(el('span', 'who', role === 'user' ? (window.userLabel ? window.userLabel() : '나') : ((window.vn && window.vn.charName) || 'MIVIS')));
         var p = document.createElement('p');
         // chat.js 의 formatMessage 는 DOMPurify 로 정화된 HTML 을 돌려준다.
         p.innerHTML = (window.formatMessage ? window.formatMessage(html) : String(html));

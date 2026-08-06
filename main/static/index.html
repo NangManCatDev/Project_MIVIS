@@ -24,8 +24,8 @@
     </div>
 
     <!-- ════════════════════════════════════════════════════════════════════════
-         5열 셸 — MIVIS_UI_요구사항설계서.md §3 정보구조.
-           252 / 236 / 1fr / 264 / 264 (gap 8) · 하단 독 306px · 최소 해상도 1920 (D-1)
+         MIVIS 메인 UI — MIVIS_메인UI_요구사항설계서_v1.1.md §2 화면 구조.
+           상단바 60 / 좌측 288 / 본문 4열 1fr·400·356·292 / 하단 독 316 (gap 9) · D-1 = 1920
          탭 스트립은 타이틀바로 올라왔지만 #shell-tabs / .shell-tab[data-pane] /
          window.activatePane 계약은 그대로다 — 기존 탭 소비자(fs_browser·settings_tab·
          bdi_tab·char_create_tab·browser·terminal_tab·agent_*·chat_tab)가 무수정 동작한다.
@@ -65,14 +65,48 @@
 
             <div class="sp"></div>
 
-            <!-- 상태칩 -->
-            <span class="st" id="status-area">
+            <!-- 중앙 상태 표시 (FR-TOP-02 / §3.2 우선순위 4단) -->
+            <span class="st" id="status-area" data-level="idle" aria-live="polite">
                 <span id="status-dot" class="dot-online">●</span>
                 <span id="status-text">ONLINE</span>
             </span>
 
+            <!-- 알림 (FR-TOP-05 / §3.3) -->
+            <div class="bellw">
+                <button class="wb bell" id="bell" type="button" aria-haspopup="true" aria-expanded="false"
+                        title="알림" aria-label="알림 없음">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>
+                    <span class="bdg" id="bell-badge" hidden>0</span>
+                </button>
+                <div class="npop" id="npop" hidden>
+                    <div class="npop-hd">
+                        <span>알림</span>
+                        <button class="mr" id="npop-clear" type="button">모두 지우기</button>
+                    </div>
+                    <div class="npop-list" id="npop-list"></div>
+                </div>
+            </div>
+
             <!-- Main 모드 툴바 -->
             <div id="toolbar-main" class="mode-toolbar">
+                <!-- 집중 모드 (FR-TOP-06 / §3.16) — 주변 패널을 걷고 본문만 남긴다 -->
+                <button class="wb" id="btn-focus" type="button" aria-pressed="false"
+                        title="집중 모드 (F)" aria-label="집중 모드">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 9V5a1 1 0 0 1 1-1h4M20 9V5a1 1 0 0 0-1-1h-4M4 15v4a1 1 0 0 0 1 1h4M20 15v4a1 1 0 0 1-1 1h-4"/></svg>
+                </button>
+                <!-- 집중 모드 전용 컨트롤 — 평상시엔 숨는다 -->
+                <div class="focus-ctl" id="focus-ctl" hidden>
+                    <div class="fseg" role="group" aria-label="본문 폭">
+                        <button type="button" data-rw="s" aria-pressed="false">S</button>
+                        <button type="button" data-rw="m" aria-pressed="true">M</button>
+                        <button type="button" data-rw="l" aria-pressed="false">L</button>
+                    </div>
+                    <div class="fseg" role="group" aria-label="글자 크기">
+                        <button type="button" id="fz-down" aria-label="글자 작게 (Ctrl -)">A−</button>
+                        <span class="fzv mono" id="fz-val" aria-live="polite">21</span>
+                        <button type="button" id="fz-up" aria-label="글자 크게 (Ctrl +)">A+</button>
+                    </div>
+                </div>
                 <button class="wb" id="btn-broadcast" onclick="handleBroadcast()" title="방송 모드 — IP·위치 등 민감 정보 가리기" aria-label="방송 모드">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4"/><circle cx="12" cy="12" r="1.8"/></svg>
                     <span id="broadcast-label" class="sr-only">방송 모드</span>
@@ -121,79 +155,122 @@
         </header>
 
         <!-- ───────────── 5열 본문 ───────────── -->
+        <!-- ═══════════ 좌측 컬럼 (288px, 상단바 아래 전체 높이) ═══════════
+             §2 화면 구조: 시계 / 네트워크 / 오디오 / 도구.
+             구 1열의 시스템·리소스·상위 프로세스는 삭제했다 — §1.2 역할 분리상
+             시스템 지표는 **세컨드 스크린 전담**이고 메인에는 두지 않는다.
+             (sysmon.js 의 폴링 자체는 유지한다. 네트워크 값과 추천 작업의 근거가 그 스냅샷이다.) -->
+        <div class="col lcol">
+            <section class="pnl" style="--acc:var(--lav)">
+                <div class="bd bd-tight">
+                    <div class="clk mono" id="edex-clock">--:--:--<small id="edex-date">----.--.--</small></div>
+                    <div class="kvs">
+                        <div class="kv"><span class="k">가동 시간</span><span class="v mono" id="sys-uptime">—</span></div>
+                        <div class="kv"><span class="k">노드</span><span class="v mono sensitive-value" id="sys-node">—</span></div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 네트워크 (FR-NET) — 지구본은 장식, 값은 실측. 없으면 '—' (FR-NET-05) -->
+            <section class="pnl" style="--acc:var(--lav)">
+                <div class="hd">네트워크<em class="mono" id="net-ping">—</em></div>
+                <div class="bd bd-tight">
+                    <div class="globe-wrap">
+                        <canvas id="worldview-canvas"></canvas>
+                    </div>
+                    <div class="kvs">
+                        <div class="kv"><span class="k">상태</span><span class="v" id="net-state">—</span></div>
+                        <div class="kv"><span class="k">IPv4</span><span class="v mono sensitive-value" id="net-ipv4">—</span></div>
+                        <div class="kv"><span class="k">인터페이스</span><span class="v mono sensitive-value" id="net-iface">—</span></div>
+                        <div class="kv"><span class="k">좌표</span><span class="v mono sensitive-value" id="worldview-ll">—</span></div>
+                    </div>
+                    <div class="lbl">트래픽<span class="mono"><span id="net-up">—</span> · <span id="net-down">—</span></span></div>
+                    <svg class="spark spark-sm" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
+                        <polyline id="net-spark" points=""/>
+                    </svg>
+                </div>
+            </section>
+
+            <!-- 오디오 (§3.12 FR-AUD) — Electron 에서 나는 **모든 소리**가 대상.
+                 TTS 는 Python 이 RMS 를 밀어 주므로 레벨 미터가 실측이고,
+                 웹뷰는 파형만 못 얻을 뿐 재생 여부·제목·음소거는 전부 실측이다.
+                 없는 것(웹 레벨·감쇠 수치)만 만들지 않는다 (P-2). -->
+            <section class="pnl" style="--acc:var(--rose)">
+                <div class="hd">오디오
+                    <button class="mr" id="btn-duck" type="button" aria-pressed="false"
+                            title="말할 때 웹 소리 음소거 (FR-AUD-04)">덕킹</button>
+                </div>
+                <div class="bd bd-tight" id="audio-panel">
+                    <div class="asrc" id="src-tts">
+                        <span class="asrc-n">음성 출력</span>
+                        <span class="asrc-s" id="src-tts-state">대기</span>
+                        <div class="asrc-m" aria-hidden="true"><i id="src-tts-bar"></i></div>
+                    </div>
+                    <!-- 덕킹 감쇠량 (FR-AUD-04) — 드래그로 조절. 설계서 §7 D-4 를
+                         '고정 −70%' 가 아니라 **사용자 설정** 으로 확정했다. -->
+                    <div class="duckrow" id="duck-row">
+                        <span class="duck-k">말할 때</span>
+                        <input type="range" id="duck-amt" class="vsl" min="0" max="100" step="5"
+                               value="70" aria-label="말할 때 웹 소리 감쇠량">
+                        <span class="vpct mono" id="duck-amt-v">−70%</span>
+                    </div>
+                    <!-- 열려 있는 웹뷰 탭들 — audio_sources.js 가 채운다 -->
+                    <div id="audio-web"></div>
+                </div>
+            </section>
+
+            <!-- QUICK TOOLS (FR-QT) — 3열 그리드 + 세로 스크롤, 패널 높이 고정 -->
+            <section class="pnl pnl-grow" style="--acc:var(--sky)">
+                <div class="hd">빠른 도구<em class="mono" id="qt-count">—</em></div>
+                <div class="bd">
+                    <div class="appg" id="app-launcher"></div>
+                </div>
+            </section>
+        </div>
+
+        <!-- ═══════════ 우측 스택 (본문 4열 + 하단 독 316px) ═══════════ -->
+        <div class="stack">
+
         <div class="main">
 
-            <!-- ── 1열: 시스템 / 리소스 / 지금 듣는 중 ── -->
-            <div class="col col-1">
-                <section class="pnl" style="--acc:var(--butter)">
-                    <div class="hd">시스템<em class="mono" id="sys-type">—</em></div>
-                    <div class="bd bd-tight">
-                        <div class="clk mono" id="edex-clock">--:--:--<small id="edex-date">----.--.--</small></div>
-                        <div class="kvs">
-                            <div class="kv"><span class="k">가동 시간</span><span class="v mono" id="sys-uptime">—</span></div>
-                            <div class="kv"><span class="k">노드</span><span class="v mono sensitive-value" id="sys-node">—</span></div>
-                        </div>
-                    </div>
-                </section>
-
-                <section class="pnl pnl-grow" style="--acc:var(--peach)">
-                    <div class="hd">리소스</div>
-                    <div class="bd">
-                        <div class="lbl">CPU<span class="mono" id="cpu-val">—</span></div>
-                        <svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
-                            <polyline id="cpu-spark" points=""/>
-                        </svg>
-                        <div class="lbl">메모리<span class="mono" id="mem-text">—</span></div>
-                        <div class="segs" id="mem-segs" aria-hidden="true"></div>
-                        <div class="lbl">상위 프로세스</div>
-                        <div class="proc-list" id="proc-list">
-                            <div class="proc-row proc-head"><span>이름</span><span>CPU</span><span>MEM</span></div>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- 지금 듣는 중 (FR-PNL-03) — 미디어 소스 연동 전까지 빈 상태.
-                     빈 바 대신 안내 문구 (P-2 재발 방지). -->
-                <section class="pnl" style="--acc:var(--rose)">
-                    <div class="hd">지금 듣는 중</div>
-                    <div class="bd bd-tight">
-                        <div class="empty" id="music-empty">재생 중인 음악 없음</div>
-                    </div>
-                </section>
-            </div>
-
-            <!-- ── 2열: 네트워크 / 대화 세션 ── -->
-            <div class="col col-2">
-                <section class="pnl" style="--acc:var(--lav)">
-                    <div class="hd">네트워크<em class="mono" id="net-ping">—</em></div>
-                    <div class="bd bd-tight">
-                        <div class="globe-wrap">
-                            <canvas id="worldview-canvas"></canvas>
-                        </div>
-                        <div class="kvs">
-                            <div class="kv"><span class="k">상태</span><span class="v" id="net-state">—</span></div>
-                            <div class="kv"><span class="k">IPv4</span><span class="v mono sensitive-value" id="net-ipv4">—</span></div>
-                            <div class="kv"><span class="k">인터페이스</span><span class="v mono sensitive-value" id="net-iface">—</span></div>
-                            <div class="kv"><span class="k">좌표</span><span class="v mono sensitive-value" id="worldview-ll">—</span></div>
-                        </div>
-                        <div class="lbl">트래픽<span class="mono"><span id="net-up">—</span> · <span id="net-down">—</span></span></div>
-                        <svg class="spark spark-sm" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
-                            <polyline id="net-spark" points=""/>
-                        </svg>
-                    </div>
-                </section>
-
-                <!-- 대화 세션 (FR-SES-07/08) — shell.js 가 채운다 -->
-                <section class="pnl pnl-grow" style="--acc:var(--mint)">
-                    <div class="hd">대화 세션<button class="mr" id="btn-session-new" type="button">+ 새 대화</button></div>
-                    <div class="bd" id="session-list"><div class="empty">대화를 시작하면 여기에 쌓입니다</div></div>
-                </section>
-            </div>
-
-            <!-- ── 3열: 무대 (Live2D 슬롯 + 입력바) ── -->
+            <!-- ── 대화 + 무대 ──
+                 설계서는 대화(1fr)와 Live2D 무대(400px)를 두 열로 나눈다. 다만 이 앱에서
+                 #vn-stage 서브트리는 chat_tab.js 가 세션마다 통째로 복제하는 단위이고,
+                 #input-area 는 position:relative 인 .stage 의 직계 자식이어야 한다.
+                 그래서 카드를 쪼개는 대신 **.stage 하나가 두 열을 차지**하고 내부에서
+                 대화(1fr) / 캐릭터(400px) 로 나눈다. 시각 결과는 같고 계약은 보존된다.
+                 설정·BDI·캐릭터 생성 pane 은 두 열을 다 쓰므로 오히려 넓어진다. -->
             <section class="pnl stage" style="--acc:var(--peach)">
-                <!-- 무대 상단: 상태 4종 (색+텍스트 병기, NFR-VIS-05) -->
+                <!-- 무대 상단: 4탭 · 세션 선택기 · 상태 칩 (FR-CHT-01/02, NFR-VIS-05) -->
                 <div class="stage-top">
+                    <!-- 대화 4탭 (FR-CHT-01) — 입력창은 '대화' 탭에서만 보인다.
+                         셸 탭(#shell-tabs)과는 다른 층이다: 저쪽은 열린 문서/앱, 이쪽은 대화 패널의 뷰. -->
+                    <div class="vtabs" id="chat-vtabs" role="tablist" aria-label="대화 패널 뷰">
+                        <button class="vtab" type="button" role="tab" data-view="chat" aria-selected="true">대화</button>
+                        <button class="vtab" type="button" role="tab" data-view="know" aria-selected="false">지식</button>
+                        <button class="vtab" type="button" role="tab" data-view="work" aria-selected="false">작업실</button>
+                        <button class="vtab" type="button" role="tab" data-view="tool" aria-selected="false">도구</button>
+                    </div>
+
+                    <!-- 세션 선택기 (FR-CHT-02) — 목록 자체는 shell.js 가 #session-list 에 그린다.
+                         패널에서 팝오버로 자리만 옮겼을 뿐이라 그쪽 코드는 무수정이다. -->
+                    <div class="sesw">
+                        <button class="dd" id="ses-btn" type="button" aria-expanded="false" aria-haspopup="true">
+                            <span id="ses-btn-title">메인 대화</span>
+                            <em class="mono" id="ses-btn-turns">—</em>
+                            <span class="caret" aria-hidden="true">▾</span>
+                        </button>
+                        <div class="sespop" id="ses-pop" hidden>
+                            <div class="sespop-hd">
+                                <span>대화 세션</span>
+                                <button class="mr" id="btn-session-new" type="button">+ 새 대화</button>
+                            </div>
+                            <div class="sespop-bd" id="session-list">
+                                <div class="empty">대화를 시작하면 여기에 쌓입니다</div>
+                            </div>
+                        </div>
+                    </div>
+
                     <span class="chip chip-state" id="stage-state" aria-live="polite">
                         <span class="chip-dot" aria-hidden="true"></span><span id="stage-state-text">대기</span>
                     </span>
@@ -211,8 +288,78 @@
                 <!-- 무대 좌측 툴 스트립 (FR-STG-07) — 표정 프리셋. shell.js 가 캐릭터 표정으로 채운다. -->
                 <div class="tools" id="stage-tools" role="group" aria-label="표정 프리셋"></div>
 
+                <!-- BDI 실행 진행바 (§3.8) — 캐릭터 열 상단. 말풍선과 겹치지 않는다(FR-STG-06).
+                     진행은 부정형이다: 백분율·잔여시간을 쓰지 않는다(FR-BDI-01, P-7). -->
+                <div class="stbar" id="stbar" data-run="0" role="status" aria-live="polite">
+                    <div class="stbar-hd">
+                        <span class="stbar-intent" id="stbar-intent">대기 중</span>
+                        <span class="stbar-ms mono" id="stbar-ms">0.0s</span>
+                    </div>
+                    <div class="stbar-track" aria-hidden="true"><i></i></div>
+                    <div class="stbar-bdi" id="stbar-bdi"></div>
+                    <div class="stbar-q" id="stbar-q"></div>
+                </div>
+
+                <!-- ── 대화 외 3개 뷰 (FR-KG / FR-WT) ──
+                     각 탭의 목적은 목록 제공이 아니라 **상태 노출**이다(§3.6).
+                     실제 데이터가 없는 것은 지어내지 않고 사유를 적는다(P-2). -->
+                <!-- 지식 — 3D 기억 그래프 (§3.5 FR-KG). 노드는 대화·개념·프로젝트·문서·인물. -->
+                <div class="vw" id="view-know" role="tabpanel" aria-label="지식" hidden>
+                    <div class="vhd">기억 그래프<em class="mono" id="kg-source">—</em></div>
+                    <div class="kgtool">
+                        <input id="kg-q" type="text" autocomplete="off" spellcheck="false"
+                               placeholder="기억 검색 — 이름·분류·본문">
+                        <button class="kgt" id="kg-auto" type="button" aria-pressed="true"
+                                title="자동 회전">자동 회전</button>
+                        <button class="kgt" id="kg-labels" type="button" aria-pressed="true"
+                                title="라벨 표시">라벨</button>
+                        <button class="kgt" id="kg-reset" type="button" title="시점 초기화">시점 초기화</button>
+                        <button class="kgt" id="kg-refresh" type="button" title="다시 불러오기">새로고침</button>
+                    </div>
+                    <div class="kgfb" id="kg-fallback" hidden></div>
+                    <div class="kgwrap">
+                        <canvas id="kg-canvas" tabindex="0"
+                                aria-label="기억 그래프 — 방향키로 회전, +/- 로 확대"></canvas>
+                        <div class="kgtip" id="kg-tip" hidden></div>
+                        <div class="kgleg" id="kg-legend" role="group" aria-label="노드 유형 필터"></div>
+                        <div class="kgdet" id="kg-detail" hidden></div>
+                        <div class="empty vempty" id="kg-empty" hidden></div>
+                    </div>
+                </div>
+
+                <div class="vw" id="view-work" role="tabpanel" aria-label="작업실" hidden>
+                    <div class="vhd">작업실</div>
+                    <div class="vbd">
+                        <div class="vsec">
+                            <div class="vsec-t">열린 탭<em class="mono" id="work-tab-count">—</em></div>
+                            <div class="vgrid" id="work-tabs"></div>
+                        </div>
+                        <div class="vsec">
+                            <div class="vsec-t">최근 프로젝트</div>
+                            <div class="vgrid" id="recent-projects">
+                                <div class="empty">최근 연 폴더가 없습니다</div>
+                            </div>
+                        </div>
+                        <div class="vsec">
+                            <div class="vsec-t">자주 연 항목
+                                <button class="mr" id="btn-frequent-clear" type="button">비우기</button>
+                            </div>
+                            <div class="vgrid" id="frequent-list">
+                                <div class="empty">아직 기록이 없습니다</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="vw" id="view-tool" role="tabpanel" aria-label="도구" hidden>
+                    <div class="vhd">도구<em class="mono" id="tool-count">—</em></div>
+                    <div class="vbd">
+                        <div class="vgrid" id="tool-list"></div>
+                    </div>
+                </div>
+
                 <!-- 탭 콘텐츠 영역 — 모든 pane(채팅·파일·설정·BDI·브라우저·터미널)이 여기 -->
-                <div id="panes">
+                <div id="panes" role="tabpanel" aria-label="대화">
                     <!-- 메인 대화 pane. chat_tab.js 가 #vn-stage 를 복제해 새 세션 pane 을 만든다. -->
                     <div id="pane-shell" class="pane active">
                         <div id="vn-stage">
@@ -346,6 +493,47 @@
                             </label>
                         </section>
 
+                        <!-- 사용자 정보 — 모든 대화·모든 턴의 시스템 프롬프트에 실린다.
+                             접지 않는다: 접히는 섹션들(캘린더·네이버·위치·UI·AI 파일 접근)은
+                             전부 부가 연동이고, 항상 펼친 둘(캐릭터·LLM)이 핵심 항목이다. -->
+                        <section class="settings-section">
+                            <div class="settings-section-title">사용자 정보</div>
+                            <label class="settings-field">
+                                <span class="settings-label">이름</span>
+                                <input id="set-user-name" class="settings-input" type="text" maxlength="40"
+                                    placeholder="예: 김민준">
+                            </label>
+                            <label class="settings-field">
+                                <span class="settings-label">부를 호칭</span>
+                                <input id="set-user-callname" class="settings-input" type="text" maxlength="40"
+                                    placeholder="AI 가 나를 이렇게 부릅니다 — 예: 민준님, 선생님, 대표님">
+                            </label>
+                            <label class="settings-field">
+                                <span class="settings-label">하는 일</span>
+                                <input id="set-user-job" class="settings-input" type="text" maxlength="80"
+                                    placeholder="예: 백엔드 개발자 / 대학원생(전산학)">
+                            </label>
+                            <!-- 아바타 — label 이 아니라 div 다. label 로 감싸면 버튼 클릭이
+                                 안쪽 input 으로 위임돼 파일창이 두 번 뜬다. -->
+                            <div class="settings-field" style="align-items:center">
+                                <span class="settings-label">아바타</span>
+                                <div class="uav-row">
+                                    <span class="uav-prev" id="user-av-prev">나</span>
+                                    <button type="button" id="set-user-avatar-pick" class="toolbar-btn">이미지 선택</button>
+                                    <button type="button" id="set-user-avatar-clear" class="toolbar-btn">지우기</button>
+                                    <input id="set-user-avatar-file" type="file" accept="image/*" hidden>
+                                </div>
+                            </div>
+                            <p class="settings-hint">아바타는 채팅 말풍선과 프로필 카드에 쓰입니다. 저장 버튼과 무관하게 <b>고르는 즉시</b> 적용됩니다.</p>
+                            <label class="settings-field" style="align-items:flex-start">
+                                <span class="settings-label">그 밖에</span>
+                                <textarea id="set-user-profile" class="settings-preview" rows="8" wrap="soft"
+                                    placeholder="위 칸에 안 들어가는 것 — 선호, 주의사항, 배경 등 자유롭게"></textarea>
+                            </label>
+                            <p class="settings-hint">위 내용은 대화를 바꿔도 사라지지 않고 <b>매 답변마다</b> AI 에게 전달됩니다. 대화에서 자동으로 쌓이는 기억과 달리 여기 적은 것은 지워지지 않습니다. 자유 서술은 1500자까지 반영되며, 길수록 매 요청 비용이 늘어납니다.</p>
+                            <p class="settings-hint">⚠ config.json 에 평문으로 저장됩니다. 비밀번호·주민등록번호 같은 것은 적지 마세요.</p>
+                        </section>
+
                         <!-- 캘린더 -->
                         <section class="settings-section settings-acc">
                             <button type="button" class="settings-acc-head" data-acc="acc-cal" aria-expanded="false">
@@ -384,6 +572,7 @@
                                     <input id="set-search-id" class="settings-input" type="password" autocomplete="off" spellcheck="false"></label>
                                 <label class="settings-field"><span class="settings-label">검색 Secret</span>
                                     <input id="set-search-secret" class="settings-input" type="password" autocomplete="off" spellcheck="false"></label>
+                                <p class="settings-hint" id="hint-naver-gate">검색 API 와 아래 <b>위치</b> 섹션은 <b>지도 API</b> 가 켜져 있을 때만 동작합니다 — 지도를 끄면 함께 꺼집니다.</p>
                             </div>
                         </section>
 
@@ -404,6 +593,7 @@
                                     <input id="set-loc-home" class="settings-input" type="text"></label>
                                 <label class="settings-field"><span class="settings-label">회사 위치</span>
                                     <input id="set-loc-work" class="settings-input" type="text"></label>
+                                <p class="settings-hint" id="hint-loc-gate" hidden>⚠ <b>네이버 API</b> 섹션의 <b>지도 API</b> 가 꺼져 있어 위치 서비스가 동작하지 않습니다.</p>
                                 <p class="settings-hint">지도 좌표 선택(지도 버튼)은 이 탭에서 지원하지 않습니다 — 주소 문자열만 편집되며 좌표는 보존됩니다.</p>
                             </div>
                         </section>
@@ -415,10 +605,11 @@
                                 <span class="settings-section-title">UI</span>
                             </button>
                             <div id="acc-ui" class="settings-acc-body" hidden>
-                                <label class="settings-field"><span class="settings-label">윈도우 너비</span>
-                                    <input id="set-ui-width" class="settings-input" type="number" min="1" placeholder="1000"></label>
-                                <label class="settings-field"><span class="settings-label">윈도우 높이</span>
-                                    <input id="set-ui-height" class="settings-input" type="number" min="1" placeholder="700"></label>
+                                <!-- 윈도우 너비/높이 칸은 뺐다. Electron 창은 선택한 모니터의
+                                     작업 영역을 채우고 풀스크린으로 뜬다 — 값을 넣어도 쓰이는 곳이
+                                     없었다(유일한 독자였던 pywebview 경로는 기동되지 않는다).
+                                     config 의 ui.window_width/height 키 자체는 남겨 둔다:
+                                     지우면 pywebview 폴백으로 띄울 때 기본값이 달라진다. -->
                                 <label class="settings-field"><span class="settings-label">메인 디스플레이</span>
                                     <select id="set-ui-main-display" class="settings-input"></select></label>
                                 <label class="settings-field"><span class="settings-label">보조 디스플레이</span>
@@ -676,55 +867,87 @@
                 <iframe id="edu-frame" src="about:blank" allow="clipboard-write; microphone" title="EDU Chat"></iframe>
             </section>
 
-            <!-- ── 4열: 오늘의 일정 / 추천 작업 / 빠른 도구 ── -->
-            <div class="col col-4">
-                <section class="pnl" style="--acc:var(--mint)">
-                    <div class="hd">오늘의 일정<em class="mono" id="agenda-count">—</em></div>
-                    <div class="bd bd-tight" id="agenda-list">
-                        <div class="empty">캘린더가 연결되지 않았습니다</div>
+            <!-- ── 3열 (356px): TASKS / MEMORY 자리 ──
+                 최종 콘텐츠(내 할 일·AI 작업·기억 카드)는 P8 에서 채운다. 그때까지
+                 갈 곳이 정해진 기존 패널을 임시로 둔다 — 기능을 잃지 않게. -->
+            <div class="col col-tm">
+                <!-- TASKS (§3.9) — 2탭. 구분 기준은 "완료 시각을 기록할 가치가 있는가". -->
+                <section class="pnl pnl-grow" style="--acc:var(--green)">
+                    <div class="hd">
+                        <div class="ttab" role="tablist" aria-label="작업 종류">
+                            <button type="button" role="tab" data-tt="mine" aria-selected="true">내 할 일</button>
+                            <button type="button" role="tab" data-tt="ai" aria-selected="false">
+                                AI 작업<i class="tt-dot" id="ai-task-dot" hidden></i>
+                            </button>
+                        </div>
+                        <button class="mr" id="task-add" type="button">+ 추가</button>
                     </div>
+                    <div class="bd" id="task-body" role="tabpanel" aria-label="작업 목록"></div>
                 </section>
 
-                <section class="pnl" style="--acc:var(--butter)">
-                    <div class="hd">추천 작업</div>
-                    <div class="bd bd-tight" id="suggest-list">
-                        <div class="empty">추천할 작업이 아직 없습니다</div>
+                <!-- MEMORY (§3.10) — 대화 요약을 카드로. 검색 + 필터. -->
+                <section class="pnl pnl-grow" style="--acc:var(--rose)">
+                    <div class="hd">기억<em class="mono" id="mem-count">—</em></div>
+                    <div class="bd-tight memtool">
+                        <input id="mem-q" class="fsq mem-q" type="text" autocomplete="off"
+                               spellcheck="false" placeholder="기억 검색 — 이름·분류·본문">
+                        <div class="memfilter" id="mem-filter" role="group" aria-label="기억 유형 필터"></div>
                     </div>
-                </section>
-
-                <!-- 빠른 도구 (FR-PNL-07) — apps.js 의 MIVIS_APPS 로 렌더 -->
-                <section class="pnl pnl-grow" style="--acc:var(--sky)">
-                    <div class="hd">빠른 도구</div>
-                    <div class="bd">
-                        <div class="appg" id="app-launcher"></div>
-                    </div>
-                </section>
-            </div>
-
-            <!-- ── 5열: 최근 프로젝트 / 자주 연 항목 / 대화 기록 ── -->
-            <div class="col col-5">
-                <section class="pnl" style="--acc:var(--lav)">
-                    <div class="hd">최근 프로젝트</div>
-                    <div class="bd bd-tight" id="recent-projects">
-                        <div class="empty">최근 연 폴더가 없습니다</div>
-                    </div>
-                </section>
-
-                <section class="pnl" style="--acc:var(--peach)">
-                    <div class="hd">자주 연 항목<button class="mr" id="btn-frequent-clear" type="button">비우기</button></div>
-                    <div class="bd bd-tight" id="frequent-list">
-                        <div class="empty">아직 기록이 없습니다</div>
-                    </div>
-                </section>
-
-                <!-- 대화 기록 (FR-PNL-10) — 활성 세션 라이브 tail. chat.js appendLog 가 밀어넣는다. -->
-                <section class="pnl pnl-grow" style="--acc:var(--mint)">
-                    <div class="hd">대화 기록<em class="mono" id="live-log-count">0</em></div>
-                    <div class="bd" id="live-log">
+                    <div class="bd" id="mem-list">
                         <div class="empty">대화를 시작하면 여기에 쌓입니다</div>
                     </div>
                 </section>
             </div>
+
+            <!-- ── 4열 (292px): WIDGETS ──
+                 §3.11 날씨·달력·오늘의 목표·프로필은 P8. 지금은 실데이터가 있는 것만. -->
+            <section class="pnl col-wg" style="--acc:var(--butter)">
+                <div class="hd">위젯</div>
+                <div class="bd">
+                    <!-- 날씨 (FR-WDG-01) — Open-Meteo(키 불필요). 값이 없으면 사유를 쓴다(P-2). -->
+                    <div class="wg">
+                        <div class="wg-t">날씨<em class="mono" id="wx-place">—</em></div>
+                        <div id="wx-body"><div class="empty">불러오는 중…</div></div>
+                    </div>
+
+                    <!-- 달력 (FR-WDG-02/03) — 월간 뷰 + 오늘 강조. 3상태를 표시한다. -->
+                    <div class="wg">
+                        <div class="wg-t">달력<em class="mono" id="cal-state">확인 중</em></div>
+                        <div id="cal-grid" class="cal"></div>
+                    </div>
+
+                    <div class="wg">
+                        <div class="wg-t">오늘의 일정<em class="mono" id="agenda-count">—</em></div>
+                        <div id="agenda-list"><div class="empty">캘린더가 연결되지 않았습니다</div></div>
+                    </div>
+
+                    <!-- 오늘의 목표 (FR-WDG-04~07) — 최대 5개 · 자정 초기화 · 이월 없음 -->
+                    <div class="wg">
+                        <div class="wg-t">오늘의 목표
+                            <em class="mono" id="goal-stat">0 / 0</em>
+                        </div>
+                        <div class="gbar" aria-hidden="true"><i id="goal-fill"></i></div>
+                        <div id="goal-list"></div>
+                        <button class="gadd" id="goal-add" type="button">+ 목표 추가</button>
+                    </div>
+
+                    <div class="wg">
+                        <div class="wg-t">추천 작업</div>
+                        <div id="suggest-list"><div class="empty">추천할 작업이 아직 없습니다</div></div>
+                    </div>
+
+                    <!-- 프로필 (FR-WDG-08) — 이름·역할 한 줄 유지(말줄임) -->
+                    <div class="wg mecard" id="profile-card">
+                        <!-- 아바타. 이미지는 JS 가 넣는다(없으면 이름 첫 글자). -->
+                        <div class="me-av" id="profile-av" aria-hidden="true">나</div>
+                        <div class="me-id">
+                            <span class="me-n" id="profile-name">사용자</span>
+                            <span class="me-r" id="profile-role">—</span>
+                        </div>
+                        <button class="mr" id="profile-edit" type="button">편집</button>
+                    </div>
+                </div>
+            </section>
 
         </div>
 
@@ -745,17 +968,34 @@
             </section>
 
             <section class="pnl" id="term-pane" style="--acc:var(--sky)">
-                <div class="hd">콘솔<em class="mono" id="term-cwd">—</em></div>
-                <div class="consw">
-                    <div class="term-output" id="term-output"></div>
+                <!-- CONSOLE 2탭 (FR-BOT-03~06) — Clear 는 활성 탭에만, 비활성 탭은 점등 -->
+                <div class="hd">
+                    <div class="dtab" role="tablist" aria-label="콘솔 보기">
+                        <button type="button" role="tab" data-ct="console" aria-selected="true">콘솔</button>
+                        <button type="button" role="tab" data-ct="event" aria-selected="false">
+                            이벤트 로그<em class="mono" id="live-log-count">0</em><i class="tt-dot" id="ev-dot" hidden></i>
+                        </button>
+                    </div>
+                    <em class="mono" id="term-cwd">—</em>
+                    <button class="mr" id="console-clear" type="button">비우기</button>
+                </div>
+                <div class="consw" id="cons-console" role="tabpanel" aria-label="콘솔">
+                    <div class="term-output" id="term-output" role="log" aria-live="polite" aria-label="콘솔 출력"></div>
                     <div class="term-inputline">
                         <span class="term-prompt" id="term-prompt">PS&gt;</span>
                         <input id="term-input" class="term-input" type="text" autocomplete="off"
                                spellcheck="false" placeholder="명령을 입력하고 Enter  (clear: 화면 정리)">
                     </div>
                 </div>
+                <!-- 이벤트 로그 — 앱에서 실제로 일어난 일(응답·작업·알림)의 시간순 tail.
+                     구 5열 셸의 '대화 기록' 패널이 여기로 흡수됐다. -->
+                <div class="consw" id="cons-event" role="tabpanel" aria-label="이벤트 로그" hidden>
+                    <div class="evlog" id="live-log" role="log" aria-live="polite" aria-label="이벤트 로그"><div class="empty">대화를 시작하면 여기에 쌓입니다</div></div>
+                </div>
             </section>
         </section>
+
+        </div><!-- /.stack -->
 
     </div>
 
@@ -768,6 +1008,8 @@
     <script src="dompurify.min.js"></script>
     <script src="vendor/katex/katex.min.js"></script>
     <script src="leaflet.js"></script>
+    <!-- browser.js 보다 먼저: <webview> 를 만들 때 MivisAudio.register 가 있어야 한다 -->
+    <script src="audio_sources.js"></script>
     <script src="chat.js"></script>
     <script src="fs_browser.js"></script>
     <script src="settings_tab.js"></script>
@@ -786,6 +1028,15 @@
     <script src="landdots.js"></script>
     <script src="worldview.js"></script>
     <script src="shell.js"></script>
+    <!-- shell.js 뒤: __onPaneChange 래핑 체인의 마지막 고리이고, #session-list 를 관측한다 -->
+    <script src="chat_views.js"></script>
+    <script src="focus_mode.js"></script>
+    <!-- chat.js 전역을 감싸므로 그 뒤에 로드 -->
+    <script src="bdi_progress.js"></script>
+    <script src="notify.js"></script>
+    <script src="panels.js"></script>
+    <!-- setChatView 를 감싸므로 chat_views.js 뒤 -->
+    <script src="memory_graph.js"></script>
 
     <!-- ── Live2D 무대 (FR-STG) ──────────────────────────────────────────────
          live2dcubismcore.min.js 는 Live2D 사 독점 배포라 저장소에 없다(.gitignore).

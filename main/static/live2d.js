@@ -379,8 +379,26 @@
         };
 
         mk(null, '기본', '기본 표정으로 되돌리기').setAttribute('aria-pressed', 'true');
+
+        // 라벨은 앱 감정 이름(한글)을 쓴다. 모델 표정 이름을 영문 앞 2글자로 자르면
+        // 'qizi1' 과 'qizi2' 가 둘 다 'qi' 가 되어 서로 구분되지 않는다(실측).
+        // emotionMap 은 감정→표정이므로 뒤집어 표정→감정으로 읽는다.
+        var back = {};
+        Object.keys(state.emotionMap || {}).forEach(function (emo) {
+            back[state.emotionMap[emo]] = emo;
+        });
+        var KO = {
+            neutral: '기본', calm: '차분', talk: '대화', happy: '기쁨', smug: '득의',
+            surprised: '놀람', flustered: '당황', unamused: '시큰둥', sad: '슬픔'
+        };
+        var used = {};
         prof.expressions.forEach(function (e) {
-            mk(e, e.replace(/[^a-zA-Z0-9가-힣]/g, '').slice(0, 2), e);
+            var emo = back[e];
+            var label = (emo && KO[emo]) || e.replace(/[^a-zA-Z0-9가-힣]/g, '').slice(0, 2);
+            // 그래도 겹치면 번호를 붙여 구분한다
+            used[label] = (used[label] || 0) + 1;
+            if (used[label] > 1) label = label.slice(0, 1) + used[label];
+            mk(e, label, emo ? (KO[emo] + ' (' + e + ')') : e);
         });
     }
 
@@ -448,13 +466,22 @@
             state.ticking = true;
         }
 
-        // 립싱크 — 실제 PCM 이 렌더러에 없다(TTS 는 Python 이 재생). 그래서 발화 중에는
-        // 근사치를 스스로 만든다. 나중에 RMS 소스가 생기면 setMouth() 를 매 프레임 호출하는
-        // 쪽으로 갈아끼우면 되고, 그때 mouthDriven 이 자동 생성을 멈춘다.
-        if (state.speaking && !state.mouthDriven && ++mouthTick % 6 === 0) {
-            state.mouth = 0.15 + Math.random() * 0.65;
+        // ── 립싱크 (FR-STG-04) ──
+        // TTS 는 Python 이 재생하므로 렌더러가 PCM 을 **캡처**할 수는 없다. 대신 Python 이
+        // 재생 중 RMS 를 계산해 밀어 준다(voice.py → mivisAudioLevel). 레벨이 들어오는 동안은
+        // 그게 진실이므로 body.speaking 게이트보다 우선한다 —
+        // body.speaking 은 chat.js 타자기가 좌우해서 **정작 음성이 나가는 구간엔 이미 false** 다.
+        // 레벨 소스가 끊기면(300ms) 스스로 입을 닫는다. 안 그러면 마지막 값에서 얼어붙는다.
+        var target;
+        if (state.mouthDriven) {
+            target = (Date.now() - (state.mouthAt || 0) < 300) ? state.mouth : 0;
+        } else {
+            // 레벨 소스가 없는 경로(pyttsx3·API 폴백)에서는 기존 근사치를 쓴다.
+            if (state.speaking && ++mouthTick % 6 === 0) {
+                state.mouth = 0.15 + Math.random() * 0.65;
+            }
+            target = state.speaking ? state.mouth : 0;
         }
-        var target = state.speaking ? state.mouth : 0;
         state.mouthNow += (target - state.mouthNow) * 0.35;
         if (state.model) {
             try {
@@ -488,10 +515,11 @@
             if (!state.speaking) state.mouth = 0;
         },
 
-        /** FR-STG-04 립싱크. 0~1. 실제 RMS 소스가 생기면 매 프레임 이걸 호출하면 되고,
-         *  그 순간부터 내부 근사 생성은 멈춘다. */
+        /** FR-STG-04 립싱크. 0~1. Python 이 재생 중 RMS 를 밀어 준다(voice.py).
+         *  한 번이라도 들어오면 내부 난수 근사는 영구히 멈추고, 소스가 끊기면 입이 닫힌다. */
         setMouth: function (v) {
             state.mouthDriven = true;
+            state.mouthAt = Date.now();        // 신선도 — 소스가 죽어도 얼어붙지 않게
             state.mouth = Math.max(0, Math.min(1, Number(v) || 0));
         },
 

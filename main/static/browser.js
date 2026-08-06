@@ -109,6 +109,9 @@
             if (e.title) lbl.textContent = e.title;
         });
 
+        // 오디오 소스로 등록(§3.12) — 이 탭에서 소리가 나면 오디오 패널이 실측으로 잡는다.
+        if (window.MivisAudio) window.MivisAudio.register(wv, 'web', label || 'Browser');
+
         window.activatePane(pid);
     };
 
@@ -116,6 +119,7 @@
         var t = tabs[tabId];
         if (!t) return;
         var wasActive = t.tab.classList.contains('active');
+        if (window.MivisAudio) window.MivisAudio.unregister(t.wv);
         t.tab.remove();
         t.pane.remove();
         delete tabs[tabId];

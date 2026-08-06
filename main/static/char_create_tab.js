@@ -312,6 +312,9 @@
         }
         setStatus('활성화 중…', '');
         a.char_activate(name).then(function (r) {
+            // 백엔드가 ui.character / llm.system_prompt_text / tts.* 를 config 에 썼다.
+            // 설정 탭이 든 사본을 갱신하지 않으면 다음 '저장' 이 이 활성화를 되돌린다.
+            if (window.MivisInvalidateSettingsConfig) window.MivisInvalidateSettingsConfig();
             setStatus(r && r.ok ? ('활성화됨: ' + name) : ((r && r.error) || '활성화 실패'), r && r.ok ? 'ok' : 'err');
         }).catch(function () { setStatus('활성화 오류', 'err'); });
     }
@@ -493,6 +496,7 @@
         var modelPath = (sel && sel.value) || ('TTS_Models/' + currentName());
         var char = modelPath.split(/[\\/]/).pop();
         setStatus('TTS 적용 중…', '');
+        if (window.MivisInvalidateSettingsConfig) window.MivisInvalidateSettingsConfig();
         a.tts_train_apply(char, modelPath, $('tts-apply-gpt').value, $('tts-apply-sovits').value)
             .then(function (res) { setStatus(res && res.ok ? (res.message || 'TTS 적용 완료') : ((res && res.error) || 'TTS 적용 실패'), res && res.ok ? 'ok' : 'err'); })
             .catch(function () { setStatus('TTS 적용 오류', 'err'); });

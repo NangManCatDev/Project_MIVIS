@@ -6,94 +6,191 @@
      · 세컨드 스크린 : main/static/second.html  → tokens.css + second.css
 
    근거:
-     MIVIS_UI_요구사항설계서.md          §5.2 NFR-VIS-02 파스텔 6색 · D-7 = 피치·버터(따뜻)
-     MIVIS_세컨드스크린_요구사항설계서.md §4.1 NFR-TKN "메인 UI 구현본과 동일 토큰을 공유해야
-                                          함. 세컨드 스크린이 별도 톤을 갖는 것을 금지함."
-                                          → 파일 공유로 구조적으로 강제한다(색 추출 검증 통과).
+     MIVIS_메인UI_요구사항설계서_v1.1.md §4.1 디자인 토큰 (따뜻한 자주빛 심야 + 파스텔 7색)
+                                        §4.2 모션 문법 · §4.3 타이포그래피
+     세컨드 스크린은 별도 톤을 갖지 않는다 — 파일 공유로 구조적으로 강제한다.
 
    전체 표·변경 절차: PALETTE.md (레포 루트)
    ════════════════════════════════════════════════════════════════════════════ */
 
+/* ── 웹폰트 (NFR-TYP-02) ──────────────────────────────────────────────────────
+   오프라인 데스크톱 앱이라 CDN 을 쓸 수 없다. 어느 PC 에서도 설계서대로 보이도록
+   vendor/fonts/ 에 동봉한다. 둘 다 SIL OFL 1.1 (재배포 허용, 라이선스 원문 동봉).
+   가변 폰트라 굵기별 파일이 따로 없다 — font-weight 100~900 이 한 파일에서 나온다. */
+@font-face {
+    font-family: 'Pretendard Variable';
+    src: url('vendor/fonts/PretendardVariable.woff2') format('woff2-variations');
+    font-weight: 45 920;
+    font-style: normal;
+    font-display: swap;
+}
+@font-face {
+    font-family: 'JetBrains Mono Variable';
+    src: url('vendor/fonts/JetBrainsMono-wght.woff2') format('woff2-variations');
+    font-weight: 100 800;
+    font-style: normal;
+    font-display: swap;
+}
+
 :root {
-    /* ── 표면 (따뜻한 뉴트럴 다크) ── */
-    --bg:    #12100F;
-    --s0:    #1A1715;   /* 카드 */
-    --s1:    #221E1B;   /* 카드 위 요소 */
-    --s2:    #2C2723;   /* 강조 표면 */
-    --line:  #332C27;
-    --line2: #463D36;
+    /* ── 표면 (따뜻한 자주빛 심야) — §4.1 ──
+       s0 → s3 로 갈수록 위로 올라온 면. s3 는 팝오버·활성 컨트롤 같은 최상단용. */
+    --bg:    #15111F;
+    --s0:    #1D1830;   /* 카드 */
+    --s1:    #251F3C;   /* 카드 위 요소 */
+    --s2:    #2F2749;   /* 강조 표면 */
+    --s3:    #3A3159;   /* 최상단 표면 (팝오버·활성) */
+    --line:  #2B2444;
+    --line2: #3B3260;
 
-    /* ── 텍스트 (NFR-A11Y-01: 본문 4.5:1 이상) ──
-       --tx3 는 --s0 대비 5.3:1 — 구 팔레트의 --text-dim(2.1:1)을 대체한다. */
-    --tx:    #F3ECE6;
-    --tx2:   #B6A79C;
-    --tx3:   #998A7E;
+    /* ── 텍스트 ──
+       **표면 5종(bg~s3) 중 가장 밝은 --s3 를 기준으로** 대비를 잡았다. 어두운 표면만
+       보고 정하면 팝오버·활성 칩(--s2/--s3) 위에서 기준 미달이 된다.
 
-    /* ── 파스텔 6색 (패널별 고유 색) ── */
-    --peach:  #F7B49B;
-    --butter: #F7DA95;
-    --rose:   #F49AB8;
+                     --s3    --bg
+         --tx      11.5:1  17.9:1   제목·본문
+         --tx2      9.1:1  14.2:1   보조 라벨·부제
+         --tx3      6.9:1  10.8:1   덜 중요하지만 **읽어야 하는** 내용(메타·시각·분류·개수)
+         --tx-off   4.6:1   7.2:1   조작할 수 없는 비활성·플레이스홀더 전용
+
+       WCAG 최소치(4.5:1)보다 한참 위로 잡았다. 그 기준은 **실내 통상 조도** 가정인데,
+       이 앱은 상시 켜 두는 데스크톱이라 아침 햇빛 아래서도 읽혀야 한다. 밝은 환경에서는
+       어두운 배경이 반사광에 씻겨 체감 대비가 실측치보다 낮아진다.
+
+       밝아질수록 채도를 낮췄다(30%→15%) — 밝은 보라는 뿌옇게 보이고, 흰색에 보랏기만
+       남기는 편이 또렷하다. 그래도 순백은 쓰지 않는다(팔레트 정체성 + 눈부심).
+
+       ⚠ 실제 내용에 --tx-off 를 쓰지 말 것. 그리고 텍스트를 opacity 로 흐리게 하지 말 것 —
+         대비가 눈에 안 보이게 곱해져 내려간다(--tx3 × .62 = 2.2:1 이었다). 색을 바꿔라. */
+    --tx:     #FBFAFF;
+    --tx2:    #E2E0EB;
+    --tx3:    #C7C3D5;
+    --tx-off: #A49EB7;
+
+    /* ── 파스텔 7색 (§4.1) — 패널별 고유 색 ── */
     --mint:   #7FE7D0;
-    --lav:    #B4A6F7;
-    --sky:    #8FD3F4;
+    --sky:    #9BD9F7;   /* 시안 */
+    --lav:    #B9A9FA;
+    --rose:   #FFA9C9;   /* 핑크 */
+    --butter: #FFD68B;
+    --green:  #8FE3AE;
+    --coral:  #FF9B9B;   /* 로즈 */
 
-    /* 기조색 — D-7 = 피치 */
-    --ai: var(--peach);
+    /* 8번째 보조색. 설계서 7색에는 없지만 기존 컴포넌트(설정·캐릭터 탭)와
+       PALETTE.md 배정표가 이 이름을 참조한다 — 새 톤에 맞춰 값만 재조율했다. */
+    --peach:  #F7B49B;
+
+    /* 기조색 — 프로토타입 액센트(로고 그라디언트 mint→lav, 진행바 mint→sky) 기준 */
+    --ai: var(--mint);
     --me: var(--lav);
 
-    /* ── 상태색 (NFR-VIS-04: 상태 표현 전용, 평상시 UI 사용 금지) ── */
-    --ok:   #6FCF97;
-    --warn: #E8B84B;
-    --dang: #E4695F;
+    /* ── 상태색 (상태 표현 전용, 평상시 UI 사용 금지 — P-3 은 색 단독 금지) ── */
+    --ok:   var(--green);
+    --warn: var(--butter);
+    --dang: var(--coral);
 
     /* ── RGB 삼원색 (알파 합성용) ──
-       세컨드 스크린 §4.1 "강조 배경 알파 0.13 기준" 을 rgba() 로 쓰려면 채널 값이 필요하다.
-       위 hex 와 반드시 같은 색이어야 한다 — hex 를 바꾸면 여기도 같이 바꾼다. */
-    --peach-rgb:  247, 180, 155;
-    --butter-rgb: 247, 218, 149;
-    --rose-rgb:   244, 154, 184;
+       위 hex 와 반드시 같은 색이어야 한다 — hex 를 바꾸면 여기도 같이 바꾼다.
+       하드코딩 rgba() 리터럴을 쓰지 말고 항상 이 토큰 + --a-soft/--a-hard 를 쓸 것. */
     --mint-rgb:   127, 231, 208;
-    --lav-rgb:    180, 166, 247;
-    --sky-rgb:    143, 211, 244;
-    --ok-rgb:     111, 207, 151;
-    --warn-rgb:   232, 184,  75;
-    --dang-rgb:   228, 105,  95;
-    --ai-rgb:     var(--peach-rgb);
+    --sky-rgb:    155, 217, 247;
+    --lav-rgb:    185, 169, 250;
+    --rose-rgb:   255, 169, 201;
+    --butter-rgb: 255, 214, 139;
+    --green-rgb:  143, 227, 174;
+    --coral-rgb:  255, 155, 155;
+    --peach-rgb:  247, 180, 155;
+    --ok-rgb:     var(--green-rgb);
+    --warn-rgb:   var(--butter-rgb);
+    --dang-rgb:   var(--coral-rgb);
+    --ai-rgb:     var(--mint-rgb);
 
-    /* 강조 배경 알파 (§4.1) */
+    /* 표면 삼원색 — 반투명 오버레이(무대 칩·툴바 페이드·팝오버 배경)용.
+       위 --bg/--s0/--s1/--s2 와 같은 색이어야 한다. */
+    --bg-rgb: 21, 17, 31;
+    --s0-rgb: 29, 24, 48;
+    --s1-rgb: 37, 31, 60;
+    --s2-rgb: 47, 39, 73;
+
+    /* 액센트 면(민트·라벤더 배경) 위에 얹는 글자색. 어두운 자주 잉크. */
+    --ink: #1A1027;
+
+    /* 강조 배경 알파 */
     --a-soft: .13;
     --a-hard: .22;
 
-    /* ── 타이포 (NFR-TYP-02: 한글 sans / 숫자·경로·코드 mono) ──
-       데스크톱 오프라인 앱이라 CDN 웹폰트를 쓰지 않는다 — 설치돼 있으면 쓰고
-       없으면 OS 폰트로 폴백. */
+    /* ── 타이포 (§4.3) ──
+       한글 sans / 숫자·경로·로그 mono. 동봉 폰트를 최우선으로 두고, 혹시 설치본이
+       있으면 그다음, 마지막이 OS 폰트. NFR-TYP-03: 한글 본문에 mono 금지. */
     --sans: 'Pretendard Variable', 'Pretendard', 'Noto Sans KR', 'Segoe UI',
             'Malgun Gothic', '맑은 고딕', system-ui, sans-serif;
-    --mono: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'D2Coding',
-            'DejaVu Sans Mono', 'Courier New', monospace;
+    --mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Mono', 'Consolas',
+            'D2Coding', 'DejaVu Sans Mono', 'Courier New', monospace;
 
-    /* ── 형태 (NFR-VIS-01) ── */
-    --r:   14px;   /* 카드 */
-    --r2:  10px;   /* 컨트롤 */
-    --pill: 999px;
-    --gap: 8px;
+    /* ── 타이포 스케일 ──
+       **전체 글자 크기는 이 7줄이 전부다.** 더 키우거나 줄이려면 여기만 바꾼다.
 
-    /* ── 모션 (NFR-MOT-02: 오버슈트 이징) ── */
-    --ease: cubic-bezier(.34, 1.56, .64, 1);
+       설계서 NFR-TYP-01 은 '본문 19px · 최소 13px' 인데, 정작 화면을 채우는 건
+       --fs-7 이 아니라 --fs-1~3 이다(사용처 27/22/18곳 vs --fs-7 은 1곳 = 대화 말풍선).
+       그래서 **아래쪽을 더 크게 올렸다** — 작아서 안 보이던 건 본문이 아니라 그 주변의
+       라벨·수치·시각이었다. 설계서 값은 하한이므로 올리는 방향은 위배가 아니다.
+
+         --fs-1  11 → 12   마이크로 라벨(대문자 트래킹) — 자간이 넓어 폭을 먹으므로 +1 만
+         --fs-2  12 → 14   보조 라벨·수치·시각      (가장 많이 쓰이는 크기)
+         --fs-3  13 → 15   패널 본문
+         --fs-4  14 → 16   목록 항목 제목
+         --fs-5  15 → 17   섹션 제목
+         --fs-6  17 → 19   (현재 미사용 — 자리는 남겨 둔다)
+         --fs-7  19 → 21   대화 본문
+
+       ⚠ 여기만 바꾸면 되는 건 새 대시보드 크롬뿐이다. 설정·BDI·캐릭터 탭 같은 구
+         컴포넌트는 rem 기반이라 style.css 의 `html { font-size }` 가 그쪽 손잡이다.
+         둘을 같은 비율로 움직여야 화면이 따로 논다는 느낌이 안 난다. */
+    --fs-1: 12px;
+    --fs-2: 14px;
+    --fs-3: 15px;
+    --fs-4: 16px;
+    --fs-5: 17px;
+    --fs-6: 19px;
+    --fs-7: 21px;
+    --lh:   1.65;
+
+    /* ── 형태 (§4.1) ── */
+    --r:    20px;   /* 카드 */
+    --r2:   13px;   /* 컨트롤 */
+    --pill: 99px;   /* 배지·알약 버튼 */
+    --gap:  9px;    /* 그리드 간격·패널 여백 통일 */
+
+    /* ── 입체감 (§4.1 카드 입체) ──
+       흐린 그림자가 아니라 **하드 섀도** 다. 아래로 3px 오프셋·블러 0 —
+       종이를 겹쳐 놓은 느낌. 상단 내부 하이라이트로 면의 두께를 만든다. */
+    --sh-card:  0 3px 0 rgba(0, 0, 0, .22);
+    --sh-inset: inset 0 1px 0 rgba(255, 255, 255, .035);
+    --sh-pop:   0 12px 32px rgba(0, 0, 0, .55);
+
+    /* ── 모션 (§4.2) ──
+       --ease3 이 인터랙션 기본(오버슈트). --ease2 는 되돌아오지 않는 전환용. */
+    --ease:  cubic-bezier(.34, 1.56, .64, 1);
     --ease2: cubic-bezier(.22, .9, .28, 1);
+    --ease3: cubic-bezier(.34, 1.7, .5, 1);
+
+    /* 배경 텍스처 — 22px 간격 도트, 불투명도 .045 (§4.1) */
+    --dot-tex: radial-gradient(rgba(255, 255, 255, .045) 1px, transparent 1px);
+    --dot-size: 22px 22px;
 
     /* ════ 레거시 토큰 별칭 ════
        기존 컴포넌트 CSS(설정·BDI·캐릭터 탭·브라우저 페인 등 217개 var 참조)와
        bdi_tab.js / char_create_tab.js 가 이 이름으로 색을 읽는다. 새 팔레트로
-       재지정해 두면 그쪽이 무수정으로 새 톤을 따라온다. 새 코드에서는 쓰지 말 것. */
+       재지정해 두면 그쪽이 무수정으로 새 톤을 따라온다. 새 코드에서는 쓰지 말 것.
+       ⚠ 이름 삭제 금지 — 사라지면 해당 탭이 색 없이 렌더된다. */
     --bg-deep:     var(--bg);
     --bg-base:     var(--s0);
     --glass-bg:    var(--s0);
     --glass-bdr:   var(--line);
     --glass-bdr2:  var(--line2);
     --glass-shine: rgba(255, 255, 255, .04);
-    --teal:        var(--peach);
-    --teal-dim:    #4A342A;
+    --teal:        var(--mint);
+    --teal-dim:    #2C3F52;
     --pink:        var(--rose);
     --text-h1:     var(--tx);
     --text-body:   var(--tx2);
@@ -104,7 +201,18 @@
     --font-mono:   var(--mono);
     --radius-lg:   var(--r);
     --radius-sm:   var(--r2);
-    --header-h:    44px;
+    --header-h:    60px;   /* §2 상단바 */
     --input-h:     52px;
-    --panel-w:     252px;
+    --panel-w:     288px;  /* §2 좌측 컬럼 */
+}
+
+/* NFR-MOT-07 / FR-FXA-07 — 동작 축소 선호 시 전 애니메이션 정지.
+   토큰 층에 두어 두 화면이 함께 따른다. */
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: .001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: .001ms !important;
+        scroll-behavior: auto !important;
+    }
 }

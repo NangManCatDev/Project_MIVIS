@@ -203,6 +203,10 @@
         bar.appendChild(addr);
 
         var wv = document.createElement('webview');
+        setTimeout(function () {
+            // 에이전트 브라우저도 소리를 낼 수 있다(영상 페이지) — 오디오 패널에 노출.
+            if (window.MivisAudio) window.MivisAudio.register(wv, 'web', '에이전트 브라우저');
+        }, 0);
         wv.className = 'browser-webview';
         wv.setAttribute('partition', 'mivis-agent');           // persist 아님 → 격리
         wv.setAttribute('webpreferences', 'autoplayPolicy=no-user-gesture-required');  // 유튜브 자동재생
