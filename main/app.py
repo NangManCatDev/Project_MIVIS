@@ -1997,6 +1997,13 @@ class MivisApp:
             if why:
                 return {"ok": False, "connected": True, "today": [], "upcoming": [],
                         "reason": why}
+            # ⚠ **한 번도 받아온 적이 없으면** 빈 캐시를 '일정 0건' 이라고 하면 안 된다.
+            #   서비스 객체는 initialize() 전에 이미 대입되므로, 그 사이(≈0.8초)에 화면이
+            #   물으면 "오늘 일정이 없습니다" 로 굳어 버린다 — 위젯은 5분 뒤에나 다시 묻는다.
+            #   실측으로 이 창에 정확히 걸렸다.
+            if getattr(svc, "last_update", None) is None:
+                return {"ok": False, "connected": True, "syncing": True,
+                        "today": [], "upcoming": [], "reason": "캘린더 동기화 중…"}
             today = [self._event_brief(e) for e in (svc.get_today_events() or [])]
             upcoming = [self._event_brief(e) for e in (svc.get_upcoming_events(3) or [])]
             return {"ok": True, "connected": True, "today": today, "upcoming": upcoming}

@@ -673,7 +673,30 @@
         if (st) st.textContent = '동기화 중';     // FR-WDG-03 3상태
         a.calendar_today().then(function (r) {
             r = r || {};
-            if (!r.ok) { if (st) st.textContent = '오류'; renderCal(null); return; }
+            if (r.syncing) {
+                // 백엔드가 아직 첫 조회를 못 끝냈다. '0건' 으로 굳히지 말고 곧 다시 묻는다
+                // (다음 정기 폴링은 5분 뒤라 그때까지 틀린 값이 남는다).
+                if (st) st.textContent = '동기화 중';
+                if (cnt) cnt.textContent = '—';
+                if (list) { list.textContent = ''; list.appendChild(el('div', 'empty', '캘린더 동기화 중…')); }
+                setTimeout(loadCalendar, 3000);
+                return;
+            }
+            if (!r.ok) {
+                // 사유를 반드시 **목록에** 쓴다. 상태 칩만 '오류' 로 바꾸면 목록에는
+                // 직전의 '오늘 일정이 없습니다' 가 그대로 남아, 사용자는 일정이 없는 줄 안다
+                // (실제로 Calendar API 가 꺼져 있는데 그렇게 보였다).
+                if (st) st.textContent = '오류';
+                if (cnt) cnt.textContent = '—';
+                if (list) {
+                    list.textContent = '';
+                    list.appendChild(el('div', 'empty', r.reason || '캘린더를 읽지 못했습니다'));
+                }
+                _upcoming = [];
+                renderCal(null);
+                refreshStatus();
+                return;
+            }
             if (!r.connected) {
                 if (st) st.textContent = '미연동';
                 if (list) { list.textContent = ''; list.appendChild(el('div', 'empty', r.reason || '캘린더가 연결되지 않았습니다')); }
