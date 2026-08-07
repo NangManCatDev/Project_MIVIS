@@ -154,16 +154,33 @@
         seek.type = 'range'; seek.min = '0'; seek.max = '1000'; seek.step = '1'; seek.value = '0';
         seek.className = 'seek';
         seek.setAttribute('aria-label', '재생 위치');
-        seek.addEventListener('pointerdown', function () { seekDragging = true; });
+        var seekFrom = null;                 // 누른 순간의 값 — 실제로 움직였는지 본다
+        seek.addEventListener('pointerdown', function () {
+            seekDragging = true;
+            seekFrom = seek.value;
+        });
         var seekEnd = function () {
             if (!seekDragging) return;
             seekDragging = false;
+            // 값이 그대로면 탐색하지 않는다. 슬라이더를 스치기만 했는데 재생 위치가
+            // 움직이면 "갑자기 이동" 으로 보인다.
+            if (seek.value === seekFrom) return;
             var s = window.MivisYTM && window.MivisYTM.state();
-            if (s && s.dur > 0 && window.MivisYTM) window.MivisYTM.seek(s.dur * (seek.value / 1000));
+            // 조건은 '길이를 아는가' 하나다 — MivisYTM.seek 와 같은 기준이어야 한다.
+            // 여기에 settling 을 더 걸었더니, 폴링이 잠깐 밀린 것만으로 조작이 통째로
+            // 무시되고 손잡이가 옛 자리로 돌아갔다(길이는 멀쩡히 알고 있는데도).
+            if (s && s.dur > 0 && window.MivisYTM) {
+                window.MivisYTM.seek(s.dur * (seek.value / 1000));
+            }
         };
         seek.addEventListener('pointerup', seekEnd);
         seek.addEventListener('pointercancel', seekEnd);
         seek.addEventListener('change', seekEnd);
+        // 슬라이더 밖에서 손을 떼면 pointerup 이 안 올 수 있다. 그대로 두면 seekDragging 이
+        // 참으로 굳어 진행바가 영영 갱신되지 않는다(멈춘 것처럼 보인다).
+        window.addEventListener('pointerup', function () {
+            if (seekDragging) seekEnd();
+        }, true);
         seek.addEventListener('input', function () {
             // 드래그 중에는 폴링이 값을 덮지 않는다(아래 paint 참고) — 표시만 따라간다.
             var s = window.MivisYTM && window.MivisYTM.state();
@@ -237,15 +254,10 @@
             np.artImg.hidden = true;
         }
 
-        // 시간·진행 — 드래그 중에는 손 밑에서 값을 바꾸지 않는다.
-        var dur = (s && s.dur > 0) ? s.dur : 0;
-        np.dur.textContent = dur ? mmss(dur) : '—';
-        if (!seekDragging) {
-            np.cur.textContent = dur ? mmss(s.cur) : '—';
-            var pos = dur ? Math.round((s.cur / dur) * 1000) : 0;
-            if (np.seek.value !== String(pos)) np.seek.value = String(pos);
-        }
-        np.seek.disabled = !dur;
+        // 시간·진행은 따로 그린다 — 폴링(0.5초) 사이에도 이어서 움직여야 하기 때문이다.
+        npState = s;
+        npAt = Date.now();
+        paintProgress();
 
         setIcon(np.play, (ok && !s.paused) ? 'pause' : 'play');
         np.play.title = (ok && !s.paused) ? '일시정지' : '재생';
@@ -259,6 +271,51 @@
         var rep = (s && s.repeatMode) || '';
         np.rep.classList.toggle('on', !!rep && !/off|안 함|없음/i.test(rep));
         if (rep) np.rep.title = rep;
+    }
+
+    var npState = null, npAt = 0, lastShown = -1;
+
+    /** 시간·진행바.
+     *
+     *  ytmusic.js 는 0.5초마다 묻는다. 그 값만 쓰면 손잡이가 0.5초씩 뚝뚝 끊겨 움직인다 —
+     *  그래서 **마지막 값 이후 흐른 시간을 더해** 이어 그린다. 재생 중일 때만 더한다
+     *  (멈춰 있는데 흘러가면 그게 더 이상하다).
+     *
+     *  길이를 아직 모르면(곡 전환 중) '—' 로 둔다. 틀린 위치를 보여 주느니 그게 정직하다.
+     *  드래그 중에는 손 밑에서 값을 바꾸지 않는다. */
+    function paintProgress() {
+        if (!np.box) return;
+        var s = npState;
+        var dur = (s && s.dur > 0) ? s.dur : 0;
+
+        if (np.dur.textContent !== (dur ? mmss(dur) : '—')) {
+            np.dur.textContent = dur ? mmss(dur) : '—';
+        }
+        np.seek.disabled = !dur;
+
+        if (seekDragging) return;
+        if (!dur) {
+            if (np.cur.textContent !== '—') np.cur.textContent = '—';
+            if (np.seek.value !== '0') np.seek.value = '0';
+            return;
+        }
+
+        var cur = s.cur;
+        if (!s.paused) cur += (Date.now() - npAt) / 1000;
+        cur = Math.max(0, Math.min(cur, dur));
+
+        // YTM 표시는 1초 단위다. 거기에 경과를 더하다 보면 새 값이 도착할 때 아주 조금
+        // 뒤로 물러난다(실측: 슬라이더 값이 25→27→25 로 톱니). 재생 중에는 앞으로만 가게
+        // 다듬는다. 크게 뒤로 가는 것(탐색·곡 전환)은 진짜이므로 그대로 따른다.
+        if (!s.paused && lastShown >= 0 && cur < lastShown && (lastShown - cur) < 1.5) {
+            cur = lastShown;
+        }
+        lastShown = cur;
+
+        var t = mmss(cur);
+        if (np.cur.textContent !== t) np.cur.textContent = t;
+        var pos = String(Math.round((cur / dur) * 1000));
+        if (np.seek.value !== pos) np.seek.value = pos;
     }
 
     /** 레벨 점 — 음악 소스의 실제 RMS. 소리가 없으면 전부 내려앉는다. */
@@ -412,7 +469,7 @@
         if (window.MivisYTM) window.MivisYTM.onUpdate(paintNowPlaying);
         else paintNowPlaying(null);
 
-        setInterval(function () { paintViz(); paintChime(); }, VIZ_MS);
+        setInterval(function () { paintViz(); paintChime(); paintProgress(); }, VIZ_MS);
 
         // 마스터 슬라이더는 다른 곳에서 바뀌지 않지만, 저장값이 늦게 읽히는 경우를 대비해
         // 한 번 더 맞춘다(localStorage 접근이 막힌 환경에서도 안전하게).

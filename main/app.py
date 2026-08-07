@@ -31,7 +31,7 @@ from .usage_tracker import UsageTracker
 from . import state_paths
 from .memory_graph import build_graph as _build_memory_graph
 
-# 고품질 음성(GPT-SoVITS) 팩 폴더 이름. 앞이 우선 — 옛 이름은 앱 이름이 JARVIS 이던 시절
+# (구) 고품질 음성 팩 폴더 이름 — 팩 개념은 제거됐고 아래 레거시 DB 경로 탐색에만 남는다.
 # 배포본이다. 팩은 수 GB 라 다시 받게 할 수 없어 계속 인식한다.
 # electron_poc/main.js 의 PACK_NAMES 와 반드시 같은 순서로 유지할 것.
 PACK_NAMES = ("MivisTTS", "JavisTTS")
@@ -230,7 +230,6 @@ class MivisApp:
         self.voice_recognition: Optional[VoiceRecognition] = None
         self.voice_synthesis: Optional[VoiceSynthesis] = None
         # TTS 학습 오케스트레이터(탭). 지연 생성(첫 호출 시).
-        self.tts_trainer: Optional[Any] = None
         self._tts_was_enabled: Optional[bool] = None  # 학습 중 TTS 일시정지 복원용
         
         # LLM 클라이언트
@@ -297,13 +296,16 @@ class MivisApp:
                 "language": "ko-KR"
             },
             "tts": {
-                # 유일한 엔진. 팩이 없으면 음성만 나가지 않고 화면은 정상 동작한다
-                # (예전엔 pyttsx3 로 떨어졌는데, 기계음이 캐릭터 목소리를 덮어썼다).
-                "type": "gpt-sovits",
-                "model_path": "TTS_Models/frieren",
+                # 합성은 **외부 엔진 서버**가 한다(Style-Bert-VITS2). 서버가 없으면
+                # 음성만 나가지 않고 화면은 정상 동작한다 — 폴백 기계음은 두지 않는다.
+                # 서버를 다른 기계로 옮기면 api_url 만 바꾸면 된다.
                 "api_url": "http://localhost:9880/tts",
+                "use_api_server": True,
+                "api_autostart": True,
                 "enabled": True,
-                "voice_agent": False,
+                # 이 엔진은 일본어 전용이다(한글이 가면 서버가 400). 화면은 한국어,
+                # 음성은 캐릭터 일본어 대사 — 그래서 기본으로 켠다.
+                "voice_agent": True,
                 "system_prompt": ""
             },
             "ui": {
@@ -489,6 +491,8 @@ class MivisApp:
             self.gui.register_callback("delete_conversation", self._delete_conversation)
             self.gui.register_callback("rename_conversation", self._rename_conversation)
             self.gui.register_callback("request_exit", self._request_exit)
+            # 로딩 화면 '다시 시도' — 해당 단계만 재실행 (설계서 §6.2)
+            self.gui.register_callback("boot_retry", self._boot_retry)
             # 싱글모니터: 채팅 → 대시보드 전환
             self.gui.register_callback("toggle_view", self._toggle_view)
             # 세컨드 스크린 → 메인 대화 컨텍스트 (IPC-03).
@@ -517,16 +521,10 @@ class MivisApp:
             self.gui.register_callback("tasks_add", self._tasks_add)
             self.gui.register_callback("usage_clear", self._usage_clear)
             # TTS 학습 탭
-            self.gui.register_callback("tts_train_validate", self._tts_train_validate)
-            self.gui.register_callback("tts_train_check_env", self._tts_train_check_env)
-            self.gui.register_callback("tts_train_defaults", self._tts_train_defaults)
-            self.gui.register_callback("tts_train_start", self._tts_train_start)
-            self.gui.register_callback("tts_train_stop", self._tts_train_stop)
-            self.gui.register_callback("tts_train_status", self._tts_train_status)
-            self.gui.register_callback("tts_train_apply", self._tts_train_apply)
-            # 고품질 음성(GPT-SoVITS) 설치 상태 조회 + 팩 폴더 지정(설정창 'TTS 설치').
-            self.gui.register_callback("tts_install_status", self._tts_install_status)
-            self.gui.register_callback("tts_set_pack", self._tts_set_pack)
+            # 엔진 서버가 들고 있는 모델 목록/전환. 디스크를 직접 뒤지지 않는 이유는
+            # 서버가 다른 기계(로키 리눅스 등)로 옮겨가도 그대로 동작해야 하기 때문이다.
+            self.gui.register_callback("tts_models", self._tts_models)
+            self.gui.register_callback("tts_set_model", self._tts_set_model)
             # 캐릭터 생성 탭 — 활성화(이미지+프롬프트+TTS 전환)
             self.gui.register_callback("char_activate", self._char_activate)
             return True
@@ -534,16 +532,77 @@ class MivisApp:
             self.logger.error(f"GUI 초기화 실패: {e}")
             return False
 
+    # ─── 부팅 로딩 화면 신호 (MIVIS_로딩화면_요구사항설계서_v2.md §4) ──────────
+    # 렌더러 boot_screen.js 가 이걸 받아 실제 준비 상태를 그린다. 예전엔 preload.js 가
+    # 1800ms 고정으로 로딩을 닫아, 준비되지 않은 화면을 8.6초(실측) 동안 보여 줬다.
+    # gui 가 아직 없거나 webview 백엔드라 메서드가 없으면 조용히 넘어간다 —
+    # **부팅 보고 때문에 부팅이 죽으면 안 된다.**
+
+    def _boot(self, key: str, state: str, detail: str = "", ms: Optional[int] = None) -> None:
+        try:
+            fn = getattr(self.gui, "boot_step", None)
+            if fn:
+                fn(key, state, detail, ms)
+        except Exception as e:
+            self.logger.debug("boot_step(%s,%s) 실패: %s", key, state, e)
+
+    def _boot_done(self, elapsed_ms: Optional[int] = None) -> None:
+        try:
+            fn = getattr(self.gui, "boot_done", None)
+            if fn:
+                fn(elapsed_ms)
+        except Exception as e:
+            self.logger.debug("boot_done 실패: %s", e)
+
+    def _boot_retry(self, key: str = "") -> None:
+        """로딩 화면 '다시 시도'. 실제 재실행이 의미 있는 단계만 처리한다."""
+        if key != "llm":
+            self._boot(key, "err", "재시도할 수 없는 단계입니다")
+            self._boot_done()
+            return
+        self._boot("llm", "run", "다시 연결 중")
+        try:
+            self._initialize_llm(show_message=False)
+            model = (self.config.get("llm", {}) or {}).get("model", "")
+            tools = len(getattr(self.llm_client, "functions", {}) or {}) if self.llm_client else 0
+            if self.llm_client:
+                self._boot("llm", "ok", f"{model} · 도구 {tools}")
+            else:
+                self._boot("llm", "err", "클라이언트 생성 실패")
+        except Exception as e:
+            self._boot("llm", "err", str(e)[:60])
+        self._boot_done()
+
     def initialize_services(self) -> None:
         """무거운 서비스 초기화 (음성/캘린더/교통/LLM/능동대화).
 
         로딩 화면을 먼저 띄운 뒤 백그라운드 스레드에서 호출한다. 완료/실패와 무관하게
         _services_ready 를 set 하여 로딩 코디네이터가 무한 대기하지 않도록 한다.
+
+        각 구간에서 _boot() 로 로딩 화면에 상태를 보낸다. 순서·구간 이름은
+        MIVIS_로딩화면_요구사항설계서_v2.md §3.1 단계표와 1:1 로 맞춰져 있다.
         """
+        t_start = time.time()
         try:
+            # ── cfg: 설정 · 캐릭터 ──
+            # MivisApp.__init__ 에서 이미 끝난 일이다(config 로드 + CharacterManager).
+            # 이 스레드가 도는 시점엔 확정돼 있으므로 결과만 보고한다.
+            self._boot("cfg", "run")
             # 활성 캐릭터 프리셋을 config(프롬프트/TTS)에 먼저 반영 — TTS·LLM 초기화가
             # 캐릭터가 가리키는 system_prompt / model_path 를 쓰도록.
             self._apply_character_to_config()
+            _char = (self.config.get("ui", {}) or {}).get("character", "") or "기본"
+            _model = (self.config.get("llm", {}) or {}).get("model", "") or "?"
+            self._boot("cfg", "ok", f"{_char} · {_model}")
+
+            # ── db: 로컬 저장소 ──
+            # usage_tracker 는 __init__ 에서 이미 열렸다. 경로만 확인해 보고한다.
+            try:
+                self._boot("db", "run")
+                _db = self.state_db_path()
+                self._boot("db", "ok", Path(_db).name if _db else "state.db")
+            except Exception as e:
+                self._boot("db", "err", str(e)[:60])
 
             # 음성 인식(STT) 초기화 — voice.enabled 기준.
             if self.config.get("voice", {}).get("enabled", True):
@@ -560,52 +619,98 @@ class MivisApp:
             # 죽어 무음이 됐다. STT 와 TTS 는 서로 독립적으로 켜고 꺼야 한다.
             if self.config.get("tts", {}).get("enabled", True):
                 tts_config = self.config.get("tts", {})
-                tts_type = tts_config.get("type", "gpt-sovits")
-                model_path = tts_config.get("model_path")
                 api_url = tts_config.get("api_url")
 
                 self.voice_synthesis = VoiceSynthesis(
-                    tts_type=tts_type,
-                    model_path=model_path,
                     api_url=api_url,
-                    gpt_file=tts_config.get("gpt_file"),
-                    sovits_file=tts_config.get("sovits_file"),
-                    ref_audio_dir=self._character_ref_audio_dir(),
-                    use_api_server=tts_config.get("use_api_server", False),
+                    use_api_server=tts_config.get("use_api_server", True),
                 )
                 self.voice_synthesis.set_level_callback(self._tts_level_event)
                 # 음성이 불가능해지면 화면에 한 번 알린다
                 # (무음의 이유가 안 보이면 고장으로 오해한다).
                 self.voice_synthesis.set_silent_callback(self._on_tts_silent)
-                # TTS(특히 GPT-SoVITS) 모델 로딩이 ~10-15초 소요 → 백그라운드로 이동.
+                # 엔진 서버 준비 대기가 십수 초 → 백그라운드로 돌린다.
                 # 첫 speak() 호출 시 VoiceSynthesis 내부 이벤트로 완료 대기.
+                # ── tts: 음성 엔진 ──
+                # **진입 게이트 밖이다.** 실측 13.6초로 서비스 초기화(10.4초)보다 늦게 끝난다.
+                # 로딩 화면은 이걸 기다리지 않고, '진입 후 계속 준비'로 표시한다(설계서 L-6).
+                self._boot("tts", "run")
+                _tts_t0 = time.time()
+
                 def _bg_init_tts() -> None:
                     try:
                         if self.voice_synthesis.initialize():
                             self.logger.info(f"음성 합성 초기화 완료 (백그라운드, {tts_type})")
+                            self._boot("tts", "ok", tts_type,
+                                       int((time.time() - _tts_t0) * 1000))
                         else:
                             self.logger.warning("음성 합성 초기화 실패")
+                            self._boot("tts", "err", "엔진 응답 없음")
                     except Exception as e:
                         self.logger.error(f"음성 합성 백그라운드 초기화 예외: {e}")
+                        self._boot("tts", "err", str(e)[:60])
                 threading.Thread(target=_bg_init_tts, name="tts-init", daemon=True).start()
                 self.logger.info(f"음성 합성 초기화 백그라운드 시작 ({tts_type})")
+            else:
+                # 설정에서 끈 것은 실패가 아니다 — 색을 공유하지 않는다(설계서 §3.3).
+                self._boot("tts", "off", "설정에서 꺼짐")
 
-            # 캘린더 서비스 초기화
-            if CALENDAR_AVAILABLE:
-                self._initialize_calendar()
+            # ── ext: 일정 · 위치 ──
+            # **연성 게이트**(설계서 §3.2.1). 주요 기능이 아니므로 부팅을 붙잡으면 안 된다.
+            # 실패는 표기만 하고 진입하고, 늦어지면 렌더러가 '진입 후 계속'으로 강등한다.
+            # 실측 4.7초(OAuth 3.08 + 481건 조회 1.65)로 부팅에서 가장 변동이 큰 구간이다.
+            self._boot("ext", "run")
+            _ext_t0 = time.time()
+            _ext_parts, _ext_err = [], None
+            try:
+                if CALENDAR_AVAILABLE:
+                    self._initialize_calendar()
+                    if self.calendar_service:
+                        # update_events() 가 채워 둔 캐시. 로그의 "일정 업데이트 완료: N개"와 같은 수다.
+                        _n = len(getattr(self.calendar_service, "events_cache", None) or [])
+                        _ext_parts.append(f"일정 {_n}건" if _n else "일정")
+                if TRANSPORT_AVAILABLE:
+                    self._initialize_transport()
+                    if self.transport_service:
+                        _ext_parts.append("카카오")
+            except Exception as e:
+                _ext_err = str(e)[:60]
+                self.logger.error(f"일정·위치 초기화 실패: {e}")
+            if _ext_err:
+                self._boot("ext", "err", _ext_err)
+            elif _ext_parts:
+                self._boot("ext", "ok", " · ".join(_ext_parts),
+                           int((time.time() - _ext_t0) * 1000))
+            else:
+                self._boot("ext", "off", "설정에서 꺼짐")
 
-            # 교통 정보 서비스 초기화
-            if TRANSPORT_AVAILABLE:
-                self._initialize_transport()
-
-            # LLM 클라이언트 초기화
+            # ── llm: 언어 모델 ──
+            # 로컬 모델이 아니라 OpenAI API 다. 로드할 바이트가 없으므로 백분율이 없다.
+            # 실측 1.0초는 전부 `openai` 모듈 import 비용이다.
+            self._boot("llm", "run")
+            _llm_t0 = time.time()
             self._initialize_llm()
+            if self.llm_client:
+                _tools = len(getattr(self.llm_client, "functions", {}) or {})
+                self._boot("llm", "ok", f"{_model} · 도구 {_tools}",
+                           int((time.time() - _llm_t0) * 1000))
+            else:
+                self._boot("llm", "err", "클라이언트 생성 실패 — API 키를 확인하세요")
 
+            # ── mem: 대화 기억 ──
+            self._boot("mem", "run")
+            _mem_t0 = time.time()
             # 능동적 대화 컴포넌트 초기화 (self.state_tracker 생성)
             self._initialize_proactive_conversation()
 
             # 직전 세션 대화 복원 (화면 버블 + LLM 컨텍스트 시드) — state_tracker 생성 후.
-            self._restore_previous_conversation()
+            _restored = self._restore_previous_conversation()
+            if self.state_tracker:
+                _d = (f"복원 {_restored}개" if isinstance(_restored, int) and _restored
+                      else "새 대화")
+                self._boot("mem", "ok", _d, int((time.time() - _mem_t0) * 1000))
+            else:
+                self._boot("mem", "err", "대화 상태 추적기 초기화 실패")
 
             # 화면 캐릭터 프리셋 전달(준비 전이면 GUI 큐에 쌓였다 플러시됨)
             self._push_character_to_gui()
@@ -616,6 +721,9 @@ class MivisApp:
             self.logger.error(f"서비스 초기화 실패: {e}", exc_info=True)
         finally:
             self._services_ready.set()
+            # 게이트 단계가 전부 확정됐다 → 로딩 화면 진입.
+            # tts 는 아직 돌고 있을 수 있고, 그건 기다리지 않는다(설계서 L-5).
+            self._boot_done(int((time.time() - t_start) * 1000))
 
     def wait_services_ready(self, timeout: Optional[float] = None) -> bool:
         """무거운 서비스 초기화 완료 대기. 완료(또는 실패)되면 True."""
@@ -628,19 +736,9 @@ class MivisApp:
             return None
         return self.character_manager.load(name)
 
-    def _character_ref_audio_dir(self) -> Optional[str]:
-        """활성 캐릭터의 감정 참조오디오 루트(.../characters/<Name>/ref_audio). 없으면 None
-        (그러면 VoiceSynthesis 가 감정선택을 끄고 기존 5-wav32k 자동선택만 쓴다)."""
-        preset = self._active_character()
-        if not (preset and preset.get("name")):
-            return None
-        try:
-            return str(self.character_manager.characters_dir / preset["name"] / "ref_audio")
-        except Exception:
-            return None
 
     def _apply_character_to_config(self) -> None:
-        """활성 캐릭터 프리셋을 config 의 llm.system_prompt / tts.model_path / tts.system_prompt 에 반영.
+        """활성 캐릭터 프리셋을 config 의 llm.system_prompt / tts.model / tts.system_prompt 에 반영.
 
         동작(B, '채워주되 가두지 않음'): 캐릭터는 세부 칸을 '채워주는' 프리셋이지 매번 덮어쓰는
         단일 진실원본이 아니다. 직전 적용 캐릭터(ui.character_applied)와 현재 캐릭터(ui.character)가
@@ -675,33 +773,23 @@ class MivisApp:
         if character_changed and preset.get("ttsSystemPrompt"):
             self.config.setdefault("tts", {})["system_prompt"] = preset["ttsSystemPrompt"]
 
-        if preset.get("ttsModel"):
-            # TTS_Models/<ttsModel> 상대경로로 변환
+        if preset.get("ttsModel") and character_changed:
+            # 캐릭터의 목소리 = 엔진 서버의 모델 이름. 예전에는 TTS_Models/<이름> 폴더와
+            # gpt/sovits 체크포인트 조합을 config 에 적었지만, 지금은 서버가 모델을 들고 있어
+            # **이름 하나면 된다**. 실제 전환은 서버에 시켜야 반영된다(config 만 고치면
+            # 이미 떠 있는 서버는 옛 목소리를 그대로 낸다).
             tts = self.config.setdefault("tts", {})
-            new_mp = f"TTS_Models/{preset['ttsModel']}"
-            # (B) 같은 캐릭터를 재적용할 때는 사용자가 고급설정에서 고른 TTS 모델/gpt/sovits 를 건드리지
-            # 않는다. 캐릭터가 바뀐 경우에만 프리셋의 TTS 모델로 채운다.
-            if character_changed:
-                # 프리셋이 gptFile/sovitsFile 을 명시하면 폴더 변경 여부와 무관하게 그걸 우선 적용한다.
-                # 명시하지 않았는데 폴더가 바뀌면, 옛 폴더의 수동 선택은 무효이므로 자동(최신)으로 리셋한다.
-                # (같은 폴더 + 미명시면 기존 수동 선택 유지.)
-                preset_gpt = preset.get("gptFile")
-                preset_sovits = preset.get("sovitsFile")
-                # 경로 구분자(/ vs \) 차이를 무시하고 비교 — scan_tts_models 는 Windows 에서
-                # 백슬래시(TTS_Models\Yuuka)로 저장하는데 new_mp 는 슬래시라, 단순 != 로 비교하면
-                # 같은 폴더인데도 folder_changed=True 가 되어 사용자가 고른 gpt/sovits 가 리셋된다.
-                cur_mp = tts.get("model_path") or ""
-                folder_changed = os.path.normpath(cur_mp) != os.path.normpath(new_mp) if cur_mp else True
-                if preset_gpt is not None or preset_sovits is not None:
-                    tts["gpt_file"] = preset_gpt or ""
-                    tts["sovits_file"] = preset_sovits or ""
-                elif folder_changed:
-                    tts["gpt_file"] = ""
-                    tts["sovits_file"] = ""
-                tts["model_path"] = new_mp
+            tts["model"] = preset["ttsModel"]
+            try:
+                r = self._tts_set_model(preset["ttsModel"])
+                if not r.get("ok"):
+                    self.logger.warning("음성 모델 전환 실패(%s): %s",
+                                        preset["ttsModel"], r.get("reason"))
+            except Exception as e:
+                self.logger.warning("음성 모델 전환 중 오류: %s", e)
         else:
             self.logger.warning(
-                f"캐릭터 '{preset['name']}' 프리셋에 ttsModel 이 없어 기존 tts.model_path 를 유지합니다."
+                f"캐릭터 '{preset['name']}' 프리셋에 ttsModel 이 없어 기존 음성 모델을 유지합니다."
             )
 
         # 이번에 적용한 캐릭터를 기록 → 다음 호출에서 '같은 캐릭터=오버라이드 유지' 판정에 쓴다.
@@ -1497,7 +1585,7 @@ class MivisApp:
         """LLM 대화 스레드 (스트리밍 모드, 세션별)
 
         화면에는 메인 LLM 의 한국어 답변을 그대로 스트리밍 표시한다. 음성은 tts.voice_agent
-        가 켜진 GPT-SoVITS 환경에서 '음성 에이전트'가 그 답변을 바탕으로 캐릭터 일본어 대사를
+        가 켜진 환경에서 '음성 에이전트'가 그 답변을 바탕으로 캐릭터 일본어 대사를
         따로 생성해 발화한다(한국어는 발화하지 않음). 음성 에이전트가 꺼져 있으면 답변 텍스트를
         그대로 낭독한다(레거시).
 
@@ -1548,7 +1636,6 @@ class MivisApp:
             self.tts_enabled
             and self.voice_synthesis is not None
             and tts_cfg.get("voice_agent", tts_cfg.get("speak_in_japanese", False))
-            and tts_cfg.get("type") == "gpt-sovits"
         )
 
         try:
@@ -2048,6 +2135,62 @@ class MivisApp:
         except Exception as e:
             self.logger.error("경로 기억 저장 실패: %s", e)
             return {"ok": False, "reason": str(e)}
+
+    # ─── 엔진 서버 모델 (Style-Bert-VITS2) ────────────────────────────────────
+
+    def _tts_api_base(self) -> str:
+        """`/tts` 를 떼어 낸 서버 베이스. voice.py 의 _api_base 와 같은 규칙."""
+        base = (self.config.get("tts", {}).get("api_url") or "").rstrip("/")
+        if base.endswith("/tts"):
+            base = base[: -len("/tts")]
+        return base
+
+    def _tts_models(self) -> dict:
+        """엔진 서버가 가진 모델 목록. 서버가 답하지 않으면 **사유를 그대로 돌려준다**
+        — 목록을 지어내면 사용자가 고른 뒤에 실패한다."""
+        base = self._tts_api_base()
+        if not base:
+            return {"ok": False, "reason": "TTS 서버 주소(tts.api_url)가 비어 있습니다"}
+        try:
+            import json as _json
+            import urllib.request
+            with urllib.request.urlopen(base + "/models", timeout=5) as r:
+                data = _json.loads(r.read().decode("utf-8"))
+            return {"ok": True, "models": data.get("models") or [],
+                    "current": data.get("current") or {}}
+        except Exception as e:
+            return {"ok": False,
+                    "reason": f"모델 목록을 받지 못했습니다: {e}",
+                    "url": base + "/models"}
+
+    def _tts_set_model(self, model: str = "", checkpoint: str = "",
+                       style: str = "", speaker: str = "") -> dict:
+        """엔진 서버의 모델을 바꾼다. 서버가 실패하면 이전 모델이 그대로 살아 있다."""
+        base = self._tts_api_base()
+        if not base:
+            return {"ok": False, "reason": "TTS 서버 주소(tts.api_url)가 비어 있습니다"}
+        body = {k: v for k, v in (("model", model), ("checkpoint", checkpoint),
+                                  ("style", style), ("speaker", speaker)) if v}
+        try:
+            import json as _json
+            import urllib.request
+            req = urllib.request.Request(
+                base + "/model", method="POST",
+                data=_json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=120) as r:   # 모델 로드에 시간이 걸린다
+                data = _json.loads(r.read().decode("utf-8"))
+            # 고른 모델을 config 에 남긴다 — 다음 기동 때 서버에 다시 요청하기 위함이다.
+            cur = data.get("current") or {}
+            tts = self.config.setdefault("tts", {})
+            tts["model"] = cur.get("model") or model
+            tts["checkpoint"] = cur.get("checkpoint") or checkpoint
+            if cur.get("style"):
+                tts["style"] = cur["style"]
+            self._write_config()
+            return {"ok": True, "current": cur}
+        except Exception as e:
+            return {"ok": False, "reason": f"모델 전환 실패: {e}"}
 
     def _on_tts_silent(self, reason: str):
         """음성을 못 내게 됐을 때 화면에 한 번 알린다(VoiceSynthesis 콜백).
@@ -2999,118 +3142,17 @@ class MivisApp:
         (bdi_debug.py 는 deletion-protocol 상 보존하되 호출만 차단. 이 콜백은 안전상 no-op.)"""
         self.logger.info("레거시 BDI 디버그 창 요청 무시 — HTML BDI 탭 사용")
 
-    # ─── TTS 학습 탭 콜백 ──────────────────────────────────────────────────────
-    def _ensure_trainer(self):
-        """TtsTrainer 를 지연 생성하고 on_event 를 GUI push 로 포워딩하도록 연결."""
-        if self.tts_trainer is None:
-            from .tts_trainer import TtsTrainer
-            self.tts_trainer = TtsTrainer(on_event=self._tts_train_event, config=self.config)
-        return self.tts_trainer
 
-    def _tts_train_event(self, kind: str, payload):
-        """TtsTrainer → 렌더러 push. kind: stage/log/progress/done/error.
-        done/stopped/error 시 학습 중 내렸던 TTS 를 복원한다."""
-        # 단계명 → 렌더러 window 핸들러 매핑
-        fn = {"stage": "ttsTrainStage", "progress": "ttsTrainProgress",
-              "log": "ttsTrainLog", "done": "ttsTrainDone", "error": "ttsTrainError"}.get(kind)
-        if fn and self.gui is not None and hasattr(self.gui, "push_js"):
-            try:
-                self.gui.push_js(fn, payload)
-            except Exception as e:
-                self.logger.debug(f"tts_train push 실패: {e}")
-        # 작업 종료 신호에서 TTS 복원
-        if kind in ("done", "error"):
-            self._tts_resume_after_training()
 
-    def _tts_pause_for_training(self, free_vram: bool):
-        """학습 시작 전: 메인 TTS 출력 중단(+선택적 VRAM teardown). 복원값 저장."""
-        self._tts_was_enabled = self.tts_enabled
-        self.tts_enabled = False
-        if self.voice_synthesis:
-            try:
-                self.voice_synthesis.interrupt()
-                if free_vram:
-                    self.voice_synthesis.teardown_pipeline()
-            except Exception as e:
-                self.logger.debug(f"TTS 일시정지 오류: {e}")
 
-    def _tts_resume_after_training(self):
-        """학습 종료 후: TTS 출력 복원(+teardown 했으면 lazy 재초기화에 맡김)."""
-        if self._tts_was_enabled is not None:
-            self.tts_enabled = self._tts_was_enabled
-            self._tts_was_enabled = None
         # 파이프라인을 내렸다면 다음 speak() 가 lazy 재초기화한다(즉시 재구축 안 해 VRAM 절약).
 
-    def _tts_train_validate(self, char: str, wav_dir: str, list_path: str) -> dict:
-        return self._ensure_trainer().validate_dataset(char, wav_dir, list_path)
 
-    def _tts_train_check_env(self) -> dict:
-        return self._ensure_trainer().check_env()
 
-    def _tts_train_defaults(self) -> dict:
-        return self._ensure_trainer().defaults()
 
-    def _tts_train_start(self, payload: dict) -> dict:
-        trainer = self._ensure_trainer()
-        if trainer.is_running():
-            return {"ok": False, "error": "이미 학습 작업이 진행 중입니다."}
-        adv = dict(trainer.defaults())
-        adv.update((payload or {}).get("advanced") or {})
-        free_vram = bool(adv.get("free_vram_during_train", True))
-        self._tts_pause_for_training(free_vram)
-        res = trainer.start(payload or {})
-        if not res.get("ok"):
-            # 시작 실패 시 즉시 TTS 복원(이벤트가 안 올 수 있음)
-            self._tts_resume_after_training()
-        return res
 
-    def _tts_train_stop(self) -> dict:
-        if self.tts_trainer is None:
-            return {"ok": True}
-        res = self.tts_trainer.stop()
-        # stop 은 stage 'stopped' + done(ok=False) 이벤트를 내므로 복원은 거기서.
-        return res
 
-    def _tts_train_status(self) -> dict:
-        if self.tts_trainer is None:
-            return {"ok": True, "stage": "idle", "running": False,
-                    "loss_points": [], "last_log": ""}
-        return self.tts_trainer.status()
 
-    def _tts_train_apply(self, char: str, model_path: str,
-                         gpt_file: str = "", sovits_file: str = "") -> dict:
-        """학습 결과를 캐릭터에 적용 — 가능하면 hot-swap, 안 되면 config 영속 후 재시작 안내.
-        gpt_file/sovits_file 이 ''(자동)이면 export 폴더에서 최신 epoch 를 고른다."""
-        if self.tts_trainer is not None and self.tts_trainer.is_running():
-            return {"ok": False, "error": "학습 진행 중에는 적용할 수 없습니다."}
-        try:
-            from .voice import scan_model_files, GPT_EXPORT_DIR, SOVITS_EXPORT_DIR
-            root = Path(__file__).parent.parent
-            files = scan_model_files(model_path or char)
-            gpt_name = gpt_file or (files["gpt"][-1] if files.get("gpt") else "")
-            sov_name = sovits_file or (files["sovits"][-1] if files.get("sovits") else "")
-            if not gpt_name and not sov_name:
-                return {"ok": False, "error": "적용할 export 가중치가 없습니다(학습 먼저)."}
-            gpt_abs = str(root / GPT_EXPORT_DIR / gpt_name) if gpt_name else ""
-            sov_abs = str(root / SOVITS_EXPORT_DIR / sov_name) if sov_name else ""
-
-            # config 영속(재시작 후에도 유지) — 기존 tts.* 경로 재사용
-            tts_cfg = self.config.setdefault("tts", {})
-            tts_cfg["model_path"] = f"TTS_Models/{char}"
-            tts_cfg["gpt_file"] = gpt_name
-            tts_cfg["sovits_file"] = sov_name
-            self._write_config()
-
-            # 런타임 hot-swap(파이프라인이 떠 있을 때만). 없으면 다음 speak 가 새 config 로 lazy 로드.
-            swapped = False
-            if self.voice_synthesis and self.voice_synthesis.is_pipeline_loaded():
-                swapped = self.voice_synthesis.swap_weights(gpt_abs, sov_abs)
-            msg = "적용 완료(즉시 반영)" if swapped else "적용 완료(다음 발화부터 반영)"
-            return {"ok": True, "swapped": swapped, "message": msg,
-                    "gpt_file": gpt_name, "sovits_file": sov_name}
-        except Exception as e:
-            self.logger.error(f"tts_train_apply 오류: {e}")
-            return {"ok": False, "error": str(e)}
 
     # ─── 고품질 음성(GPT-SoVITS) 설치 상태 ─────────────────────────────────────
     @staticmethod
@@ -3125,74 +3167,8 @@ class MivisApp:
         py = (d / "python" / "Scripts" / "python.exe").exists() or (d / "python" / "python.exe").exists()
         return py and (d / "backend.py").exists() and (d / "GPT-SoVITS").exists()
 
-    def _tts_pack_dir(self) -> Optional[Path]:
-        """현재 인식되는 TTS 팩 위치(없으면 None). main.js findTtsPack 과 같은 우선순위:
-        config.tts.pack_dir → 기본위치(앱 루트의 dist_tts/<팩> 또는 exe 옆 tts/<팩>).
-        옛 이름 'JavisTTS' 팩(이름 변경 전 배포본)도 후보로 남긴다 — main.js PACK_NAMES 와 동일."""
-        candidates = []
-        user_dir = (self.config.get("tts", {}) or {}).get("pack_dir")
-        if user_dir:
-            candidates.append(Path(user_dir))
-        try:
-            from .voice import _app_root
-            root = _app_root()
-            # 백엔드가 **팩 안에서** 돌고 있으면 그 루트가 곧 팩이다. 이걸 후보에 안 넣어
-            # 설정 화면이 '고품질 음성 미설치' 로 뜨고 있었다(_is_valid_tts_pack 이
-            # 걸러주므로 팩이 아니면 그냥 지나간다).
-            candidates.append(root)
-            for name in PACK_NAMES:
-                candidates.append(root / "tts" / name)        # 배포(exe 옆) 기본
-                candidates.append(root / "dist_tts" / name)   # 개발 기본
-        except Exception:
-            pass
-        for d in candidates:
-            if self._is_valid_tts_pack(d):
-                return d
-        return None
 
-    def _tts_install_status(self) -> dict:
-        """설정창 'TTS 설치' 버튼용 — 고품질 음성(GPT-SoVITS) 팩 설치 상태.
 
-        설치 = 유효한 TTS 팩(MivisTTS: python+backend+GPT-SoVITS)이 인식되는 것.
-        팩은 자체 torch 2.9.1+cu128 등 검증 버전을 들고 있어, 인식되면 재시작 시 main.js 가
-        팩 python 으로 backend 를 띄워 GPT-SoVITS TTS 가 동작한다."""
-        try:
-            pack = self._tts_pack_dir()
-            installed = pack is not None
-            return {
-                "ok": True,
-                "installed": installed,
-                "pack_dir": str(pack) if pack else "",
-                "message": (("고품질 음성 팩이 설치되어 있습니다: %s\n"
-                             "재시작하면 적용됩니다." % pack) if installed else
-                            "고품질 음성(GPT-SoVITS) 팩이 없습니다. 팩이 없으면 음성이 나가지 "
-                            "않습니다(화면 답변은 정상). 팩(MivisTTS) 폴더를 받은 뒤 아래 "
-                            "'설치'로 폴더를 지정하세요."),
-            }
-        except Exception as e:
-            self.logger.error("tts_install_status 오류: %s", e)
-            return {"ok": False, "error": str(e)}
-
-    def _tts_set_pack(self, pack_dir: str = "") -> dict:
-        """설정창에서 사용자가 지정한 TTS 팩 폴더를 검증 후 config.tts.pack_dir 에 기록.
-        복사하지 않고 경로만 기록(수십 GB 제자리 참조). 재시작 시 main.js 가 그 python 으로 실행."""
-        try:
-            d = (pack_dir or "").strip()
-            if not d:
-                return {"ok": False, "error": "폴더 경로가 비었습니다."}
-            if not self._is_valid_tts_pack(d):
-                return {"ok": False, "error": (
-                    "유효한 TTS 팩 폴더가 아닙니다. MivisTTS 폴더(python/Scripts/python.exe, "
-                    "backend.py, GPT-SoVITS 포함)를 선택하세요.")}
-            self.config.setdefault("tts", {})["pack_dir"] = str(Path(d))
-            # 디스크에 저장(재시작 후에도 유지).
-            self._write_config()
-            self.logger.info("TTS 팩 경로 기록: %s", d)
-            return {"ok": True, "pack_dir": str(Path(d)),
-                    "message": "TTS 팩이 등록되었습니다. 재시작하면 고품질 음성이 적용됩니다."}
-        except Exception as e:
-            self.logger.error("tts_set_pack 오류: %s", e)
-            return {"ok": False, "error": str(e)}
 
     # ─── 캐릭터 생성 탭 — 활성화 ───────────────────────────────────────────────
     def _char_activate(self, name) -> dict:
@@ -3318,8 +3294,6 @@ class MivisApp:
             tts_config = self.config.get("tts", {})
             self.tts_enabled = tts_config.get("enabled", True)
             self.logger.info(f"TTS 출력 {'활성화' if self.tts_enabled else '비활성화'}")
-            tts_type = tts_config.get("type", "gpt-sovits")
-            model_path = tts_config.get("model_path")
             api_url = tts_config.get("api_url")
             
             # TTS 재초기화 (기존 인스턴스 정리)
@@ -3331,13 +3305,8 @@ class MivisApp:
                 self.voice_synthesis = None
             
             self.voice_synthesis = VoiceSynthesis(
-                tts_type=tts_type,
-                model_path=model_path,
                 api_url=api_url,
-                gpt_file=tts_config.get("gpt_file"),
-                sovits_file=tts_config.get("sovits_file"),
-                ref_audio_dir=self._character_ref_audio_dir(),
-                use_api_server=tts_config.get("use_api_server", False),
+                use_api_server=tts_config.get("use_api_server", True),
             )
             # 재초기화에서도 반드시 다시 꽂는다 — 빠뜨리면 '설정을 한 번 저장하면
             # 레벨 미터와 립싱크가 조용히 죽는' 재현 어려운 버그가 된다.
@@ -3609,19 +3578,21 @@ class MivisApp:
         except Exception:
             return ""
 
-    def _restore_previous_conversation(self):
+    def _restore_previous_conversation(self) -> int:
         """직전 세션 대화를 화면 버블로 복원하고 LLM 컨텍스트를 시드한다.
         데이터는 ConversationStateTracker SQLite(jarvis_state.db)에 영속 — 재시작해도 남아있다.
         화면 표시 DISPLAY_N개, 그중 마지막 CONTEXT_N개만 LLM history 에 시드(모델은 [-10:]만 사용).
-        복원 버블은 타이핑 없이 즉시 렌더되고 '.history'로 흐리게 표시(라이브 답변과 구분)."""
+        복원 버블은 타이핑 없이 즉시 렌더되고 '.history'로 흐리게 표시(라이브 답변과 구분).
+
+        반환: 복원한 메시지 수(없거나 실패면 0). 로딩 화면의 '대화 기억' 단계가 이 수를 쓴다."""
         cid = self._active_cid
         if not (self.state_tracker and self.gui and cid):
-            return
+            return 0
         try:
             DISPLAY_N, CONTEXT_N = 30, 10
             msgs = self.state_tracker.get_recent_messages(cid, limit=DISPLAY_N)
             if not msgs:
-                return   # 첫 실행/초기화 후: 복원할 것 없음 → 디바이더도 안 띄움
+                return 0   # 첫 실행/초기화 후: 복원할 것 없음 → 디바이더도 안 띄움
 
             # 렌더러가 뜬 뒤에 밀어넣어야 버블이 유실되지 않는다(백그라운드 스레드라 대기 OK).
             try:
@@ -3650,8 +3621,10 @@ class MivisApp:
                 "이전 대화 복원[%s]: 표시 %d개 / 컨텍스트 %d개",
                 cid, len(msgs), min(len(msgs), CONTEXT_N)
             )
+            return len(msgs)
         except Exception as e:
             self.logger.error(f"대화 복원 실패: {e}", exc_info=True)
+            return 0
 
     def _handle_utterance_request(self, request: UtteranceRequest, message: str):
         """

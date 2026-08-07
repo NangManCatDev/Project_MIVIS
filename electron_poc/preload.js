@@ -9,17 +9,15 @@ const WS_METHODS = ['on_ready', 'on_send_message', 'on_voice_toggle', 'on_reset'
   'on_open_bdi_debug', 'on_open_settings', 'on_exit', 'on_toggle_view',
   'set_active_conversation', 'archive_conversation',   // 멀티세션 fire-and-forget
   'on_second_event',    // IPC-03 세컨드 스크린 기기 이벤트 → 메인 대화 컨텍스트
-  'usage_note'];        // FR-PNL-08/09 사용 기록 관측(던지고 잊음)
+  'usage_note',         // FR-PNL-08/09 사용 기록 관측(던지고 잊음)
+  'boot_retry'];        // 로딩 화면 '다시 시도' — 해당 단계만 재실행
 // 반환값이 필요한 Py 호출(JS→Py 요청-응답). fire-and-forget 인 WS_METHODS 와 달리
 // reqId 를 붙여 보내고 Py 의 {__resp,reqId,result} 응답으로 Promise 를 resolve 한다.
 // (settings_* 는 config/캐릭터/프롬프트를 Py 에서 읽어와야 하므로 Node IPC 로는 처리 불가.)
 const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_save_character',
   'settings_list_characters', 'settings_list_prompts', 'settings_get_prompt',
-  'settings_list_tts_models', 'settings_list_tts_files',
   'pick_folder',   // 설정창 'AI 파일 접근' — OS 폴더 선택창(경로 문자열만 반환)
-  'tts_train_validate_dataset', 'tts_train_check_env', 'tts_train_defaults',
-  'tts_train_start', 'tts_train_stop', 'tts_train_status', 'tts_train_apply',
-  'tts_install_status', 'tts_set_pack',
+  'tts_models', 'tts_set_model',
   'char_create_validate', 'char_import_images', 'char_import_ref_audio',
   'char_create_save', 'char_activate',
   'char_load_examples', 'char_save_examples',
@@ -271,8 +269,17 @@ IPC_METHODS.forEach(function (m) {
 });
 window.pywebview = { api: api };
 
+// 부팅 단계 — Electron 메인이 자기가 관측한 것(모니터·음성 팩)을 보낸다.
+// 백엔드가 보내는 단계는 WS 로 {fn:'bootStep'} 이 와서 위 onmessage 가 window.bootStep 을
+// 부르므로 여기서 다룰 필요가 없다. (MIVIS_로딩화면_요구사항설계서_v2.md §4)
+ipcRenderer.on('boot:step', function (e, step) {
+  try { if (window.bootStep) window.bootStep(step); } catch (e2) { /* noop */ }
+});
+
 window.addEventListener('DOMContentLoaded', function () {
   connectWS();
-  // 로딩 오버레이 닫기 (실제 앱에선 백엔드 코디네이터가 처리)
-  setTimeout(function () { try { if (window.hideLoadingScreen) window.hideLoadingScreen(); } catch (e) {} }, 1800);
+  // ⚠ 여기에 로딩 화면을 닫는 타이머를 두지 말 것.
+  //   예전엔 1800ms 고정으로 닫았는데, 실측상 서비스 초기화는 그로부터 약 8.6초 뒤에
+  //   끝난다 — 준비되지 않은 화면을 8.6초 동안 보여 주고 있었다.
+  //   이제 boot_screen.js 가 window.bootDone() 을 받아야만 닫는다.
 });

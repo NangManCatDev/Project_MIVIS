@@ -27,11 +27,9 @@
     // 바뀐 경우에만 preset.json 을 다시 쓴다.
     var _charBaseline = null;
 
-    // TTS 모델 목록/매핑(고급 음성 섹션). settings_list_tts_models 로 채운다.
-    var _ttsModels = [];        // [{name, path}]
-    var _ttsModelPaths = {};    // name → path  (Tkinter self._tts_model_paths 대응)
-    // GPT/SoVITS 파일 콤보의 "자동(최신)" 센티넬 — 저장 시 "" 로 변환(자동=최신 epoch).
-    var TTS_FILE_AUTO_SENTINEL = '(자동: 최신)';
+    // 엔진 서버가 알려 준 목록: [{name, checkpoints[], speakers[], styles[]}]
+    var _ttsModels = [];
+    var _ttsCurrent = {};       // 서버가 지금 올려 둔 모델 {model, checkpoint, style}
 
     // AI 파일 접근(읽기 화이트리스트) — 사용자가 추가한 허용 폴더 절대경로 배열.
     // 저장 시 config.agent_fs.allowed_roots 로 머지된다(기본 agent_workspace 는 백엔드가 항상 포함).
@@ -203,75 +201,15 @@
             }).catch(function () { /* noop */ });
         }
 
-        // 4) TTS 모델 목록(고급 음성 섹션). 채우기는 config 도착 후 _maybeFillTts 에서.
-        if (a.settings_list_tts_models) {
-            a.settings_list_tts_models().then(function (res) {
-                _ttsModels = (res && res.ok && res.models) ? res.models : [];
-                _ttsModelPaths = {};
-                _ttsModels.forEach(function (m) { _ttsModelPaths[m.name] = m.path; });
-                _gotTtsModels = true;
-                _maybeFillTts();
-            }).catch(function () { _gotTtsModels = true; _maybeFillTts(); });
-        } else {
-            // 브리지 메서드 부재 시에도 콤보를 결정적으로(빈 목록+센티넬) 채워 stale 방지.
-            _gotTtsModels = true;
-        }
-
-        // 5) 고품질 음성(GPT-SoVITS) 설치 상태
-        refreshTtsInstall();
+        // 4) 엔진 서버의 모델 목록. 채우기는 config 도착 후 _maybeFillTts 에서.
+        loadTtsModels();
     }
 
     // ─── 고품질 음성(GPT-SoVITS) 설치 상태 ────────────────────────────────────
-    function refreshTtsInstall() {
-        var a = api();
-        var stateEl = $('tts-install-state');
-        var msgEl = $('tts-install-msg');
-        var btn = $('tts-install-btn');
-        if (!stateEl) return;
-        if (!a || !a.tts_install_status) {
-            stateEl.textContent = '확인 불가';
-            return;
-        }
-        a.tts_install_status().then(function (res) {
-            if (!res || !res.ok) { stateEl.textContent = '확인 실패'; return; }
-            if (res.installed) {
-                stateEl.textContent = '설치됨 ✓';
-                stateEl.className = 'ed-status ok';
-                if (btn) { btn.textContent = '경로 변경'; btn.disabled = false; }
-            } else {
-                stateEl.textContent = '미설치 — 음성이 나가지 않습니다';
-                stateEl.className = 'ed-status warn';
-                if (btn) { btn.textContent = '팩 폴더 지정'; btn.disabled = false; }
-            }
-            if (msgEl) msgEl.textContent = res.message || '';
-        }).catch(function () { stateEl.textContent = '확인 오류'; });
-    }
+
 
     // 설치 = 사용자가 받은 TTS 팩(MivisTTS) 폴더를 지정 → config 에 경로 기록(복사 안 함).
-    function onTtsInstallClick() {
-        var a = api();
-        if (!a || !a.pick_folder || !a.tts_set_pack) {
-            setStatus('설치 API 준비 중…', 'warn'); return;
-        }
-        a.pick_folder('고품질 음성 팩(MivisTTS) 폴더 선택').then(function (r) {
-            if (!r || !r.ok) { if (r && r.error) setStatus('폴더 선택 실패: ' + r.error, 'err'); return; }
-            var dir = (r.path || '').trim();
-            if (!dir) return;   // 취소
-            setStatus('팩 등록 중…', '');
-            a.tts_set_pack(dir).then(function (res) {
-                // 백엔드가 tts.pack_dir 을 config 에 썼다 — 우리가 든 사본은 이제 낡았다.
-                // 갱신하지 않으면 다음 '저장' 이 낡은 클론으로 팩 등록을 되돌린다.
-                invalidateConfig();
-                if (!res || !res.ok) {
-                    setStatus('팩 등록 실패: ' + ((res && res.error) || '알 수 없음'), 'err');
-                    var msgEl = $('tts-install-msg'); if (msgEl && res && res.error) msgEl.textContent = res.error;
-                    return;
-                }
-                setStatus('TTS 팩 등록됨 ✓ (재시작 후 적용)', 'ok');
-                refreshTtsInstall();
-            }).catch(function (e) { setStatus('팩 등록 오류: ' + e, 'err'); });
-        }).catch(function (e) { setStatus('폴더 선택 오류: ' + e, 'err'); });
-    }
+
 
     function fillLlm(cfg) {
         var llm = cfg.llm || {};
@@ -465,36 +403,111 @@
         _setChecked('set-tts-enabled', tts.enabled !== false);      // 기본 true
         _setChecked('set-voice-enabled', voice.enabled !== false);  // 기본 true
         _setVal('set-voice-lang', voice.language || 'ko-KR');
-        // 'sbv2-server' 는 UI 전용 값이다. 저장 config 는 type=gpt-sovits + use_api_server=true
-        // 조합으로 남는다(백엔드 라우팅이 type 을 보므로 바꿀 수 없다).
-        _setVal('set-tts-type', tts.use_api_server ? 'sbv2-server' : (tts.type || 'gpt-sovits'));
+        _setVal('set-tts-api-url', tts.api_url || 'http://localhost:9880/tts');
         // voice_agent → 없으면 레거시 speak_in_japanese, 그것도 없으면 false
         var va = (tts.voice_agent != null) ? tts.voice_agent
                : (tts.speak_in_japanese != null ? tts.speak_in_japanese : false);
         _setChecked('set-tts-voice-agent', va);
         _setVal('set-tts-prompt', tts.system_prompt || '');         // 빈 값이면 백엔드가 기본 사용
-        applyTtsTypeGate();
-        // gpt/sovits 파일 콤보는 모델 목록 로드 후 fillTtsModelOptions 에서 채운다.
+        // 모델·체크포인트·스타일 콤보는 서버 목록이 도착한 뒤 fillTtsModelOptions 가 채운다.
     }
 
     // TTS 모델 콤보 채우기 → 선택값 결정 → gpt/sovits 파일 콤보 재구성(저장값 유지).
+    // 엔진 서버가 알려 준 목록으로 모델·체크포인트·스타일 콤보를 채운다.
+    // 로컬 폴더를 뒤지지 않는 이유: 서버가 다른 기계로 옮겨가면 로컬 경로는 의미가 없다.
     function fillTtsModelOptions(cfg) {
-        var sel = $('set-tts-model');
-        if (!sel) return;
-        var tts = cfg.tts || {};
-        sel.innerHTML = '';
+        var tts = (cfg || {}).tts || {};
+        var mSel = $('set-tts-model');
+        if (!mSel) return;
+        mSel.innerHTML = '';
+        if (!_ttsModels.length) {
+            // 목록이 없으면 고를 수 없다는 사실을 그대로 보여 준다(빈 콤보를 남기지 않는다).
+            var o = document.createElement('option');
+            o.value = ''; o.textContent = '(서버 목록 없음)';
+            mSel.appendChild(o);
+            _fillSelect('set-tts-ckpt', [], '');
+            _fillSelect('set-tts-style', [], '');
+            return;
+        }
         _ttsModels.forEach(function (m) {
-            var opt = document.createElement('option');
-            opt.value = m.name;
-            opt.textContent = m.name;
-            sel.appendChild(opt);
+            var o = document.createElement('option');
+            o.value = m.name; o.textContent = m.name;
+            mSel.appendChild(o);
         });
-        // 저장된 model_path("TTS_Models/Yuuka" 또는 "TTS_Models\\Yuuka")에서 모델명 추출
-        var name = _modelNameFromPath(tts.model_path || '');
-        if (name && _ttsModelPaths[name] != null) sel.value = name;
-        else if (_ttsModels.length) sel.value = _ttsModels[0].name;
-        refreshTtsFiles(tts, true);   // keepCurrent=true: 저장된 gpt/sovits 유지
+        var want = tts.model || (_ttsCurrent && _ttsCurrent.model) || _ttsModels[0].name;
+        mSel.value = _ttsModels.some(function (m) { return m.name === want; }) ? want : _ttsModels[0].name;
+        fillTtsSubOptions(tts);
     }
+
+    /** 선택된 모델의 체크포인트·스타일 콤보를 다시 만든다. */
+    function fillTtsSubOptions(tts) {
+        tts = tts || {};
+        var name = $('set-tts-model') ? $('set-tts-model').value : '';
+        var m = null;
+        for (var i = 0; i < _ttsModels.length; i++) {
+            if (_ttsModels[i].name === name) { m = _ttsModels[i]; break; }
+        }
+        var cks = (m && m.checkpoints) || [];
+        var sts = (m && m.styles) || [];
+        var wantCk = tts.checkpoint || (_ttsCurrent && _ttsCurrent.checkpoint) || cks[cks.length - 1] || '';
+        var wantSt = tts.style || (_ttsCurrent && _ttsCurrent.style) || sts[0] || '';
+        _fillSelect('set-tts-ckpt', cks, wantCk);
+        _fillSelect('set-tts-style', sts, wantSt);
+    }
+
+    function _fillSelect(id, list, want) {
+        var sel = $(id);
+        if (!sel) return;
+        sel.innerHTML = '';
+        (list || []).forEach(function (v) {
+            var o = document.createElement('option');
+            o.value = v; o.textContent = v;
+            sel.appendChild(o);
+        });
+        if (!list || !list.length) {
+            var o2 = document.createElement('option');
+            o2.value = ''; o2.textContent = '—';
+            sel.appendChild(o2);
+            return;
+        }
+        sel.value = (list.indexOf(want) >= 0) ? want : list[0];
+    }
+
+    /** 엔진 서버에 모델 목록을 묻는다. 실패하면 사유를 화면에 그대로 쓴다(P-2). */
+    function loadTtsModels() {
+        var a = api();
+        var stateEl = $('tts-srv-state'), msgEl = $('tts-srv-msg');
+        if (!a || !a.tts_models) {
+            _gotTtsModels = true; _maybeFillTts();
+            if (stateEl) { stateEl.textContent = '준비 중'; stateEl.className = 'ed-status'; }
+            return;
+        }
+        if (stateEl) { stateEl.textContent = '조회 중…'; stateEl.className = 'ed-status'; }
+        a.tts_models().then(function (res) {
+            if (res && res.ok) {
+                _ttsModels = res.models || [];
+                _ttsCurrent = res.current || {};
+                if (stateEl) {
+                    stateEl.textContent = '연결됨 · 모델 ' + _ttsModels.length + '개';
+                    stateEl.className = 'ed-status ok';
+                }
+                if (msgEl) msgEl.textContent = _ttsCurrent.model
+                    ? ('현재: ' + _ttsCurrent.model + ' / ' + (_ttsCurrent.checkpoint || '—')) : '';
+            } else {
+                _ttsModels = []; _ttsCurrent = {};
+                if (stateEl) { stateEl.textContent = '연결 안 됨'; stateEl.className = 'ed-status warn'; }
+                if (msgEl) msgEl.textContent = (res && res.reason) || '엔진 서버에 연결하지 못했습니다';
+            }
+            _gotTtsModels = true; _maybeFillTts();
+        }).catch(function (e) {
+            _ttsModels = []; _ttsCurrent = {};
+            if (stateEl) { stateEl.textContent = '연결 안 됨'; stateEl.className = 'ed-status warn'; }
+            if (msgEl) msgEl.textContent = String(e);
+            _gotTtsModels = true; _maybeFillTts();
+        });
+    }
+
+
 
     // "TTS_Models/Yuuka" | "TTS_Models\\Yuuka" | "Yuuka" → "Yuuka"
     function _modelNameFromPath(p) {
@@ -505,65 +518,18 @@
 
     // 선택 모델의 GPT/SoVITS 파일 목록을 백엔드에서 받아 두 콤보 재구성.
     // keepCurrent=false 면 (모델/캐릭터 변경) gpt/sovits 를 센티넬(자동)로 리셋.
-    function refreshTtsFiles(ttsCfg, keepCurrent) {
-        ttsCfg = ttsCfg || {};
-        var a = api();
-        var name = $('set-tts-model') ? $('set-tts-model').value : '';
-        var path = _ttsModelPaths[name] || name;
-        var wantGpt = keepCurrent ? (ttsCfg.gpt_file || '') : '';
-        var wantSov = keepCurrent ? (ttsCfg.sovits_file || '') : '';
-        if (!a || !a.settings_list_tts_files || !name) {
-            setTtsFileOptions([], [], '', ''); return;
-        }
-        a.settings_list_tts_files(path).then(function (res) {
-            var gpt = (res && res.ok && res.gpt) ? res.gpt : [];
-            var sov = (res && res.ok && res.sovits) ? res.sovits : [];
-            setTtsFileOptions(gpt, sov, wantGpt, wantSov);
-        }).catch(function () { setTtsFileOptions([], [], '', ''); });
-    }
+
 
     // 콤보를 [센티넬] + 목록 으로 채우고, 원하는 파일이 목록에 있으면 선택, 없으면 센티넬.
-    function setTtsFileOptions(gptList, sovList, wantGpt, wantSov) {
-        _fillFileSelect('set-tts-gpt', gptList, wantGpt);
-        _fillFileSelect('set-tts-sovits', sovList, wantSov);
-    }
-    function _fillFileSelect(id, list, want) {
-        var sel = $(id);
-        if (!sel) return;
-        sel.innerHTML = '';
-        var vals = [TTS_FILE_AUTO_SENTINEL].concat(list || []);
-        vals.forEach(function (v) {
-            var opt = document.createElement('option');
-            opt.value = v;
-            opt.textContent = v;
-            sel.appendChild(opt);
-        });
-        sel.value = (want && vals.indexOf(want) !== -1) ? want : TTS_FILE_AUTO_SENTINEL;
-    }
+
+
 
     // 행 활성/비활성.
     //   gpt-sovits   : 모델/GPT/SoVITS + 음성에이전트 전부 활성
     //   sbv2-server  : 합성을 외부 서버가 하므로 모델/GPT/SoVITS 는 **쓰이지 않는다** → 비활성.
     //                  음성에이전트(한국어→일본어 대사)는 서버와 무관하므로 활성 유지.
     // (pyttsx3 는 제거됐다 — 합성이 불가능하면 폴백 없이 무음이다.)
-    function applyTtsTypeGate() {
-        var v = $('set-tts-type') ? $('set-tts-type').value : 'gpt-sovits';
-        var isSovits = (v === 'gpt-sovits');
-        var isApi = (v === 'sbv2-server');
-        var gate = {
-            'set-tts-model': isSovits,
-            'set-tts-gpt': isSovits,
-            'set-tts-sovits': isSovits,
-            'set-tts-voice-agent': isSovits || isApi
-        };
-        Object.keys(gate).forEach(function (id) {
-            var el = $(id);
-            if (!el) return;
-            el.disabled = !gate[id];
-            var row = el.closest ? el.closest('.settings-field') : null;
-            if (row) row.classList.toggle('gsv-disabled', !gate[id]);
-        });
-    }
+
 
     function fillCalendar(cfg) {
         var c = cfg.calendar || {};
@@ -822,7 +788,7 @@
             }
             if (has) {
                 mSel.value = preset.ttsModel;
-                refreshTtsFiles({}, false);   // keepCurrent=false → 자동(최신)
+                fillTtsSubOptions({});        // 체크포인트·스타일을 그 모델 것으로
             }
         }
     }
@@ -848,45 +814,25 @@
         if ($('set-voice-lang')) next.voice.language = _value('set-voice-lang');
 
         next.tts = next.tts || {};
-        var ttsUi = _value('set-tts-type');
-        // UI 값 'sbv2-server' → 저장은 type=gpt-sovits + use_api_server=true.
-        // 백엔드 _speak_sync 가 type 으로 분기하므로 type 자체는 gpt-sovits 여야 한다.
-        var ttsApi = (ttsUi === 'sbv2-server');
-        var ttsType = ttsApi ? 'gpt-sovits' : ttsUi;
-        if (ttsType != null) next.tts.type = ttsType;
-        next.tts.use_api_server = ttsApi;
         if ($('set-tts-enabled')) next.tts.enabled = _checked('set-tts-enabled');
-        // voice_agent: gpt-sovits 계열(직접/서버)일 때만 체크값, 아니면 강제 false
-        next.tts.voice_agent = (ttsType === 'gpt-sovits') ? _checked('set-tts-voice-agent') : false;
+        if ($('set-tts-api-url')) {
+            var _u = (_value('set-tts-api-url') || '').trim();
+            if (_u) next.tts.api_url = _u;          // 빈 칸으로 주소를 지우지 않는다
+        }
+        // 이 엔진은 일본어 전용이라 voice_agent 가 꺼져 있으면 소리가 안 난다.
+        next.tts.voice_agent = _checked('set-tts-voice-agent');
         // 빈 칸으로 기존 값을 지우지 않는다 — 캐릭터에 ttsSystemPrompt 가 없으면 칸이 비는데,
         // 그걸 그대로 쓰면 사용자가 config 에 넣어 둔 음성 프롬프트가 소멸한다.
-        // 비우고 싶으면 캐릭터 프리셋 쪽에서 관리한다(그쪽은 빈 값도 그대로 저장된다).
         var _tp = $('set-tts-prompt') ? (_value('set-tts-prompt') || '').trim() : null;
         if (_tp) next.tts.system_prompt = _tp;
-        if (ttsType === 'gpt-sovits' && !ttsApi) {
-            // model_path: 선택 모델명 → _ttsModelPaths, 없으면 ""
-            var mName = _value('set-tts-model');
-            if (mName && _ttsModelPaths[mName]) {
-                next.tts.model_path = _ttsModelPaths[mName];
-            } else if (!_ttsModels.length) {
-                // 모델 목록을 못 받았다(스캔 실패·브리지 15초 타임아웃). 이때 '' 로 쓰면
-                // 저장만 눌러도 model_path 가 사라지고 백엔드가 기본 모델로 폴백해
-                // 캐릭터 음성이 조용히 바뀐다 → 클론에 있던 값을 그대로 둔다.
-                // 여기서 바로 띄우면 곧 이어지는 '저장 중…' 에 덮인다 — 저장이 끝난 뒤 보여준다.
-                _warnAfterSave = '음성 모델 목록을 못 불러와 모델 경로는 그대로 두었습니다';
-            } else {
-                next.tts.model_path = '';
-            }
-            // 센티넬/빈값 → "" (자동 최신).
-            next.tts.gpt_file = _fileOrAuto(_value('set-tts-gpt'));
-            next.tts.sovits_file = _fileOrAuto(_value('set-tts-sovits'));
+        // 모델 선택은 config 에 기록만 한다. 실제 전환은 tts_set_model 이 서버에 시킨다
+        // (아래 저장 완료 후). 목록을 못 받았으면 기존 값을 건드리지 않는다.
+        if (_ttsModels.length) {
+            var _m = _value('set-tts-model'), _c = _value('set-tts-ckpt'), _st = _value('set-tts-style');
+            if (_m) next.tts.model = _m;
+            if (_c) next.tts.checkpoint = _c;
+            if (_st) next.tts.style = _st;
         }
-        if (ttsType === 'gpt-sovits') {
-            if (!next.tts.api_url) next.tts.api_url = 'http://localhost:9880';   // 1919
-        }
-        // sbv2-server 면 model_path/gpt_file/sovits_file 를 건드리지 않는다(클론값 보존). 이 값들은 외부 서버가 쓰지 않는데,
-        // 저장할 때마다 목록 첫 항목으로 덮어쓰면 (팩에 Elaina 폴더가 없어 Hare 로 되돌아가는 식)
-        // API 모드를 껐을 때 엉뚱한 캐릭터 음성이 로드된다.
 
         // calendar
         next.calendar = next.calendar || {};
@@ -957,7 +903,6 @@
         if ($('set-user-profile')) next.user.profile = (_value('set-user-profile') || '').trim();
     }
 
-    function _fileOrAuto(v) { return (!v || v === TTS_FILE_AUTO_SENTINEL) ? '' : v; }
 
     // ─── 현재 캐릭터의 편집 메타 수집 + 변경 여부 판정 ─────────────────────────
     // 반환: { name, fields, changed } | null. preset.json 저장 + 즉시 적용에 쓴다.
@@ -975,9 +920,8 @@
         };
         // 본문이 있으면 prompt(이름)는 비워 본문 우선; 없으면 선택된 이름을 유지.
         fields.prompt = body ? '' : (_value('set-prompt') || '');
-        // ttsModel 은 gpt-sovits 일 때만 의미 — 아니면 preset 의 기존 ttsModel 을 건드리지 않는다.
-        var isSovits = _value('set-tts-type') === 'gpt-sovits';
-        if (isSovits && _value('set-tts-model')) fields.ttsModel = _value('set-tts-model');
+        // 캐릭터의 음성 모델 = 엔진 서버의 모델 이름.
+        if (_value('set-tts-model')) fields.ttsModel = _value('set-tts-model');
 
         var b = _charBaseline;
         var changed =
@@ -1065,6 +1009,24 @@
                 //   백엔드가 settingsSaved 푸시로 알려 준다(_push_settings_result).
                 setStatus('저장 중…', '');
                 _savePending = true;
+                // 모델 전환은 **서버에 따로 시켜야** 반영된다 — config 에 적는 것만으로는
+                // 이미 떠 있는 서버가 알 길이 없다. 모델 로드에 시간이 걸리므로 저장과
+                // 나란히 보내고, 실패하면 사유를 상태줄에 남긴다(조용히 옛 목소리로 두지 않는다).
+                (function () {
+                    var a2 = api();
+                    if (!a2 || !a2.tts_set_model || !_ttsModels.length) return;
+                    var m = _value('set-tts-model'), c = _value('set-tts-ckpt'), st = _value('set-tts-style');
+                    if (!m) return;
+                    var same = _ttsCurrent && _ttsCurrent.model === m
+                            && _ttsCurrent.checkpoint === c && (_ttsCurrent.style || '') === (st || '');
+                    if (same) return;                      // 바뀐 게 없으면 서버를 흔들지 않는다
+                    a2.tts_set_model(m, c, st, '').then(function (r) {
+                        if (r && r.ok) { _ttsCurrent = r.current || {}; return; }
+                        _warnAfterSave = '음성 모델 전환 실패: ' + ((r && r.reason) || '알 수 없음');
+                    }).catch(function (e) {
+                        _warnAfterSave = '음성 모델 전환 실패: ' + e;
+                    });
+                })();
                 // 푸시가 안 오는 경우(구 백엔드·푸시 유실)를 대비한 백스톱.
                 if (_saveBackstop) clearTimeout(_saveBackstop);
                 _saveBackstop = setTimeout(function () {
@@ -1162,13 +1124,11 @@
             });
         }
 
-        // TTS 엔진 변경 → gpt-sovits 전용 행 활성/비활성
-        if ($('set-tts-type')) $('set-tts-type').addEventListener('change', applyTtsTypeGate);
-        // TTS 모델 변경 → gpt/sovits 파일 콤보 재구성(자동/센티넬로 리셋)
+        // 모델 변경 → 그 모델의 체크포인트·스타일로 콤보 재구성
         if ($('set-tts-model')) {
-            $('set-tts-model').addEventListener('change', function () { refreshTtsFiles({}, false); });
+            $('set-tts-model').addEventListener('change', function () { fillTtsSubOptions({}); });
         }
-        // 고품질 음성(GPT-SoVITS) 설치 버튼
-        if ($('tts-install-btn')) $('tts-install-btn').addEventListener('click', onTtsInstallClick);
+        // 서버 목록 다시 받기
+        if ($('tts-srv-refresh')) $('tts-srv-refresh').addEventListener('click', loadTtsModels);
     });
 })();

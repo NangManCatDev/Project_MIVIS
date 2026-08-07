@@ -5,9 +5,10 @@
  *   1 기본정보(이름·프롬프트)  2 감정 이미지 9장  3 TTS 음성 학습  4 감정별 참조오디오  → 활성화
  *
  * 편집 모드는 각 단계를 독립 재실행 → 기존 캐릭터의 TTS만 재학습/교체도 여기서(3단계만 다시).
- * 독립 'TTS 학습' 탭을 흡수했으므로, TTS 위저드(검증/학습/적용+loss차트)는 이 파일이 소유한다.
+ * TTS 학습 위저드는 제거됐다 — 합성을 외부 엔진 서버로 넘기면서 학습은 그쪽 프로젝트의
+ * 일이 됐다. 목소리는 설정 → 음성/TTS 에서 서버가 알려 주는 모델 목록으로 고른다.
  *
- * settings_tab.js / (구)tts_train_tab.js 패턴: IIFE + 정적 pane + whenApiMethodReady 폴링.
+ * settings_tab.js 와 같은 패턴: IIFE + 정적 pane + whenApiMethodReady 폴링.
  * TTS char(실험명)는 캐릭터 이름과 동일(export 접두사·TTS_Models 폴더가 이를 가정).
  */
 (function () {
@@ -20,9 +21,6 @@
     var _charName = '';         // 현재 작업 중 캐릭터 이름
     var _characters = [];       // settings_list_characters 결과
     var _emotionsFound = [];    // Step2 이미지 임포트로 확인된 표정(생성 시 preset emotions)
-    var _running = false;       // TTS 학습 진행 중
-    var _lossPts = [];
-    var LOG_CAP = 500;
     var EMOTIONS = ['neutral', 'calm', 'talk', 'happy', 'smug', 'surprised', 'flustered', 'unamused', 'sad'];
 
     function $(id) { return document.getElementById(id); }
@@ -80,9 +78,6 @@
     function loadTab() {
         whenApiMethodReady('settings_list_characters', function (a) {
             refreshCharList(function () { applyMode(); });
-            // TTS 기본값/환경(구 tts_train_tab.js 로직)
-            if (a.tts_train_defaults) a.tts_train_defaults().then(function (r) { if (r && r.ok) fillTtsDefaults(r.defaults || {}); }).catch(function () {});
-            if (a.tts_train_check_env) a.tts_train_check_env().then(function (r) { applyEnvGate(r || {}); }).catch(function () {});
         });
     }
 
@@ -138,8 +133,6 @@
             _emotionsFound = [];
             renderImageBadges({ found: [], missing: EMOTIONS });
         }
-        syncTtsChar();
-        refreshApplyLists();
         loadExamples();   // 편집이면 기존 few-shot 채움, 생성이면 비움
         setStatus(_mode === 'create' ? '새 캐릭터 생성 모드' : ('편집: ' + val), '');
     }
@@ -152,10 +145,7 @@
         return (el ? el.value : '').trim() || _charName;
     }
     // TTS char(실험명) = 캐릭터 이름. 숨김 input 에 동기화.
-    function syncTtsChar() {
-        var t = $('tts-char');
-        if (t) t.value = currentName();
-    }
+
 
     // ─── STEP 1: 기본정보 저장 ───────────────────────────────────────────────
     function saveBasic() {
@@ -226,27 +216,7 @@
     }
 
     // ─── STEP 4: 참조오디오 임포트 ───────────────────────────────────────────
-    function importRefAudio() {
-        var a = api(); if (!a || !a.char_import_ref_audio) return;
-        var name = currentName();
-        if (!name) { setStatus('먼저 이름을 입력/저장하세요', 'err'); return; }
-        var src = $('cc-ref-src').value.trim();
-        if (!src) { setStatus('ref_audio 부모 폴더 경로를 입력하세요', 'err'); return; }
-        setStatus('참조오디오 가져오는 중…', '');
-        a.char_import_ref_audio(name, src).then(function (res) {
-            if (!res || !res.ok) { setStatus((res && res.error) || '참조오디오 실패', 'err'); return; }
-            var copied = res.copied || {};
-            var box = $('cc-ref-result');
-            if (box) {
-                var keys = Object.keys(copied);
-                box.innerHTML = keys.length
-                    ? keys.map(function (k) { return '<span class="cc-emotion-badge ok">' + k + ': ' + copied[k] + '</span>'; }).join('')
-                    : '<span class="cc-emotion-badge miss">복사된 파일 없음(감정 하위폴더 확인)</span>';
-                box.hidden = false;
-            }
-            setStatus('참조오디오 가져옴', 'ok');
-        }).catch(function () { setStatus('참조오디오 오류', 'err'); });
-    }
+
 
     // ─── 말투 예시(few-shot) ─────────────────────────────────────────────────
     function addExampleRow(user, asst) {
@@ -306,7 +276,6 @@
         var a = api(); if (!a || !a.char_activate) return;
         var name = currentName();
         if (!name) { setStatus('이름이 없습니다', 'err'); return; }
-        if (_running) { setStatus('학습 중에는 적용할 수 없습니다', 'warn'); return; }
         if (!_emotionsFound.length && _mode === 'create') {
             setStatus('감정 이미지가 없어 화면이 비어 보일 수 있습니다(2단계 먼저)', 'warn');
         }
@@ -319,188 +288,41 @@
         }).catch(function () { setStatus('활성화 오류', 'err'); });
     }
 
-    // ═══════════════════════════════════════════════════════════════════════
-    //  STEP 3: TTS 학습 (구 tts_train_tab.js 로직 흡수) — char = 캐릭터 이름
-    // ═══════════════════════════════════════════════════════════════════════
-    function fillTtsDefaults(d) {
-        _setVal('adv-s1-epochs', d.s1_epochs); _setVal('adv-s1-batch', d.s1_batch); _setVal('adv-s1-save', d.s1_save_every);
-        _setVal('adv-s2-epochs', d.s2_epochs); _setVal('adv-s2-batch', d.s2_batch); _setVal('adv-s2-save', d.s2_save_every);
-        _setVal('adv-lr', d.text_low_lr_rate); _setVal('adv-gpu', d.gpu); _setVal('adv-lora', d.lora_rank);
-        _setChk('adv-half', d.is_half); _setChk('adv-dpo', d.if_dpo); _setChk('adv-gradckpt', d.grad_ckpt);
-        _setChk('adv-freevram', d.free_vram_during_train);
-    }
-    function applyEnvGate(env) {
-        var banner = $('ttstrain-env-banner');
-        var badge = $('tts-cuda-badge');
-        var ok = !!env.cuda_ok && (!env.missing || env.missing.length === 0);
-        if (badge) { badge.textContent = env.cuda_ok ? 'CUDA ✓' : 'CUDA ✗ (GPU torch 필요)'; badge.className = 'tts-badge ' + (env.cuda_ok ? 'ok' : 'err'); }
-        if (banner) {
-            if (ok) { banner.hidden = true; banner.textContent = ''; }
-            else {
-                var msgs = [];
-                if (!env.cuda_ok) msgs.push('CUDA 사용 불가 — GPU(+cu) torch 빌드 필요. 학습 불가.');
-                if (env.missing && env.missing.length) msgs.push('사전학습 모델 누락: ' + env.missing.map(function (p) { return p.split(/[\\/]/).pop(); }).join(', '));
-                banner.textContent = '⚠ ' + msgs.join('  /  '); banner.hidden = false;
-            }
-        }
-        if ($('tts-start-btn')) $('tts-start-btn').disabled = !ok || _running;
-    }
-    function validateDataset() {
-        var a = api(); if (!a || !a.tts_train_validate_dataset) return;
-        syncTtsChar();
-        setStatus('검증 중…', '');
-        a.tts_train_validate_dataset(currentName(), $('tts-wav-dir').value.trim(), $('tts-list-path').value.trim())
-            .then(function (res) { renderValidate(res || {}); }).catch(function () { setStatus('검증 오류', 'err'); });
-    }
-    function renderValidate(res) {
-        var box = $('tts-validate-result'); if (!box) return;
-        var html = '';
-        if (res.ok) html += '<div class="tts-ok">✓ 검증 통과 (' + (res.n_items || 0) + '개 항목)</div>';
-        (res.errors || []).forEach(function (e) { html += '<div class="tts-err">✗ ' + esc(e) + '</div>'; });
-        (res.warnings || []).forEach(function (w) { html += '<div class="tts-warn">⚠ ' + esc(w) + '</div>'; });
-        box.innerHTML = html; box.hidden = false;
-        setStatus(res.ok ? '검증 통과' : '검증 실패', res.ok ? 'ok' : 'err');
-    }
-    function collectPayload() {
-        return {
-            char: currentName(),
-            wav_dir: $('tts-wav-dir').value.trim(),
-            list_path: $('tts-list-path').value.trim(),
-            do_preprocess: !$('tts-skip-preprocess').checked,
-            train_s1: $('tts-train-s1').checked,
-            train_s2: $('tts-train-s2').checked,
-            advanced: {
-                s1_epochs: numv('adv-s1-epochs'), s1_batch: numv('adv-s1-batch'), s1_save_every: numv('adv-s1-save'),
-                s2_epochs: numv('adv-s2-epochs'), s2_batch: numv('adv-s2-batch'), s2_save_every: numv('adv-s2-save'),
-                text_low_lr_rate: fnumv('adv-lr'), gpu: numv('adv-gpu'), lora_rank: numv('adv-lora'),
-                is_half: $('adv-half').checked, if_dpo: $('adv-dpo').checked, grad_ckpt: $('adv-gradckpt').checked,
-                free_vram_during_train: $('adv-freevram').checked
-            }
-        };
-    }
-    function numv(id) { var el = $(id); return el ? parseInt(el.value, 10) : undefined; }
-    function fnumv(id) { var el = $(id); return el ? parseFloat(el.value) : undefined; }
 
-    function startTrain() {
-        var a = api(); if (!a || !a.tts_train_start) return;
-        if (!currentName()) { setStatus('먼저 캐릭터 이름이 필요합니다', 'err'); return; }
-        _lossPts = []; drawLoss();
-        if ($('tts-train-log')) $('tts-train-log').textContent = '';
-        setStatus('학습 시작…', '');
-        a.tts_train_start(collectPayload()).then(function (res) {
-            if (res && res.ok) { setRunning(true); setStatus('학습 진행 중', ''); }
-            else setStatus((res && res.error) || '시작 실패', 'err');
-        }).catch(function () { setStatus('시작 오류', 'err'); });
-    }
-    function stopTrain() {
-        var a = api(); if (!a || !a.tts_train_stop) return;
-        a.tts_train_stop().then(function () { setStatus('중지 요청됨', 'warn'); }).catch(function () {});
-    }
-    function setRunning(on) {
-        _running = on;
-        if ($('tts-start-btn')) $('tts-start-btn').disabled = on;
-        if ($('tts-stop-btn')) $('tts-stop-btn').disabled = !on;
-        if ($('cc-activate')) $('cc-activate').disabled = on;
-    }
+
+
+
+
+
+
+
+
+
+
 
     // 진행 push 핸들러(백엔드 → 렌더러). 로드 시 1회 등록.
     var STAGE_LABEL = { preprocess: '전처리 중…', train_s1: 'GPT(s1) 학습 중…', train_s2: 'SoVITS(s2) 학습 중…', done: '완료', stopped: '중지됨', error: '오류', idle: '대기 중' };
-    window.ttsTrainStage = function (stage) {
-        if ($('tts-stage-label')) $('tts-stage-label').textContent = STAGE_LABEL[stage] || stage;
-        if (stage === 'train_s1' || stage === 'train_s2') { _lossPts = []; drawLoss(); setBar(0); }
-        if (stage === 'done' || stage === 'stopped' || stage === 'error') setRunning(false);
-    };
-    window.ttsTrainProgress = function (ev) {
-        if (!ev) return;
-        if (ev.pct != null) setBar(ev.pct);
-        if (ev.loss != null) { _lossPts.push({ x: (ev.x != null ? ev.x : _lossPts.length), y: ev.loss }); drawLoss(); }
-    };
-    window.ttsTrainLog = function (line) {
-        var el = $('tts-train-log'); if (!el) return;
-        var lines = (el.textContent ? el.textContent.split('\n') : []);
-        lines.push(line);
-        if (lines.length > LOG_CAP) lines = lines.slice(lines.length - LOG_CAP);
-        el.textContent = lines.join('\n'); el.scrollTop = el.scrollHeight;
-    };
-    window.ttsTrainDone = function (res) {
-        setRunning(false);
-        if (res && res.ok) { setStatus('학습 완료', 'ok'); setBar(100); refreshApplyLists(); }
-        else setStatus('학습 종료(' + ((res && res.stage) || '') + ')', 'warn');
-    };
-    window.ttsTrainError = function (res) { setRunning(false); setStatus('학습 오류: ' + ((res && res.error) || ''), 'err'); };
 
-    function setBar(pct) { var f = $('tts-progress-fill'); if (f) f.style.width = Math.max(0, Math.min(100, pct)) + '%'; }
+
+
+
+
+
+
 
     // loss 차트 (Canvas 2D — WebGL 비활성)
-    function drawLoss() {
-        var c = $('tts-loss-chart'); if (!c) return;
-        var ctx = c.getContext('2d'); if (!ctx) return;
-        var dpr = window.devicePixelRatio || 1;
-        var cssW = c.clientWidth || c.width, cssH = c.clientHeight || c.height;
-        if (c.width !== Math.round(cssW * dpr)) { c.width = Math.round(cssW * dpr); c.height = Math.round(cssH * dpr); }
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, cssW, cssH);
-        var css = getComputedStyle(document.documentElement);
-        var fg = (css.getPropertyValue('--s-ok') || '#39C5BB').trim() || '#39C5BB';
-        var grid = 'rgba(255,255,255,0.12)';
-        var pad = { l: 40, r: 8, t: 8, b: 18 };
-        var w = cssW - pad.l - pad.r, h = cssH - pad.t - pad.b;
-        ctx.strokeStyle = grid; ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, pad.t + h); ctx.lineTo(pad.l + w, pad.t + h); ctx.stroke();
-        if (_lossPts.length < 2) { ctx.fillStyle = grid; ctx.font = '11px monospace'; ctx.fillText('loss 대기…', pad.l + 8, pad.t + 14); return; }
-        var xs = _lossPts.map(function (p) { return p.x; }), ys = _lossPts.map(function (p) { return p.y; });
-        var xmin = Math.min.apply(null, xs), xmax = Math.max.apply(null, xs);
-        var ymin = Math.min.apply(null, ys), ymax = Math.max.apply(null, ys);
-        if (xmax === xmin) xmax = xmin + 1;
-        if (ymax === ymin) ymax = ymin + 1;
-        function X(x) { return pad.l + (x - xmin) / (xmax - xmin) * w; }
-        function Y(y) { return pad.t + (1 - (y - ymin) / (ymax - ymin)) * h; }
-        ctx.fillStyle = grid; ctx.font = '10px monospace';
-        ctx.fillText(ymax.toFixed(3), 2, pad.t + 9); ctx.fillText(ymin.toFixed(3), 2, pad.t + h);
-        ctx.strokeStyle = fg; ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        _lossPts.forEach(function (p, i) { var x = X(p.x), y = Y(p.y); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-        ctx.stroke();
-    }
+
 
     // STEP 3 적용(epoch 선택) — settings_list_tts_* 재사용
-    function refreshApplyLists() {
-        var a = api(); if (!a || !a.settings_list_tts_models) return;
-        a.settings_list_tts_models().then(function (res) {
-            var models = (res && res.ok && res.models) ? res.models : [];
-            var sel = $('tts-apply-model'); if (!sel) return;
-            sel.innerHTML = '';
-            models.forEach(function (m) { var o = document.createElement('option'); o.value = m.path; o.textContent = m.name; sel.appendChild(o); });
-            refreshApplyFiles();
-        }).catch(function () {});
-    }
-    function refreshApplyFiles() {
-        var a = api(); if (!a || !a.settings_list_tts_files) return;
-        var sel = $('tts-apply-model');
-        var key = (sel && sel.value) || currentName();
-        if (!key) return;
-        a.settings_list_tts_files(key).then(function (res) {
-            fillFileSel('tts-apply-gpt', (res && res.gpt) || []);
-            fillFileSel('tts-apply-sovits', (res && res.sovits) || []);
-        }).catch(function () {});
-    }
+
+
     function fillFileSel(id, files) {
         var sel = $(id); if (!sel) return;
         sel.innerHTML = '';
         var auto = document.createElement('option'); auto.value = ''; auto.textContent = '(자동: 최신)'; sel.appendChild(auto);
         files.forEach(function (f) { var o = document.createElement('option'); o.value = f; o.textContent = f; sel.appendChild(o); });
     }
-    function applyTts() {
-        var a = api(); if (!a || !a.tts_train_apply) return;
-        var sel = $('tts-apply-model');
-        var modelPath = (sel && sel.value) || ('TTS_Models/' + currentName());
-        var char = modelPath.split(/[\\/]/).pop();
-        setStatus('TTS 적용 중…', '');
-        if (window.MivisInvalidateSettingsConfig) window.MivisInvalidateSettingsConfig();
-        a.tts_train_apply(char, modelPath, $('tts-apply-gpt').value, $('tts-apply-sovits').value)
-            .then(function (res) { setStatus(res && res.ok ? (res.message || 'TTS 적용 완료') : ((res && res.error) || 'TTS 적용 실패'), res && res.ok ? 'ok' : 'err'); })
-            .catch(function () { setStatus('TTS 적용 오류', 'err'); });
-    }
+
 
     // ─── 진입점 + 바인딩 ─────────────────────────────────────────────────────
     function handleCharacterCreate() { ensureTab(); activate(); loadTab(); }
@@ -508,19 +330,10 @@
 
     document.addEventListener('DOMContentLoaded', function () {
         if ($('cc-mode-select')) $('cc-mode-select').addEventListener('change', onModeChange);
-        if ($('cc-name')) $('cc-name').addEventListener('input', syncTtsChar);
         if ($('cc-save-basic')) $('cc-save-basic').addEventListener('click', saveBasic);
         if ($('cc-example-add')) $('cc-example-add').addEventListener('click', function () { addExampleRow('', ''); });
         if ($('cc-examples-save')) $('cc-examples-save').addEventListener('click', saveExamples);
         if ($('cc-img-import')) $('cc-img-import').addEventListener('click', importImages);
-        if ($('cc-ref-import')) $('cc-ref-import').addEventListener('click', importRefAudio);
         if ($('cc-activate')) $('cc-activate').addEventListener('click', activateChar);
-        // TTS 위저드(흡수)
-        if ($('tts-validate-btn')) $('tts-validate-btn').addEventListener('click', validateDataset);
-        if ($('tts-start-btn')) $('tts-start-btn').addEventListener('click', startTrain);
-        if ($('tts-stop-btn')) $('tts-stop-btn').addEventListener('click', stopTrain);
-        if ($('tts-refresh-btn')) $('tts-refresh-btn').addEventListener('click', refreshApplyLists);
-        if ($('tts-apply-btn')) $('tts-apply-btn').addEventListener('click', applyTts);
-        if ($('tts-apply-model')) $('tts-apply-model').addEventListener('change', refreshApplyFiles);
     });
 })();

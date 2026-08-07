@@ -88,8 +88,17 @@
             src.playing = true; ensureAnalyser(src); sync();
         });
         // 페이지가 바뀌면 주입한 분석기가 사라진다 — 다시 세운다.
-        wv.addEventListener('did-navigate', function () { src.anOk = false; src.level = 0; });
-        wv.addEventListener('did-navigate-in-page', function () { src.anOk = false; src.level = 0; });
+        // 볼륨도 함께 되쓴다: YouTube Music 은 곡을 넘길 때(did-navigate-in-page) 자기
+        // 볼륨 설정을 다시 써서 우리 마스터를 덮는다. 폴링(readVolume)이 결국 잡아내지만
+        // 그때까지 최대 2초 남짓 크게 들린다 — 곡이 바뀌는 바로 그 순간이라 잘 들린다.
+        // <video> 가 아직 없을 수 있어 즉시 한 번, 잠시 뒤 한 번 더 쓴다.
+        var reassert = function () {
+            src.anOk = false; src.level = 0;
+            pushVol(src, true);
+            setTimeout(function () { pushVol(src, true); }, 700);
+        };
+        wv.addEventListener('did-navigate', reassert);
+        wv.addEventListener('did-navigate-in-page', reassert);
         wv.addEventListener('media-paused', function () { src.playing = false; sync(); });
         wv.addEventListener('page-title-updated', function (e) {
             if (e.title) { src.label = e.title; render(); }
@@ -170,6 +179,26 @@
      *
      *  드래그 중에는 초당 수십 번 불릴 수 있어 executeJavaScript 를 그대로 흘리면 밀린다 —
      *  60ms 로 묶고 마지막 값은 반드시 보낸다(안 그러면 손을 뗀 위치와 실제 볼륨이 어긋난다). */
+    // 볼륨을 쓰는 것만으로는 지켜지지 않는다 — **페이지도 같은 값을 쓴다.** YouTube Music 은
+    // 곡을 넘길 때 자기 볼륨 설정을 다시 써서 우리 것을 덮는다. 폴링(readVolume)이 결국
+    // 잡아내지만 그 사이 1~2초가 크게 들리고, 곡마다 반복되면 "낮춰도 자꾸 커진다" 가 된다.
+    //
+    // 그래서 값을 쓸 때 **상한(cap)을 페이지 안에 함께 심는다.** volumechange 를 듣고 있다가
+    // 상한을 넘으면 즉시 되돌린다 — 왕복이 없어 튀는 구간 자체가 없다.
+    // 내려가는 방향은 막지 않는다: 사용자가 YTM 자체 슬라이더로 더 줄이는 것은 그 뜻대로 두고,
+    // readVolume 이 그 값을 '이 소스의 볼륨' 으로 받아 간다.
+    function volJs(cap) {
+        return "(function(c){window.__mivisVolCap=c;"
+             + "var v=document.querySelector('video,audio');if(!v)return false;"
+             + "v.volume=c;"
+             + "if(!v.__mivisCapped){v.__mivisCapped=1;"
+             + "v.addEventListener('volumechange',function(){"
+             + "var k=window.__mivisVolCap;"
+             // 되돌리는 것도 volumechange 를 부르지만, 그때는 이미 상한 이하라 멈춘다.
+             + "if(typeof k==='number'&&v.volume>k+0.005){v.volume=k;}});}"
+             + "return true;})(" + cap.toFixed(3) + ")";
+    }
+
     function pushVol(s, final) {
         var now = Date.now();
         if (!final && (now - (s.volAt || 0)) < 60) {
@@ -180,9 +209,7 @@
         s.volAt = now;
         clearTimeout(s.volTimer);
         try {
-            s.el.executeJavaScript(
-                "(function(){document.querySelectorAll('video,audio').forEach(function(e){e.volume="
-                + effVol(s).toFixed(3) + ";});return true;})()").catch(function () { /* noop */ });
+            s.el.executeJavaScript(volJs(effVol(s))).catch(function () { /* noop */ });
         } catch (e) { /* noop */ }
     }
 
@@ -192,30 +219,48 @@
         pushVol(s, final);
     }
 
-    /** 페이지의 실제 볼륨을 읽어 슬라이더에 반영(유튜브 자체 UI 로 바꿨을 수도 있다).
+    /** 페이지의 실제 볼륨을 확인한다. 두 가지 일을 한다 —
+     *  밖에서 바뀐 값을 받아들이거나(사용자가 YTM 자체 슬라이더를 만졌다),
+     *  우리 값을 **다시 쓴다**(페이지가 제 설정으로 덮어썼다).
      *
-     *  드래그 중이거나 감쇠 중에는 건드리지 않는다 — 손이 튄다. **방금 우리가 바꾼 직후도
-     *  마찬가지다**: executeJavaScript 는 비동기라 폴링이 끼어들면 아직 반영 전 값(예전 볼륨)을
-     *  읽어 슬라이더를 되돌려 버린다(실측으로 45% → 100% 로 튀었다). 우리가 쓴 값이
-     *  잠시 이긴다. */
+     *  후자가 없으면 이런 일이 난다: 마스터를 26% 로 낮춰 페이지에 0.26 을 써 뒀는데,
+     *  YouTube Music 이 곡을 넘기면서 자기 볼륨(1.0)을 다시 쓴다. 그러면 own = 1.0/0.26
+     *  = 3.8 이 되고, 예전 코드는 이걸 1 로 **자르기만** 했다 — s.vol 은 이미 1 이라
+     *  '바뀐 게 없다' 며 아무것도 쓰지 않고 끝났다. 슬라이더는 26 인데 소리는 최대인
+     *  상태로 남는다(실제로 "낮췄는데 어느 순간 다시 커진다" 로 나타났다).
+     *
+     *  구분 기준: own 이 1 을 넘으면 사용자가 만든 값일 수 없다(개별 볼륨의 최대가 1이다)
+     *  → 페이지가 우리를 덮은 것이므로 되쓴다.
+     *
+     *  드래그 중에는 건드리지 않는다 — 손이 튄다. **방금 우리가 바꾼 직후도 마찬가지다**:
+     *  executeJavaScript 는 비동기라 폴링이 끼어들면 아직 반영 전 값(예전 볼륨)을 읽어
+     *  슬라이더를 되돌려 버린다(실측으로 45% → 100% 로 튀었다). 우리가 쓴 값이 잠시 이긴다. */
     function readVolume(s) {
-        if (s.dragging || s.duckedByUs) return;
-        // 마스터가 거의 0 이면 되읽어도 의미가 없다(0 을 마스터로 나눌 수 없다).
-        if (MASTER <= 0.01) return;
+        if (s.dragging) return;
+        // 마스터가 거의 0 이면 나눌 수 없다 — 그때는 확인만 하고 어긋나면 되쓴다.
         var at = s.volAt || 0;
         if (Date.now() - at < 1500) return;
         try {
             s.el.executeJavaScript(
                 "(function(){var v=document.querySelector('video,audio');return v?v.volume:null;})()"
             ).then(function (v) {
-                if (v == null || s.dragging || s.duckedByUs) return;
+                if (v == null || s.dragging) return;
                 // **응답 시점에도** 검사한다. 요청을 막는 것만으로는 부족하다 — 드래그
                 // 직전에 이미 날아간 요청이 나중에 도착해 옛 값으로 덮는다(실측 원인).
                 if ((s.volAt || 0) !== at) return;
-                // 페이지에 있는 값은 마스터가 이미 곱해진 값이다 — 슬라이더가 뜻하는
-                // '이 소스 자체의 볼륨' 으로 되돌려 놓아야 마스터를 내릴 때마다
-                // 개별 슬라이더까지 따라 내려가는 일이 없다.
-                var own = Math.max(0, Math.min(1, v / MASTER));
+
+                var want = effVol(s);
+                if (Math.abs(v - want) < 0.01) return;      // 우리가 쓴 그대로다 — 할 일 없음
+
+                if (MASTER <= 0.01) { pushVol(s, true); return; }
+                var scale = MASTER * ((s.duckedByUs && s.duckMode === 'gain') ? duckGain() : 1);
+                var own = v / scale;
+
+                // 덕킹 중에는 밖에서 바뀐 값을 '사용자 뜻' 으로 받지 않는다 — 우리가 낮춰
+                // 둔 중이라, 받아들이면 그 낮춘 값이 평상시 볼륨으로 굳는다.
+                if (s.duckedByUs || own > 1.001) { pushVol(s, true); return; }
+
+                own = Math.max(0, Math.min(1, own));
                 if (Math.abs((s.vol == null ? -1 : s.vol) - own) > 0.01) { s.vol = own; render(); }
             }).catch(function () { /* noop */ });
         } catch (e) { /* noop */ }

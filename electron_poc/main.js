@@ -164,36 +164,13 @@ function killPortOwner(port) {
 }
 const FS_MAX_EDIT_BYTES = 10 * 1024 * 1024;   // 편집기로 열 수 있는 최대 파일 크기(10MB)
 
-// ── TTS 팩(고품질 음성) 감지 ──────────────────────────────────────────────
-// 팩 = backend.py 를 돌릴 수 있는 완전한 Python 환경(MivisTTS/: python/ + GPT-SoVITS +
-// TTS_Models + main + backend.py). 있으면 그 python 으로 backend 를 실행해 GPT-SoVITS TTS 가
-// 동작한다. 위치 우선순위: config.tts.pack_dir → 기본위치(packaged: resources/tts/MivisTTS,
-// dev: REPO/dist_tts/MivisTTS). 없으면 경량 backend 로 폴백 — 이때는 음성이 나가지 않는다.
-//
-// 앱 이름이 JARVIS→MIVIS 로 바뀌기 전에 받은 팩은 폴더명이 'JavisTTS' 다. 팩은 수 GB 라
-// 사용자에게 다시 받게 할 수 없으므로 옛 이름도 계속 후보로 둔다(새 이름 우선).
-const PACK_NAMES = ['MivisTTS', 'JavisTTS'];
 // ─── config.json 은 **한 파일** 이어야 한다 ───────────────────────────────
-// 백엔드는 팩 폴더 안에서 돌며 그 옆 config.json 에 쓴다(app.py 가 __file__ 기준으로 잡음).
-// 여기서 다른 파일을 읽으면 설정 화면에서 바꾼 값이 창 배치·지도 키에 영영 반영되지 않는다
-// — 실제로 레포 루트와 팩의 config 가 6주 넘게 갈라져 있었다.
-//
-// ⚠ 순환 주의: findTtsPack() 은 사용자가 지정한 tts.pack_dir 을 config 에서 읽는데,
-//   그 config 위치를 다시 팩으로 정하면 서로를 부른다. 그래서 '기본 위치만 보는'
-//   _defaultPackDir() 로 config 를 먼저 찾고, 사용자 지정 경로는 그 다음에 적용한다.
-function _defaultPackDir() {
-  for (const name of PACK_NAMES) {
-    const dir = PACKAGED ? path.join(process.resourcesPath, 'tts', name)
-                         : path.join(REPO, 'dist_tts', name);
-    try { if (fs.existsSync(path.join(dir, 'backend.py'))) return dir; } catch (e) { /* 다음 */ }
-  }
-  return null;
-}
-
+// 예전에는 'TTS 팩'(dist_tts/<pack>/: 임베디드 python + GPT-SoVITS + 모델 + main 사본)이
+// 있으면 그 안의 backend.py·config.json 이 정본이었다. 합성을 외부 엔진 서버로 넘기면서
+// 팩이 존재할 이유가 사라졌고, **팩이 남아 있으면 레포를 고쳐도 옛 사본이 계속 실행되는
+// 함정**만 남는다. 그래서 팩을 아예 보지 않는다 — 폴더가 디스크에 있어도 무해한 잔재다.
 function configPath() {
   const cands = [];
-  const packDir = _defaultPackDir();
-  if (packDir) cands.push(path.join(packDir, 'config.json'));
   cands.push(path.join(BACKEND_DIR, 'config.json'));
   if (REPO !== BACKEND_DIR) cands.push(path.join(REPO, 'config.json'));
   for (const p of cands) {
@@ -208,25 +185,6 @@ function _readConfig() {
   } catch (e) {
     return {};
   }
-}
-function findTtsPack() {
-  const cfg = _readConfig();
-  const candidates = [];
-  const userDir = cfg && cfg.tts && cfg.tts.pack_dir;
-  if (userDir) candidates.push(userDir);   // 사용자가 설정에서 지정한 경로 우선
-  for (const name of PACK_NAMES) {
-    candidates.push(PACKAGED ? path.join(process.resourcesPath, 'tts', name)
-                             : path.join(REPO, 'dist_tts', name));
-  }
-  for (const dir of candidates) {
-    if (!dir) continue;
-    // venv python 은 Scripts/python.exe(표준). 혹시 모를 임베디드 배치 대비 루트도 폴백.
-    let py = path.join(dir, 'python', 'Scripts', 'python.exe');
-    if (!fs.existsSync(py)) py = path.join(dir, 'python', 'python.exe');
-    const be = path.join(dir, 'backend.py');
-    if (fs.existsSync(py) && fs.existsSync(be)) return { dir, py, backend: be };
-  }
-  return null;
 }
 
 let mainWin = null;
@@ -276,14 +234,8 @@ function startBackend() {
       const t0 = Date.now();
       while (Date.now() - t0 < 1500) { /* 포트가 풀릴 짧은 여유 */ }
     }
-    const pack = findTtsPack();
-    if (pack) {
-      // 고품질 음성 팩 설치됨: 팩의 python 으로 backend.py 실행 → torch+GPT-SoVITS 동작.
-      // cwd=팩 폴더(backend.py 의 ROOT 가 그 옆 main/GPT-SoVITS/TTS_Models 를 찾게).
-      console.log('[py] launching via TTS pack:', pack.py);
-      pyProc = spawn(pack.py, [pack.backend, String(WS_PORT)], { cwd: pack.dir, env });
-    } else if (PACKAGED) {
-      // 배포(팩 없음): 동봉된 경량 PyInstaller 백엔드 exe(음성 없음). cwd=exe 폴더.
+    if (PACKAGED) {
+      // 배포: 동봉된 PyInstaller 백엔드 exe. cwd=exe 폴더.
       const exe = path.join(BACKEND_DIR, 'MivisBackend.exe');
       console.log('[py] launching backend exe:', exe);
       pyProc = spawn(exe, [String(WS_PORT)], { cwd: BACKEND_DIR, env });
@@ -334,7 +286,7 @@ function createWindow() {
   const win = new BrowserWindow({
     x: area.x, y: area.y,
     width: Math.min(1500, area.width), height: Math.min(900, area.height),
-    backgroundColor: '#12100F',   // tokens.css --bg (첫 페인트 플래시 방지)
+    backgroundColor: '#15111F',   // tokens.css --bg (첫 페인트 플래시 방지)
     fullscreen: !WINDOWED,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -348,6 +300,22 @@ function createWindow() {
   });
   mainWin = win;
   win.loadFile(path.join(STATIC, 'index.html'));
+
+  // ── 부팅 로딩 화면: '기동 준비' 단계 (MIVIS_로딩화면_요구사항설계서_v2.md §3.1) ──
+  // 런처(run.py)는 창이 생기기 전에 끝나므로 로딩 화면에 아무것도 보내지 않는다.
+  // 그 구간의 결과는 여기서 **직접 관측**하면 똑같다 — 새 채널(boot.json 등)을 만들지 않는다.
+  // BDI_edu(:8000)는 일부러 보지 않는다: 외부 프로젝트이고 배포판에서 격리된다(§3.2.2).
+  win.webContents.once('did-finish-load', () => {
+    let detail;
+    try {
+      const monitors = screen.getAllDisplays().length;
+      detail = monitors + '개 모니터';
+    } catch (e) {
+      detail = '';
+    }
+    try { win.webContents.send('boot:step', { key: 'boot', state: 'ok', detail }); }
+    catch (e) { /* noop */ }
+  });
 
   // 메인 창을 닫으면 세컨드도 같이 내린다 — 세컨드만 남아 앱이 살아 있는 상태 방지.
   win.on('closed', () => {
@@ -498,7 +466,7 @@ function createSecondWindow() {
     y: usable ? saved.y : area.y,
     width: usable ? saved.width : area.width,
     height: usable ? saved.height : area.height,
-    backgroundColor: '#12100F',   // tokens.css --bg
+    backgroundColor: '#15111F',   // tokens.css --bg
     title: 'MIVIS — 세컨드 스크린',
     fullscreen: !WINDOWED && !usable && !SINGLE_MODE,
     autoHideMenuBar: true,

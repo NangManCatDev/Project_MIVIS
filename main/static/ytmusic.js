@@ -51,6 +51,7 @@
         up: false,        // 웹뷰가 떠 있는가
         loading: true,    // 아직 플레이어를 못 잡았는가
         ok: false,        // <video> 가 잡혔는가
+        settling: true,   // 아직 길이를 못 얻었는가(전환 직후·로딩 중)
         title: '', artist: '', art: '',
         paused: true, cur: 0, dur: 0, muted: false, repeatMode: ''
     };
@@ -80,26 +81,96 @@
         + "var im=b&&b.querySelector('img');"
         + "var rp=document.querySelector('.repeat');"
         + "var ti=g('.title');"
+        // ── 진행/길이의 1순위 출처: YTM 이 스스로 그리는 시간 표시("2:17 / 2:40") ──
+        // 한 문자열이라 위치와 길이가 **애초에 같은 곡의 것**이다. <video> 를 직접 읽으면
+        // 곡이 넘어가는 동안 '새 길이 + 옛 위치' 같은 짝이 나오는데 여기서는 그럴 수 없다.
+        // 못 읽으면 -1 을 돌려 아래에서 <video> 로 물러난다.
+        + "var pt=function(x){x=String(x||'').trim();if(!/^[0-9]+(:[0-9]{1,2})+$/.test(x))return -1;"
+        + "var p=x.split(':').map(Number);if(p.some(isNaN))return -1;"
+        + "var s=0;for(var i=0;i<p.length;i++)s=s*60+p[i];return s;};"
+        + "var tp=g('.time-info').split('/');"
+        + "var bcur=tp.length===2?pt(tp[0]):-1,bdur=tp.length===2?pt(tp[1]):-1;"
         + "return {ok:!!v,loading:!ti,"
         + "title:ti,artist:g('.byline'),art:im?String(im.src||''):'',"
-        // duration 은 로드 전 NaN 이다 — ||0 으로 눌러 화면에 NaN 이 새지 않게 한다.
+        + "bcur:bcur,bdur:bdur,"
+        // 폴백용 <video> 값. duration 은 로드 전 NaN 이다 — ||0 으로 눌러 NaN 이 새지 않게.
         + "paused:v?!!v.paused:true,cur:v?(v.currentTime||0):0,dur:v?(v.duration||0):0,"
-        + "muted:v?!!v.muted:false,"
+        + "muted:v?!!v.muted:false,rs:v?(v.readyState||0):0,"
         + "repeatMode:rp?String(rp.getAttribute('aria-label')||''):''};"
         + "}catch(e){return {ok:false,loading:true,err:String(e&&e.name)};}})()";
 
+    // ── 진행/길이를 어떻게 정하나 ──
+    // 처음에는 <video> 의 currentTime/duration 을 조합했다. 그런데 곡이 넘어가는 동안 그
+    // 요소는 '새 길이 + 옛 위치' 같은 어긋난 짝을 잠시 들고 있다(실측: 실제 2:45 곡이
+    // 4:03/4:43 으로 표시됐다). currentSrc·제목·readyState 로 그 순간을 골라내려 했지만,
+    // 신호마다 바뀌는 시점이 달라 손잡이가 오히려 더 왔다갔다했다.
+    //
+    // 그래서 **YTM 이 스스로 그리는 시간 표시를 그대로 읽는다.** "2:17 / 2:40" 은 한
+    // 문자열이라 위치와 길이가 애초에 같은 곡의 것이다 — 어긋난 짝이 만들어질 수가 없다.
+    // 그 화면은 사용자가 YTM 에서 보는 것과도 정확히 같다.
+    //
+    // 못 읽을 때만(표시가 아직 비었거나 형식이 다를 때) <video> 로 물러나고, 그때는
+    // readyState 와 cur ≤ dur 로 한 번 더 거른다.
+    var READY_ENOUGH = 3;
+    var fails = 0;
+    var seekHoldUntil = 0;      // 탐색 직후, 실제 위치가 목표에 닿을 때까지 목표를 유지
+    // 표시가 따라오는 데 실측 ~300ms 였다. 버퍼링·느린 기기를 감안해 넉넉히 잡는다 —
+    // 짧으면 유예가 먼저 끝나 손잡이가 탐색 전 자리로 되돌아간다.
+    var SEEK_HOLD_MS = 2500;
+
+    // refresh 는 두 곳에서 부른다 — 0.5초 폴링과, 조작(재생/다음/탐색) 직후. 그래서 응답이
+    // **겹칠 수 있다.** 먼저 보낸 요청이 늦게 도착하면 옛 값이 새 값을 덮어써서 진행바가
+    // 앞뒤로 튄다(곡을 넘길 때처럼 요청이 몰리는 순간에 잘 난다). 순번을 매겨 늦게 온
+    // 옛 응답은 버린다.
+    var reqSeq = 0, doneSeq = 0;
+
     function refresh() {
+        var my = ++reqSeq;
         return exec(POLL_JS).then(function (r) {
-            if (!r) return st;
-            var changed = false;
+            if (my <= doneSeq) return st;      // 더 새 응답이 이미 반영됐다
+            doneSeq = my;
+            // 폴링이 실패해도 알던 것을 버리지 않는다. 예전엔 3회 실패에 settling 을 세웠는데,
+            // settling 은 '길이를 아직 모른다' 는 뜻이라 의미가 섞였다 — 잠깐 응답이 없었다는
+            // 이유로 **사용자의 슬라이더 조작이 무시되고** 손잡이가 옛 자리로 되돌아갔다.
+            // 웹뷰가 정말 죽으면 destroyed → teardown 이 up=false 로 알려 준다.
+            if (!r) { fails++; return st; }
+            fails = 0;
+
             var keys = ['ok', 'loading', 'title', 'artist', 'art', 'paused', 'muted', 'repeatMode'];
             for (var i = 0; i < keys.length; i++) {
                 var k = keys[i];
-                if (r[k] !== undefined && st[k] !== r[k]) { st[k] = r[k]; changed = true; }
+                if (r[k] !== undefined && st[k] !== r[k]) st[k] = r[k];
             }
-            // 진행/길이는 매 폴링마다 바뀐다 — 변경 판정에서 빼고 항상 반영한다.
-            if (typeof r.cur === 'number') st.cur = r.cur;
-            if (typeof r.dur === 'number') st.dur = r.dur;
+
+            // 위치·길이는 **반드시 한 곳에서 짝으로** 가져온다. 두 출처를 섞으면 곡이
+            // 넘어가는 순간 어긋난 짝이 만들어진다(그게 손잡이가 왔다갔다한 원인이다).
+            var cur = -1, dur = -1;
+            if (r.bdur > 0 && r.bcur >= 0 && r.bcur <= r.bdur + 1) {
+                cur = r.bcur; dur = r.bdur;                     // YTM 표시 — 언제나 짝이 맞는다
+            } else if (!(st.dur > 0) && r.rs >= READY_ENOUGH && r.dur > 0 && r.cur <= r.dur + 1) {
+                // <video> 폴백은 **아직 아무것도 모를 때만** 쓴다(첫 로드, 표시가 없는 플레이어).
+                // 이미 곡을 따라가는 중에 여기로 물러나면, 표시가 잠깐 비는 전환 순간에
+                // '새 길이 + 옛 위치' 를 그대로 받아들여 손잡이가 튄다 — 실제로 그랬다.
+                cur = r.cur; dur = r.dur;
+            }
+
+            if (dur > 0) {
+                st.dur = dur;
+                var c = Math.max(0, Math.min(cur, dur));
+                // 방금 탐색했다면 실제 위치가 목표 근처로 올 때까지 목표를 유지한다.
+                // 안 그러면 손을 뗀 순간 손잡이가 **탐색 전 자리로 되돌아갔다가** 다시 간다.
+                // 탐색 직후 <video> 는 바로 옮겨지지만 YTM 표시는 뒤늦게 따라온다(실측 ~300ms).
+                // 유예는 그 지연을 넉넉히 덮되(SEEK_HOLD_MS), 표시가 목표 부근에 닿으면
+                // 그 즉시 푼다 — 실제로 탐색이 실패했다면 유예가 끝나고 진실이 드러난다.
+                if (Date.now() >= seekHoldUntil || Math.abs(c - st.cur) < 3) {
+                    st.cur = c;
+                    seekHoldUntil = 0;
+                }
+            }
+            // 짝을 못 얻었으면 **알던 값을 그대로 둔다.** 0 으로 지우면 '—' 가 깜빡이고,
+            // 한쪽만 갱신하면 어긋난 짝이 된다. 잠깐 멈춰 있는 편이 둘 다보다 낫다.
+            st.settling = !(st.dur > 0);
+
             emit();
             return st;
         });
@@ -215,9 +286,19 @@
         return toggle();
     }
 
-    /** 초 단위 탐색. YTM 진행바를 흉내 내지 않고 <video> 를 직접 옮긴다(정확하다). */
+    /** 초 단위 탐색. YTM 진행바를 흉내 내지 않고 <video> 를 직접 옮긴다(정확하다).
+     *
+     *  길이를 아직 모르면(곡 전환 중) 아무것도 하지 않는다 — 그때의 길이는 옛 곡의 것일 수
+     *  있어서, 그 값으로 계산한 위치로 뛰면 엉뚱한 데로 간다("갑자기 이동"의 원인).
+     *
+     *  화면은 **먼저** 목표로 옮긴다. 응답을 기다렸다 옮기면 손을 뗀 뒤 손잡이가 잠깐 옛
+     *  자리로 돌아갔다가 다시 가는 왕복이 보인다. */
     function seek(sec) {
-        var t = Math.max(0, Number(sec) || 0);
+        if (!(st.dur > 0)) return Promise.resolve(st);
+        var t = Math.max(0, Math.min(Number(sec) || 0, st.dur));
+        st.cur = t;
+        seekHoldUntil = Date.now() + SEEK_HOLD_MS;
+        emit();
         return exec('(function(){var v=document.querySelector("video");if(!v)return false;'
                   + 'v.currentTime=' + t.toFixed(2) + ';return true;})()', true).then(refresh);
     }

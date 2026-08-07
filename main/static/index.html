@@ -14,12 +14,38 @@
      state: idle|listening|thinking|speaking (FR-STG-06) · dock: 하단 독 펼침 · hist: 기록 오버레이 -->
 <body class="mode-main" data-state="idle" data-dock="1" data-hist="0">
 
-    <!-- ─── 로딩 화면 (Main UI + Second UI 가 모두 준비될 때까지 표시) ─── -->
-    <div id="loading-screen">
-        <div class="loading-inner">
-            <div class="loading-logo">M.I.V.I.S</div>
-            <div class="loading-spinner"></div>
-            <div class="loading-text">시스템을 준비하는 중…</div>
+    <!-- ─── 부팅 로딩 화면 ──────────────────────────────────────────────────
+         MIVIS_로딩화면_요구사항설계서_v2.md (실측 기반). 그리는 쪽은 boot_screen.js.
+         ⚠ 타이머로 닫지 않는다. window.bootDone() 이 와야 닫힌다 — 예전에는 1800ms
+            고정으로 닫아서, 준비되지 않은 화면을 8.6초 동안 보여 주고 있었다.
+         진행률 바가 없는 것은 누락이 아니라 설계다(§L-2): 총량을 아는 단계가 없다. -->
+    <div id="loading-screen" data-done="0" data-exit="0">
+        <div class="bs-wrap">
+            <div class="bs-stage">
+                <span class="bs-halo" aria-hidden="true"></span>
+                <span class="bs-mark" aria-hidden="true">
+                    <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3v18M5 8l7-5 7 5v8l-7 5-7-5z"/></svg>
+                </span>
+            </div>
+            <h1 class="bs-title">M.I.V.I.S</h1>
+            <div class="bs-sub" id="bs-sub" aria-live="polite">시스템을 깨우는 중…</div>
+
+            <div class="bs-steps" id="bs-steps" role="list" aria-label="시작 단계"></div>
+
+            <!-- 부정형 스윕. 총 소요를 모르므로 % 를 쓰지 않는다(FR-PRG-01) -->
+            <div class="bs-ind" role="progressbar" aria-label="전체 진행" aria-valuetext="진행 중"><i></i></div>
+            <div class="bs-foot">
+                <span class="bs-el" id="bs-elapsed">0.0s</span>
+                <span id="bs-foot">준비 중</span>
+            </div>
+
+            <div class="bs-tip" id="bs-tip"></div>
+
+            <div class="bs-acts" id="bs-acts">
+                <button type="button" id="bs-skip" aria-label="준비를 기다리지 않고 시작">건너뛰고 시작</button>
+                <button type="button" id="bs-retry" aria-label="실패한 단계 다시 시도">다시 시도</button>
+                <button type="button" id="bs-go" class="go" aria-label="시작하기">시작하기</button>
+            </div>
         </div>
     </div>
 
@@ -444,28 +470,32 @@
                                         <select id="set-voice-lang" class="settings-input">
                                             <option value="ko-KR">ko-KR</option><option value="en-US">en-US</option>
                                             <option value="ja-JP">ja-JP</option><option value="zh-CN">zh-CN</option></select></label>
-                                    <label class="settings-field"><span class="settings-label">TTS 엔진</span>
-                                        <select id="set-tts-type" class="settings-input">
-                                            <option value="gpt-sovits">gpt-sovits</option><option value="sbv2-server">Style-Bert-VITS2 (외부 서버)</option></select></label>
+                                    <!-- 합성은 외부 엔진 서버(Style-Bert-VITS2)가 한다.
+                                         모델 목록은 **서버가 알려 준다** — 로컬 폴더를 뒤지지 않는다.
+                                         서버를 다른 기계로 옮겨도 주소만 바꾸면 그대로 동작하게 하기 위함이다. -->
+                                    <label class="settings-field"><span class="settings-label">엔진 서버</span>
+                                        <input id="set-tts-api-url" class="settings-input" type="text"
+                                               placeholder="http://localhost:9880/tts"></label>
                                     <div class="settings-field" style="align-items:flex-start">
-                                        <span class="settings-label">고품질 음성</span>
+                                        <span class="settings-label">서버 상태</span>
                                         <div style="flex:1; min-width:0;">
                                             <div style="display:flex; align-items:center; gap:0.5rem;">
-                                                <span id="tts-install-state" class="ed-status"></span>
-                                                <button type="button" id="tts-install-btn" class="toolbar-btn">설치</button>
+                                                <span id="tts-srv-state" class="ed-status"></span>
+                                                <button type="button" id="tts-srv-refresh" class="toolbar-btn">새로고침</button>
                                             </div>
-                                            <p class="settings-hint" id="tts-install-msg"></p>
+                                            <p class="settings-hint" id="tts-srv-msg"></p>
                                         </div>
                                     </div>
-                                    <label class="settings-field gsv-only"><span class="settings-label">TTS 모델</span>
+                                    <label class="settings-field"><span class="settings-label">음성 모델</span>
                                         <select id="set-tts-model" class="settings-input"></select></label>
-                                    <label class="settings-field gsv-only"><span class="settings-label">GPT(epoch)</span>
-                                        <select id="set-tts-gpt" class="settings-input"></select></label>
-                                    <label class="settings-field gsv-only"><span class="settings-label">SoVITS(epoch)</span>
-                                        <select id="set-tts-sovits" class="settings-input"></select></label>
-                                    <label class="settings-field gsv-only"><span class="settings-label">음성 에이전트</span>
+                                    <label class="settings-field"><span class="settings-label">체크포인트</span>
+                                        <select id="set-tts-ckpt" class="settings-input"></select></label>
+                                    <label class="settings-field"><span class="settings-label">스타일</span>
+                                        <select id="set-tts-style" class="settings-input"></select></label>
+                                    <label class="settings-field"><span class="settings-label">음성 에이전트</span>
                                         <input id="set-tts-voice-agent" class="settings-check" type="checkbox"></label>
-                                    <p class="settings-hint">음성 에이전트: 화면=한국어, 음성=캐릭터 일본어 대사 (gpt-sovits 전용)</p>
+                                    <p class="settings-hint">음성 에이전트: 화면=한국어, 음성=캐릭터 일본어 대사.
+                                        이 엔진은 <b>일본어 전용</b>이라 꺼 두면 소리가 나지 않습니다.</p>
                                     <label class="settings-field" style="align-items:flex-start"><span class="settings-label">TTS 프롬프트</span>
                                         <textarea id="set-tts-prompt" class="settings-preview" rows="6" wrap="soft"></textarea></label>
                                 </div>
@@ -725,88 +755,11 @@
                             <div id="cc-img-result" class="cc-badges" hidden></div>
                         </section>
 
-                        <!-- STEP 3: TTS 음성 학습 (흡수) -->
-                        <section class="settings-section tts-wizard-step">
-                            <div class="settings-section-title"><span class="tts-step-num">3</span> TTS 음성 학습</div>
-                            <p class="settings-hint">wav 폴더 + .list 전사파일(<code>wav경로|화자|언어|텍스트</code>)을 준비해 학습합니다. 기존 캐릭터면 TTS만 재학습/교체할 수 있습니다.</p>
-                            <input type="hidden" id="tts-char">
-                            <div id="ttstrain-env-banner" class="ttstrain-banner" hidden></div>
-
-                            <div class="settings-subtitle">데이터셋 · 검증</div>
-                            <label class="settings-field"><span class="settings-label">wav 폴더 경로</span>
-                                <input type="text" id="tts-wav-dir" class="settings-input" placeholder="C:\\...\\wavs"></label>
-                            <label class="settings-field"><span class="settings-label">.list 파일 경로</span>
-                                <input type="text" id="tts-list-path" class="settings-input" placeholder="C:\\...\\transcript.list"></label>
-                            <div class="tts-row">
-                                <button id="tts-validate-btn" class="toolbar-btn">검증</button>
-                                <span id="tts-cuda-badge" class="tts-badge"></span>
-                            </div>
-                            <div id="tts-validate-result" class="tts-validate-result" hidden></div>
-
-                            <div class="settings-subtitle">학습 옵션</div>
-                            <label class="settings-check"><input type="checkbox" id="tts-skip-preprocess"> 전처리 건너뛰기(이미 완료한 경우)</label>
-                            <label class="settings-check"><input type="checkbox" id="tts-train-s1" checked> GPT(s1) 학습</label>
-                            <label class="settings-check"><input type="checkbox" id="tts-train-s2" checked> SoVITS(s2) 학습</label>
-
-                            <div class="settings-acc settings-acc-sub">
-                                <button type="button" class="settings-acc-head" data-acc="tts-acc-adv" aria-expanded="false">
-                                    <span class="settings-acc-caret">▶</span>
-                                    <span class="settings-section-title">고급 설정 <span class="settings-adv">고급</span></span>
-                                </button>
-                                <div id="tts-acc-adv" class="settings-acc-body" hidden>
-                                    <div class="settings-subtitle">GPT(s1)</div>
-                                    <label class="settings-field"><span class="settings-label">epoch</span><input type="number" id="adv-s1-epochs" class="settings-input" min="1"></label>
-                                    <label class="settings-field"><span class="settings-label">batch</span><input type="number" id="adv-s1-batch" class="settings-input" min="1"></label>
-                                    <label class="settings-field"><span class="settings-label">save_every</span><input type="number" id="adv-s1-save" class="settings-input" min="1"></label>
-                                    <div class="settings-subtitle">SoVITS(s2)</div>
-                                    <label class="settings-field"><span class="settings-label">epoch</span><input type="number" id="adv-s2-epochs" class="settings-input" min="1"></label>
-                                    <label class="settings-field"><span class="settings-label">batch</span><input type="number" id="adv-s2-batch" class="settings-input" min="1"></label>
-                                    <label class="settings-field"><span class="settings-label">save_every</span><input type="number" id="adv-s2-save" class="settings-input" min="1"></label>
-                                    <label class="settings-field"><span class="settings-label">text_low_lr_rate</span><input type="number" id="adv-lr" class="settings-input" step="0.1" min="0"></label>
-                                    <div class="settings-subtitle">공통</div>
-                                    <label class="settings-field"><span class="settings-label">GPU 번호</span><input type="number" id="adv-gpu" class="settings-input" min="0"></label>
-                                    <label class="settings-field"><span class="settings-label">lora_rank</span><input type="number" id="adv-lora" class="settings-input" min="1"></label>
-                                    <label class="settings-check"><input type="checkbox" id="adv-half"> 반정밀(fp16) — 8GB 권장</label>
-                                    <label class="settings-check"><input type="checkbox" id="adv-dpo"> DPO(s1)</label>
-                                    <label class="settings-check"><input type="checkbox" id="adv-gradckpt"> grad_ckpt(s2)</label>
-                                    <label class="settings-check"><input type="checkbox" id="adv-freevram"> 학습 중 VRAM 해제(추론 파이프라인 내림) — 8GB 권장</label>
-                                </div>
-                            </div>
-
-                            <div class="tts-row">
-                                <button id="tts-start-btn" class="toolbar-btn">학습 시작</button>
-                                <button id="tts-stop-btn" class="toolbar-btn" disabled>중지</button>
-                            </div>
-
-                            <div class="tts-progress-wrap">
-                                <div class="tts-stage-label" id="tts-stage-label">대기 중</div>
-                                <div class="tts-progress"><div class="tts-progress-fill" id="tts-progress-fill"></div></div>
-                                <canvas id="tts-loss-chart" width="520" height="160"></canvas>
-                                <pre id="tts-train-log" class="tts-train-log"></pre>
-                            </div>
-
-                            <div class="settings-subtitle">학습 결과 적용(epoch 선택)</div>
-                            <label class="settings-field"><span class="settings-label">모델</span>
-                                <select id="tts-apply-model" class="settings-input"></select></label>
-                            <label class="settings-field"><span class="settings-label">GPT(epoch)</span>
-                                <select id="tts-apply-gpt" class="settings-input"></select></label>
-                            <label class="settings-field"><span class="settings-label">SoVITS(epoch)</span>
-                                <select id="tts-apply-sovits" class="settings-input"></select></label>
-                            <div class="tts-row">
-                                <button id="tts-refresh-btn" class="toolbar-btn">목록 새로고침</button>
-                                <button id="tts-apply-btn" class="toolbar-btn">TTS 적용</button>
-                            </div>
-                        </section>
-
-                        <!-- STEP 4: 감정별 참조오디오 -->
-                        <section class="settings-section tts-wizard-step">
-                            <div class="settings-section-title"><span class="tts-step-num">4</span> 감정별 참조오디오 (선택)</div>
-                            <p class="settings-hint">감정 하위폴더(neutral/ calm/ …)에 3~10초 wav 가 든 부모 폴더를 지정하면 ref_audio/로 복사합니다.</p>
-                            <label class="settings-field"><span class="settings-label">ref_audio 부모 폴더</span>
-                                <input type="text" id="cc-ref-src" class="settings-input" placeholder="C:\\...\\ref_audio"></label>
-                            <div class="tts-row"><button id="cc-ref-import" class="toolbar-btn">폴더에서 가져오기</button></div>
-                            <div id="cc-ref-result" class="cc-badges" hidden></div>
-                        </section>
+                        <!-- TTS 음성 학습·감정별 참조오디오 단계는 제거됐다.
+                             합성을 외부 엔진 서버(Style-Bert-VITS2)로 넘기면서 학습은 그쪽
+                             프로젝트의 일이 됐고, 참조오디오는 이 엔진이 쓰지 않는다
+                             (화자가 모델 가중치에 들어 있다). 목소리는 설정 → 음성/TTS 에서
+                             서버가 알려 주는 모델 목록으로 고른다. -->
 
                         <!-- 최종: 활성화 -->
                         <section class="settings-section tts-wizard-step">
@@ -999,6 +952,8 @@
     <!-- YouTube Music 배경 웹뷰 + 조작. apps.js 의 'YT Music' 타일도 여기로 온다 -->
     <script src="ytmusic.js"></script>
     <script src="chat.js"></script>
+    <!-- chat.js 뒤: 옛 window.hideLoadingScreen 을 덮어써 강제 종료 경로로 바꾼다 -->
+    <script src="boot_screen.js"></script>
     <script src="fs_browser.js"></script>
     <script src="settings_tab.js"></script>
     <script src="bdi_tab.js"></script>

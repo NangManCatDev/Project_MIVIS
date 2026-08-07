@@ -91,6 +91,16 @@ class JsApi:
         if cb:
             threading.Thread(target=cb, daemon=True).start()
 
+    def boot_retry(self, key: str = ""):
+        """로딩 화면 '다시 시도' — 해당 단계만 재실행 (설계서 §6.2).
+
+        실제로 재실행이 의미 있는 것은 언어 모델(llm) 뿐이다. 나머지 필수 단계는
+        실패하면 프로세스를 다시 띄우는 수밖에 없어서 버튼 자체를 노출하지 않는다.
+        """
+        cb = self._gui.callbacks.get("boot_retry")
+        if cb:
+            threading.Thread(target=cb, args=(key,), daemon=True).start()
+
     def on_open_settings(self):
         cb = self._gui.callbacks.get("open_settings")
         if cb:
@@ -365,110 +375,43 @@ class JsApi:
             logger.error("rename_conversation 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
-    def settings_list_tts_models(self) -> dict:
-        """TTS_Models 폴더 스캔 → 설정 탭 'TTS 모델' 콤보용. name→path 매핑 포함.
-        (HTML 설정 탭이 Tkinter 의 scan_tts_models() 결과를 그대로 받아 콤보를 채운다.)"""
-        try:
-            from .voice import scan_tts_models
-            models = scan_tts_models() or []   # [{"name","path"}, ...] 이름순 정렬
-            return {"ok": True, "models": models}
-        except Exception as e:
-            logger.error("settings_list_tts_models 오류: %s", e)
-            return {"ok": False, "error": str(e), "models": []}
 
-    def settings_list_tts_files(self, model_path: str = "") -> dict:
-        """선택된 TTS 모델의 GPT(ckpt)/SoVITS(pth) export epoch 파일 목록(콤보 재구성용).
-        model_path 는 'TTS_Models/<name>'(또는 캐릭터 이름). 파일명만, epoch 오름차순(마지막=최신).
-        호출부(JS)가 맨 앞에 '(자동: 최신)' 센티넬을 붙인다."""
-        try:
-            from .voice import scan_model_files
-            files = scan_model_files(model_path or "")
-            return {"ok": True, "gpt": files.get("gpt", []), "sovits": files.get("sovits", [])}
-        except Exception as e:
-            logger.error("settings_list_tts_files 오류: %s", e)
-            return {"ok": False, "error": str(e), "gpt": [], "sovits": []}
 
-    # ─── TTS 학습 탭 브리지 ────────────────────────────────────────────────────
-    # 데이터셋 검증 → 전처리/학습(subprocess) → 적용(hot-swap). 진행은 push 이벤트
-    # (ttsTrainStage/Progress/Log/Done)로 흐른다(반환 메서드는 아래 7개, allowlist 3곳 등록).
-    def tts_train_validate_dataset(self, char: str, wav_dir: str, list_path: str) -> dict:
-        try:
-            cb = self._gui.callbacks.get("tts_train_validate")
-            return cb(char, wav_dir, list_path) if cb else {"ok": False, "error": "콜백 없음"}
-        except Exception as e:
-            logger.error("tts_train_validate_dataset 오류: %s", e)
-            return {"ok": False, "error": str(e)}
 
-    def tts_train_check_env(self) -> dict:
-        try:
-            cb = self._gui.callbacks.get("tts_train_check_env")
-            return cb() if cb else {"ok": False, "error": "콜백 없음"}
-        except Exception as e:
-            logger.error("tts_train_check_env 오류: %s", e)
-            return {"ok": False, "error": str(e)}
 
-    def tts_train_defaults(self) -> dict:
-        try:
-            cb = self._gui.callbacks.get("tts_train_defaults")
-            return {"ok": True, "defaults": cb() if cb else {}}
-        except Exception as e:
-            logger.error("tts_train_defaults 오류: %s", e)
-            return {"ok": False, "error": str(e), "defaults": {}}
 
-    def tts_train_start(self, payload: dict) -> dict:
-        try:
-            cb = self._gui.callbacks.get("tts_train_start")
-            return cb(payload) if cb else {"ok": False, "error": "콜백 없음"}
-        except Exception as e:
-            logger.error("tts_train_start 오류: %s", e)
-            return {"ok": False, "error": str(e)}
 
-    def tts_train_stop(self) -> dict:
-        try:
-            cb = self._gui.callbacks.get("tts_train_stop")
-            return cb() if cb else {"ok": False, "error": "콜백 없음"}
-        except Exception as e:
-            logger.error("tts_train_stop 오류: %s", e)
-            return {"ok": False, "error": str(e)}
 
-    def tts_train_status(self) -> dict:
-        try:
-            cb = self._gui.callbacks.get("tts_train_status")
-            return cb() if cb else {"ok": False, "error": "콜백 없음"}
-        except Exception as e:
-            logger.error("tts_train_status 오류: %s", e)
-            return {"ok": False, "error": str(e)}
 
-    def tts_install_status(self) -> dict:
-        """설정창 'TTS 설치' 버튼 — 고품질 음성(GPT-SoVITS) 설치/가용 상태."""
-        try:
-            cb = self._gui.callbacks.get("tts_install_status")
-            return cb() if cb else {"ok": False, "error": "콜백 없음"}
-        except Exception as e:
-            logger.error("tts_install_status 오류: %s", e)
-            return {"ok": False, "error": str(e)}
 
-    def tts_set_pack(self, pack_dir: str = "") -> dict:
-        """지정한 TTS 팩(MivisTTS) 폴더를 검증 후 config 에 기록."""
-        try:
-            cb = self._gui.callbacks.get("tts_set_pack")
-            return cb(pack_dir) if cb else {"ok": False, "error": "콜백 없음"}
-        except Exception as e:
-            logger.error("tts_set_pack 오류: %s", e)
-            return {"ok": False, "error": str(e)}
 
-    def tts_train_apply(self, char: str, model_path: str,
-                        gpt_file: str = "", sovits_file: str = "") -> dict:
-        try:
-            cb = self._gui.callbacks.get("tts_train_apply")
-            return cb(char, model_path, gpt_file, sovits_file) if cb else {"ok": False, "error": "콜백 없음"}
-        except Exception as e:
-            logger.error("tts_train_apply 오류: %s", e)
-            return {"ok": False, "error": str(e)}
 
     # ─── 캐릭터 생성 탭 브리지 ──────────────────────────────────────────────────
     # 생성/편집 마법사. 검증·이미지/오디오 임포트·preset 저장은 CharacterManager 직접 호출,
     # 활성화만 콜백(MivisApp 의 _apply_character_to_config 필요).
+    # ─── 엔진 서버(Style-Bert-VITS2) 모델 ──────────────────────────────────────
+    # 목록은 **서버가** 알려 준다. 예전처럼 TTS_Models 폴더를 직접 스캔하지 않는다 —
+    # 서버가 다른 기계로 옮겨가면 로컬 폴더는 아무 의미가 없기 때문이다.
+
+    def tts_models(self) -> dict:
+        """엔진 서버가 가진 모델·체크포인트·화자·스타일 목록."""
+        try:
+            cb = self._gui.callbacks.get("tts_models")
+            return cb() if cb else {"ok": False, "reason": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_models 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def tts_set_model(self, model: str = "", checkpoint: str = "",
+                      style: str = "", speaker: str = "") -> dict:
+        """엔진 서버의 모델을 바꾼다(모델 로드에 시간이 걸릴 수 있다)."""
+        try:
+            cb = self._gui.callbacks.get("tts_set_model")
+            return cb(model, checkpoint, style, speaker) if cb else {"ok": False, "reason": "콜백 없음"}
+        except Exception as e:
+            logger.error("tts_set_model 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
     def char_create_validate(self, name: str) -> dict:
         try:
             from .character_manager import CharacterManager, validate_char_name

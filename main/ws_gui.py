@@ -46,6 +46,8 @@ _WS_INBOUND = {
     "on_second_event",
     # 사용 기록(최근 프로젝트/자주 연 항목) — 관측 즉시 던지고 잊는다
     "usage_note",
+    # 로딩 화면 '다시 시도' — 해당 단계만 재실행
+    "boot_retry",
 }
 
 # 반환값이 필요한 JS→Py 메서드(요청-응답). 설정 탭이 config/캐릭터/프롬프트를 Py 에서
@@ -54,15 +56,13 @@ _WS_INBOUND = {
 _WS_RETURN = {
     "settings_get_config", "settings_save", "settings_save_character",
     "settings_list_characters", "settings_list_prompts", "settings_get_prompt",
-    "settings_list_tts_models", "settings_list_tts_files",
     # 설정창 'AI 파일 접근' — OS 폴더 선택창(경로 문자열만 반환).
     "pick_folder",
     # 사용자 아바타 저장/삭제/조회. 파일 선택은 렌더러가 하고 여기는 바이트만 받는다.
     "user_avatar",
     # TTS 학습 탭(요청-응답). 진행은 push(_send)라 여기 없음.
-    "tts_train_validate_dataset", "tts_train_check_env", "tts_train_defaults",
-    "tts_train_start", "tts_train_stop", "tts_train_status", "tts_train_apply",
-    "tts_install_status", "tts_set_pack",   # 고품질 음성(GPT-SoVITS) 팩 상태/등록
+    # 엔진 서버(Style-Bert-VITS2)의 모델 목록/전환
+    "tts_models", "tts_set_model",
 
     # 캐릭터 생성 탭(요청-응답). 활성화는 콜백, 진행 push 없음.
     "char_create_validate", "char_import_images", "char_import_ref_audio",
@@ -303,6 +303,23 @@ class MivisWsGUI:
 
     def hide_loading(self):
         self._send("hideLoadingScreen")
+
+    # ─── 부팅 로딩 화면 (MIVIS_로딩화면_요구사항설계서_v2.md §4) ────────────────
+    # 렌더러의 boot_screen.js 가 window.bootStep / window.bootDone 으로 받는다.
+    # 새 채널이 아니라 기존 _send 를 그대로 쓴다 — WS 연결 전 호출은 _out_queue 에
+    # 쌓였다가 _flush_out() 으로 전달되므로, 연결(실측 T+4.6s)보다 먼저 끝나는
+    # cfg·db 단계가 유실되지 않는다.
+
+    def boot_step(self, key: str, state: str, detail: str = "", ms: Optional[int] = None):
+        payload: Dict[str, Any] = {"key": key, "state": state}
+        if detail:
+            payload["detail"] = detail
+        if ms is not None:
+            payload["ms"] = int(ms)
+        self._send("bootStep", payload)
+
+    def boot_done(self, elapsed_ms: Optional[int] = None):
+        self._send("bootDone", {"elapsedMs": int(elapsed_ms) if elapsed_ms is not None else None})
 
     # ─── 메시지 / 상태 API (Py → JS) ──────────────────────────────────────────
     def add_user_message(self, message: str, conversation_id: str = None):

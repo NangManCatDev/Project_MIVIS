@@ -4,7 +4,8 @@
  *
  * ── 무엇이 실데이터이고 무엇이 빈 상태인가 ──
  *   내 할 일   **Google Tasks 연동**(FR-TSK-01~04). 미연결이면 로컬 목록으로 물러난다.
- *   AI 작업    TTS 학습 진행 푸시(ttsTrainStage/Progress/Done/Error)가 유일한 실데이터다.
+ *   AI 작업    실데이터 없음 — TTS 학습이 외부 프로젝트로 빠지면서 유일한 공급원이
+ *              사라졌다. 빈 상태 문구만 뜬다(지어내지 않는다, P-2).
  *   기억       기억 그래프의 노드(대화·개념·프로젝트·문서). 카드를 누르면 제자리에서 펼쳐진다.
  *   달력·일정  api.calendar_today() — 연동 안 됐으면 그 사유를 그대로 쓴다.
  *   날씨       Open-Meteo(키 불필요) — 기온·상태·최고/최저·습도·미세먼지. 백엔드 15분 캐싱.
@@ -1086,10 +1087,6 @@
 
     function bindSignals() {
         // TTS 학습 = 총량을 아는 유일한 AI 작업 (FR-TSK-05)
-        wrap('ttsTrainStage', function (stage) { jobSet('tts', { name: '음성 학습', stage: String(stage || ''), state: 'run' }); });
-        wrap('ttsTrainProgress', function (pct) { jobSet('tts', { pct: Number(pct) || 0, state: 'run' }); });
-        wrap('ttsTrainDone', function () { jobSet('tts', { state: 'done', pct: 100, stage: '완료' }); });
-        wrap('ttsTrainError', function (m) { jobSet('tts', { state: 'fail', stage: String(m || '실패') }); });
         // 기억 그래프가 준비되면 카드 목록을 채운다. 그래프를 아직 안 봤어도
         // 패널은 보여야 하므로 여기서 로드를 촉발한다(백엔드 호출은 그래프 모듈 한 곳).
         if (window.MivisGraph) {
@@ -1134,8 +1131,20 @@
         });
 
         setTimeout(bindSignals, 160);
-        // 백엔드 브리지가 붙는 데 시간이 걸린다.
-        setTimeout(function () { loadCalendar(); loadProfile(); loadWeather(); loadTasks(false); }, 1800);
+        // 백엔드가 준비된 **뒤에** 부른다. 예전엔 1800ms 를 찍어 두고 기다렸는데, 실측상
+        // 서비스 초기화는 그보다 8.6초 늦게 끝나서 첫 조회가 대체로 헛방이었다.
+        // boot_screen.js 가 window.bootDone() 을 받으면 'mivis:boot-done' 을 던진다.
+        var loaded = false;
+        var firstLoad = function () {
+            if (loaded) return;
+            loaded = true;
+            loadCalendar(); loadProfile(); loadWeather(); loadTasks(false);
+        };
+        if (window.__mivisBootDone) firstLoad();
+        else document.addEventListener('mivis:boot-done', firstLoad, { once: true });
+        // 안전망: 부팅이 끝났다는 신호가 영영 안 오더라도(백엔드 사망 등) 위젯은 시도한다.
+        // 이게 없으면 예전의 무조건 1800ms 보다 오히려 나빠진다 — 아무것도 안 뜬다.
+        setTimeout(firstLoad, 60000);
         setInterval(loadCalendar, 5 * 60 * 1000);   // 폴링 5분 (§5.4 — 데스크톱은 푸시 불가)
         setInterval(loadWeather, 15 * 60 * 1000);   // 백엔드 캐시와 같은 주기
         setInterval(function () { loadTasks(false); }, 5 * 60 * 1000);   // §5.4 폴링 5분

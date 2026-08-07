@@ -5,7 +5,6 @@
  * 발생원을 지어내지 않는다(P-2). 렌더러가 **실제로 받는 사건**만 알림이 된다:
  *
  *   응답 완료      finishStreaming        — 창이 비활성일 때만(보고 있으면 알림이 소음)
- *   작업 완료/실패  ttsTrainDone / ttsTrainError
  *   기기·임계      (세컨드 스크린 이벤트가 중계될 때 notify() 로 들어온다)
  *   목표 초기화    자정 롤오버 시 widgets.js 가 호출
  *
@@ -210,8 +209,6 @@
             renderStatus();
         });
         wrap('setThinking', function () { renderStatus(); });
-        wrap('ttsTrainDone', function () { notify('ok', '음성 학습 완료', 'TTS 모델이 준비됐습니다'); });
-        wrap('ttsTrainError', function (msg) { notify('err', '음성 학습 실패', msg || ''); });
     }
 
     document.addEventListener('DOMContentLoaded', function () {

@@ -43,88 +43,16 @@ BDI_EDU_DIR   = ROOT / "BDI_edu"
 ELECTRON_DIR  = ROOT / "electron_poc"
 
 # 고품질 음성 팩 폴더 이름(앞이 우선). electron_poc/main.js 의 PACK_NAMES 와 같아야 한다.
-_PACK_NAMES = ("MivisTTS", "JavisTTS")
 
 
 def _effective_config_path() -> Path:
-    """**백엔드가 실제로 읽고 쓰는** config.json.
+    """백엔드가 실제로 읽고 쓰는 config.json — 이제 **레포 루트 하나뿐**이다.
 
-    백엔드(backend.py)는 팩 폴더 안에서 돌고, MivisApp 은 config 를
-    `Path(__file__).parent.parent / "config.json"` 으로 잡는다 — 즉 팩이 깔려 있으면
-    정본은 `dist_tts/<pack>/config.json` 이지 레포 루트가 아니다.
-
-    런처가 레포 루트만 보던 탓에 두 파일이 갈라져 있었다(실측: 6주 차이). 설정 화면에서
-    디스플레이를 바꿔도 런처는 옛 파일을 읽어 아무 일이 없었다. 여기 한 곳에서 정해
-    Electron(main.js configPath)과 같은 파일을 가리키게 한다.
+    예전에는 TTS 팩(dist_tts/<pack>/)이 있으면 그 안의 config 가 정본이었고, 런처가
+    레포 루트만 보던 탓에 두 파일이 6주 넘게 갈라져 있었다. 팩을 걷어내면서 후보가
+    하나로 줄어 그 함정 자체가 사라졌다. Electron(main.js configPath)도 같은 파일을 본다.
     """
-    for name in _PACK_NAMES:
-        p = ROOT / "dist_tts" / name / "config.json"
-        if p.exists():
-            return p
     return ROOT / "config.json"
-
-
-def _pack_dir() -> "Path | None":
-    """설치된 TTS 팩 폴더(없으면 None). _effective_config_path 와 같은 우선순위."""
-    for name in _PACK_NAMES:
-        p = ROOT / "dist_tts" / name
-        if (p / "backend.py").exists():
-            return p
-    return None
-
-
-def _sync_pack_sources() -> None:
-    """레포의 소스·프롬프트를 팩 안 사본으로 복사한다.
-
-    **팩이 깔려 있으면 실행되는 코드는 레포가 아니라 팩의 사본이다.**
-    electron_poc/main.js 가 팩의 backend.py 를 팩 폴더에서 spawn 하고, 그 backend.py 는
-    옆에 main/ 이 있으면 그 폴더를 ROOT 로 잡아 `from main.app import MivisApp` 한다.
-    즉 레포 main/ 만 고치면 그 코드는 **영영 실행되지 않는다.**
-
-    config.json 이 정확히 같은 이유로 6주간 갈라졌던 적이 있고(_effective_config_path
-    주석 참고), 소스도 같은 함정을 그대로 갖고 있었다 — 실제로 두 달치 수정이 팩에
-    반영되지 않은 채 "고쳤는데 왜 그대로냐" 로 나타났다. 여기서 매 기동마다 맞춘다.
-
-    안전:
-      - 아래 targets 에 적힌 소스·프롬프트만 복사한다.
-        python/ · GPT-SoVITS/ · TTS_Models/ 는 손대지 않는다.
-      - 내용이 같으면 건너뛴다(팩이 수 GB 라 불필요한 쓰기를 피한다).
-      - 레포에 main/ 이 없으면(배포본) 아무것도 하지 않는다.
-    """
-    pack = _pack_dir()
-    if pack is None or not (ROOT / "main").is_dir():
-        return
-
-    copied = []
-    # (레포 기준 상대경로, 패턴). system_prompt 도 같은 함정이었다 — 팩의 프롬프트가
-    # 5개월 묵어 있어서, 새로 넣은 답변 규칙이 LLM 에 전달되지 않았다.
-    targets = [
-        ("main", ("*.py",)),
-        ("main/static", ("*.js", "*.css", "*.html")),
-        ("system_prompt", ("*.txt",)),
-    ]
-    for sub, patterns in targets:
-        src_dir = ROOT / sub
-        dst_dir = pack / sub
-        if not src_dir.is_dir():
-            continue
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        for pattern in patterns:
-            for src in sorted(src_dir.glob(pattern)):
-                if not src.is_file():
-                    continue
-                dst = dst_dir / src.name
-                try:
-                    if dst.exists() and filecmp.cmp(src, dst, shallow=False):
-                        continue
-                    shutil.copy2(src, dst)
-                    copied.append(f"{sub}/{src.name}" if sub else src.name)
-                except OSError as e:
-                    log.warning("팩 소스 동기화 실패 (%s): %s", src.name, e)
-
-    if copied:
-        log.info("팩 소스 동기화 — %d개 갱신: %s", len(copied), ", ".join(copied[:8])
-                 + (" 외" if len(copied) > 8 else ""))
 
 
 CONFIG_PATH   = _effective_config_path()
@@ -570,7 +498,6 @@ def main() -> None:
 
     # 팩이 깔려 있으면 실행되는 코드는 팩 안의 사본이다. Electron 을 띄우기 **전에**
     # 맞춰 둔다 — 안 그러면 방금 고친 코드가 아니라 옛 사본이 뜬다.
-    _sync_pack_sources()
 
     electron_bin = _find_electron()
     if not Path(electron_bin).exists():

@@ -107,106 +107,18 @@ def split_into_chunks(text: str, min_words: int = 6) -> List[str]:
     return chunks
 
 
-def scan_tts_models(base_path: Optional[Path] = None) -> List[Dict[str, str]]:
-    """
-    TTS_Models 폴더에서 사용 가능한 모델 목록 스캔
-    
-    Returns:
-        List[Dict[str, str]]: 모델 정보 리스트. 각 항목은 {"name": 모델명, "path": 경로} 형식
-    """
-    if base_path is None:
-        base_path = _app_root() / "TTS_Models"
-    else:
-        base_path = Path(base_path)
-    
-    if not base_path.exists():
-        logger.warning(f"TTS_Models 폴더를 찾을 수 없습니다: {base_path}")
-        return []
-    
-    models = []
-    for model_dir in base_path.iterdir():
-        if not model_dir.is_dir():
-            continue
-        
-        # 모델 디렉토리 구조 확인
-        # logs_s1_v2Pro/ckpt/*.ckpt와 logs_s2_v2Pro/G_*.pth가 있어야 함
-        gpt_dir = model_dir / "logs_s1_v2Pro" / "ckpt"
-        sovits_dir = model_dir / "logs_s2_v2Pro"
-        
-        has_gpt = gpt_dir.exists() and list(gpt_dir.glob("*.ckpt"))
-        has_sovits = sovits_dir.exists() and list(sovits_dir.glob("G_*.pth"))
-        
-        if has_gpt and has_sovits:
-            # 상대 경로로 저장
-            rel_path = model_dir.relative_to(base_path.parent)
-            models.append({
-                "name": model_dir.name,
-                "path": str(rel_path)
-            })
-            logger.debug(f"TTS 모델 발견: {model_dir.name} ({rel_path})")
-    
-    return sorted(models, key=lambda x: x["name"])
 
 
 import re
 
-# GPT-SoVITS export(추론용) 가중치 폴더. 학습하면 캐릭터별로 epoch 마다 export 가중치가 쌓인다.
-#   GPT:    GPT-SoVITS/GPT_weights_v2Pro/<name>-e<N>.ckpt
-#   SoVITS: GPT-SoVITS/SoVITS_weights_v2Pro/<name>_e<N>_s<M>.pth
-# (학습 중간 체크포인트 logs_s1/s2 와 달리 epoch 별로 여러 개 — 사용자가 고를 대상)
-GPT_EXPORT_DIR = "GPT-SoVITS/GPT_weights_v2Pro"
-SOVITS_EXPORT_DIR = "GPT-SoVITS/SoVITS_weights_v2Pro"
 
 
-def _epoch_of(fname: str) -> int:
-    """export 가중치 파일명에서 epoch 숫자 추출(정렬용). 못 찾으면 -1.
-    예: 'Yuuka-e25.ckpt'→25, 'Yuuka_e20_s1760.pth'→20."""
-    m = re.search(r'[-_]e(\d+)', fname)
-    return int(m.group(1)) if m else -1
 
 
-def _sort_by_epoch(names: List[str]) -> List[str]:
-    """epoch 오름차순 정렬(같으면 파일명). 자동 선택 시 마지막=최신 epoch."""
-    return sorted(names, key=lambda n: (_epoch_of(n), n))
 
 
-def _latest_export(export_dir, pattern: str):
-    """export 폴더에서 최신 epoch 가중치 하나. 없으면 None.
-
-    '자동(최신)' 의 뜻은 **콤보에 뜨는 목록의 마지막** 이어야 한다 — 사용자가 콤보에서
-    보는 것과 자동이 고르는 것이 다르면 "왜 내가 학습한 모델이 안 쓰이지" 가 된다.
-    """
-    try:
-        if not export_dir.exists():
-            return None
-        names = _sort_by_epoch([f.name for f in export_dir.glob(pattern)])
-        return (export_dir / names[-1]) if names else None
-    except Exception:
-        return None
 
 
-def scan_model_files(model_path) -> Dict[str, List[str]]:
-    """캐릭터의 GPT(ckpt) / SoVITS(pth) export 가중치 목록을 반환.
-
-    캐릭터 이름은 model_path(TTS_Models/<name>)의 마지막 폴더명에서 얻고, 그 이름으로
-    export 폴더의 파일을 접두사 필터한다(GPT='<name>-', SoVITS='<name>_').
-
-    Args:
-        model_path: TTS_Models/<name> 폴더(상대/절대) 또는 캐릭터 이름. 상대면 루트 기준.
-    Returns:
-        {"gpt": [파일명...], "sovits": [파일명...]} — 전체 경로가 아닌 파일명만,
-        epoch 오름차순(마지막=최신). 해당 캐릭터 export 가 없으면 빈 리스트.
-        (호출부에서 export 폴더와 결합해 절대경로를 만든다.)
-    """
-    name = Path(model_path).name  # 'TTS_Models/Yuuka'→'Yuuka', 'Yuuka'→'Yuuka'
-    if not name:
-        return {"gpt": [], "sovits": []}
-    root = _app_root()
-    gpt_dir = root / GPT_EXPORT_DIR
-    sov_dir = root / SOVITS_EXPORT_DIR
-    gpt = _sort_by_epoch([f.name for f in gpt_dir.glob(f"{name}-*.ckpt")]) if gpt_dir.exists() else []
-    sov = _sort_by_epoch([f.name for f in sov_dir.glob(f"{name}_*.pth")]) if sov_dir.exists() else []
-    return {"gpt": gpt, "sovits": sov}
 
 
 class VoiceRecognition:
@@ -330,48 +242,24 @@ class VoiceRecognition:
 class VoiceSynthesis:
     """음성 합성 (Text-to-Speech)"""
     
-    def __init__(self, tts_type: str = "gpt-sovits", model_path: Optional[str] = None,
-                 api_url: Optional[str] = None,
-                 gpt_file: Optional[str] = None, sovits_file: Optional[str] = None,
-                 ref_audio_dir: Optional[str] = None,
-                 use_api_server: bool = False):
+    def __init__(self, api_url: Optional[str] = None,
+                 use_api_server: bool = True):
         """
+        합성은 **외부 엔진 서버**가 한다(HTTP). 이 클래스는 문장을 덩어리로 나누고,
+        받은 WAV 를 재생하고, 재생 레벨을 올려 보내는 일만 한다.
+
+        예전에는 GPT-SoVITS 라이브러리를 이 프로세스에 직접 올리는 경로가 함께 있었다.
+        가중치 로드로 기동이 수십 초 늘고 VRAM 을 상시 물었으며, 학습·가중치 교체까지
+        여기 얽혀 있었다. 엔진을 바깥으로 빼면서 전부 걷어냈다.
+
         Args:
-            tts_type: "gpt-sovits" (유일한 엔진). 다른 값이면 음성이 나가지 않는다.
-            model_path: GPT-SoVITS 모델 폴더 경로 (tts_type이 "gpt-sovits"일 때 필요)
-            api_url: GPT-SoVITS API 서버 URL (선택사항, 기본값: "http://localhost:9880/tts")
-            use_api_server: True 면 라이브러리를 직접 로드하지 않고 api_url 의 HTTP
-                서버로 합성을 위임한다. 엔진 교체(예: Style-Bert-VITS2)를 Javis
-                바깥에서 처리하기 위한 스위치. 기본 False = 기존 동작 그대로.
-            gpt_file: 사용할 GPT ckpt 파일명(폴더 기준). None 이면 자동(최신 epoch).
-            sovits_file: 사용할 SoVITS pth 파일명(폴더 기준). None 이면 자동(정렬 마지막).
-            ref_audio_dir: 캐릭터별 감정 참조오디오 루트(.../static/characters/<Name>/ref_audio).
-                None 이면 감정별 선택을 끄고 기존 5-wav32k 자동선택(_ref_audio_path)만 쓴다.
+            api_url: 엔진 서버 주소. 기본 http://localhost:9880/tts
+                (서버를 다른 기계로 옮기면 이 값만 바꾸면 된다.)
+            use_api_server: False 면 합성하지 않는다(무음). 설정에서 끌 수 있게 남긴다.
         """
         self.is_speaking = False
-        self._tts_type = tts_type
-        self._model_path = model_path
-        # 캐릭터별 감정 참조 오디오 루트: .../static/characters/<Name>/ref_audio/<emotion>/*.wav
-        self._ref_audio_dir = Path(ref_audio_dir) if ref_audio_dir else None
-        # 감정별 후보 캐시: {emotion: [(abs_path, duration, prompt_text), ...]} (지연 빌드)
-        self._emotion_ref_cache: Dict[str, List[Tuple[str, float, str]]] = {}
-        self._emotion_cache_lock = threading.Lock()
-        self._REF_MIN_SEC = 3.0
-        self._REF_MAX_SEC = 10.0
-        self._VALID_EMOTIONS = {"neutral", "calm", "talk", "happy", "smug",
-                                "surprised", "flustered", "unamused", "sad"}
-        # 빈 문자열('')은 "명시적 자동" 의도이므로 None 으로 뭉개지 않고 그대로 보존한다.
-        # (auto-선택은 _initialize_gpt_sovits 가 falsy 값으로 동일하게 처리하므로 동작은 동일.)
-        self._gpt_file = gpt_file
-        self._sovits_file = sovits_file
         self._api_url = api_url or "http://localhost:9880/tts"
-        self._gpt_sovits_model = None
-        self._ref_audio_path = None
-        self._g_model_path = None
         self._use_api_server = bool(use_api_server)
-        self._tts_pipeline = None
-        self._prompt_text = None
-        self._original_cwd = None
         self._pygame_initialized = False
 
         # ── 재생 레벨 콜백 (FR-AUD-03 / FR-STG-04) ──
@@ -392,13 +280,21 @@ class VoiceSynthesis:
         self._silent_notified = False
 
     def initialize(self) -> bool:
-        """음성 합성 초기화"""
+        """음성 합성 초기화.
+
+        합성은 **전부 외부 엔진 서버가 한다**(HTTP). 예전에는 GPT-SoVITS 라이브러리를
+        이 프로세스에 직접 올리는 경로가 함께 있었는데, 가중치 로드로 기동이 수십 초
+        늘고 VRAM 을 상시 물고 있었다. 지금은 서버가 준비될 때까지 기다리기만 한다 —
+        기다리지 않으면 첫 발화만 서버 기동을 앞질러 무음이 된다(실측).
+        """
         self._init_started = True
         try:
-            if self._tts_type == "gpt-sovits":
-                result = self._initialize_gpt_sovits()
+            if not self._api_url:
+                result = self._silent("TTS 서버 주소(tts.api_url)가 설정되지 않았습니다")
             else:
-                result = self._silent(f"지원하지 않는 음성 엔진: {self._tts_type}")
+                logger.info("TTS를 엔진 서버에 위임합니다: %s", self._api_url)
+                self._wait_api_server()
+                result = True
             self._ready_result = result
             return result
         finally:
@@ -468,409 +364,15 @@ class VoiceSynthesis:
                        timeout)
         return False
 
-    def _initialize_gpt_sovits(self) -> bool:
-        """GPT-SoVITS 초기화 (직접 라이브러리 사용)"""
-        # API 서버 위임 모드: 라이브러리·가중치를 전혀 건드리지 않는다.
-        # _tts_pipeline 을 None 으로 두면 _speak_gpt_sovits 가 HTTP 경로로 떨어진다.
-        if self._use_api_server:
-            logger.info(f"TTS를 API 서버에 위임합니다: {self._api_url}")
-            self._wait_api_server()
-            return True
-        try:
-            import sys
-            import os
-            import librosa
-            
-            # GPT-SoVITS 경로 설정
-            gpt_sovits_path = _app_root() / "GPT-SoVITS"
-            if not gpt_sovits_path.exists():
-                logger.error(f"GPT-SoVITS 경로를 찾을 수 없습니다: {gpt_sovits_path}")
-                return self._silent("고품질 음성(GPT-SoVITS) 폴더를 찾을 수 없습니다")
-            
-            # sys.path에 GPT-SoVITS 경로 추가
-            now_dir = str(gpt_sovits_path)
-            if now_dir not in sys.path:
-                sys.path.append(now_dir)
-            if f"{now_dir}/GPT_SoVITS" not in sys.path:
-                sys.path.append(f"{now_dir}/GPT_SoVITS")
-            
-            # 작업 디렉토리 변경 (GPT-SoVITS 내부 import를 위해 필요)
-            original_cwd = os.getcwd()
-            os.chdir(now_dir)
-            self._original_cwd = original_cwd
-            
-            # 모델 경로 설정
-            if self._model_path:
-                model_path = Path(self._model_path)
-                if not model_path.is_absolute():
-                    model_path = _app_root() / model_path
-            else:
-                # 기본 모델 경로
-                model_path = _app_root() / "TTS_Models" / "frieren"
-            
-            model_path = model_path.resolve()
-            
-            if not model_path.exists():
-                logger.error(f"GPT-SoVITS 모델 경로를 찾을 수 없습니다: {model_path}")
-                os.chdir(original_cwd)
-                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
-            
-            # export 가중치 폴더(캐릭터별 epoch 여러 개). 지정 파일은 여기서 해석한다.
-            root_dir = _app_root()
-            gpt_export_dir = root_dir / GPT_EXPORT_DIR
-            sovits_export_dir = root_dir / SOVITS_EXPORT_DIR
-
-            # GPT 모델 찾기 — 지정 → 자동(export 최신) → 자동(학습 체크포인트) 순.
-            #
-            # ⚠ '자동' 은 **콤보에 뜨는 목록과 같은 폴더**를 봐야 한다. 예전엔 자동이
-            #   logs_s1_v2Pro/ckpt(학습 중간 체크포인트)를 봐서, 사용자가 학습해 export 한
-            #   가중치(Yuuka-e25.ckpt)를 놔두고 epoch=24-step=525.ckpt 를 쓰고 있었다.
-            #   "콤보에는 e25 가 보이는데 실제로는 다른 게 로드된다" 는 상태였다.
-            #   export 가 하나도 없는 설치(학습만 하고 export 안 함)를 위해 logs 폴백은 남긴다.
-            char_name = model_path.name
-            gpt_model_ckpt_dir = model_path / "logs_s1_v2Pro" / "ckpt"
-            gpt_model = None
-            if self._gpt_file:
-                chosen = gpt_export_dir / self._gpt_file
-                if chosen.exists():
-                    gpt_model = chosen
-                    logger.info(f"GPT 모델 선택(지정/export): {gpt_model.name}")
-                else:
-                    logger.warning(f"지정한 GPT 파일이 없어 자동 선택합니다: {self._gpt_file}")
-            if gpt_model is None:
-                gpt_model = _latest_export(gpt_export_dir, f"{char_name}-*.ckpt")
-                if gpt_model is not None:
-                    logger.info(f"GPT 모델 발견(자동/export 최신): {gpt_model.name}")
-            if gpt_model is None and gpt_model_ckpt_dir.exists():
-                ckpt_files = list(gpt_model_ckpt_dir.glob("*.ckpt"))
-                if ckpt_files:
-                    # export 가 없을 때만. 이름 정렬이라 G_9 > G_10 역전이 가능하지만
-                    # 이 폴더는 보통 파일이 하나뿐이라 그대로 둔다.
-                    gpt_model = sorted(ckpt_files, key=lambda x: x.name)[-1]
-                    logger.info(f"GPT 모델 발견(자동/학습 체크포인트): {gpt_model.name}")
-
-            if gpt_model is None:
-                logger.error(f"GPT 모델 파일을 찾을 수 없습니다: {gpt_model_ckpt_dir}")
-                os.chdir(original_cwd)
-                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
-
-            # SoVITS 모델 찾기 — GPT 와 같은 규칙(지정 → export 최신 → 학습 체크포인트).
-            sovits_model_dir = model_path / "logs_s2_v2Pro"
-            sovits_model = None
-            if self._sovits_file:
-                chosen = sovits_export_dir / self._sovits_file
-                if chosen.exists():
-                    sovits_model = chosen
-                    logger.info(f"SoVITS 모델 선택(지정/export): {sovits_model.name}")
-                else:
-                    logger.warning(f"지정한 SoVITS 파일이 없어 자동 선택합니다: {self._sovits_file}")
-            if sovits_model is None:
-                sovits_model = _latest_export(sovits_export_dir, f"{char_name}_*.pth")
-                if sovits_model is not None:
-                    logger.info(f"SoVITS 모델 발견(자동/export 최신): {sovits_model.name}")
-            if sovits_model is None and sovits_model_dir.exists():
-                sovits_files = list(sovits_model_dir.glob("G_*.pth"))
-                if sovits_files:
-                    sovits_model = sorted(sovits_files, key=lambda x: x.name)[-1]
-                    logger.info(f"SoVITS 모델 발견(자동): {sovits_model.name}")
-
-            if sovits_model is None:
-                logger.error(f"SoVITS 모델 파일을 찾을 수 없습니다: {sovits_model_dir}")
-                os.chdir(original_cwd)
-                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
-            
-            # 3~10초 범위의 참조 오디오 찾기
-            wav_dir = model_path / "5-wav32k"
-            ref_audio = None
-            prompt_text = "안녕하세요"  # 기본값
-            
-            if wav_dir.exists():
-                # 먼저 output0.wav 확인
-                test_audio = wav_dir / "output0.wav"
-                if test_audio.exists():
-                    try:
-                        audio, sr = librosa.load(str(test_audio), sr=16000)
-                        duration = len(audio) / sr
-                        if 3 <= duration <= 10:
-                            ref_audio = test_audio
-                            logger.info(f"참조 오디오: {test_audio.name} ({duration:.2f}초)")
-                    except Exception as e:
-                        logger.debug(f"output0.wav 로드 실패: {e}")
-                
-                # 적절한 파일이 없으면 다른 파일 찾기
-                if ref_audio is None:
-                    for wav_file in sorted(wav_dir.glob("*.wav")):
-                        try:
-                            audio, sr = librosa.load(str(wav_file), sr=16000)
-                            duration = len(audio) / sr
-                            if 3 <= duration <= 10:
-                                ref_audio = wav_file
-                                logger.info(f"참조 오디오: {wav_file.name} ({duration:.2f}초)")
-                                break
-                        except Exception as e:
-                            logger.debug(f"{wav_file.name} 로드 실패: {e}")
-                            continue
-                
-                # 참조 텍스트 찾기
-                if ref_audio:
-                    ref_name = ref_audio.name
-                    name2text_file = model_path / "2-name2text.txt"
-                    if name2text_file.exists():
-                        try:
-                            with open(name2text_file, 'r', encoding='utf-8') as f:
-                                for line in f:
-                                    if line.startswith(ref_name):
-                                        parts = line.strip().split('\t')
-                                        if len(parts) >= 4:
-                                            prompt_text = parts[3]
-                                        break
-                        except Exception as e:
-                            logger.debug(f"참조 텍스트 로드 실패: {e}")
-            
-            if ref_audio is None:
-                logger.error("3~10초 범위의 참조 오디오를 찾을 수 없습니다!")
-                os.chdir(original_cwd)
-                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
-            
-            self._ref_audio_path = str(ref_audio.resolve())
-            self._prompt_text = prompt_text
-            
-            # TTS 파이프라인 초기화
-            try:
-                from GPT_SoVITS.TTS_infer_pack.TTS import TTS, TTS_Config
-                
-                # GPU 자동 감지
-                try:
-                    import torch
-                    device = "cuda" if torch.cuda.is_available() else "cpu"
-                    is_half = device == "cuda"  # GPU에서만 half precision 사용
-                    if device == "cuda":
-                        # Ampere TF32 — fp32 경로 무손실 수준 가속 (공짜)
-                        torch.backends.cuda.matmul.allow_tf32 = True
-                        torch.backends.cudnn.allow_tf32 = True
-                    logger.info(f"TTS 디바이스: {device}")
-                except ImportError:
-                    device = "cpu"
-                    is_half = False
-
-                config_dict = {
-                    "device": device,
-                    "is_half": is_half,
-                    "version": "v2Pro",
-                    "t2s_weights_path": str(gpt_model.resolve()),
-                    "vits_weights_path": str(sovits_model.resolve()),
-                    "cnhuhbert_base_path": "GPT_SoVITS/pretrained_models/chinese-hubert-base",
-                    "bert_base_path": "GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large",
-                }
-                
-                logger.info("TTS 파이프라인 초기화 중...")
-                tts_config = TTS_Config(config_dict)
-                self._tts_pipeline = TTS(tts_config)
-                logger.info("GPT-SoVITS 초기화 완료!")
-
-                # pygame.mixer 사전 초기화 (fragment 재생 시 재사용)
-                try:
-                    import pygame
-                    if not pygame.mixer.get_init():
-                        pygame.mixer.init(frequency=32000, size=-16, channels=1, buffer=1024)
-                    self._pygame_initialized = True
-                    logger.info("pygame.mixer 사전 초기화 완료")
-                except Exception as e:
-                    logger.warning(f"pygame 사전 초기화 실패: {e}")
-
-                # 성공 시 CWD 복원 (변경하지 않으면 이후 상대경로 파일 접근이 전부 GPT-SoVITS 폴더 기준이 됨)
-                os.chdir(original_cwd)
-
-                # 더미 1회 합성으로 CUDA 커널/cuDNN/g2p 를 미리 데움 → 첫 실제 요청 콜드스타트 제거.
-                # (백그라운드 init 스레드에서 부팅 중 실행되므로 사용자에겐 대부분 가려짐)
-                self._warmup()
-                return True
-                
-            except ImportError as e:
-                logger.error(f"GPT-SoVITS 라이브러리 import 실패: {e}")
-                os.chdir(original_cwd)
-                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
-            except Exception as e:
-                logger.error(f"TTS 파이프라인 초기화 실패: {e}")
-                import traceback
-                traceback.print_exc()
-                os.chdir(original_cwd)
-                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
-            
-        except Exception as e:
-            logger.error(f"GPT-SoVITS 초기화 실패: {e}")
-            import traceback
-            traceback.print_exc()
-            if hasattr(self, '_original_cwd'):
-                os.chdir(self._original_cwd)
-            return self._silent("고품질 음성(GPT-SoVITS) 초기화 중 오류")
     
-    def _warmup(self):
-        """더미 1회 합성으로 CUDA 커널 컴파일·cuDNN autotune·g2p 로딩을 미리 끝낸다.
-        백그라운드 init 스레드에서 부팅 중 실행돼 첫 실제 발화의 콜드스타트를 없앤다.
-        실패해도 init 은 성공으로 둔다(best-effort)."""
-        if not self._tts_pipeline:
-            return
-        try:
-            import time as _t
-            t0 = _t.time()
-            req = {
-                "text": "안녕하세요.",
-                "text_lang": "ko",
-                "ref_audio_path": self._ref_audio_path,
-                "prompt_text": self._prompt_text,
-                "prompt_lang": _detect_lang(self._prompt_text) if self._prompt_text else "ko",
-                "text_split_method": "cut5",
-                "batch_size": 1,
-                "parallel_infer": True,
-                "return_fragment": True,
-                "fragment_interval": 0.2,
-                "streaming_mode": False,
-            }
-            for _ in self._tts_pipeline.run(req):
-                pass   # 오디오는 폐기 (재생 안 함)
-            logger.info(f"TTS 워밍업 완료 ({_t.time() - t0:.1f}s)")
-        except Exception as e:
-            logger.debug(f"TTS 워밍업 스킵: {e}")
 
-    # ─── 감정별 참조 오디오 선택 ────────────────────────────────────────────────
-    def _prompt_text_for_wav(self, wav: Path) -> str:
-        """<wav>.txt 형제 파일을 우선 읽고, 없으면 기본 프롬프트."""
-        sidecar = wav.with_suffix(".txt")
-        try:
-            if sidecar.exists():
-                t = sidecar.read_text(encoding="utf-8").strip()
-                if t:
-                    return t
-        except Exception as e:
-            logger.debug(f"prompt_text 사이드카 로드 실패({sidecar.name}): {e}")
-        return self._prompt_text or "안녕하세요"
 
-    def _build_emotion_candidates(self, emotion: str) -> List[Tuple[str, float, str]]:
-        """한 감정 폴더를 1회 스캔해 (절대경로, 길이, prompt_text) 후보 리스트를 만들어 캐시.
-        3~10초 밖이거나 길이측정 실패한 파일은 제외(디버그 로그). 길이는 soundfile 헤더(sf.info)만
-        읽어 마이크로초 수준 — librosa.load 로 전체 디코드하면 첫 발화가 _tts_lock 잡은 채 폴더
-        전체를 디코드하느라 멈춘다(그래서 헤더만 읽음)."""
-        cached = self._emotion_ref_cache.get(emotion)
-        if cached is not None:
-            return cached
-        candidates: List[Tuple[str, float, str]] = []
-        if self._ref_audio_dir is not None:
-            folder = self._ref_audio_dir / emotion
-            if folder.is_dir():
-                try:
-                    import soundfile as sf
-                except Exception as e:
-                    logger.debug(f"soundfile 미로드 — 감정 참조 스캔 스킵: {e}")
-                    sf = None
-                if sf is not None:
-                    n_kept = 0
-                    for wav in sorted(folder.glob("*.wav")):
-                        try:
-                            info = sf.info(str(wav))          # 헤더만 — 디코드 안 함
-                            duration = info.frames / float(info.samplerate or 1)
-                        except Exception as e:
-                            logger.debug(f"{wav.name} 길이측정 실패 — 제외: {e}")
-                            continue
-                        if self._REF_MIN_SEC <= duration <= self._REF_MAX_SEC:
-                            candidates.append((str(wav.resolve()), duration,
-                                               self._prompt_text_for_wav(wav)))
-                            n_kept += 1
-                        else:
-                            logger.debug(f"{wav.name} {duration:.2f}s 범위 밖 — 제외")
-                    logger.info(f"감정 참조 스캔[{emotion}]: 채택 {n_kept}개")
-        with self._emotion_cache_lock:
-            # 다른 스레드가 먼저 넣었으면 그걸 쓴다(중복 스캔 무해, 결과 동일)
-            if emotion not in self._emotion_ref_cache:
-                self._emotion_ref_cache[emotion] = candidates
-            return self._emotion_ref_cache[emotion]
 
-    def _resolve_ref_for_emotion(self, emotion: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
-        """감정 → (ref_audio_path, prompt_text). 폴백: <emotion> → neutral → legacy(self._ref_audio_path).
-        매 발화 random.choice 로 폴더 안에서 다른 톤을 고른다(같은 감정도 톤 다양)."""
-        order: List[str] = []
-        if emotion and emotion in self._VALID_EMOTIONS:
-            order.append(emotion)
-        if "neutral" not in order:
-            order.append("neutral")
-        for emo in order:
-            cands = self._build_emotion_candidates(emo)
-            if cands:
-                path, _dur, ptext = random.choice(cands)
-                logger.debug(f"감정 참조 선택: emotion={emotion}->{emo}, {Path(path).name}")
-                return path, ptext
-        # 최종 폴백: 기존 5-wav32k 자동선택 ref
-        return self._ref_audio_path, self._prompt_text
 
-    def clear_emotion_cache(self):
-        """감정 참조 캐시 비우기 — 폴더에 wav 를 추가한 뒤 재스캔하고 싶을 때(설정 저장 등)."""
-        with self._emotion_cache_lock:
-            self._emotion_ref_cache.clear()
 
-    # ─── 런타임 가중치 교체 / VRAM teardown (TTS 학습 탭 연동) ──────────────────
-    def is_pipeline_loaded(self) -> bool:
-        """GPT-SoVITS 추론 파이프라인이 메모리(VRAM)에 올라와 있는가."""
-        return self._tts_pipeline is not None
 
-    def swap_weights(self, gpt_abs: Optional[str] = None,
-                     sovits_abs: Optional[str] = None) -> bool:
-        """학습으로 새로 만든 가중치를 앱 재시작 없이 적용(hot-swap).
 
-        GPT-SoVITS TTS 객체의 set_gpt_weights/set_sovits_weights 를 _tts_lock 으로
-        직렬화해 호출한다(진행 중 합성과 충돌 방지). 무거운 full initialize() 회피.
-        파이프라인이 안 떠 있으면(teardown 상태) False — 호출부가 config 영속 +
-        재구축/재시작 안내로 폴백한다.
 
-        Args:
-            gpt_abs: GPT(.ckpt) 절대경로. None/빈값이면 GPT 는 교체 안 함.
-            sovits_abs: SoVITS(.pth) 절대경로. None/빈값이면 SoVITS 는 교체 안 함.
-        """
-        if self._tts_pipeline is None:
-            logger.info("swap_weights: 파이프라인 미로드 — config 영속/재구축 폴백 필요")
-            return False
-        with self._tts_lock:                       # 합성 중이면 끝날 때까지 대기 후 교체
-            self._interrupt.set()                  # 진행 중 발화가 있으면 중단
-            try:
-                if gpt_abs and Path(gpt_abs).exists():
-                    self._tts_pipeline.set_gpt_weights(str(Path(gpt_abs).resolve()))
-                    self._gpt_file = Path(gpt_abs).name
-                    logger.info(f"GPT 가중치 교체: {Path(gpt_abs).name}")
-                if sovits_abs and Path(sovits_abs).exists():
-                    self._tts_pipeline.set_sovits_weights(str(Path(sovits_abs).resolve()))
-                    self._sovits_file = Path(sovits_abs).name
-                    logger.info(f"SoVITS 가중치 교체: {Path(sovits_abs).name}")
-            except Exception as e:
-                logger.error(f"swap_weights 실패: {e}")
-                return False
-            finally:
-                self._interrupt.clear()
-        return True
-
-    def teardown_pipeline(self):
-        """추론 파이프라인을 내려 VRAM 을 비운다(학습 시작 전 호출용).
-        이후 speak() 가 lazy 재초기화하거나 rebuild_pipeline() 으로 명시 재구축."""
-        with self._tts_lock:
-            self._interrupt.set()
-            try:
-                self._tts_pipeline = None
-                self._ready_event.clear()
-                self._ready_result = None
-                self._init_started = False
-                try:
-                    import torch
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
-                logger.info("TTS 파이프라인 teardown — VRAM 반환")
-            finally:
-                self._interrupt.clear()
-
-    def rebuild_pipeline(self) -> bool:
-        """teardown 후 추론 파이프라인을 다시 올린다(학습/적용 종료 후 호출용)."""
-        if self._tts_pipeline is not None:
-            return True
-        return self.initialize()
 
     def set_level_callback(self, callback):
         """재생 중 오디오 레벨(0~1) 콜백. VoiceRecognition.set_callback 과 같은 방식이다.
@@ -936,9 +438,8 @@ class VoiceSynthesis:
             logger.info("TTS 초기화 완료 대기 중...")
             self._ready_event.wait()
 
-        # 이미 초기화됐으면 재초기화 금지 — 안 그러면 발화마다 모델 전체를 다시 로딩한다.
-        # API 위임 모드에서는 _tts_pipeline 이 None 이라 _use_api_server 도 함께 본다.
-        if not (self._tts_pipeline or self._use_api_server):
+        # 이미 초기화됐으면 재초기화 금지 — 안 그러면 발화마다 서버 준비를 다시 기다린다.
+        if not self._use_api_server:
             if not self.initialize():
                 return False
 
@@ -969,171 +470,22 @@ class VoiceSynthesis:
 
             with self._tts_lock:          # 한 번에 하나만 합성/재생
                 self._interrupt.clear()   # 이 발화가 현재 활성 발화
-                if self._tts_type == "gpt-sovits":
-                    self._speak_gpt_sovits(text, emotion)
-                else:
-                    self._silent(f"지원하지 않는 음성 엔진: {self._tts_type}")
+                self._speak_engine(text, emotion)
 
             self.is_speaking = False
         except Exception as e:
             logger.error(f"음성 재생 오류: {e}")
             self.is_speaking = False
 
-    def _speak_gpt_sovits(self, text: str, emotion: Optional[str] = None):
-        """GPT-SoVITS로 음성 재생 (직접 라이브러리 사용)"""
+    def _speak_engine(self, text: str, emotion: Optional[str] = None):
+        """엔진 서버로 합성해 재생한다.
+
+        합성은 전부 HTTP 다. `emotion` 은 지금 쓰지 않는다 — 예전 엔진은 감정마다 참조
+        오디오를 바꿔 끼웠지만, 지금 엔진(Style-Bert-VITS2)은 감정을 **모델의 스타일**로
+        갖는다. 스타일은 서버가 들고 있으므로 발화마다 보낼 것이 없다.
+        (모델이 여러 스타일을 가지면 여기서 스타일을 실어 보내도록 넓힐 수 있다.)
+        """
         try:
-            # 직접 라이브러리 사용 모드
-            if hasattr(self, '_tts_pipeline') and self._tts_pipeline:
-                import os
-                import soundfile as sf
-
-                try:
-                    import pygame
-                    # 사전 초기화가 안 됐으면 여기서 init
-                    if not self._pygame_initialized and not pygame.mixer.get_init():
-                        pygame.mixer.init(frequency=32000, size=-16, channels=1, buffer=1024)
-                        self._pygame_initialized = True
-                    pygame_available = True
-                except ImportError:
-                    pygame_available = False
-                    logger.warning("pygame이 설치되지 않았습니다. Windows 기본 오디오를 사용합니다.")
-
-                # 감정별 참조 오디오/프롬프트 선택(폴백: emotion→neutral→legacy). _tts_lock 보유 중이라 직렬화됨.
-                req_ref_path, req_prompt_text = self._resolve_ref_for_emotion(emotion)
-
-                # 텍스트/프롬프트 언어 감지 (모듈 함수 _detect_lang 공유 — 워밍업과 동일 로직)
-                text_lang = _detect_lang(text)
-                prompt_lang = _detect_lang(req_prompt_text) if req_prompt_text else "ko"
-
-                logger.debug(f"TTS 생성: text_lang={text_lang}, prompt_lang={prompt_lang}, emotion={emotion}")
-                
-                # 문장 단위로 끊되 너무 짧은 문장은 병합해 덩어리(chunk)를 만든다.
-                # 합성기 내장 분할(cut5)은 짧은 조각을 너무 많이 만들어 조각마다 합성 대기
-                # (= 텀)가 생겼다. 우리가 적절히 묶은 덩어리를 cut0(분할 안 함)로 넘겨
-                # 조각 수를 줄이고, 합성 시간 동안 재생이 끊기지 않게 한다.
-                chunks = split_into_chunks(text, min_words=6) or [text]
-                logger.debug(f"TTS 덩어리 {len(chunks)}개로 분할")
-
-                # 재생 큐 생성 (덩어리 오디오를 저장)
-                play_queue = queue.Queue()
-
-                def generate_fragments():
-                    """덩어리를 순서대로 합성해 큐에 넣는 스레드.
-                    각 덩어리는 cut0(추가 분할 없음)로 통째 합성 → 덩어리당 오디오 1개."""
-                    try:
-                        fragment_count = 0
-                        for chunk in chunks:
-                            if self._interrupt.is_set():   # barge-in — 생성 중단
-                                break
-                            req = {
-                                "text": chunk,
-                                "text_lang": _detect_lang(chunk),
-                                "ref_audio_path": req_ref_path,
-                                "prompt_text": req_prompt_text,
-                                "prompt_lang": prompt_lang,
-                                "text_split_method": "cut0",  # 우리가 이미 묶었으므로 더 쪼개지 않음
-                                "batch_size": 1,
-                                "parallel_infer": True,
-                                "return_fragment": False,     # 덩어리 단위로 한 번에 반환
-                                "fragment_interval": 0.2,
-                                "streaming_mode": False,
-                            }
-                            for frag_sr, audio_fragment in self._tts_pipeline.run(req):
-                                if self._interrupt.is_set():
-                                    break
-                                fragment_count += 1
-                                logger.debug(f"TTS 덩어리 {fragment_count} 생성 완료 (길이: {len(audio_fragment)/frag_sr:.2f}초)")
-                                play_queue.put((frag_sr, audio_fragment, fragment_count))
-
-                        play_queue.put(None)  # 종료 신호
-                        logger.info(f"TTS 덩어리 생성 완료 (총 {fragment_count}개)")
-                    except Exception as e:
-                        logger.error(f"TTS 덩어리 생성 오류: {e}")
-                        play_queue.put(None)
-
-                def play_fragments():
-                    """큐에서 fragment를 꺼내서 순차적으로 재생하는 스레드"""
-                    import io
-                    fragment_count = 0
-                    while True:
-                        item = play_queue.get()
-                        if item is None or self._interrupt.is_set():  # 종료 신호 / barge-in
-                            try:
-                                if pygame_available and pygame.mixer.get_init():
-                                    pygame.mixer.music.stop()
-                            except Exception:
-                                pass
-                            break
-
-                        frag_sr, audio_fragment, frag_num = item
-                        fragment_count += 1
-                        logger.debug(f"TTS fragment {frag_num} 재생 시작 (길이: {len(audio_fragment)/frag_sr:.2f}초)")
-
-                        if pygame_available:
-                            try:
-                                # 재생 전에 창 단위 RMS 를 미리 계산해 둔다(FR-AUD-03 / FR-STG-04).
-                                # 재생 중에 계산하면 틱마다 배열을 훑어 CPU 를 먹는다.
-                                env = self._rms_envelope(audio_fragment, frag_sr, WIN_MS)
-
-                                # 메모리 버퍼로 재생 (파일 I/O 없음)
-                                buf = io.BytesIO()
-                                sf.write(buf, audio_fragment, frag_sr, format='WAV')
-                                buf.seek(0)
-                                pygame.mixer.music.load(buf)
-                                pygame.mixer.music.play()
-                                while pygame.mixer.music.get_busy():
-                                    if self._interrupt.is_set():   # barge-in — 재생 즉시 중단
-                                        pygame.mixer.music.stop()
-                                        break
-                                    if env:
-                                        # get_pos() 는 재생 시작부터의 ms. 구현에 따라 -1 이
-                                        # 나올 수 있어 범위를 클램프한다(어긋나면 입만 이상해진다).
-                                        pos = pygame.mixer.music.get_pos()
-                                        idx = int(pos / WIN_MS) if pos and pos > 0 else 0
-                                        self._emit_level(env[min(max(idx, 0), len(env) - 1)])
-                                    pygame.time.wait(10)
-                            except Exception as e:
-                                logger.error(f"pygame fragment 재생 오류: {e}")
-                            finally:
-                                # 프래그먼트가 끝나거나 끊겼다 — 입을 닫는다.
-                                # 이걸 빼먹으면 마지막 레벨에서 입이 열린 채 얼어붙는다.
-                                self._emit_level(0.0, force=True)
-                        else:
-                            # pygame이 없으면 임시 파일 경유
-                            import tempfile, subprocess, platform
-                            with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp_file:
-                                tmp_path = tmp_file.name
-                                sf.write(tmp_path, audio_fragment, frag_sr)
-                            try:
-                                if platform.system() == "Windows":
-                                    import winsound
-                                    winsound.PlaySound(tmp_path, winsound.SND_FILENAME)
-                                else:
-                                    subprocess.run(["aplay", tmp_path], check=False)
-                            finally:
-                                try:
-                                    os.unlink(tmp_path)
-                                except Exception:
-                                    pass
-
-                        play_queue.task_done()
-
-                    logger.info(f"TTS 재생 완료 (총 {fragment_count}개 fragment)")
-                
-                # 생성 스레드 시작 (백그라운드에서 fragment 생성)
-                gen_thread = threading.Thread(target=generate_fragments, daemon=True)
-                gen_thread.start()
-                
-                # 재생 스레드 시작 (큐에서 순차적으로 재생)
-                play_thread = threading.Thread(target=play_fragments, daemon=True)
-                play_thread.start()
-                
-                # 재생 완료까지 대기
-                play_thread.join()
-                
-                return
-            
-            # 방법 1: GPT-SoVITS API 서버 사용 (폴백)
             if self._use_api_server:
                 # 필요한 모듈 import 확인
                 try:
@@ -1167,41 +519,19 @@ class VoiceSynthesis:
                     if not api_endpoint.endswith('/'):
                         api_endpoint += '/'
                     
-                    # 참조 오디오 경로를 절대 경로로 변환
-                    ref_audio_abs_path = str(Path(self._ref_audio_path).resolve()) if self._ref_audio_path else None
-                    
-                    # 참조 오디오의 텍스트 찾기 (2-name2text.txt에서)
-                    prompt_text = ""
-                    if self._ref_audio_path:
-                        try:
-                            ref_audio_name = Path(self._ref_audio_path).stem
-                            name2text_file = Path(self._ref_audio_path).parent.parent / "2-name2text.txt"
-                            if name2text_file.exists():
-                                with open(name2text_file, 'r', encoding='utf-8') as f:
-                                    for line in f:
-                                        if line.startswith(ref_audio_name):
-                                            parts = line.strip().split('|', 1)
-                                            if len(parts) > 1:
-                                                prompt_text = parts[1].strip()
-                                                break
-                        except Exception as e:
-                            logger.debug(f"참조 텍스트 로드 실패: {e}")
-                    
-                    # prompt_text가 없으면 기본값 사용
-                    if not prompt_text:
-                        prompt_text = "안녕하세요"  # 기본값
-                    
-                    logger.debug(f"GPT-SoVITS API 요청: text={text[:50]}..., refer_wav_path={ref_audio_abs_path}, prompt_text={prompt_text}")
-                    
+                    # 요청 본문은 이 엔진 서버의 계약이다. 예전 엔진이 쓰던
+                    # refer_wav_path / prompt_text / text_language 는 **보내지 않는다** —
+                    # Style-Bert-VITS2 는 화자를 모델 가중치에 담고 있어 참조 오디오가
+                    # 필요 없고, 서버도 그 필드를 받으면 버린다.
+                    #
+                    # ⚠ 이 엔진은 일본어 전용이다. 한글이 섞여 가면 서버가 400 을 돌려준다
+                    #   (pyopenjtalk 정규화가 한글을 삭제해 빈 음소열이 되기 때문).
+                    #   그래서 tts.voice_agent(한국어 답변 → 일본어 대사)가 반드시 켜져 있어야 한다.
+                    logger.debug("TTS 요청: %s", text[:60])
+
                     response = requests.post(
                         api_endpoint,
-                        json={
-                            "text": text,
-                            "text_language": "ko",  # 한국어
-                            "refer_wav_path": ref_audio_abs_path,
-                            "prompt_text": prompt_text,
-                            "prompt_language": "ko"  # 한국어
-                        },
+                        json={"text": text},
                         timeout=60,  # 타임아웃 증가 (모델 추론 시간 고려)
                         stream=False  # 스트리밍 비활성화
                     )
@@ -1264,11 +594,10 @@ class VoiceSynthesis:
                     self._silent("음성 서버 요청이 실패했습니다")
 
             else:
-                logger.error("GPT-SoVITS가 초기화되지 않았습니다.")
-                self._silent("고품질 음성이 초기화되지 않았습니다")
+                self._silent("TTS 서버 위임이 꺼져 있습니다 (tts.use_api_server)")
 
         except Exception as e:
-            logger.error(f"GPT-SoVITS 음성 재생 오류: {e}")
+            logger.error(f"음성 재생 오류: {e}")
             import traceback
             traceback.print_exc()
             self._silent("음성 재생 중 오류가 발생했습니다")
