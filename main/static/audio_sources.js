@@ -44,6 +44,17 @@
         if (_sv >= 0 && _sv <= 100) DUCK_PCT = _sv;
     } catch (e) { /* 기본값 */ }
     function duckGain() { return 1 - (DUCK_PCT / 100); }  // 말하는 동안 남길 비율
+
+    // ── 마스터 볼륨 ──
+    // 렌더러에서 OS 마스터 볼륨은 만질 수 없다. 그래서 '이 앱의 웹 소리 전체'를 뜻한다:
+    // 등록된 모든 웹뷰(YouTube Music 포함)에 한 번에 걸리는 배율이다. 각 소스의 개별
+    // 볼륨은 그 아래에서 비율로 유지된다(effVol 참고).
+    var MASTER_KEY = 'mivis.audio.master';
+    var MASTER = 1;
+    try {
+        var _mv = parseFloat(localStorage.getItem(MASTER_KEY));
+        if (_mv >= 0 && _mv <= 1) MASTER = _mv;
+    } catch (e) { /* 기본값 */ }
     var sources = [];           // {id, el, kind, label, playing, audible, muted, duckedByUs}
     var seq = 1;
     var ducking = false;
@@ -65,7 +76,7 @@
         var src = {
             id: 's' + (seq++), el: wv, kind: kind || 'web',
             label: label || '웹 콘텐츠', playing: false, audible: false,
-            muted: false, duckedByUs: false, duckMode: null, origVol: null,
+            muted: false, duckedByUs: false, duckMode: null,
             vol: null, volAt: 0, volTimer: 0, dragging: false,
             level: 0, anOk: false, anPending: false, anState: ''
         };
@@ -93,6 +104,7 @@
     function unregister(wv) {
         try {
             wv.executeJavaScript("(function(){if(window.__mivisKeep){window.__mivisKeep.stop=true;"
+                + "try{clearInterval(window.__mivisKeep.t);}catch(e){}"
                 + "try{window.__mivisKeep.ctx.close();}catch(e){}window.__mivisKeep=null;}return 1;})()")
               .catch(function () { /* 이미 닫힌 탭 */ });
         } catch (e) { /* noop */ }
@@ -143,31 +155,41 @@
 
     // ════════════════════ 볼륨 (드래그) ════════════════════
 
-    /** 그 탭의 미디어 볼륨을 직접 설정한다. 0~1.
+    // 페이지에 실제로 쓰는 볼륨은 **세 가지의 곱**이다:
+    //   s.vol(그 소스의 슬라이더) × MASTER(패널 맨 위 마스터) × duckGain(말하는 중이면)
+    // 예전에는 덕킹이 '현재 볼륨에 곱하고 원래 값을 따로 보관했다가 되돌리는' 방식이라
+    // 마스터를 끼우면 어느 값이 원본인지 알 수 없어진다. 곱은 매번 새로 계산하고,
+    // 되돌릴 때도 계산만 다시 한다 — 보관하던 origVol 이 필요 없어졌다.
+    function effVol(s) {
+        var base = (s.vol == null ? 1 : s.vol) * MASTER;
+        if (s.duckedByUs && s.duckMode === 'gain') base *= duckGain();
+        return Math.max(0, Math.min(1, base));
+    }
+
+    /** 계산한 볼륨을 그 탭의 <video>/<audio> 에 실제로 쓴다.
      *
      *  드래그 중에는 초당 수십 번 불릴 수 있어 executeJavaScript 를 그대로 흘리면 밀린다 —
      *  60ms 로 묶고 마지막 값은 반드시 보낸다(안 그러면 손을 뗀 위치와 실제 볼륨이 어긋난다). */
-    function setVolume(s, v, final) {
-        v = Math.max(0, Math.min(1, Number(v) || 0));
-        s.vol = v;
-        // 덕킹 중에 사용자가 만졌다면 '되돌릴 값' 도 그 뜻으로 갱신한다.
-        if (s.duckedByUs && s.duckMode === 'gain') s.origVol = [v];
-
+    function pushVol(s, final) {
         var now = Date.now();
         if (!final && (now - (s.volAt || 0)) < 60) {
             clearTimeout(s.volTimer);
-            s.volTimer = setTimeout(function () { setVolume(s, v, true); }, 70);
+            s.volTimer = setTimeout(function () { pushVol(s, true); }, 70);
             return;
         }
         s.volAt = now;
         clearTimeout(s.volTimer);
-        // 덕킹 중이면 감쇠된 값으로 적용한다 — 사용자가 정한 건 '평상시 볼륨' 이다.
-        var apply = (s.duckedByUs && s.duckMode === 'gain') ? v * duckGain() : v;
         try {
             s.el.executeJavaScript(
                 "(function(){document.querySelectorAll('video,audio').forEach(function(e){e.volume="
-                + apply.toFixed(3) + ";});return true;})()").catch(function () { /* noop */ });
+                + effVol(s).toFixed(3) + ";});return true;})()").catch(function () { /* noop */ });
         } catch (e) { /* noop */ }
+    }
+
+    /** 그 소스의 볼륨(0~1). 마스터·덕킹은 여기서 곱하지 않는다 — effVol 이 한다. */
+    function setVolume(s, v, final) {
+        s.vol = Math.max(0, Math.min(1, Number(v) || 0));
+        pushVol(s, final);
     }
 
     /** 페이지의 실제 볼륨을 읽어 슬라이더에 반영(유튜브 자체 UI 로 바꿨을 수도 있다).
@@ -178,6 +200,8 @@
      *  잠시 이긴다. */
     function readVolume(s) {
         if (s.dragging || s.duckedByUs) return;
+        // 마스터가 거의 0 이면 되읽어도 의미가 없다(0 을 마스터로 나눌 수 없다).
+        if (MASTER <= 0.01) return;
         var at = s.volAt || 0;
         if (Date.now() - at < 1500) return;
         try {
@@ -188,7 +212,11 @@
                 // **응답 시점에도** 검사한다. 요청을 막는 것만으로는 부족하다 — 드래그
                 // 직전에 이미 날아간 요청이 나중에 도착해 옛 값으로 덮는다(실측 원인).
                 if ((s.volAt || 0) !== at) return;
-                if (Math.abs((s.vol == null ? -1 : s.vol) - v) > 0.01) { s.vol = v; render(); }
+                // 페이지에 있는 값은 마스터가 이미 곱해진 값이다 — 슬라이더가 뜻하는
+                // '이 소스 자체의 볼륨' 으로 되돌려 놓아야 마스터를 내릴 때마다
+                // 개별 슬라이더까지 따라 내려가는 일이 없다.
+                var own = Math.max(0, Math.min(1, v / MASTER));
+                if (Math.abs((s.vol == null ? -1 : s.vol) - own) > 0.01) { s.vol = own; render(); }
             }).catch(function () { /* noop */ });
         } catch (e) { /* noop */ }
     }
@@ -219,13 +247,16 @@
         + "var an=ctx.createAnalyser(); an.fftSize=512; an.smoothingTimeConstant=0.6;"
         + "src.connect(an);"                       // destination 에는 연결하지 않는다
         + "var buf=new Uint8Array(an.fftSize);"
-        + "window.__mivisKeep={ctx:ctx,src:src,an:an,st:st,stop:false};"   // GC 방지
+        + "window.__mivisKeep={ctx:ctx,src:src,an:an,st:st,stop:false,t:0};"   // GC 방지
         + "window.__mivisLevel=0;"
-        + "(function loop(){var k=window.__mivisKeep; if(!k||k.stop) return;"
+        // rAF 가 아니라 setInterval 이다. 배경(숨은) 웹뷰에서는 rAF 가 **아예 멈춘다** —
+        // YouTube Music 은 평소 탭이 숨어 있어서, rAF 로 돌리면 미터가 굳은 채로 남는다.
+        // 30Hz 면 RMS 미터로 충분하고 숨어 있어도 계속 돈다.
+        + "window.__mivisKeep.t=setInterval(function(){var k=window.__mivisKeep;"
+        + "if(!k||k.stop){try{clearInterval(k&&k.t);}catch(e){}return;}"
         + "an.getByteTimeDomainData(buf);var s=0;"
         + "for(var i=0;i<buf.length;i++){var d=(buf[i]-128)/128;s+=d*d;}"
-        + "window.__mivisLevel=Math.sqrt(s/buf.length);"
-        + "requestAnimationFrame(loop);})();"
+        + "window.__mivisLevel=Math.sqrt(s/buf.length);},33);"
         + "return 'ok:'+ctx.state;}catch(e){return 'ERR:'+e.name;}})()";
 
     function ensureAnalyser(s) {
@@ -283,29 +314,43 @@
         sources.forEach(function (s) { if (on) applyDuck(s); else undoDuck(s); });
     }
 
+    // 말하기는 짧다. 그래서 이 함수에는 **두 가지 규칙**이 있다.
+    //
+    //  1) 상태(duckedByUs/duckMode)를 비동기 응답을 기다렸다가 세우면 안 된다.
+    //     그 사이에 말이 끝나 undoDuck 이 지나가면, 그때는 아직 duckedByUs 가 false 라
+    //     undoDuck 이 "걸린 게 없다" 며 그냥 돌아간다. 뒤늦게 도착한 응답이 볼륨만 낮추고
+    //     되돌릴 사람은 이미 지나갔다 — **음악이 줄어든 채로 남는다.**
+    //  2) 볼륨 쓰기를 응답 뒤로 미루면 안 된다. 같은 웹뷰로 가는 executeJavaScript 는
+    //     보낸 순서대로 도착하므로, 여기서 **즉시** 보내야 undoDuck 의 복원이 항상 뒤에 온다.
+    //     조회(요소가 있나?) 후 쓰기로 나누면 그 순서 보장이 깨진다.
+    //
+    // 그래서 조회와 쓰기를 한 번의 호출로 합치고, 상태는 먼저 세운다.
     function applyDuck(s) {
         if (s.duckedByUs) return;                 // 두 번 걸면 볼륨이 곱해진다
         try {
             if (s.el.isAudioMuted()) return;      // 사용자가 이미 끈 소스는 건드리지 않는다
         } catch (e) { return; }
 
-        var js = "(function(){var m=[].slice.call(document.querySelectorAll('video,audio'));"
-               + "if(!m.length)return null;var o=m.map(function(e){return e.volume;});"
-               + "m.forEach(function(e){e.volume=e.volume*" + duckGain() + ";});return o;})()";
-        s.el.executeJavaScript(js).then(function (orig) {
-            if (orig && orig.length) {
-                s.origVol = orig;                 // 정확히 되돌리기 위해 원래 값을 보관
-                s.duckMode = 'gain';
-            } else {
-                try { s.el.setAudioMuted(true); } catch (e) { return; }
-                s.duckMode = 'mute';              // 미디어 요소가 없다 — 끄는 수밖에
-            }
-            s.duckedByUs = true;
-            sync(); render();
-        }).catch(function () {
-            try { s.el.setAudioMuted(true); s.duckMode = 'mute'; s.duckedByUs = true; } catch (e) { /* noop */ }
-            sync(); render();
-        });
+        s.duckedByUs = true;
+        s.duckMode = 'gain';                      // 아래에서 실패하면 'mute' 로 내린다
+        var js = "(function(){var m=document.querySelectorAll('video,audio');"
+               + "if(!m.length)return false;"
+               + "m.forEach(function(e){e.volume=" + effVol(s).toFixed(3) + ";});return true;})()";
+        try {
+            s.el.executeJavaScript(js).then(function (ok) {
+                if (!ok) {
+                    // 미디어 요소가 없다(Web Audio 만 쓰는 플레이어) — 끄는 수밖에 없다.
+                    try { s.el.setAudioMuted(true); s.duckMode = 'mute'; } catch (e) { /* noop */ }
+                }
+                sync(); render();
+            }).catch(function () {
+                try { s.el.setAudioMuted(true); s.duckMode = 'mute'; } catch (e) { /* noop */ }
+                sync(); render();
+            });
+        } catch (e) {
+            try { s.el.setAudioMuted(true); s.duckMode = 'mute'; } catch (e2) { /* noop */ }
+        }
+        render();
     }
 
     function undoDuck(s) {
@@ -316,15 +361,10 @@
             sync(); render();
             return;
         }
-        // 곱셈으로 내렸으니 저장해 둔 원래 값으로 정확히 되돌린다(역산하면 오차가 쌓인다).
-        var js = "(function(o){var m=[].slice.call(document.querySelectorAll('video,audio'));"
-               + "m.forEach(function(e,i){if(o[i]!=null)e.volume=o[i];});return true;})("
-               + JSON.stringify(s.origVol || []) + ")";
-        s.el.executeJavaScript(js).catch(function () { /* 페이지가 바뀌었으면 그만 */ })
-            .then(function () {
-                s.duckedByUs = false; s.duckMode = null; s.origVol = null;
-                sync(); render();
-            });
+        // 감쇠 표시를 먼저 내린 뒤 다시 계산해 쓴다 — effVol 이 duckGain 을 빼고 계산한다.
+        s.duckedByUs = false; s.duckMode = null;
+        pushVol(s, true);
+        sync(); render();
     }
 
     // ════════════════════ 렌더 ════════════════════
@@ -426,14 +466,19 @@
         var box = $('audio-web');
         if (!box) return;
 
+        // 음악(YouTube Music)은 여기 줄로 그리지 않는다 — 패널 위쪽 Now Playing 카드가
+        // 곡·진행·조작을 전부 담당한다(audio_panel.js). 같은 소스를 두 번 그리면
+        // 볼륨 슬라이더가 둘이 되어 어느 쪽이 진짜인지 알 수 없다.
+        var webs = sources.filter(function (s) { return s.kind !== 'music'; });
+
         var duckRow = $('duck-row');
         if (duckRow) duckRow.hidden = !sources.length;
 
-        if (!sources.length) {
+        if (!webs.length) {
             box.textContent = '';
             var none = el('div', 'asrc off');
             none.appendChild(el('span', 'asrc-n', '웹 콘텐츠'));
-            none.appendChild(el('span', 'asrc-s', '열린 탭 없음'));
+            none.appendChild(el('span', 'asrc-s', '소스 없음'));
             box.appendChild(none);
             return;
         }
@@ -444,7 +489,7 @@
             have[w.dataset.sid] = w;
         });
         var want = {};
-        sources.forEach(function (s) { want[s.id] = true; });
+        webs.forEach(function (s) { want[s.id] = true; });
 
         Object.keys(have).forEach(function (id) {
             if (!want[id]) have[id].remove();
@@ -452,7 +497,7 @@
         var empty = box.querySelector('.asrc.off');
         if (empty) empty.remove();
 
-        sources.forEach(function (s) {
+        webs.forEach(function (s) {
             var w = have[s.id];
             if (!w) { w = buildRow(s); box.appendChild(w); }
             paintRow(w, s);
@@ -475,10 +520,28 @@
         render();
     }
 
+    /** 마스터 볼륨(0~1). 등록된 모든 웹 소스에 즉시 반영된다. */
+    function setMaster(v, final) {
+        MASTER = Math.max(0, Math.min(1, Number(v) || 0));
+        try { localStorage.setItem(MASTER_KEY, String(MASTER)); } catch (e) { /* noop */ }
+        sources.forEach(function (s) { pushVol(s, !!final); });
+    }
+
     window.MivisAudio = {
         register: register,
         setDuckPct: setDuckPct,
         duckPct: function () { return DUCK_PCT; },
+        setMaster: setMaster,
+        master: function () { return MASTER; },
+        /** 패널이 종류별로 나눠 그릴 수 있게 — 'music'(YouTube Music)은 Now Playing 카드가,
+         *  나머지 'web' 은 믹서의 '웹 콘텐츠' 줄이 담당한다. */
+        sources: function (kind) {
+            return sources.filter(function (s) { return !kind || s.kind === kind; })
+                          .map(function (s) {
+                              return { id: s.id, kind: s.kind, label: s.label, audible: s.audible,
+                                       muted: s.muted, level: s.level, vol: s.vol, anOk: s.anOk };
+                          });
+        },
         unregister: unregister,
         duck: duck,
         /** 상단 상태·다른 패널이 쓸 수 있게 — 지금 소리 내는 웹 소스가 있는가. */

@@ -23,7 +23,7 @@ const state = {
 // ─── 멀티탭: 활성 pane 추적 + 요소 리졸버 ─────────────────────────────────────
 // 채팅 렌더가 단일 #chat-area 에 박혀 있던 것을 '활성 pane 의 영역'으로 추상화한다.
 // 단일 탭(기본 pane-shell)일 땐 정적 #chat-area 를 그대로 반환 → 동작 무변경(P2 Step1 de-risk).
-// 복제 pane 은 id 충돌을 피해 클래스(.chat-area/.vn-log-body 등)를 쓰고, 정적 pane 은 id 유지.
+// 복제 pane 은 id 충돌을 피해 클래스(.chat-area/.chat-scroll 등)를 쓰고, 정적 pane 은 id 유지.
 var _activePaneId = 'pane-shell';
 function activePane() {
     return document.getElementById(_activePaneId) || document.getElementById('pane-shell');
@@ -36,14 +36,6 @@ function activeChatScroll() {
     var p = activePane();
     return (p && p.querySelector('.chat-scroll, #chat-scroll'))
         || document.getElementById('chat-scroll') || activeChatArea();
-}
-function activeLogBody() {
-    var p = activePane();
-    return (p && p.querySelector('.vn-log-body, #vn-log-body')) || document.getElementById('vn-log-body');
-}
-function activeLogPanel() {
-    var p = activePane();
-    return (p && p.querySelector('.vn-log-panel, #vn-log-panel')) || document.getElementById('vn-log-panel');
 }
 // 활성 pane 의 큰 캐릭터 이미지. 복제 pane 은 .vn-char(클래스), 정적 pane 은 #vn-char(id).
 function activeCharImg() {
@@ -704,28 +696,12 @@ function toPlainTextFast(text) {
         .replace(/[ \t]+$/gm, '');              // 줄끝 공백
 }
 
-// 대화 로그에 한 줄 추가. 반환: 생성된 엔트리 element (스트리밍 갱신용)
-// 무대 안 로그 오버레이와 5열 '대화 기록' 패널(FR-PNL-10) 양쪽에 넣는다.
+// 대화 한 줄을 로그로 흘린다. 소비자는 5열 '이벤트 로그'(#live-log, FR-PNL-10) —
+// shell.js 가 window.__mivisLiveLog 를 정의하고, panels.js 가 그 위를 감싸 비활성 탭 점등까지 한다.
+// (무대 안 로그 오버레이는 제거됐지만 이 함수는 그 잔재가 아니라 라이브 로그의 유일한 입구다.)
 function appendLog(role, rawText) {
-    if (window.__mivisLiveLog) {
-        try { window.__mivisLiveLog(role, rawText); } catch (e) { /* noop */ }
-    }
-    var body = activeLogBody();
-    if (!body) return null;
-    var entry = document.createElement('div');
-    entry.className = 'vn-log-entry ' + (role === 'user' ? 'user' : 'mivis');
-    var who = document.createElement('span');
-    who.className = 'who';
-    who.textContent = (role === 'user' ? userLabel() : vn.name) + ':';
-    var what = document.createElement('span');
-    what.className = 'what';
-    what.innerHTML = formatMessage(rawText);
-    initMapsInElement(what);
-    entry.appendChild(who);
-    entry.appendChild(what);
-    body.appendChild(entry);
-    body.scrollTop = body.scrollHeight;
-    return entry;
+    if (!window.__mivisLiveLog) return;
+    try { window.__mivisLiveLog(role, rawText); } catch (e) { /* noop */ }
 }
 
 // ── MIVIS 버블 컨트롤러 ────────────────────────────────────────
@@ -1304,21 +1280,6 @@ window.finishStreaming = function (messageId, cid) {
     tabUnread(cid);     // 비활성 탭이면 미확인 표시 (활성 탭이면 shell.js 가 무시)
 };
 
-// 대화 로그 패널 토글 (우측 상단 🗒 LOG 버튼)
-window.toggleConversationLog = function () {
-    var panel = activeLogPanel();
-    var toggle = document.getElementById('vn-log-toggle');
-    if (!panel) return;
-    var willShow = panel.classList.contains('hidden');
-    panel.classList.toggle('hidden', !willShow);
-    // 패널이 열리면 토글 버튼은 숨겨 겹침 방지 (패널 안 ✕ 로 닫음)
-    if (toggle) toggle.style.display = willShow ? 'none' : '';
-    if (willShow) {
-        var body = activeLogBody();
-        if (body) body.scrollTop = body.scrollHeight;
-    }
-};
-
 window.setThinking = function (isThinking) {
     state.isThinking = isThinking;
     var indicator = document.getElementById('thinking-indicator');
@@ -1374,8 +1335,6 @@ window.clearConversation = function (cid) {
     document.body.classList.remove('speaking');
     var area = chatAreaOf(cid || activeCid());
     if (area) area.innerHTML = '';
-    var logBody = activeLogBody();
-    if (logBody) logBody.innerHTML = '';
     tabBusy(cid, false);
     if (window.__mivisClearLiveLog) window.__mivisClearLiveLog();
 };

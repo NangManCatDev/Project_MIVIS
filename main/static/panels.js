@@ -744,6 +744,59 @@
     // ── 날씨 (FR-WDG-01) ──
     // 지역·기온·상태·최고/최저·습도·미세먼지. 미세먼지는 등급명을 함께 쓴다(P-3 색 단독 금지).
 
+    // ── 날씨 아이콘 ────────────────────────────────────────────────────────
+    // 라인아트 SVG — apps.js / shell.js 와 같은 계열(stroke 1.7, 24 그리드).
+    // 이모지를 쓰지 않는다: 폰트마다 모양·색이 제각각이라 다른 아이콘과 안 어울린다
+    // (설계서 NFR-VIS-03).
+    var WX_ICONS = {
+        sun:     '<circle cx="12" cy="12" r="4.2"/>'
+               + '<path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2'
+               + 'M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6"/>',
+        // 해 + 구름(대체로 맑음 / 구름 조금)
+        suncloud: '<circle cx="8.5" cy="8" r="3.1"/>'
+               + '<path d="M8.5 2.4v1.6M3 8H1.4M4.6 4.1 3.5 3M12.4 4.1 13.5 3"/>'
+               + '<path d="M17.5 20H8.6a3.6 3.6 0 0 1-.3-7.2 5 5 0 0 1 9.4 1.3 2.9 2.9 0 0 1-.2 5.9Z"/>',
+        cloud:   '<path d="M17.5 19H7.8a4 4 0 0 1-.4-8 5.5 5.5 0 0 1 10.4 1.4A3.2 3.2 0 0 1 17.5 19Z"/>',
+        fog:     '<path d="M17 13.5H7.6a3.6 3.6 0 0 1-.3-7.2 5 5 0 0 1 9.4 1.3 2.9 2.9 0 0 1 .3 5.9Z"/>'
+               + '<path d="M4 17.5h16M6.5 21h11"/>',
+        rain:    '<path d="M17 13.5H7.6a3.6 3.6 0 0 1-.3-7.2 5 5 0 0 1 9.4 1.3 2.9 2.9 0 0 1 .3 5.9Z"/>'
+               + '<path d="M8.5 17l-1 3.2M12.5 17l-1 3.2M16.5 17l-1 3.2"/>',
+        snow:    '<path d="M17 13.5H7.6a3.6 3.6 0 0 1-.3-7.2 5 5 0 0 1 9.4 1.3 2.9 2.9 0 0 1 .3 5.9Z"/>'
+               + '<path d="M8 18.4h1.6M8.8 17.6v1.6M14.4 18.4H16M15.2 17.6v1.6M11.2 21h1.6M12 20.2v1.6"/>',
+        thunder: '<path d="M17 12.5H7.6a3.6 3.6 0 0 1-.3-7.2 5 5 0 0 1 9.4 1.3 2.9 2.9 0 0 1 .3 5.9Z"/>'
+               + '<path d="m12.6 15-3 4.2h3l-1.2 3.3"/>',
+    };
+
+    // WMO 코드 → 아이콘 키. weather_client.py 의 WMO 표와 짝이다 —
+    // 거기 코드를 추가하면 여기도 함께 봐야 한다(안 그러면 조용히 구름으로 떨어진다).
+    function wxIconKey(code) {
+        if (code == null) return null;
+        var c = Number(code);
+        if (c === 0) return 'sun';
+        if (c === 1 || c === 2) return 'suncloud';
+        if (c === 3) return 'cloud';
+        if (c === 45 || c === 48) return 'fog';
+        if (c >= 51 && c <= 67) return 'rain';      // 이슬비·비·언 비
+        if (c >= 71 && c <= 77) return 'snow';      // 눈·싸락눈
+        if (c >= 80 && c <= 82) return 'rain';      // 소나기
+        if (c === 85 || c === 86) return 'snow';    // 소낙눈
+        // ⚠ 위끝을 막는다. `c >= 95` 로 열어 두면 표에 없는 미래 코드(100 등)가
+        //   전부 뇌우가 된다 — 모르는 날씨를 번개로 그리는 건 거짓말에 가깝다.
+        if (c >= 95 && c <= 99) return 'thunder';   // 뇌우
+        return 'cloud';                             // 모르는 코드는 무난한 쪽으로
+    }
+
+    function wxIconEl(code) {
+        var key = wxIconKey(code);
+        if (!key) return null;
+        var span = el('div', 'wx-ico wx-ico-' + key);
+        span.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+            + 'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'
+            + WX_ICONS[key] + '</svg>';   // 신뢰된 정적 SVG (위 상수)
+        span.setAttribute('aria-hidden', 'true');
+        return span;
+    }
+
     function renderWeather(w) {
         var box = $('wx-body'), place = $('wx-place');
         if (!box) return;
@@ -756,6 +809,10 @@
         if (place) place.textContent = w.place || '';
 
         var top = el('div', 'wx-top');
+        // 아이콘 → 온도 → 상태 순. 아이콘이 없으면(코드 미제공) 그 자리를 비우고
+        // 나머지는 예전 그대로 흐른다.
+        var ico = wxIconEl(w.code);
+        if (ico) top.appendChild(ico);
         top.appendChild(el('span', 'wx-t', w.temp != null ? Math.round(w.temp) + '°' : '—'));
         var side = el('div', 'wx-side');
         side.appendChild(el('span', 'wx-c', w.condition || '—'));
@@ -908,13 +965,46 @@
     // 대신 voice.py 가 재생 중 창 단위 RMS 를 계산해 밀어 준다. 그래서 여기 뜨는 값은
     // 지어낸 파형이 아니라 **실제로 나가고 있는 소리의 크기**다.
     //
-    // 미디어·웹 콘텐츠는 여전히 레벨을 얻을 수 없다 — 가짜 미터를 만들지 않고 사유를 쓴다(P-2).
-    // 덕킹(FR-AUD-04)도 Electron 이 주는 수단이 setAudioMuted(켜기/끄기)뿐이라
-    // '감쇠 −70%' 같은 수치를 표시하지 않는다.
+    // 웹 콘텐츠도 지금은 실측이다 — audio_sources.js 가 웹뷰 **안에서** captureStream +
+    // AnalyserNode 를 돌려 RMS 를 얻고, 덕킹도 페이지 안 volume 을 직접 낮춰 실제 감쇠다.
+    // (이 주석은 한동안 '웹은 레벨을 얻을 수 없다' 라고 적혀 있었는데, 그 뒤 방법이 생겼다.)
+    // 화면을 그리는 쪽은 audio_panel.js 다. 여기서는 아래 세 id 만 만진다.
 
     var audioIdleTimer = 0;
     var DUCK_KEY = 'mivis.ui.duck';
     var duckEnabled = lsGet(DUCK_KEY, true);   // 기본 켬 — 말할 때 음악이 겹치면 둘 다 안 들린다
+
+    // ── 덕킹은 레벨을 그대로 따라가면 안 된다 (실제로 출렁였다) ──
+    // 들어오는 값은 **순간 RMS** 다. 말에는 낱말 사이 공백이 있어 말하는 중에도 수시로
+    // 0 근처로 떨어지고, 게다가 voice.py 는 프래그먼트가 끝날 때마다 0 을 강제로 보낸다
+    // (문장 하나가 여러 프래그먼트다). 그걸 그대로 duck(false) 로 옮기면 음악이 문장마다,
+    // 낱말마다 올라갔다 내려간다 — 켜 둔 것만 못하다.
+    //
+    // 그래서 압축기와 같은 방식으로 나눈다: **켜기는 즉시**(말이 시작되면 바로 비켜야 한다),
+    // **끄기는 유예 뒤에**. 늦게 푸는 것은 안 들리지만 일찍 푸는 것은 바로 들린다.
+    var DUCK_RELEASE_MS = 1200;
+    var duckRelease = 0;
+
+    function driveDuck(lvl) {
+        if (!window.MivisAudio) return;
+        if (!duckEnabled) return;
+        if (lvl > 0.02) {
+            if (duckRelease) { clearTimeout(duckRelease); duckRelease = 0; }
+            try { window.MivisAudio.duck(true); } catch (e) { /* noop */ }
+            return;
+        }
+        if (duckRelease) return;                  // 이미 푸는 중 — 타이머를 새로 걸지 않는다
+        duckRelease = setTimeout(function () {
+            duckRelease = 0;
+            try { window.MivisAudio.duck(false); } catch (e) { /* noop */ }
+        }, DUCK_RELEASE_MS);
+    }
+
+    /** 덕킹을 끌 때는 유예를 기다리지 않고 즉시 되돌린다. */
+    function duckOffNow() {
+        if (duckRelease) { clearTimeout(duckRelease); duckRelease = 0; }
+        if (window.MivisAudio) { try { window.MivisAudio.duck(false); } catch (e) { /* noop */ } }
+    }
 
     /** Py→JS 푸시 수신(app.py _tts_level_event). 0~1. */
     window.mivisAudioLevel = function (v) {
@@ -931,11 +1021,8 @@
             try { window.MivisLive2D.setMouth(lvl); } catch (e) { /* noop */ }
         }
 
-        // 3) 덕킹(FR-AUD-04) — 말하는 동안 웹 소리를 죽인다. 감쇠가 아니라 음소거다
-        //    (Electron 이 주는 수단이 setAudioMuted 뿐 — '−70%' 같은 값을 지어내지 않는다).
-        if (duckEnabled && window.MivisAudio) {
-            try { window.MivisAudio.duck(lvl > 0.02); } catch (e) { /* noop */ }
-        }
+        // 3) 덕킹(FR-AUD-04) — 말하는 동안 웹 소리를 낮춘다.
+        driveDuck(lvl);
 
         // 4) 푸시가 끊겨도 '재생 중'으로 굳지 않게 — 마지막 값 뒤 400ms 면 대기로 되돌린다.
         if (audioIdleTimer) clearTimeout(audioIdleTimer);
@@ -1036,8 +1123,8 @@
                 duckEnabled = !duckEnabled;
                 lsSet(DUCK_KEY, duckEnabled);
                 paintDuck();
-                // 끄면 우리가 죽여 둔 소리를 즉시 되돌린다.
-                if (!duckEnabled && window.MivisAudio) window.MivisAudio.duck(false);
+                // 끄면 우리가 낮춰 둔 소리를 즉시 되돌린다(유예 타이머도 취소).
+                if (!duckEnabled) duckOffNow();
             });
         }
 

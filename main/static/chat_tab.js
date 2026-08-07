@@ -8,7 +8,7 @@
  * - 탭 닫기(×): archive_conversation(cid)  — 삭제가 아니라 보관(이벤트/belief 보존). MAIN CHAT 은 닫기 없음.
  *
  * pane 은 #pane-shell 의 무대 서브구조를 복제하되, id 충돌을 피해 내부 id 를 동일 클래스로 바꾼다
- * (chat.js 리졸버가 .chat-area/.vn-log-body 등 클래스도 찾는다). 입력창은 복제하지 않는다(공유).
+ * (chat.js 리졸버가 .chat-area/.chat-scroll 등 클래스도 찾는다). 입력창은 복제하지 않는다(공유).
  */
 (function () {
     'use strict';
@@ -29,8 +29,7 @@
             var stage = srcStage.cloneNode(true);
             // 복제본 내부의 고유 id 를 같은 클래스로 바꿔 충돌 제거(원본 pane-shell 만 id 유지).
             var idToClass = ['vn-stage', 'chat-scroll', 'chat-area', 'vn-char',
-                             'vn-bdi-btn', 'vn-log-toggle', 'vn-log-panel', 'vn-log-close', 'vn-log-body',
-                             'thinking-indicator'];
+                             'vn-bdi-btn', 'thinking-indicator'];
             idToClass.forEach(function (oid) {
                 var el = (stage.id === oid) ? stage : stage.querySelector('#' + oid);
                 if (el) { el.removeAttribute('id'); el.classList.add(oid); }
@@ -38,8 +37,6 @@
             // 비어있는 새 대화 영역으로 시작(복제된 기존 버블 제거).
             var area = stage.querySelector('.chat-area');
             if (area) area.innerHTML = '';
-            var logBody = stage.querySelector('.vn-log-body');
-            if (logBody) logBody.innerHTML = '';
             pane.appendChild(stage);
         } else {
             // 폴백: 최소 구조

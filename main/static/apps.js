@@ -18,6 +18,11 @@ window.MIVIS_ICONS.apps = {
     gear:    '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/>',
     archive: '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/>',
     user:    '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    // 영상 — 둥근 화면 + 재생 삼각형. 브랜드 로고를 베끼지 않는다(라인아트 통일 규칙).
+    video:   '<rect x="2.5" y="5" width="19" height="14" rx="4"/><path d="m10 9.4 5.2 2.6-5.2 2.6Z"/>',
+    // 음악 — 원 안의 음표. video 와 실루엣이 확실히 달라 작게 줄여도 구분된다.
+    note:    '<circle cx="12" cy="12" r="9"/><circle cx="10.2" cy="14.6" r="1.9"/>'
+           + '<path d="M12.1 14.6V8.2l3.9-1v5.2"/>',
     app:     '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'
 };
 
@@ -35,6 +40,18 @@ window.MIVIS_APPS = [
     { id: 'archive', label: '대화 기록', icon: 'archive', tone: 'peach', type: 'action', action: 'openHistory' },
     // 캐릭터 생성/편집 — 기본정보·감정이미지·TTS학습·참조오디오 마법사. (char_create_tab.js)
     { id: 'char_create', label: '캐릭터', icon: 'user', tone: 'rose', type: 'action', action: 'handleCharacterCreate' },
+    // YouTube / YouTube Music — 인앱 브라우저 탭(persist 세션이라 로그인 유지).
+    // 둘 다 일반 콘텐츠는 DRM 이 걸려 있지 않아 이 Electron 빌드에서 재생된다
+    // (Widevine 은 유료 영화 대여·구매에만 쓰인다 — Spotify 가 막혔던 것과 다른 경우).
+    // ⚠ 브라우저 탭에는 autoplayPolicy 를 풀어 두지 않았다(browser.js). 페이지를 열자마자
+    //   저절로 소리가 나지 않고, 재생 버튼을 눌러야 시작된다 — 의도된 동작이다.
+    { id: 'youtube', label: 'YouTube', icon: 'video', tone: 'coral',
+      type: 'browser', url: 'https://www.youtube.com' },
+    // YT Music 만 'browser' 가 아니다. ytmusic.js 가 기동 직후 배경에 웹뷰를 하나 띄워
+    // 두고(오디오 패널이 그걸 조작한다), 이 타일은 **그 웹뷰를 탭으로 보여줄** 뿐이다.
+    // openBrowserTab 으로 새로 열면 플레이어가 둘이 되어 어느 쪽이 소리를 내는지 알 수 없다.
+    { id: 'ytmusic', label: 'YT Music', icon: 'note', tone: 'green',
+      type: 'action', action: 'openYtMusic' },
     // 예) { id: 'code', label: 'VS Code', icon: 'app', tone: 'sky' },   // 외부 실행
 ];
 

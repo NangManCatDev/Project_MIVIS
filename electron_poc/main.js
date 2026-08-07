@@ -426,7 +426,7 @@ function createWindow() {
                         'worldview-canvas','stage-tools','loading-screen'];
             var fns = ['activatePane','handleSend','setCharacter','addMivisMessage',
                        'startMivisStreaming','finishStreaming','setThinking','bdiUpdate',
-                       'launchApp','handleSettings','toggleConversationLog'];
+                       'launchApp','handleSettings'];
             var r = { missingIds: need.filter(function(i){ return !document.getElementById(i); }),
                       missingFns: fns.filter(function(f){ return typeof window[f] !== 'function'; }),
                       tabs: document.querySelectorAll('#shell-tabs .shell-tab').length,

@@ -192,20 +192,29 @@
             </section>
 
             <!-- 오디오 (§3.12 FR-AUD) — Electron 에서 나는 **모든 소리**가 대상.
-                 TTS 는 Python 이 RMS 를 밀어 주므로 레벨 미터가 실측이고,
-                 웹뷰는 파형만 못 얻을 뿐 재생 여부·제목·음소거는 전부 실측이다.
-                 없는 것(웹 레벨·감쇠 수치)만 만들지 않는다 (P-2). -->
-            <section class="pnl" style="--acc:var(--rose)">
+                 세 갈래가 다 실측이다:
+                   음성 출력  Python(voice.py)이 재생 중 RMS 를 밀어 준다
+                   알림음     렌더러가 직접 합성한다(audio_chime.js) — 레벨·볼륨·음소거 전부 우리 것
+                   웹/음악    웹뷰 안에서 JS 를 돌려 볼륨·RMS·재생상태를 얻는다(audio_sources.js)
+                 Now Playing 카드는 YouTube Music 전용이다(ytmusic.js). 곡·진행·조작은
+                 전부 그 페이지에서 실제로 읽은 값이며, 못 읽으면 사유를 쓴다(P-2).
+                 내용은 audio_panel.js 가 채운다 — 아이콘 세트를 한곳에 모으기 위함이다. -->
+            <section class="pnl pnl-audio" style="--acc:var(--rose)">
                 <div class="hd">오디오
+                    <span class="adev" id="audio-dev" title="출력 장치 · 표본율">—</span>
                     <button class="mr" id="btn-duck" type="button" aria-pressed="false"
-                            title="말할 때 웹 소리 음소거 (FR-AUD-04)">덕킹</button>
+                            title="말할 때 웹 소리 줄이기 (FR-AUD-04)">덕킹</button>
                 </div>
                 <div class="bd bd-tight" id="audio-panel">
-                    <div class="asrc" id="src-tts">
-                        <span class="asrc-n">음성 출력</span>
-                        <span class="asrc-s" id="src-tts-state">대기</span>
-                        <div class="asrc-m" aria-hidden="true"><i id="src-tts-bar"></i></div>
-                    </div>
+                    <!-- 마스터 볼륨 — 등록된 모든 웹 소스(YouTube Music 포함) 일괄 -->
+                    <div class="amaster" id="audio-master-row"></div>
+
+                    <!-- Now Playing (YouTube Music) — audio_panel.js 가 채운다 -->
+                    <div class="nowp" id="nowp" data-state="off"></div>
+
+                    <!-- 믹서: 음성 출력 · 알림음 (웹 소스는 아래 #audio-web) -->
+                    <div class="amix" id="audio-mix"></div>
+
                     <!-- 덕킹 감쇠량 (FR-AUD-04) — 드래그로 조절. 설계서 §7 D-4 를
                          '고정 −70%' 가 아니라 **사용자 설정** 으로 확정했다. -->
                     <div class="duckrow" id="duck-row">
@@ -276,9 +285,6 @@
                     </span>
                     <span class="chip" id="stage-char">YUUKA · OPERATOR</span>
                     <div class="tg">
-                        <button id="vn-log-toggle" onclick="toggleConversationLog()" title="대화 로그" aria-label="대화 로그">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5h16M4 10h16M4 15h10"/></svg>
-                        </button>
                         <button id="vn-bdi-btn" onclick="handleStageBdi()" title="이 대화의 BDI 상태" aria-label="BDI 상태">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 4a4 4 0 0 0-4 4 3.5 3.5 0 0 0-1 6.9V17a3 3 0 0 0 5 2.2A3 3 0 0 0 17 17v-2.1A3.5 3.5 0 0 0 16 8a4 4 0 0 0-4-4Z"/><path d="M12 4v16"/></svg>
                         </button>
@@ -376,14 +382,6 @@
                                 </div>
                             </div>
 
-                            <!-- 무대 내 대화 로그 오버레이 (세션별) -->
-                            <div id="vn-log-panel" class="hidden">
-                                <div id="vn-log-head">
-                                    <span>대화 로그</span>
-                                    <button id="vn-log-close" onclick="toggleConversationLog()" title="닫기" aria-label="닫기">✕</button>
-                                </div>
-                                <div id="vn-log-body"></div>
-                            </div>
                         </div>
                     </div>
                 <!-- ─── SETTINGS 탭 패널 (settings_tab.js 가 채우고 열고 닫음) ─── -->
@@ -996,6 +994,10 @@
     <script src="leaflet.js"></script>
     <!-- browser.js 보다 먼저: <webview> 를 만들 때 MivisAudio.register 가 있어야 한다 -->
     <script src="audio_sources.js"></script>
+    <!-- 알림음 합성 — notify.js 가 울릴 때 부르고, 오디오 패널이 레벨·볼륨을 읽는다 -->
+    <script src="audio_chime.js"></script>
+    <!-- YouTube Music 배경 웹뷰 + 조작. apps.js 의 'YT Music' 타일도 여기로 온다 -->
+    <script src="ytmusic.js"></script>
     <script src="chat.js"></script>
     <script src="fs_browser.js"></script>
     <script src="settings_tab.js"></script>
@@ -1021,6 +1023,8 @@
     <script src="bdi_progress.js"></script>
     <script src="notify.js"></script>
     <script src="panels.js"></script>
+    <!-- panels.js 다음: 오디오 패널을 다시 그린 뒤 mivisAudioLevel 이 쓰는 id 를 넘겨준다 -->
+    <script src="audio_panel.js"></script>
     <!-- setChatView 를 감싸므로 chat_views.js 뒤 -->
     <script src="memory_graph.js"></script>
 

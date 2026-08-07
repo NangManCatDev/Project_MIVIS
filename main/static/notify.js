@@ -56,6 +56,9 @@
         renderBell();
         if (!$('npop').hidden) renderPop();
         mirrorToOs(rec);
+        // 알림음(audio_chime.js) — 소리는 등급별로 다르다. 음소거·볼륨은 오디오 패널에서
+        // 사용자가 정하고, 여기서는 판단하지 않는다(꺼져 있으면 조용히 false 를 돌려준다).
+        if (window.MivisChime) { try { window.MivisChime.play(rec.level); } catch (e) { /* noop */ } }
         return rec.id;
     }
 
