@@ -21,12 +21,10 @@ Electron 이 종료되면(또는 EXIT) 함께 정리한다.
 """
 from __future__ import annotations
 
-import filecmp
 import json
 import logging
 import multiprocessing as mp
 import os
-import shutil
 import signal
 import subprocess
 import sys

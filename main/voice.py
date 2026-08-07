@@ -1,13 +1,10 @@
 """
 음성 인식 및 음성 합성 모듈
 """
-import os
 import sys
 import threading
-import queue
-import random
 import time
-from typing import Optional, Callable, List, Dict, Tuple
+from typing import Callable, List, Optional
 import logging
 from pathlib import Path
 
@@ -109,7 +106,6 @@ def split_into_chunks(text: str, min_words: int = 6) -> List[str]:
 
 
 
-import re
 
 
 

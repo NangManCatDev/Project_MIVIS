@@ -640,8 +640,8 @@ class MivisApp:
                 def _bg_init_tts() -> None:
                     try:
                         if self.voice_synthesis.initialize():
-                            self.logger.info(f"음성 합성 초기화 완료 (백그라운드, {tts_type})")
-                            self._boot("tts", "ok", tts_type,
+                            self.logger.info("음성 합성 초기화 완료 (백그라운드, %s)", api_url)
+                            self._boot("tts", "ok", "엔진 서버",
                                        int((time.time() - _tts_t0) * 1000))
                         else:
                             self.logger.warning("음성 합성 초기화 실패")
@@ -650,7 +650,7 @@ class MivisApp:
                         self.logger.error(f"음성 합성 백그라운드 초기화 예외: {e}")
                         self._boot("tts", "err", str(e)[:60])
                 threading.Thread(target=_bg_init_tts, name="tts-init", daemon=True).start()
-                self.logger.info(f"음성 합성 초기화 백그라운드 시작 ({tts_type})")
+                self.logger.info("음성 합성 초기화 백그라운드 시작 (%s)", api_url)
             else:
                 # 설정에서 끈 것은 실패가 아니다 — 색을 공유하지 않는다(설계서 §3.3).
                 self._boot("tts", "off", "설정에서 꺼짐")
@@ -3314,7 +3314,7 @@ class MivisApp:
             # 음성이 불가능해지면 화면에 한 번 알린다(무음의 이유가 안 보이면 고장으로 오해한다).
             self.voice_synthesis.set_silent_callback(self._on_tts_silent)
             if self.voice_synthesis.initialize():
-                self.logger.info(f"TTS 재초기화 완료 ({tts_type})")
+                self.logger.info("TTS 재초기화 완료 (%s)", api_url)
             else:
                 self.logger.warning("TTS 재초기화 실패")
             
