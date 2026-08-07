@@ -168,7 +168,7 @@ const FS_MAX_EDIT_BYTES = 10 * 1024 * 1024;   // 편집기로 열 수 있는 최
 // 팩 = backend.py 를 돌릴 수 있는 완전한 Python 환경(MivisTTS/: python/ + GPT-SoVITS +
 // TTS_Models + main + backend.py). 있으면 그 python 으로 backend 를 실행해 GPT-SoVITS TTS 가
 // 동작한다. 위치 우선순위: config.tts.pack_dir → 기본위치(packaged: resources/tts/MivisTTS,
-// dev: REPO/dist_tts/MivisTTS). 없으면 경량 backend(pyttsx3)로 폴백.
+// dev: REPO/dist_tts/MivisTTS). 없으면 경량 backend 로 폴백 — 이때는 음성이 나가지 않는다.
 //
 // 앱 이름이 JARVIS→MIVIS 로 바뀌기 전에 받은 팩은 폴더명이 'JavisTTS' 다. 팩은 수 GB 라
 // 사용자에게 다시 받게 할 수 없으므로 옛 이름도 계속 후보로 둔다(새 이름 우선).
@@ -283,7 +283,7 @@ function startBackend() {
       console.log('[py] launching via TTS pack:', pack.py);
       pyProc = spawn(pack.py, [pack.backend, String(WS_PORT)], { cwd: pack.dir, env });
     } else if (PACKAGED) {
-      // 배포(팩 없음): 동봉된 경량 PyInstaller 백엔드 exe(pyttsx3). cwd=exe 폴더.
+      // 배포(팩 없음): 동봉된 경량 PyInstaller 백엔드 exe(음성 없음). cwd=exe 폴더.
       const exe = path.join(BACKEND_DIR, 'MivisBackend.exe');
       console.log('[py] launching backend exe:', exe);
       pyProc = spawn(exe, [String(WS_PORT)], { cwd: BACKEND_DIR, env });
@@ -817,12 +817,8 @@ ipcMain.handle('api:list_displays', () => {
   }
 });
 
-ipcMain.handle('api:get_map_client_id', () => {
-  // 백엔드와 같은 config 를 본다 — 예전엔 REPO 를 직접 읽어, 설정에서 키를 바꿔도
-  // 지도만 옛 키를 쓰고 있었다(configPath 주석 참고).
-  const c = _readConfig();
-  return (c.naver && c.naver.client_id) || '';
-});
+// (api:get_map_client_id 는 2026-08-07 제거 — 네이버 지도 SDK 를 걷어내고 말풍선
+//  지도를 Leaflet 으로 통일했다. 키를 돌려줄 이유가 없어졌다.)
 ['on_ready', 'on_voice_toggle', 'on_reset', 'on_open_bdi_debug',
  'on_open_settings', 'on_exit', 'on_toggle_view'].forEach(m => ipcMain.handle('api:' + m, () => {}));
 ipcMain.handle('api:on_send_message', (e, text) => { console.log('send_chat_message:', text); });

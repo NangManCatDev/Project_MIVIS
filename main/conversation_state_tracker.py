@@ -99,12 +99,78 @@ class ConversationStateTracker:
                 ON conversations(archived, updated_at)
             """)
 
+            # 경로 지도 좌표. 메시지 본문의 [[ROUTE:<id>]] 가 이 표를 가리킨다.
+            #
+            # 왜 DB 인가: 좌표는 원래 TransportService 의 메모리 고리(최근 20건)에만 있어서
+            # 앱을 껐다 켜면 사라졌다 — 대화는 복원되는데 지도만 빈칸이 됐다. 본문에 좌표를
+            # 넣을 수는 없다(경로 하나가 900쌍). 그래서 본문에는 짧은 id 만 남기고 실물은
+            # 여기 둔다. conversation_id 를 함께 저장해 대화 초기화 때 같이 지운다.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS route_geometries (
+                    route_id TEXT PRIMARY KEY,
+                    conversation_id TEXT,
+                    geometry TEXT NOT NULL,
+                    timestamp TEXT NOT NULL
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_route_conv
+                ON route_geometries(conversation_id, timestamp)
+            """)
+
             self.conn.commit()
             logger.info(f"대화 상태 추적기 초기화 완료: {self.db_path}")
         except Exception as e:
             logger.error(f"데이터베이스 초기화 실패: {e}")
             raise
     
+    # ─── 경로 지도 좌표 ─────────────────────────────────────────────────────
+    def save_route_geometry(self, route_id: str, conversation_id: Optional[str],
+                            geometry: Dict[str, Any]) -> bool:
+        """경로 좌표를 영속 저장. 같은 id 면 덮어쓴다."""
+        if not route_id or not geometry:
+            return False
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO route_geometries
+                    (route_id, conversation_id, geometry, timestamp)
+                VALUES (?, ?, ?, ?)
+            """, (route_id, conversation_id,
+                  json.dumps(geometry, ensure_ascii=False),
+                  datetime.now().isoformat()))
+            self.conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"경로 좌표 저장 실패[{route_id}]: {e}")
+            return False
+
+    def get_route_geometry(self, route_id: str) -> Optional[Dict[str, Any]]:
+        """저장된 경로 좌표. 없으면 None."""
+        if not route_id:
+            return None
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "SELECT geometry FROM route_geometries WHERE route_id = ?", (route_id,))
+            row = cursor.fetchone()
+            return json.loads(row[0]) if row else None
+        except Exception as e:
+            logger.error(f"경로 좌표 조회 실패[{route_id}]: {e}")
+            return None
+
+    def clear_route_geometries(self, conversation_id: str) -> int:
+        """대화 초기화 시 그 대화의 경로 좌표도 함께 지운다(고아 데이터 방지)."""
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "DELETE FROM route_geometries WHERE conversation_id = ?", (conversation_id,))
+            self.conn.commit()
+            return cursor.rowcount
+        except Exception as e:
+            logger.error(f"경로 좌표 삭제 실패[{conversation_id}]: {e}")
+            return 0
+
     def track_user_message(self, conversation_id: str, message: str,
                             timestamp: Optional[datetime] = None):
         """사용자 메시지 추적(세션별)"""

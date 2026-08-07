@@ -3,7 +3,7 @@
  * - KakaoTalk style bubble messages
  * - HTML/Markdown rendering
  * - Streaming support
- * - Naver Maps / Leaflet map embed
+ * - Leaflet(OpenStreetMap) map embed + 경로 카드
  */
 
 'use strict';
@@ -15,10 +15,9 @@ const state = {
     streamingId: null,
     streamingBuffer: '',
     streamingBubble: null,
-    naverMapsReady: false,
-    naverClientId: '',
     mapCounter: 0,
-    pendingMaps: {},   // mapId → {lat, lng, zoom, title}
+    // 백엔드가 보내온 경로 지도(좌표 포함). 답변 버블이 끝나면 그 안에 붙인다.
+    pendingRouteMaps: [],
 };
 
 // ─── 멀티탭: 활성 pane 추적 + 요소 리졸버 ─────────────────────────────────────
@@ -89,6 +88,11 @@ window._setActivePaneId = function (pid) { _activePaneId = pid || 'pane-shell'; 
 // MAP 마커 패턴: [[MAP:lat,lng,zoom,title]]
 const MAP_PATTERN = /\[\[MAP:([-\d.]+),([-\d.]+),(\d+),([^\]]*)\]\]/g;
 
+// ROUTE 마커 패턴: [[ROUTE:r3]] — 경로(출발/도착 마커 + 폴리라인) 지도.
+// 좌표를 본문에 싣지 않는 이유는 백엔드(transport_service._register_route) 주석 참고 —
+// 자동차 경로 하나가 좌표 900쌍이라 답변에 실을 수 없다. id 만 받아 좌표는 따로 가져온다.
+const ROUTE_PATTERN = /\[\[ROUTE:([A-Za-z0-9_-]+)\]\]/g;
+
 // ─── 초기화 ─────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', function () {
     // pywebview가 준비될 때까지 대기
@@ -99,15 +103,6 @@ document.addEventListener('DOMContentLoaded', function () {
             window.pywebview.api.on_ready();
         } catch (e) { /* noop */ }
 
-        // 네이버 지도 client_id 조회 및 로딩 (실패해도 on_ready 에는 영향 없음)
-        try {
-            window.pywebview.api.get_map_client_id().then(function (clientId) {
-                state.naverClientId = clientId || '';
-                if (state.naverClientId) {
-                    loadNaverMaps(state.naverClientId);
-                }
-            }).catch(function () { /* noop */ });
-        } catch (e) { /* noop */ }
     });
 });
 
@@ -151,29 +146,12 @@ function waitForPywebview(callback) {
     }
 }
 
-// ─── Naver Maps 로딩 ────────────────────────────────────────────────────────
-function loadNaverMaps(clientId) {
-    var script = document.createElement('script');
-    script.type = 'text/javascript';
-    script.src = 'https://oapi.map.naver.com/openapi/v3/maps.js?ncpKeyId=' + clientId + '&submodules=geocoder';
-    script.onload = function () {
-        state.naverMapsReady = true;
-        // 대기 중인 지도 초기화
-        Object.keys(state.pendingMaps).forEach(function (mapId) {
-            initNaverMap(mapId, state.pendingMaps[mapId]);
-        });
-        state.pendingMaps = {};
-    };
-    script.onerror = function () {
-        // Naver Maps 로드 실패 시 Leaflet으로 전환
-        state.naverClientId = '';
-        Object.keys(state.pendingMaps).forEach(function (mapId) {
-            initLeafletMap(mapId, state.pendingMaps[mapId]);
-        });
-        state.pendingMaps = {};
-    };
-    document.head.appendChild(script);
-}
+// 지도는 Leaflet(OpenStreetMap) 하나로 그린다.
+// 예전엔 네이버 지도 JS SDK 를 먼저 시도하고 실패하면 Leaflet 으로 떨어졌는데,
+// 2026-08-07 길찾기를 카카오로 통합하며 네이버 키 자체를 없앴다. 키가 없으면 절대
+// 탈 수 없는 경로라 통째로 지웠다(카카오 지도 SDK 는 REST 키가 아니라 JavaScript 키 +
+// 웹 도메인 등록이 필요한데 Electron 은 file:// 오리진이라 등록이 마땅치 않다).
+// 지도 자체를 크게 보려면 경로 카드의 '지도 앱에서 열기' 가 실제 카카오맵을 띄운다.
 
 // ─── LaTeX 수식 렌더 (KaTeX) ────────────────────────────────────────────────
 // 마크다운 전에 수식 구간(\[..\], $$..$$, \(..\), $..$)을 KaTeX HTML 로 렌더해 두고
@@ -217,17 +195,25 @@ function formatMessage(text) {
     var mathStore = [];
     text = protectMath(text, mathStore);
 
-    // [[MAP:...]] 패턴을 지도 placeholder로 교체
-    var mapPlaceholders = {};
+    // 지도 마커를 자리표시 **요소**로 바꾼다. 필요한 값은 전부 data 속성에 싣는다.
+    //
+    // ⚠ 예전엔 `<MAP_PLACEHOLDER id="map_1">` 를 넣고, 정화 후 **같은 대문자 문자열**로
+    //   다시 찾아 치환했다. HTML 태그명은 파싱 과정에서 소문자가 되므로(`map_placeholder`)
+    //   그 문자열은 영영 일치하지 않았고, 자리표시자는 빈 요소로 남아 **지도가 통째로
+    //   사라졌다.** 라이브 경로 지도는 푸시로 그려서 이 코드를 안 타 드러나지 않았고,
+    //   복원된 대화에서만 증상이 보였다.
+    //   이제 문자열 수술 대신 DOM 을 다룬다(materializeMaps) — 대소문자와 무관하다.
     var processed = text.replace(MAP_PATTERN, function (match, lat, lng, zoom, title) {
-        var mapId = 'map_' + (++state.mapCounter);
-        mapPlaceholders[mapId] = {
-            lat: parseFloat(lat),
-            lng: parseFloat(lng),
-            zoom: parseInt(zoom, 10),
-            title: title.trim()
-        };
-        return '<MAP_PLACEHOLDER id="' + mapId + '">';
+        return '<mivis-map data-kind="point"'
+            + ' data-lat="' + escapeHtml(lat) + '"'
+            + ' data-lng="' + escapeHtml(lng) + '"'
+            + ' data-zoom="' + escapeHtml(zoom) + '"'
+            + ' data-title="' + escapeHtml(title.trim()) + '"></mivis-map>';
+    });
+
+    processed = processed.replace(ROUTE_PATTERN, function (match, routeId) {
+        return '<mivis-map data-kind="route"'
+            + ' data-route-id="' + escapeHtml(routeId) + '"></mivis-map>';
     });
 
     // Markdown → HTML
@@ -238,26 +224,8 @@ function formatMessage(text) {
         html = processed.replace(/\n/g, '<br>');
     }
 
-    // XSS 방지 (MAP_PLACEHOLDER 태그 보존)
-    var safe = DOMPurify.sanitize(html, {
-        ADD_TAGS: ['MAP_PLACEHOLDER'],
-        ADD_ATTR: ['id']
-    });
-
-    // MAP_PLACEHOLDER를 실제 지도 div로 변환
-    Object.keys(mapPlaceholders).forEach(function (mapId) {
-        var info = mapPlaceholders[mapId];
-        var mapHtml =
-            '<div class="map-title">' + escapeHtml(info.title) + '</div>' +
-            '<div class="map-embed" id="' + mapId + '" ' +
-            'data-lat="' + info.lat + '" ' +
-            'data-lng="' + info.lng + '" ' +
-            'data-zoom="' + info.zoom + '" ' +
-            'data-title="' + escapeHtml(info.title) + '">' +
-            '<div class="map-loading">지도를 불러오는 중...</div>' +
-            '</div>';
-        safe = safe.replace('<MAP_PLACEHOLDER id="' + mapId + '">', mapHtml);
-    });
+    // XSS 방지 (자리표시 요소는 보존 — data-* 는 DOMPurify 가 기본 허용)
+    var safe = DOMPurify.sanitize(html, { ADD_TAGS: ['mivis-map'] });
 
     // 수식 자리표시자를 KaTeX HTML 로 복원 (정화 후 — KaTeX 출력은 신뢰)
     mathStore.forEach(function (m) {
@@ -265,6 +233,61 @@ function formatMessage(text) {
     });
 
     return safe;
+}
+
+// 자리표시 요소(<mivis-map>)를 실제 지도 DOM 으로 바꾼다.
+// formatMessage 결과가 화면에 꽂힌 **뒤**에 부른다(initMapsInElement 진입점).
+function materializeMaps(el) {
+    if (!el) return;
+    el.querySelectorAll('mivis-map').forEach(function (ph) {
+        var d = ph.dataset;
+        // 같은 경로가 한 답변에 두 번 나와도 각각 별개 id 를 준다 — 같은 id 면
+        // getElementById 가 첫 번째만 찾아 두 번째 지도가 영영 로딩 상태로 남는다.
+        var mapId = (d.kind === 'route' ? 'route_' : 'map_') + (++state.mapCounter);
+
+        var frag = document.createDocumentFragment();
+
+        var title = document.createElement('div');
+        title.className = 'map-title';
+        title.textContent = (d.kind === 'route') ? '경로' : (d.title || '');
+        frag.appendChild(title);
+
+        var box = document.createElement('div');
+        box.id = mapId;
+        var loading = document.createElement('div');
+        loading.className = 'map-loading';
+
+        if (d.kind === 'route') {
+            box.className = 'map-embed route-embed';
+            box.dataset.routeId = d.routeId || '';
+            loading.textContent = '경로를 불러오는 중...';
+            box.appendChild(loading);
+            frag.appendChild(box);
+
+            var sum = document.createElement('div');
+            sum.className = 'route-summary';
+            sum.id = mapId + '_sum';
+            sum.hidden = true;
+            frag.appendChild(sum);
+        } else {
+            box.className = 'map-embed';
+            box.dataset.lat = d.lat;
+            box.dataset.lng = d.lng;
+            box.dataset.zoom = d.zoom;
+            box.dataset.title = d.title || '';
+            loading.textContent = '지도를 불러오는 중...';
+            box.appendChild(loading);
+            frag.appendChild(box);
+        }
+
+        // 마커가 홀로 있는 줄이면 marked 가 <p> 로 감싼다. 그 <p> 안에 지도 div 를
+        // 넣으면 문단 여백이 지도를 감싸 어색해진다 — 자리표시자가 <p> 의 유일한
+        // 내용이면 <p> 째로 바꾼다.
+        var target = ph;
+        var p = ph.parentNode;
+        if (p && p.tagName === 'P' && p.childNodes.length === 1) target = p;
+        target.parentNode.replaceChild(frag, target);
+    });
 }
 
 function escapeHtml(text) {
@@ -277,8 +300,14 @@ function escapeHtml(text) {
 
 // ─── 지도 초기화 ────────────────────────────────────────────────────────────
 function initMapsInElement(el) {
-    var mapDivs = el.querySelectorAll('.map-embed');
-    mapDivs.forEach(function (div) {
+    if (!el) return;
+    // 자리표시 요소를 먼저 실제 지도 DOM 으로 바꾼다(마크다운 렌더 직후 상태).
+    materializeMaps(el);
+
+    // ⚠ .route-embed 는 .map-embed 클래스를 함께 달고 있다(같은 상자 스타일을 쓰므로).
+    //    :not() 로 빼지 않으면 경로 지도가 단일 마커 경로를 타서 data-lat 이 NaN 인
+    //    지도를 그리려다 조용히 깨진다.
+    el.querySelectorAll('.map-embed:not(.route-embed)').forEach(function (div) {
         var mapId = div.id;
         var info = {
             lat: parseFloat(div.dataset.lat),
@@ -286,35 +315,132 @@ function initMapsInElement(el) {
             zoom: parseInt(div.dataset.zoom, 10),
             title: div.dataset.title
         };
-        if (state.naverClientId) {
-            if (state.naverMapsReady) {
-                initNaverMap(mapId, info);
-            } else {
-                state.pendingMaps[mapId] = info;
-            }
-        } else {
-            initLeafletMap(mapId, info);
-        }
+        initLeafletMap(mapId, info);
+    });
+
+    el.querySelectorAll('.route-embed').forEach(function (div) {
+        if (div.dataset.routeLoaded === '1') return;   // 재렌더 시 중복 호출 방지
+        div.dataset.routeLoaded = '1';
+        loadRouteMap(div.id, div.dataset.routeId);
     });
 }
 
-function initNaverMap(mapId, info) {
+// ─── 경로 지도 ──────────────────────────────────────────────────────────────
+// [[ROUTE:id]] → 백엔드에서 좌표를 받아 출발/도착 마커 + 폴리라인을 그린다.
+function loadRouteMap(mapId, routeId) {
+    var container = document.getElementById(mapId);
+    if (!container || !routeId) return;
+
+    // pywebview 는 api 객체를 메서드보다 먼저 노출한다 — 객체 유무가 아니라
+    // **메서드가 함수인지** 를 봐야 한다(풀스크린에서 빈 화면 나던 것과 같은 함정).
+    var api = window.pywebview && window.pywebview.api;
+    if (!api || typeof api.route_geometry !== 'function') {
+        routeFailed(mapId, '경로 정보를 사용할 수 없습니다.');
+        return;
+    }
+
+    api.route_geometry(routeId).then(function (res) {
+        if (!res || !res.ok || !res.route) {
+            routeFailed(mapId, (res && res.reason) || '경로를 찾을 수 없습니다.');
+            return;
+        }
+        // 복원된 대화도 라이브와 **같은 카드**로 그린다 — 자리표시자를 카드로 통째 교체.
+        // (예전엔 여기서 지도만 그려서, 재시작 전후로 생김새가 달랐다.)
+        var slot = document.getElementById(mapId);
+        if (!slot) return;
+        var card = buildRouteCard(res.route);
+        var anchor = slot.previousElementSibling;      // materializeMaps 가 만든 '경로' 제목
+        var summary = document.getElementById(mapId + '_sum');
+        slot.parentNode.replaceChild(card, slot);
+        if (anchor && anchor.classList.contains('map-title')) anchor.remove();
+        if (summary) summary.remove();
+    }).catch(function () {
+        routeFailed(mapId, '경로를 불러오지 못했습니다.');
+    });
+}
+
+function routeFailed(mapId, message) {
+    var container = document.getElementById(mapId);
+    if (container) {
+        container.innerHTML = '<div class="map-loading">' + escapeHtml(message) + '</div>';
+    }
+}
+
+// 경로 요약 줄(교통편·소요·출발/도착·환승·요금). 지도만으로는 숫자가 안 보인다.
+function renderRouteSummary(mapId, route) {
+    var box = document.getElementById(mapId + '_sum');
+    if (!box) return;
+
+    var modeLabel = { driving: '🚗 자동차', transit: '🚇 대중교통', walk: '🚶 도보' }[route.mode] || route.mode;
+    var bits = [modeLabel];
+    if (route.duration_minutes) bits.push(route.duration_minutes + '분');
+    if (route.distance_km) bits.push(route.distance_km + 'km');
+    if (route.departure_time) bits.push('출발 ' + route.departure_time);
+    if (route.arrival_time) bits.push('도착 ' + route.arrival_time);
+    if (route.transfer_count !== null && route.transfer_count !== undefined) {
+        bits.push('환승 ' + route.transfer_count + '회');
+    }
+    if (route.fare) bits.push(route.fare.toLocaleString() + '원');
+
+    box.textContent = '';
+    var text = document.createElement('span');
+    text.textContent = bits.join(' · ');
+    box.appendChild(text);
+
+    // '지도에서 보기' — 실제 카카오맵 길찾기 화면을 에이전트 브라우저 페인에 띄운다.
+    // 검색창에 타이핑하거나 버튼을 누를 필요가 없다: 출발지·목적지가 URL 에 다 들어간다
+    // (대중교통은 카카오 응답이 landingURL 을 직접 준다). 그래서 이 기능은 브라우저를
+    // '조작' 하지 않으며, 에이전트 도구의 보기 전용 경계를 그대로 지킨다.
+    if (route.landing_url) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'route-open-map';
+        btn.textContent = '지도에서 보기';
+        btn.addEventListener('click', function () {
+            if (typeof window.openAgentWebPage === 'function') {
+                window.openAgentWebPage(route.landing_url);
+            }
+        });
+        box.appendChild(btn);
+    }
+
+    box.hidden = false;
+}
+
+function drawRouteMap(mapId, route) {
+    var coords = route.coords || [];
+    var o = route.origin, d = route.destination;
+
+    // 좌표열이 비어도(대중교통에서 정류장 목록이 안 오는 구간) 출발·도착 두 점은 있다.
+    // 그 둘만으로 직선을 긋는 건 거짓말이라 선은 생략하고 마커만 찍는다.
+    drawRouteLeaflet(mapId, coords, o, d);
+}
+
+function drawRouteLeaflet(mapId, coords, o, d) {
     var container = document.getElementById(mapId);
     if (!container) return;
     container.innerHTML = '';
     try {
-        var mapObj = new naver.maps.Map(container, {
-            center: new naver.maps.LatLng(info.lat, info.lng),
-            zoom: info.zoom,
-            mapTypeId: naver.maps.MapTypeId.NORMAL
-        });
-        new naver.maps.Marker({
-            position: new naver.maps.LatLng(info.lat, info.lng),
-            map: mapObj,
-            title: info.title
+        var map = L.map(container, { zoomControl: true }).setView([o.lat, o.lng], 13);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '© OpenStreetMap contributors'
+        }).addTo(map);
+
+        var pts = coords.map(function (c) { return [c[0], c[1]]; });
+        if (pts.length >= 2) {
+            L.polyline(pts, { color: '#4dd0c7', weight: 5, opacity: 0.9 }).addTo(map);
+        }
+
+        L.marker([o.lat, o.lng]).addTo(map).bindPopup('출발: ' + o.label);
+        L.marker([d.lat, d.lng]).addTo(map).bindPopup('도착: ' + d.label);
+
+        var all = pts.concat([[o.lat, o.lng], [d.lat, d.lng]]);
+        requestAnimationFrame(function () {
+            map.invalidateSize();
+            map.fitBounds(L.latLngBounds(all), { padding: [24, 24] });
         });
     } catch (e) {
-        initLeafletMap(mapId, info);
+        routeFailed(mapId, '지도를 불러올 수 없습니다.');
     }
 }
 
@@ -722,7 +848,338 @@ window.addUserMessage = function (htmlText, timestamp, cid) {
     area.appendChild(made.row);
     appendLog('user', htmlText);
     scrollToBottom();
+    // 새 질문이 시작되면 아직 못 붙인 지도는 버린다 — 직전 턴이 중간에 끊겼을 때
+    // 그 지도가 엉뚱한 답변에 딸려 붙는 것을 막는다.
+    state.pendingRouteMaps = [];
 };
+
+// ─── 경로 지도 푸시 (Python → JS) ────────────────────────────────────────────
+// 백엔드가 경로를 계산한 순간 좌표를 통째로 보내온다. 답변 본문에 [[ROUTE:id]] 토큰을
+// 끼워 넣고 다시 파싱하던 왕복을 없앤 것 — 그 방식은 LLM 이 토큰을 빼먹거나(캐릭터 말투)
+// 백엔드의 턴 상태가 어긋나면 조용히 지도가 사라졌다. 이제 텍스트와 무관하다.
+//
+// 도구 호출은 답변 스트리밍보다 **먼저** 끝나므로 버블이 아직 없다. 큐에 담아 두었다가
+// finishStreaming 에서 붙인다.
+window.routeMap = function (geo) {
+    if (!geo || !geo.origin || !geo.destination) return;
+    state.pendingRouteMaps.push(geo);
+    // 스트리밍이 이미 끝난 뒤 도착했으면(재조회 등) 지금 바로 붙인다.
+    var s = sess(activeCid());
+    if (!s.streamingId && s.activeBubble && s.activeBubble.body) {
+        flushRouteMaps(s.activeBubble.body);
+    }
+};
+
+// 큐에 쌓인 경로 지도를 주어진 컨테이너에 붙인다.
+function flushRouteMaps(parent) {
+    if (!parent || !state.pendingRouteMaps.length) return;
+    var queued = state.pendingRouteMaps;
+    state.pendingRouteMaps = [];
+    queued.forEach(function (geo) {
+        parent.appendChild(buildRouteCard(geo));
+    });
+    scrollToBottom();
+}
+
+// ─── 경로 카드 ──────────────────────────────────────────────────────────────
+// 숫자 한 줄로 흘려보내던 것을 카드로 세운다. 길찾기 답변은 '얼마나 · 언제 · 얼마' 를
+// 한눈에 비교하는 성격이라, 문장보다 표가 읽기 쉽다.
+function fmtDuration(min) {
+    min = Math.round(min || 0);
+    if (min < 60) return min + '분';
+    var h = Math.floor(min / 60), m = min % 60;
+    return m ? (h + '시간 ' + m + '분') : (h + '시간');
+}
+
+function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+}
+
+// ─── 단계 아이콘 ────────────────────────────────────────────────────────────
+// 단계마다 하는 일이 다른데 점이 전부 같으면 문구를 읽어야만 구분된다. 안내 문구가
+// 이미 서술적이라('좌회전' · '톨게이트 진입' · '고속도로 출구') 거기서 뽑는다.
+// 백엔드 계약을 늘리지 않는 대신, 못 알아본 문구는 기본 점으로 얌전히 떨어진다.
+//
+// ⚠ 순서가 규칙이다. '왼쪽에 고속도로 출구' 는 '고속도로'·'왼쪽' 둘 다 걸리므로
+//   더 구체적인 것(고속도로 출구)을 먼저 둔다. 위에서부터 처음 맞는 것이 이긴다.
+var STEP_ICONS = [
+    [/^출발/, '●', 'start'],
+    [/^목적지|^도착/, '⚑', 'goal'],
+    [/톨게이트|요금소|원톨링|하이패스/, '🎫', ''],
+    [/고속도로.*출구|고속도로.*나가/, '⤵', ''],
+    [/고속도로.*(진입|입구)/, '⤴', ''],
+    // ⚠ 고가도로를 지하차도·터널보다 먼저 본다. '수정터널 … 고가도로 진입' 처럼
+    //   **지명에 터널이 섞여** 실제 동작(고가도로)을 가로채는 경우가 있다.
+    //   반대(고가가 지명에 섞이는 경우)는 훨씬 드물다.
+    [/고가도로|고가차도/, '◡', ''],
+    [/지하차도|터널/, '◠', ''],
+    [/유턴|U턴/i, '↺', ''],
+    [/회전교차로|로터리/, '◌', ''],
+    [/좌회전/, '↰', ''],
+    [/우회전/, '↱', ''],
+    [/왼쪽|좌측/, '↖', ''],
+    [/오른쪽|우측/, '↗', ''],
+    [/직진|\d+시 방향/, '↑', ''],
+];
+
+// 대중교통 단계는 이미 문구 앞에 아이콘이 붙어 온다(🚇/🚌/🚶) — 그걸 떼어 아이콘으로 쓴다.
+var LEADING_ICON = /^([\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}])\s*/u;
+
+function stepIcon(text) {
+    var s = String(text || '');
+    var lead = s.match(LEADING_ICON);
+    if (lead) return { icon: lead[1], kind: '', text: s.replace(LEADING_ICON, '') };
+
+    for (var i = 0; i < STEP_ICONS.length; i++) {
+        if (STEP_ICONS[i][0].test(s)) {
+            return { icon: STEP_ICONS[i][1], kind: STEP_ICONS[i][2], text: s };
+        }
+    }
+    return { icon: '·', kind: 'plain', text: s };
+}
+
+// 교통 상황 요약: 가장 큰 비중을 한 단어로("원활"/"서행"/"정체").
+function trafficWord(traffic) {
+    if (!traffic) return null;
+    var best = null, bestPct = -1;
+    Object.keys(traffic).forEach(function (k) {
+        if (k !== '정보없음' && traffic[k] > bestPct) { best = k; bestPct = traffic[k]; }
+    });
+    return best ? ('교통 ' + best) : null;
+}
+
+// 구조화된 단계(kind)별 아이콘. 문구 매칭(stepIcon)보다 우선한다 — 백엔드가 이미
+// 무슨 동작인지 알고 보내 주므로 추측할 이유가 없다.
+var KIND_ICONS = {
+    start: '●', goal: '◎',
+    highway: '║', subway: '◉', bus: '▣', walk: '↧',
+};
+
+function fmtStepDistance(m) {
+    m = m || 0;
+    if (!m) return '';
+    return m >= 1000 ? (Math.round(m / 1000) + ' km') : (m + ' m');
+}
+
+// 목업 형태의 한 줄: [아이콘] 동작(굵게) 부연(흐리게) ............ 거리(오른쪽)
+function buildStepRow(r, hidden) {
+    var row = el('div', 'rc-step' + (hidden ? ' rc-step-more' : '')
+                        + (r.highlight ? ' rc-step-hl' : ''));
+
+    var icon = KIND_ICONS[r.kind];
+    if (!icon) icon = stepIcon(r.action || '').icon;   // 구형 경로 대비
+    var mark = el('span', 'rc-step-ic rc-ic-' + (r.kind || 'turn'), icon);
+    mark.setAttribute('aria-hidden', 'true');
+    row.appendChild(mark);
+
+    var body = el('div', 'rc-step-body');
+    body.appendChild(el('span', 'rc-step-act', r.action || ''));
+    if (r.detail) body.appendChild(el('span', 'rc-step-det', r.detail));
+    row.appendChild(body);
+
+    var dist = fmtStepDistance(r.distance_m);
+    if (dist) row.appendChild(el('span', 'rc-step-d', dist));
+    return row;
+}
+
+// 카드 아랫면 액션. 실패해도 카드는 살아 있어야 하므로 각 버튼이 스스로 상태를 말한다.
+function buildRouteActions(geo) {
+    var bar = el('div', 'rc-actions');
+
+    function act(label, handler) {
+        var b = el('button', 'rc-act', label);
+        b.type = 'button';
+        b.addEventListener('click', function () {
+            b.disabled = true;
+            Promise.resolve()
+                .then(handler)
+                .then(function (msg) {
+                    if (msg) { b.textContent = msg; }
+                    setTimeout(function () { b.textContent = label; b.disabled = false; }, 2200);
+                })
+                .catch(function () {
+                    b.textContent = '실패';
+                    setTimeout(function () { b.textContent = label; b.disabled = false; }, 2200);
+                });
+        });
+        bar.appendChild(b);
+        return b;
+    }
+
+    if (geo.landing_url) {
+        act('📍 지도 앱에서 열기', function () {
+            if (typeof window.openAgentWebPage !== 'function') throw new Error('no browser');
+            window.openAgentWebPage(geo.landing_url);
+        });
+    }
+
+    act('🏠 출발지를 집으로 고정', function () {
+        var api = window.pywebview && window.pywebview.api;
+        if (!api || typeof api.set_home_location !== 'function') throw new Error('no api');
+        return api.set_home_location(geo.origin.label).then(function (r) {
+            if (!r || !r.ok) throw new Error((r && r.reason) || 'fail');
+            return '고정됨 ✓';
+        });
+    });
+
+    act('🔖 기억에 저장', function () {
+        var api = window.pywebview && window.pywebview.api;
+        if (!api || typeof api.remember_route !== 'function') throw new Error('no api');
+        return api.remember_route(geo.route_id).then(function (r) {
+            if (!r || !r.ok) throw new Error((r && r.reason) || 'fail');
+            return '저장됨 ✓';
+        });
+    });
+
+    act('🔗 공유', function () {
+        var lines = [
+            geo.origin.label + ' → ' + geo.destination.label,
+            (geo.mode_label || '') + ' · ' + fmtDuration(geo.duration_minutes)
+                + ' · ' + geo.distance_km + 'km'
+                + (geo.fare ? ' · ' + geo.fare.toLocaleString() + '원' : ''),
+        ];
+        if (geo.landing_url) lines.push(geo.landing_url);
+        return navigator.clipboard.writeText(lines.join('\n')).then(function () {
+            return '복사됨 ✓';
+        });
+    });
+
+    return bar;
+}
+
+function buildRouteCard(geo) {
+    var card = el('div', 'route-card');
+    var mapId = 'route_' + (++state.mapCounter);
+
+    // ── 머리: 교통편 배지 + 출발/도착 ──
+    var head = el('div', 'rc-head');
+    head.appendChild(el('span', 'rc-mode', geo.mode_label || '경로'));
+    if (geo.mode === 'driving' && geo.traffic) {
+        head.appendChild(el('span', 'rc-live', '실시간 교통 반영'));
+    }
+    card.appendChild(head);
+
+    var ends = el('div', 'rc-ends');
+    ends.appendChild(el('span', 'rc-dot rc-dot-a'));
+    ends.appendChild(el('span', 'rc-end', geo.origin.label));
+    ends.appendChild(el('span', 'rc-arrow', '→'));
+    ends.appendChild(el('span', 'rc-dot rc-dot-b'));
+    ends.appendChild(el('span', 'rc-end rc-end-to', geo.destination.label));
+    card.appendChild(ends);
+
+    // ── 큰 숫자 줄 ──
+    var stats = el('div', 'rc-stats');
+    function stat(value, label) {
+        var s = el('div', 'rc-stat');
+        s.appendChild(el('div', 'rc-stat-v', value));
+        s.appendChild(el('div', 'rc-stat-l', label));
+        stats.appendChild(s);
+    }
+    stat(fmtDuration(geo.duration_minutes), '예상 소요');
+    stat(geo.distance_km + 'km', '총 거리');
+    if (geo.arrival_time) stat(geo.arrival_time, '도착 예정');
+    if (geo.fare) {
+        stat(geo.fare.toLocaleString() + '원',
+             geo.mode === 'driving' ? '통행료' : '요금');
+    }
+    if (geo.mode !== 'driving' && geo.transfer_count != null) {
+        stat(geo.transfer_count + '회', '환승');
+    }
+    card.appendChild(stats);
+
+    // ── 칩(교통 상황 / 톨게이트 / 주요 도로) ──
+    var chips = el('div', 'rc-chips');
+    var tw = trafficWord(geo.traffic);
+    if (tw) chips.appendChild(el('span', 'rc-chip rc-chip-ok', tw));
+    if (geo.toll_gates) chips.appendChild(el('span', 'rc-chip', '톨게이트 ' + geo.toll_gates));
+    (geo.main_roads || []).slice(0, 2).forEach(function (r) {
+        chips.appendChild(el('span', 'rc-chip', r[0] + ' 경유'));
+    });
+    if (geo.buffer_minutes) {
+        chips.appendChild(el('span', 'rc-chip', '여유 ' + geo.buffer_minutes + '분 포함'));
+    }
+    if (chips.children.length) card.appendChild(chips);
+
+    // ── 대안 경로 탭 ──
+    var options = [{
+        key: 'recommend', label: '추천',
+        duration_seconds: (geo.duration_minutes || 0) * 60,
+        distance_meters: Math.round((geo.distance_km || 0) * 1000),
+        toll: geo.fare || 0, coords: geo.coords,
+    }].concat(geo.alternatives || []);
+
+    if (options.length > 1) {
+        var tabs = el('div', 'rc-tabs');
+        options.forEach(function (opt, i) {
+            var t = el('button', 'rc-tab' + (i === 0 ? ' on' : ''));
+            t.type = 'button';
+            t.appendChild(el('span', 'rc-tab-l', opt.label));
+            t.appendChild(el('span', 'rc-tab-v',
+                fmtDuration(opt.duration_seconds / 60) + ' · '
+                + (opt.distance_meters / 1000).toFixed(0) + 'km'));
+            t.addEventListener('click', function () {
+                tabs.querySelectorAll('.rc-tab').forEach(function (x) { x.classList.remove('on'); });
+                t.classList.add('on');
+                // 지도만 갈아 끼운다 — 숫자까지 바꾸면 '추천 기준' 답변 문장과 어긋난다.
+                drawRouteMap(mapId, {
+                    coords: opt.coords, origin: geo.origin, destination: geo.destination,
+                });
+            });
+            tabs.appendChild(t);
+        });
+        card.appendChild(tabs);
+    }
+
+    // ── 지도 ──
+    var box = el('div', 'map-embed route-embed');
+    box.id = mapId;
+    box.dataset.routeLoaded = '1';   // initMapsInElement 가 다시 가져오지 않도록
+    box.appendChild(el('div', 'map-loading', '경로를 불러오는 중...'));
+    card.appendChild(box);
+
+    // ── 단계 목록(앞 6줄 + 전체 보기) ──
+    var rows = geo.steps_detail || [];
+    if (!rows.length) {
+        // 구형 경로(네이버 클라이언트 등): 문자열 steps 를 최소 형태로 감싼다.
+        rows = (geo.steps || []).map(function (s) {
+            var ic = stepIcon(s);
+            return { kind: ic.kind || 'turn', action: ic.text, detail: '', distance_m: 0 };
+        });
+    }
+    if (rows.length) {
+        var list = el('div', 'rc-steps');
+        rows.forEach(function (r, i) {
+            list.appendChild(buildStepRow(r, i >= 6));
+        });
+        card.appendChild(list);
+
+        if (rows.length > 6) {
+            var more = el('button', 'rc-more', '전체 ' + rows.length + '단계 보기');
+            more.type = 'button';
+            more.addEventListener('click', function () {
+                var open = list.classList.toggle('all');
+                more.textContent = open ? '접기' : ('전체 ' + rows.length + '단계 보기');
+            });
+            card.appendChild(more);
+        }
+    }
+
+    // ── 액션 ──
+    card.appendChild(buildRouteActions(geo));
+
+    // ── 정확도 안내 ──
+    if (geo.origin_estimated) {
+        card.appendChild(el('div', 'rc-note',
+            '현재 위치는 IP 기반 추정이라 오차가 있을 수 있어요. 출발지를 고정하면 더 정확해집니다.'));
+    }
+
+    // 지도는 카드가 DOM 에 붙은 뒤 그린다(fitBounds 가 크기를 필요로 한다).
+    requestAnimationFrame(function () { drawRouteMap(mapId, geo); });
+    return card;
+}
 
 // 복원용 사용자 버블: addUserMessage 와 동일하되 '.history'(흐리게) + 복원 시각.
 window.addUserMessageInstant = function (htmlText, timestamp, cid) {
@@ -836,6 +1293,8 @@ window.finishStreaming = function (messageId, cid) {
         b.setFull(ex.text);   // 마크다운 원문(태그 제거)
         b.finish();           // 전체 즉시 표시 + 마크다운 렌더
         appendLog('mivis', ex.text);   // 로그엔 전문 기록
+        // 이번 턴에 계산된 경로가 있으면 답변 아래에 지도를 붙인다.
+        flushRouteMaps(b.body);
     }
     if (ex.emotion) setEmotion(ex.emotion);
     s.streamingId = null;

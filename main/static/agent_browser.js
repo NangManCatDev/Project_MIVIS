@@ -177,6 +177,8 @@
         d.className = 'agent-step';
         d.textContent = icon + '  ' + text;
         ws.log.appendChild(d);
+        // 접힌 상태에서도 최근 활동은 머리글에 남긴다(접었다고 깜깜해지면 안 된다).
+        if (ws.lastEl) ws.lastEl.textContent = icon + ' ' + text;
         scrollLog();
     }
 
@@ -212,14 +214,38 @@
         wv.setAttribute('webpreferences', 'autoplayPolicy=no-user-gesture-required');  // 유튜브 자동재생
         wv.setAttribute('src', initialUrl || 'about:blank');    // 초기 src 로 로드
 
-        // ── 하단: 활동 패널 ──
+        // ── 하단: 활동 패널 (접기/펼치기) ──
+        // 지도처럼 넓은 페이지를 볼 때 이 패널이 화면을 크게 잡아먹는다. 머리글을
+        // 누르면 접히고, 접힌 동안에도 최근 한 줄은 남겨 무슨 일이 있었는지 보이게 한다.
         var act = document.createElement('div');
         act.className = 'agent-activity';
-        var head = document.createElement('div');
+
+        var head = document.createElement('button');
+        head.type = 'button';
         head.className = 'agent-act-head';
-        head.textContent = 'AGENT ACTIVITY';
+        head.setAttribute('aria-expanded', 'true');
+
+        var caret = document.createElement('span');
+        caret.className = 'agent-act-caret';
+        caret.textContent = '▾';
+        var title = document.createElement('span');
+        title.textContent = 'AGENT ACTIVITY';
+        var last = document.createElement('span');       // 접혔을 때 보이는 최근 한 줄
+        last.className = 'agent-act-last';
+        head.appendChild(caret);
+        head.appendChild(title);
+        head.appendChild(last);
+
         var log = document.createElement('div');
         log.className = 'agent-act-log';
+
+        head.addEventListener('click', function () {
+            var folded = act.classList.toggle('folded');
+            head.setAttribute('aria-expanded', folded ? 'false' : 'true');
+            caret.textContent = folded ? '▸' : '▾';
+            if (!folded) scrollLog();
+        });
+
         act.appendChild(head);
         act.appendChild(log);
 
@@ -242,7 +268,7 @@
         stab.appendChild(close);
         document.getElementById('shell-tabs').appendChild(stab);
 
-        ws = { pid: pid, wv: wv, addr: addr, lbl: lbl, log: log,
+        ws = { pid: pid, wv: wv, addr: addr, lbl: lbl, log: log, lastEl: last,
                ready: false, taskActive: false, writeBody: null };
 
         stab.addEventListener('click', function (ev) {

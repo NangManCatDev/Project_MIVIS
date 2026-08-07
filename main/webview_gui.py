@@ -788,9 +788,46 @@ class JsApi:
             logger.error("second_device_command 오류: %s", e)
             return {"ok": False, "reason": str(e)}
 
-    def get_map_client_id(self) -> str:
-        naver_cfg = self._gui.config.get("naver", {})
-        return naver_cfg.get("client_id", "")
+    def set_home_location(self, address: str) -> dict:
+        """경로 카드의 '출발지를 집으로 고정'. config.location.home_location 갱신."""
+        cb = self._gui.callbacks.get("set_home_location")
+        if not cb:
+            return {"ok": False, "reason": "설정을 바꿀 수 없습니다"}
+        try:
+            return cb(address) or {"ok": False, "reason": "저장하지 못했습니다"}
+        except Exception as e:
+            logger.error("set_home_location 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def remember_route(self, route_id: str) -> dict:
+        """경로 카드의 '기억에 저장'. 경로 요약을 이 대화의 Belief 로 남긴다."""
+        cb = self._gui.callbacks.get("remember_route")
+        if not cb:
+            return {"ok": False, "reason": "기억에 저장할 수 없습니다"}
+        try:
+            return cb(route_id) or {"ok": False, "reason": "저장하지 못했습니다"}
+        except Exception as e:
+            logger.error("remember_route 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def route_geometry(self, route_id: str) -> dict:
+        """[[ROUTE:id]] 마커의 좌표열 (출발/도착 마커 + 폴리라인).
+
+        답변 본문에는 짧은 id 만 싣고 좌표는 여기서 받아 간다 — 자동차 경로 하나가
+        좌표 900쌍이라 LLM 답변에 실을 수 없다(토큰도, 정확도도).
+        경로는 최근 20건만 보관하므로 오래된 말풍선은 ok=False 가 될 수 있다.
+        """
+        cb = self._gui.callbacks.get("route_geometry")
+        if not cb:
+            return {"ok": False, "reason": "경로 정보를 사용할 수 없습니다"}
+        try:
+            data = cb(route_id)
+            if not data:
+                return {"ok": False, "reason": "경로를 찾을 수 없습니다"}
+            return {"ok": True, "route": data}
+        except Exception as e:
+            logger.error("route_geometry 오류: %s", e)
+            return {"ok": False, "reason": str(e)}
 
     # ─── 파일 탐색기 / 편집기 (하단 FILESYSTEM 패널) ──────────────────────────
     # 로컬 데스크톱 앱(사용자 본인 PC)에서 본인 파일을 보고 편집/저장하는 기능.

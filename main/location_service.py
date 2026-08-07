@@ -188,12 +188,12 @@ class LocationService:
 
         return None
     
-    def get_current_location(self, naver_client=None) -> Tuple[Optional[LocationDTO], ConfidenceLevel, str]:
+    def get_current_location(self, geocoder=None) -> Tuple[Optional[LocationDTO], ConfidenceLevel, str]:
         """
         현재 위치 가져오기
         
         Args:
-            naver_client: 네이버 API 클라이언트 (좌표 변환용, 선택적)
+            geocoder: address_to_coords 를 가진 클라이언트 (좌표 변환용, 선택적)
             
         Returns:
             (LocationDTO, accuracy_level, address) 튜플
@@ -222,8 +222,8 @@ class LocationService:
         
         # 기본 위치는 좌표가 없으므로 geocoding 필요
         if location and (location.lat == 0.0 and location.lng == 0.0):
-            if naver_client:
-                geocoded = naver_client.address_to_coords(location.address)
+            if geocoder:
+                geocoded = geocoder.address_to_coords(location.address)
                 if geocoded:
                     location = geocoded
                     location.source = LocationSource.DEFAULT

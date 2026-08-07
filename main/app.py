@@ -100,13 +100,11 @@ except ImportError:
 
 # 교통 정보 서비스 모듈
 try:
-    from .naver_api_client import NaverAPIClient
     from .location_service import LocationService
     from .transport_service import TransportService
     TRANSPORT_AVAILABLE = True
 except ImportError:
     TRANSPORT_AVAILABLE = False
-    NaverAPIClient = None
     LocationService = None
     TransportService = None
 
@@ -299,7 +297,9 @@ class MivisApp:
                 "language": "ko-KR"
             },
             "tts": {
-                "type": "pyttsx3",
+                # 유일한 엔진. 팩이 없으면 음성만 나가지 않고 화면은 정상 동작한다
+                # (예전엔 pyttsx3 로 떨어졌는데, 기계음이 캐릭터 목소리를 덮어썼다).
+                "type": "gpt-sovits",
                 "model_path": "TTS_Models/frieren",
                 "api_url": "http://localhost:9880/tts",
                 "enabled": True,
@@ -350,14 +350,17 @@ class MivisApp:
                     "cleanup_interval_seconds": 60
                 }
             },
-            "naver": {
-                "client_id": "",
-                "client_secret": "",
+            # 길찾기 전반(장소 검색·자동차·도보·대중교통)이 카카오 REST 키 하나로 돈다.
+            # 네이버·ODsay 는 2026-08-07 제거 — 네이버는 대중교통·도보가 아예 없고,
+            # ODsay 는 6개월 무료 뒤 유료라 카카오 하나면 충분했다.
+            "kakao": {
+                "rest_api_key": "",
                 "enabled": False,
                 "timeout_sec": 10,
                 "retry": 3,
-                "cache_ttl_sec": 300,
-                "route_time_bucket_minutes": 5
+                # 카카오 대중교통 응답에는 출발지→첫 승차지점, 하차→목적지 도보가 없다.
+                # 켜면 도보 API 를 따로 불러 채운다(경로 1건당 호출 3회).
+                "include_access_walk": True
             },
             "location": {
                 "enabled": True,
@@ -390,11 +393,6 @@ class MivisApp:
                     "cache_ttl_high_accuracy_sec": 300,
                     "cache_ttl_low_accuracy_sec": 60
                 }
-            },
-            "naver_search": {
-                "client_id": "",
-                "client_secret": "",
-                "enabled": True
             },
             "agent_fs": {
                 # AI 가 읽도록 허용된 폴더 화이트리스트(절대경로 배열). 기본 작업폴더
@@ -506,6 +504,11 @@ class MivisApp:
             # 아바타가 바뀌면 JsApi 가 이걸 불러 화면 전체(버블·프로필 카드)를 갱신시킨다.
             self.gui.register_callback("push_user_profile", self._push_user_to_gui)
             self.gui.register_callback("weather", self._weather)
+            # 말풍선 안 경로 지도 — [[ROUTE:id]] 가 좌표를 이걸로 받아 간다.
+            self.gui.register_callback("route_geometry", self._route_geometry)
+            # 경로 카드 액션(집으로 고정 / 기억에 저장)
+            self.gui.register_callback("set_home_location", self._set_home_location)
+            self.gui.register_callback("remember_route", self._remember_route)
             self.gui.register_callback("google_status", self._google_status)
             self.gui.register_callback("google_connect", self._google_connect)
             self.gui.register_callback("google_signout", self._google_signout)
@@ -557,7 +560,7 @@ class MivisApp:
             # 죽어 무음이 됐다. STT 와 TTS 는 서로 독립적으로 켜고 꺼야 한다.
             if self.config.get("tts", {}).get("enabled", True):
                 tts_config = self.config.get("tts", {})
-                tts_type = tts_config.get("type", "pyttsx3")
+                tts_type = tts_config.get("type", "gpt-sovits")
                 model_path = tts_config.get("model_path")
                 api_url = tts_config.get("api_url")
 
@@ -568,8 +571,12 @@ class MivisApp:
                     gpt_file=tts_config.get("gpt_file"),
                     sovits_file=tts_config.get("sovits_file"),
                     ref_audio_dir=self._character_ref_audio_dir(),
+                    use_api_server=tts_config.get("use_api_server", False),
                 )
                 self.voice_synthesis.set_level_callback(self._tts_level_event)
+                # 음성이 불가능해지면 화면에 한 번 알린다
+                # (무음의 이유가 안 보이면 고장으로 오해한다).
+                self.voice_synthesis.set_silent_callback(self._on_tts_silent)
                 # TTS(특히 GPT-SoVITS) 모델 로딩이 ~10-15초 소요 → 백그라운드로 이동.
                 # 첫 speak() 호출 시 VoiceSynthesis 내부 이벤트로 완료 대기.
                 def _bg_init_tts() -> None:
@@ -1060,39 +1067,17 @@ class MivisApp:
     
     def _initialize_transport(self):
         """교통 정보 서비스 초기화"""
-        transport_config = self.config.get("naver", {})
-        search_config = self.config.get("naver_search", {})
         location_config = self.config.get("location", {})
-        
-        if not transport_config.get("enabled", False):
-            self.logger.debug("교통 정보 서비스가 비활성화되어 있습니다.")
+        kakao_config = self.config.get("kakao", {})
+
+        if not (kakao_config.get("enabled", False) and kakao_config.get("rest_api_key")):
+            self.logger.debug("교통 정보 서비스: 카카오 REST 키가 없어 비활성화합니다.")
             return
-        
-        client_id = transport_config.get("client_id", "")
-        client_secret = transport_config.get("client_secret", "")
-        
-        if not client_id or not client_secret:
-            self.logger.warning("네이버 Maps API 키가 설정되지 않았습니다.")
-            return
-        
-        # 검색 API 키 (선택적)
-        search_client_id = search_config.get("client_id", "") if search_config.get("enabled", True) else None
-        search_client_secret = search_config.get("client_secret", "") if search_config.get("enabled", True) else None
-        
+
         try:
-            # 네이버 API 클라이언트 초기화
-            naver_client = NaverAPIClient(
-                client_id=client_id,
-                client_secret=client_secret,
-                search_client_id=search_client_id if search_client_id else None,
-                search_client_secret=search_client_secret if search_client_secret else None,
-                timeout_sec=transport_config.get("timeout_sec", 10),
-                retry=transport_config.get("retry", 3)
-            )
-            
             # 위치 서비스 초기화
             # location.enabled 를 존중한다 — 예전엔 이 키를 읽는 코드가 없어 스위치가
-            # 장식이었다(실제 온오프는 naver.enabled 가 좌우했다).
+            # 장식이었다(실제 온오프는 지도 API 스위치가 좌우했다).
             if not location_config.get("enabled", True):
                 # 교통 서비스도 함께 내린다 — 위치 없이는 '지금 여기 기준' 이 성립하지 않고,
                 # 재저장 경로(_on_settings_save)의 비활성화 처리와 동작이 같아야 한다.
@@ -1118,19 +1103,52 @@ class MivisApp:
             # 날씨 위젯(FR-WDG-01)도 이 좌표를 쓴다 — 지역 변수로 두면 접근할 수 없어 보관한다.
             self.location_service = location_service
 
+            # 카카오 REST 키 하나로 장소 검색·자동차·도보·대중교통이 모두 돈다.
+            map_client, transit_client = self._build_kakao_clients()
+            if map_client is None:
+                self.logger.warning("카카오 클라이언트를 만들지 못해 교통 서비스를 끕니다.")
+                self.transport_service = None
+                return
+
             # 교통 정보 서비스 초기화
             self.transport_service = TransportService(
-                naver_client=naver_client,
+                map_client=map_client,
                 location_service=location_service,
                 calendar_service=self.calendar_service,
-                config=self.config
+                config=self.config,
+                transit_client=transit_client
             )
-            
-            self.logger.info("교통 정보 서비스 초기화 완료")
+
+            self.logger.info("교통 정보 서비스 초기화 완료 (카카오)")
         except Exception as e:
             self.logger.error(f"교통 정보 서비스 초기화 오류: {e}")
             self.transport_service = None
-    
+
+    def _build_kakao_clients(self):
+        """(지도/자동차/도보, 대중교통) 클라이언트 쌍. 실패하면 (None, None).
+
+        길찾기 공급자가 카카오 하나뿐이라 두 클라이언트는 같이 살고 같이 죽는다.
+        (2026-08-07 네이버·ODsay 제거 — 네이버는 대중교통·도보가 아예 없었고
+         ODsay 는 6개월 무료 뒤 유료였다. 카카오는 기간 제한 없이 넷 다 된다.)
+        """
+        cfg = self.config.get("kakao", {})
+        key = cfg.get("rest_api_key", "")
+        if not (cfg.get("enabled", False) and key):
+            return None, None
+        try:
+            from .kakao_map_client import KakaoMapClient
+            from .kakao_transit_client import KakaoTransitClient
+            timeout = cfg.get("timeout_sec", 10)
+            retry = cfg.get("retry", 3)
+            return (
+                KakaoMapClient(rest_api_key=key, timeout_sec=timeout, retry=retry),
+                KakaoTransitClient(rest_api_key=key, timeout_sec=timeout, retry=retry,
+                                   include_access_walk=cfg.get("include_access_walk", True)),
+            )
+        except Exception as e:
+            self.logger.error("카카오 클라이언트 초기화 오류: %s", e)
+            return None, None
+
     def _register_transport_functions(self):
         """교통 정보 조회 함수를 LLM에 등록"""
         if not self.transport_service or not self.llm_client:
@@ -1138,6 +1156,7 @@ class MivisApp:
         
         def get_route_info(
             destination: Optional[str] = None,
+            origin: Optional[str] = None,
             arrival_time: Optional[str] = None,
             departure_time: Optional[str] = None,
             mode: str = "auto",
@@ -1145,9 +1164,10 @@ class MivisApp:
             use_calendar: bool = True
         ) -> str:
             """경로 정보를 조회합니다.
-            
+
             Args:
                 destination: 목적지 (주소 또는 장소명)
+                origin: 출발지 (주소 또는 장소명). 생략하면 직전 일정 → 현재 위치 → 집/회사 순으로 추정
                 arrival_time: 도착 시간 (ISO 형식 또는 자연어, 예: "2024-01-01T15:00:00" 또는 "15시")
                 departure_time: 출발 시간 (ISO 형식 또는 자연어)
                 mode: 교통편 모드 ("auto", "driving", "transit", "walk")
@@ -1201,19 +1221,30 @@ class MivisApp:
                 # 경로 정보 조회
                 result = self.transport_service.get_route_info(
                     destination=destination,
+                    origin=origin,
                     arrival_time=parsed_arrival_time,
                     departure_time=parsed_departure_time,
                     mode=mode_enum,
                     buffer_minutes=buffer_minutes,
                     use_calendar=use_calendar
                 )
-                
+
                 if not result:
+                    # 도보는 '못 찾음' 이 아니라 '없는 기능' 이다. 뭉뚱그리면 LLM 이
+                    # 주소를 의심하며 되묻는다 — 사용자는 주소를 정확히 말했는데도.
+                    if mode == "walk":
+                        return ("도보 경로는 지원되지 않습니다(네이버 Directions 는 자동차 경로만 제공). "
+                                "대중교통 또는 자동차로 다시 안내하세요.")
                     return "경로 정보를 찾을 수 없습니다. 목적지를 확인해주세요."
-                
+
+                # 지도를 **여기서 바로** 화면에 밀어 넣는다. 답변 텍스트에 토큰을 심고
+                # 렌더러가 다시 파싱하는 왕복을 없앤 것 — 그 방식은 LLM 이 토큰을 빼먹거나
+                # 턴 상태가 어긋나면 지도가 조용히 사라졌다. 좌표는 텍스트를 거치지 않는다.
+                self._push_route_map(result.route_id)
+
                 # 자연어 포맷팅
                 return self.transport_service.format_route_info(result)
-                
+
             except Exception as e:
                 self.logger.error(f"경로 정보 조회 오류: {e}")
                 return f"경로 정보 조회 중 오류가 발생했습니다: {str(e)}"
@@ -1221,13 +1252,23 @@ class MivisApp:
         # 함수 등록
         self.llm_client.register_function(
             name="get_route_info",
-            description="사용자가 특정 장소로 가는 방법, 거리, 소요 시간을 물어볼 때 반드시 이 함수를 호출하세요. 예: '판교역까지 가고 싶', '인문사회 캠퍼스까지 거리', '강남역까지 얼마나 걸리지', '서울역 가는 방법' 등. 출발지, 목적지, 출발/도착 시간, 교통편 등을 고려하여 최적의 경로를 제공합니다.",
+            description=(
+                "사용자가 특정 장소로 가는 방법, 거리, 소요 시간, 몇 시에 출발해야 하는지를 물어볼 때 "
+                "반드시 이 함수를 호출하세요. 예: '판교역까지 가고 싶', '강남역까지 얼마나 걸리지', "
+                "'서울역 가는 방법', '이 일정에서 혜화역까지 몇 시에 출발해야 해?' 등. "
+                "**일정 장소에서 다른 곳으로 가는 경우 그 일정의 장소를 origin 에, 가려는 곳을 destination 에 넣으세요.** "
+                "결과에 포함된 [[ROUTE:...]] 토큰은 답변에 그대로 옮겨 적어야 지도가 표시됩니다."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
                     "destination": {
                         "type": "string",
-                        "description": "목적지 (주소 또는 장소명, 예: '강남역', '판교역', '인문사회과학캠퍼스', '서울시 강남구'). 사용자가 언급한 목적지를 그대로 사용하세요."
+                        "description": "목적지 — 사용자가 '가려는 곳' (주소 또는 장소명, 예: '혜화역', '강남역', '판교역'). 사용자가 언급한 목적지를 그대로 사용하세요."
+                    },
+                    "origin": {
+                        "type": "string",
+                        "description": "출발지 — 사용자가 '출발하는 곳' (주소 또는 장소명). 일정 장소에서 출발하는 질문이면 그 일정의 location 값을 넣으세요. 생략하면 직전 일정 → 현재 위치 → 집/회사 순으로 자동 추정합니다."
                     },
                     "arrival_time": {
                         "type": "string",
@@ -1495,6 +1536,10 @@ class MivisApp:
 
         streaming_started = [False]
 
+        # 이번 턴에 그린 지도들. 화면에는 푸시로 이미 나갔고, 이 목록은 **저장할 본문에**
+        # [[ROUTE:id]] 를 붙이는 데만 쓴다(재시작 후 복원용 열쇠).
+        self._turn_route_ids = []
+
         tts_cfg = self.config.get("tts", {})
         # 음성 에이전트: 화면엔 한국어 답변을 그대로 표시하고, 음성은 별도 에이전트가
         # 캐릭터 말투의 일본어 대사로 따로 생성해 발화한다(한국어는 발화하지 않음).
@@ -1560,6 +1605,9 @@ class MivisApp:
 
             display_text = (response or "").strip()
 
+            # (경로 지도는 여기서 다루지 않는다 — get_route_info 가 계산 즉시
+            #  _push_route_map 으로 렌더러에 직접 보낸다. 답변 텍스트와 무관하다.)
+
             # 스트리밍 완료 후 처리
             if response and self.gui:
                 if streaming_started[0]:
@@ -1568,8 +1616,15 @@ class MivisApp:
 
                 if display_text:
                     # 상태 추적기에 AI 메시지 추적(세션별)
+                    #
+                    # ⚠ **저장본에만** [[ROUTE:id]] 를 붙인다. 화면에는 이미 푸시로 지도가
+                    #   나갔으므로 여기서 본문에 넣으면 같은 지도가 두 번 그려진다.
+                    #   저장본에 넣는 이유는 재시작 후 복원 때 이 id 로 좌표를 되찾기
+                    #   위해서다 — 복원은 DB 의 본문을 그대로 재생하므로, 본문에 열쇠가
+                    #   없으면 지도가 영영 사라진다.
                     if self.state_tracker and cid:
-                        self.state_tracker.track_ai_message(cid, display_text)
+                        self.state_tracker.track_ai_message(
+                            cid, self._with_route_keys(display_text))
                     if cid:
                         self._trace(cid, "state_update_ai", "AI 메시지 상태 기록")
 
@@ -1924,6 +1979,163 @@ class MivisApp:
     # ─── 날씨 (§3.11 FR-WDG-01) ────────────────────────────────────────────
     # 좌표는 이미 있는 LocationService 에서 얻고, 값은 키가 필요 없는 Open-Meteo 에서
     # 받는다(15분 캐싱은 WeatherClient 안). 실패하면 사유를 그대로 올려 보낸다 — P-2.
+
+    # ─── 경로 카드 액션 ──────────────────────────────────────────────────────
+    @staticmethod
+    def _fmt_minutes(minutes) -> str:
+        """분 → '5시간 22분' / '47분'. 기억 문장에 쓴다."""
+        m = int(minutes or 0)
+        if m < 60:
+            return f"{m}분"
+        return f"{m // 60}시간 {m % 60}분" if m % 60 else f"{m // 60}시간"
+
+    def _set_home_location(self, address: str) -> dict:
+        """'출발지를 집으로 고정' — location.home_location 에 저장한다.
+
+        다음부터 출발지를 안 밝히면 IP 추정 대신 이 주소가 쓰인다
+        (LocationService 의 기본 위치 우선순위). 카드 하단의 정확도 안내와 짝이다.
+        """
+        addr = (address or "").strip()
+        if not addr:
+            return {"ok": False, "reason": "주소가 비었습니다"}
+        try:
+            self.config.setdefault("location", {})["home_location"] = addr
+            # 좌표 캐시는 지운다 — 주소가 바뀌었는데 옛 좌표가 남으면 조용히 어긋난다.
+            self.config["location"].pop("home_lat", None)
+            self.config["location"].pop("home_lng", None)
+            self._write_config()              # 원자적 쓰기(직접 open 금지 — 주석 참고)
+            self._initialize_transport()      # LocationService 를 새 주소로 다시 만든다
+            self.logger.info("집 주소 고정: %s", addr)
+            return {"ok": True}
+        except Exception as e:
+            self.logger.error("집 주소 고정 실패: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def _remember_route(self, route_id: str) -> dict:
+        """'기억에 저장' — 경로 요약을 이 대화의 Belief(사실)로 남긴다.
+
+        이 앱의 '기억' 패널은 session_state 의 beliefs:<cid> 를 읽어 그린다
+        (memory_graph._add_beliefs). 그래서 별도 저장소를 만들지 않고 거기 얹는다.
+        """
+        cid = self._active_cid
+        if not (self.state_tracker and cid):
+            return {"ok": False, "reason": "대화 세션이 없습니다"}
+
+        geo = self._route_geometry(route_id)
+        if not geo:
+            return {"ok": False, "reason": "경로를 찾을 수 없습니다"}
+
+        fact = "%s → %s: %s %s·%skm%s" % (
+            geo["origin"]["label"], geo["destination"]["label"],
+            geo.get("mode_label") or "", self._fmt_minutes(geo.get("duration_minutes")),
+            geo.get("distance_km"),
+            ("·%s원" % format(geo["fare"], ",")) if geo.get("fare") else "",
+        )
+        try:
+            prev = self.state_tracker.get_beliefs(cid) or {}
+            facts = self._norm_belief_facts(prev.get("facts"))
+            if any(f.get("text") == fact for f in facts):
+                return {"ok": True, "reason": "이미 저장돼 있습니다"}
+            facts.append({"text": fact, "kind": "long"})
+            self.state_tracker.set_beliefs(cid, {
+                "facts": facts,
+                "updated_at": datetime.now().isoformat(),
+                "turn": prev.get("turn"),
+            })
+            self._push_bdi_update(cid)
+            self.logger.info("경로를 기억에 저장: %s", fact)
+            return {"ok": True}
+        except Exception as e:
+            self.logger.error("경로 기억 저장 실패: %s", e)
+            return {"ok": False, "reason": str(e)}
+
+    def _on_tts_silent(self, reason: str):
+        """음성을 못 내게 됐을 때 화면에 한 번 알린다(VoiceSynthesis 콜백).
+
+        pyttsx3 폴백을 없앤 뒤로 실패는 곧 무음이다. 아무 말이 없으면 사용자는 앱이
+        고장 난 줄 안다 — 이유를 한 줄로 알려 준다. 반복 알림은 VoiceSynthesis 쪽에서
+        세션당 1회로 막는다(여기서 또 막지 않는다 — 억제 지점이 둘이면 헷갈린다).
+        """
+        try:
+            self.logger.warning("TTS 무음 알림: %s", reason)
+            if self.gui:
+                self.gui.add_mivis_message(
+                    f"🔇 음성을 재생할 수 없어 이번 세션은 무음으로 진행합니다. ({reason}) "
+                    "답변은 화면에 정상 표시됩니다."
+                )
+        except Exception as e:
+            self.logger.debug("무음 알림 표시 실패: %s", e)
+
+    # 본문에 심는 복원용 열쇠. chat.js 가 이 패턴을 지도로 바꾼다(글자로 노출되지 않음).
+    _ROUTE_KEY_RE = re.compile(r"\[\[ROUTE:[A-Za-z0-9_-]+\]\]")
+
+    def _with_route_keys(self, text: str) -> str:
+        """저장할 본문 끝에 이번 턴의 [[ROUTE:id]] 를 붙인다(없으면 그대로)."""
+        ids = getattr(self, "_turn_route_ids", None) or []
+        if not ids:
+            return text
+        keys = " ".join(f"[[ROUTE:{rid}]]" for rid in ids)
+        return f"{text}\n\n{keys}".strip()
+
+    @classmethod
+    def _strip_route_keys(cls, text: str) -> str:
+        """LLM 컨텍스트에 넣기 전 열쇠를 지운다.
+
+        안 지우면 모델이 이전 답변을 흉내 내며 없는 id 를 지어내고, 화면에는
+        '경로를 찾을 수 없습니다' 상자만 남는다.
+        """
+        return cls._ROUTE_KEY_RE.sub("", text or "").strip()
+
+    def _push_route_map(self, route_id: Optional[str]):
+        """계산된 경로의 좌표를 렌더러로 바로 밀어 넣는다(chat.js window.routeMap).
+
+        답변 텍스트에 [[ROUTE:id]] 를 심고 렌더러가 되받아 오던 왕복을 대신한다.
+        그 방식은 고리가 셋(LLM 이 토큰을 뱉고 → 턴 상태가 유지되고 → 렌더러가 파싱)이라
+        어느 하나만 어긋나도 지도가 조용히 사라졌다. 여기서는 좌표가 텍스트를 거치지 않아
+        LLM 의 말투와도, 턴 상태와도 무관하다.
+        """
+        if not route_id or not self.transport_service:
+            return
+        try:
+            geo = self.transport_service.get_route_geometry(route_id)
+            if not geo:
+                return
+
+            # 좌표를 DB 에 남긴다 — 메모리 고리는 최근 20건뿐이라 재시작하면 사라진다.
+            # 대화는 복원되는데 지도만 빈칸이 되던 것을 막는다.
+            if self.state_tracker:
+                self.state_tracker.save_route_geometry(route_id, self._active_cid, geo)
+
+            # 이번 턴에 그릴 지도 id — 저장할 답변 본문에 [[ROUTE:id]] 로 남겨
+            # 재시작 후 복원 때 같은 지도를 다시 찾을 수 있게 한다(화면에는 지도로 렌더).
+            self._turn_route_ids.append(route_id)
+
+            if self.gui and hasattr(self.gui, "_send"):
+                self.gui._send("routeMap", geo)
+                self.logger.info("경로 지도 푸시: %s (좌표 %d개)",
+                                 route_id, len(geo.get("coords") or []))
+        except Exception as e:
+            self.logger.error("경로 지도 푸시 실패: %s", e)
+
+    def _route_geometry(self, route_id: str):
+        """route_id → 지도 렌더링 데이터(JsApi.route_geometry 콜백).
+
+        교통 서비스가 없거나(키 미설정) 경로가 고리에서 밀려났으면 None 을 준다 —
+        JsApi 가 그걸 {ok:False} 로 바꿔 화면에 '지도를 불러올 수 없습니다' 를 띄운다.
+        """
+        # 메모리 고리(이번 실행에서 만든 것) → DB(재시작 전에 만든 것) 순으로 찾는다.
+        # 복원된 대화의 지도는 메모리에 없으므로 DB 가 유일한 출처다.
+        try:
+            svc = getattr(self, "transport_service", None)
+            if svc:
+                geo = svc.get_route_geometry(route_id)
+                if geo:
+                    return geo
+            if self.state_tracker:
+                return self.state_tracker.get_route_geometry(route_id)
+        except Exception as e:
+            self.logger.error("route_geometry 조회 오류: %s", e)
+        return None
 
     def _weather(self) -> dict:
         try:
@@ -2771,6 +2983,8 @@ class MivisApp:
 
         if self.state_tracker and cid:
             self.state_tracker.clear_conversation_events(cid)
+            # 본문이 사라지면 [[ROUTE:id]] 열쇠도 사라져 좌표는 고아가 된다 — 함께 지운다.
+            self.state_tracker.clear_route_geometries(cid)
             # self.state_tracker.clear_beliefs(cid)   # 전체 초기화 원하면 주석 해제
 
         self.logger.info(f"대화 초기화[{cid}] (history + 화면 + DB 이벤트)")
@@ -2951,8 +3165,9 @@ class MivisApp:
                 "pack_dir": str(pack) if pack else "",
                 "message": (("고품질 음성 팩이 설치되어 있습니다: %s\n"
                              "재시작하면 적용됩니다." % pack) if installed else
-                            "고품질 음성(GPT-SoVITS) 팩이 없습니다. 현재는 기본 음성(pyttsx3)으로 "
-                            "동작합니다. 팩(MivisTTS) 폴더를 받은 뒤 아래 '설치'로 폴더를 지정하세요."),
+                            "고품질 음성(GPT-SoVITS) 팩이 없습니다. 팩이 없으면 음성이 나가지 "
+                            "않습니다(화면 답변은 정상). 팩(MivisTTS) 폴더를 받은 뒤 아래 "
+                            "'설치'로 폴더를 지정하세요."),
             }
         except Exception as e:
             self.logger.error("tts_install_status 오류: %s", e)
@@ -3103,7 +3318,7 @@ class MivisApp:
             tts_config = self.config.get("tts", {})
             self.tts_enabled = tts_config.get("enabled", True)
             self.logger.info(f"TTS 출력 {'활성화' if self.tts_enabled else '비활성화'}")
-            tts_type = tts_config.get("type", "pyttsx3")
+            tts_type = tts_config.get("type", "gpt-sovits")
             model_path = tts_config.get("model_path")
             api_url = tts_config.get("api_url")
             
@@ -3122,10 +3337,13 @@ class MivisApp:
                 gpt_file=tts_config.get("gpt_file"),
                 sovits_file=tts_config.get("sovits_file"),
                 ref_audio_dir=self._character_ref_audio_dir(),
+                use_api_server=tts_config.get("use_api_server", False),
             )
             # 재초기화에서도 반드시 다시 꽂는다 — 빠뜨리면 '설정을 한 번 저장하면
             # 레벨 미터와 립싱크가 조용히 죽는' 재현 어려운 버그가 된다.
             self.voice_synthesis.set_level_callback(self._tts_level_event)
+            # 음성이 불가능해지면 화면에 한 번 알린다(무음의 이유가 안 보이면 고장으로 오해한다).
+            self.voice_synthesis.set_silent_callback(self._on_tts_silent)
             if self.voice_synthesis.initialize():
                 self.logger.info(f"TTS 재초기화 완료 ({tts_type})")
             else:
@@ -3150,16 +3368,14 @@ class MivisApp:
             
             # 교통 정보 서비스 설정 업데이트
             if TRANSPORT_AVAILABLE:
-                naver_config = new_config.get("naver", {})
-                if naver_config.get("enabled", False):
-                    # 교통 정보 서비스 재초기화
+                # ⚠ 게이트를 _initialize_transport 와 **같은 조건**으로 둔다.
+                #   두 곳이 어긋나면 "저장했더니 방금 켠 기능이 곧바로 꺼지는" 비대칭이 난다.
+                kakao_config = new_config.get("kakao", {})
+                self.transport_service = None       # 재초기화가 실패해도 옛것이 남지 않게
+                if kakao_config.get("enabled") and kakao_config.get("rest_api_key"):
                     self._initialize_transport()
-                    # LLM에 함수 재등록
                     if self.llm_client:
                         self._register_transport_functions()
-                else:
-                    # 교통 정보 서비스 비활성화
-                    self.transport_service = None
             
             self.logger.info("설정 저장 완료")
             self._push_settings_result(True, "저장됐습니다")
@@ -3422,9 +3638,13 @@ class MivisApp:
                     self.gui.add_mivis_message_instant(m["content"], ts)
 
             # LLM 컨텍스트 시드 — 이 세션의 history 에 마지막 CONTEXT_N개(모델이 실제 보는 범위).
+            # 지도 열쇠는 빼고 넣는다 — 모델이 흉내 내며 없는 id 를 지어내지 않도록.
             sess = self._session(cid)
             for m in msgs[-CONTEXT_N:]:
-                sess["history"].append({"role": m["role"], "content": m["content"]})
+                content = m["content"]
+                if m["role"] != "user":
+                    content = self._strip_route_keys(content)
+                sess["history"].append({"role": m["role"], "content": content})
 
             self.logger.info(
                 "이전 대화 복원[%s]: 표시 %d개 / 컨텍스트 %d개",

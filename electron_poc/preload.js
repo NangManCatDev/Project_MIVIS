@@ -34,9 +34,11 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'second_device_pair_scan', 'second_device_pair_add',   // FR-DEV-05 페어링
   'usage_list', 'usage_clear',
   'calendar_today', 'memory_graph', 'weather',
+  'route_geometry',   // 말풍선 안 경로 지도 — [[ROUTE:id]] 가 좌표를 이걸로 받아 간다
+  'set_home_location', 'remember_route',   // 경로 카드 액션
   'google_status', 'google_connect', 'google_signout',
   'tasks_list', 'tasks_set_done', 'tasks_add'];                          // FR-PNL-08/09 사용 기록
-const IPC_METHODS = ['get_map_client_id', 'list_displays', 'fs_list', 'fs_read', 'fs_save',
+const IPC_METHODS = ['list_displays', 'fs_list', 'fs_read', 'fs_save',
   'term_init', 'term_run', 'term_complete', 'open_app', 'open_url_external', 'sys_stats',
   'os_notify'];   // FR-NTF-06 창 비활성 시 OS 알림
 

@@ -41,8 +41,7 @@ pip install -r requirements.txt
 | `openai` | OpenAI API (GPT) |
 | `anthropic` | Anthropic API (Claude) |
 | `SpeechRecognition` + `pyaudio` | 음성 인식 |
-| `pyttsx3` | 기본 TTS |
-| `requests` + `pygame` | GPT-SoVITS TTS |
+| `requests` + `pygame` | GPT-SoVITS TTS (유일한 음성 엔진 — 팩이 없으면 무음) |
 | `google-api-python-client` | 구글 캘린더 |
 | `geocoder` | 위치 감지 |
 
@@ -180,7 +179,7 @@ python build_exe.py
         "language": "ko-KR"
     },
     "tts": {
-        "type": "pyttsx3",           // "pyttsx3" 또는 "gpt-sovits"
+        "type": "gpt-sovits",        // 유일한 엔진. 팩이 없으면 음성 없이 동작한다
         "model_path": "TTS_Models/모델명",
         "api_url": "http://localhost:9880/tts"
     }

@@ -21,10 +21,12 @@ Electron 이 종료되면(또는 EXIT) 함께 정리한다.
 """
 from __future__ import annotations
 
+import filecmp
 import json
 import logging
 import multiprocessing as mp
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -60,6 +62,69 @@ def _effective_config_path() -> Path:
         if p.exists():
             return p
     return ROOT / "config.json"
+
+
+def _pack_dir() -> "Path | None":
+    """설치된 TTS 팩 폴더(없으면 None). _effective_config_path 와 같은 우선순위."""
+    for name in _PACK_NAMES:
+        p = ROOT / "dist_tts" / name
+        if (p / "backend.py").exists():
+            return p
+    return None
+
+
+def _sync_pack_sources() -> None:
+    """레포의 소스·프롬프트를 팩 안 사본으로 복사한다.
+
+    **팩이 깔려 있으면 실행되는 코드는 레포가 아니라 팩의 사본이다.**
+    electron_poc/main.js 가 팩의 backend.py 를 팩 폴더에서 spawn 하고, 그 backend.py 는
+    옆에 main/ 이 있으면 그 폴더를 ROOT 로 잡아 `from main.app import MivisApp` 한다.
+    즉 레포 main/ 만 고치면 그 코드는 **영영 실행되지 않는다.**
+
+    config.json 이 정확히 같은 이유로 6주간 갈라졌던 적이 있고(_effective_config_path
+    주석 참고), 소스도 같은 함정을 그대로 갖고 있었다 — 실제로 두 달치 수정이 팩에
+    반영되지 않은 채 "고쳤는데 왜 그대로냐" 로 나타났다. 여기서 매 기동마다 맞춘다.
+
+    안전:
+      - 아래 targets 에 적힌 소스·프롬프트만 복사한다.
+        python/ · GPT-SoVITS/ · TTS_Models/ 는 손대지 않는다.
+      - 내용이 같으면 건너뛴다(팩이 수 GB 라 불필요한 쓰기를 피한다).
+      - 레포에 main/ 이 없으면(배포본) 아무것도 하지 않는다.
+    """
+    pack = _pack_dir()
+    if pack is None or not (ROOT / "main").is_dir():
+        return
+
+    copied = []
+    # (레포 기준 상대경로, 패턴). system_prompt 도 같은 함정이었다 — 팩의 프롬프트가
+    # 5개월 묵어 있어서, 새로 넣은 답변 규칙이 LLM 에 전달되지 않았다.
+    targets = [
+        ("main", ("*.py",)),
+        ("main/static", ("*.js", "*.css", "*.html")),
+        ("system_prompt", ("*.txt",)),
+    ]
+    for sub, patterns in targets:
+        src_dir = ROOT / sub
+        dst_dir = pack / sub
+        if not src_dir.is_dir():
+            continue
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for pattern in patterns:
+            for src in sorted(src_dir.glob(pattern)):
+                if not src.is_file():
+                    continue
+                dst = dst_dir / src.name
+                try:
+                    if dst.exists() and filecmp.cmp(src, dst, shallow=False):
+                        continue
+                    shutil.copy2(src, dst)
+                    copied.append(f"{sub}/{src.name}" if sub else src.name)
+                except OSError as e:
+                    log.warning("팩 소스 동기화 실패 (%s): %s", src.name, e)
+
+    if copied:
+        log.info("팩 소스 동기화 — %d개 갱신: %s", len(copied), ", ".join(copied[:8])
+                 + (" 외" if len(copied) > 8 else ""))
 
 
 CONFIG_PATH   = _effective_config_path()
@@ -362,6 +427,127 @@ def _stop_bdi_edu(proc: "subprocess.Popen | None") -> None:
         log.debug("BDI_edu 종료 중 오류: %s", e)
 
 
+# ── TTS API 서버 (외부 엔진) ─────────────────────────────────────────────────
+
+
+def _tts_cfg() -> dict:
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            return json.load(f).get("tts", {}) or {}
+    except Exception as e:
+        log.debug("config.json 읽기 실패(tts): %s", e)
+        return {}
+
+
+def _tts_health_url(cfg: dict) -> str:
+    base = (cfg.get("api_url") or "http://localhost:9880").rstrip("/")
+    if base.endswith("/tts"):
+        base = base[: -len("/tts")]
+    return base + "/health"
+
+
+def _tts_server_alive(cfg: dict, timeout: float = 1.0) -> bool:
+    import urllib.request
+    try:
+        with urllib.request.urlopen(_tts_health_url(cfg), timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _start_tts_server() -> "subprocess.Popen | None":
+    """외부 TTS 엔진 서버를 기동 (best-effort).
+
+    `voice.py` 는 `tts.use_api_server` 가 켜져 있으면 합성을 HTTP 로 위임한다.
+    그 서버를 사람이 매번 띄우게 두면 잊어버렸을 때 조용히 무음이 된다.
+
+    실행 명령은 **설정에서 받는다** — 엔진 경로를 Javis 코드에 박지 않기 위해서다.
+    엔진이 바뀌어도 이 함수는 그대로다.
+
+        "tts": {
+          "use_api_server": true,
+          "api_autostart":  true,
+          "api_server_cmd": ["<python.exe>", "-m", "elaina_tts.server"],
+          "api_server_cwd": "<작업 디렉토리>",
+          "api_server_env": {"PYTHONPATH": "<...>"}
+        }
+    """
+    cfg = _tts_cfg()
+    if not cfg.get("use_api_server"):
+        return None                      # 직접 라이브러리 모드 — 서버 불필요
+    if not cfg.get("api_autostart", True):
+        return None
+    cmd = cfg.get("api_server_cmd")
+    if not cmd:
+        log.warning("tts.api_server_cmd 미설정 — TTS 서버 자동 기동 생략")
+        return None
+
+    # 이미 떠 있으면 두 번 띄우지 않는다. 포트를 남이 쓰고 있어도 죽이지 않는다 —
+    # 9880 은 GPT-SoVITS api.py 의 기본 포트이기도 해서, 남의 서버를 정리하면 안 된다.
+    if _tts_server_alive(cfg):
+        log.info("TTS 서버가 이미 응답함 — 자동 기동 생략 (%s)", cfg.get("api_url"))
+        return None
+
+    env = os.environ.copy()
+    for k, v in (cfg.get("api_server_env") or {}).items():
+        env[str(k)] = str(v)
+
+    creation_flags = 0
+    if os.name == "nt":
+        creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    try:
+        proc = subprocess.Popen(
+            [str(c) for c in cmd],
+            cwd=cfg.get("api_server_cwd") or str(ROOT),
+            env=env,
+            creationflags=creation_flags,
+        )
+    except Exception as e:
+        log.error("TTS 서버 기동 실패: %s — 음성 없이 진행됨", e)
+        return None
+
+    # 모델 로드 + 웜업에 십수 초가 걸린다. Electron 기동을 막지 않고 백그라운드에서
+    # 준비 상태만 감시한다. 첫 발화는 보통 그보다 한참 뒤다.
+    def _watchdog(p: "subprocess.Popen") -> None:
+        for _ in range(60):              # 최대 약 60초
+            if p.poll() is not None:
+                log.error("TTS 서버 즉시 종료됨 (exit=%s) — 음성 없이 진행됨", p.returncode)
+                return
+            if _tts_server_alive(cfg):
+                log.info("TTS 서버 준비 완료 (%s)", cfg.get("api_url"))
+                return
+            time.sleep(1.0)
+        log.warning("TTS 서버가 60초 내에 응답하지 않음 — 첫 발화가 폴백될 수 있음")
+
+    threading.Thread(target=_watchdog, args=(proc,), name="tts-server-watchdog",
+                     daemon=True).start()
+    log.info("TTS 서버 시작 (pid=%s, %s)", proc.pid, cfg.get("api_url"))
+    return proc
+
+
+def _stop_tts_server(proc: "subprocess.Popen | None") -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            log.warning("TTS 서버 graceful shutdown 타임아웃 — terminate")
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+    except Exception as e:
+        log.debug("TTS 서버 종료 중 오류: %s", e)
+
+
 def _find_electron() -> str:
     """electron 실행 파일 경로 (electron_poc 로컬 node_modules)."""
     name = "electron.cmd" if os.name == "nt" else "electron"
@@ -382,6 +568,10 @@ def main() -> None:
         )
     log.info("Display 할당 — main=%d, second=%d", MAIN_UI_DISPLAY, SECOND_UI_DISPLAY)
 
+    # 팩이 깔려 있으면 실행되는 코드는 팩 안의 사본이다. Electron 을 띄우기 **전에**
+    # 맞춰 둔다 — 안 그러면 방금 고친 코드가 아니라 옛 사본이 뜬다.
+    _sync_pack_sources()
+
     electron_bin = _find_electron()
     if not Path(electron_bin).exists():
         log.error("Electron 미설치 — electron_poc 에서 `npm install` 필요: %s", electron_bin)
@@ -394,6 +584,14 @@ def main() -> None:
         bdi_proc = _start_bdi_edu()
     except Exception as e:
         log.warning("BDI_edu 기동 실패: %s", e)
+
+    # TTS 엔진 서버는 Electron 보다 먼저 띄운다 — 모델 로드·웜업 시간을
+    # Javis 부팅 시간 뒤에 숨기기 위해서다.
+    tts_proc = None
+    try:
+        tts_proc = _start_tts_server()
+    except Exception as e:
+        log.warning("TTS 서버 기동 실패: %s", e)
 
     # ── Electron (메인 UI + 세컨드 스크린. MIVIS WS 백엔드는 main.js 가 spawn) ──
     env = os.environ.copy()
@@ -417,6 +615,7 @@ def main() -> None:
         except Exception:
             pass
         _stop_bdi_edu(bdi_proc)
+        _stop_tts_server(tts_proc)
 
 
 if __name__ == "__main__":

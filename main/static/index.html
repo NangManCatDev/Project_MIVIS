@@ -448,7 +448,7 @@
                                             <option value="ja-JP">ja-JP</option><option value="zh-CN">zh-CN</option></select></label>
                                     <label class="settings-field"><span class="settings-label">TTS 엔진</span>
                                         <select id="set-tts-type" class="settings-input">
-                                            <option value="pyttsx3">pyttsx3</option><option value="gpt-sovits">gpt-sovits</option></select></label>
+                                            <option value="gpt-sovits">gpt-sovits</option><option value="sbv2-server">Style-Bert-VITS2 (외부 서버)</option></select></label>
                                     <div class="settings-field" style="align-items:flex-start">
                                         <span class="settings-label">고품질 음성</span>
                                         <div style="flex:1; min-width:0;">
@@ -554,36 +554,21 @@
                             </div>
                         </section>
 
-                        <!-- 네이버 API -->
-                        <section class="settings-section settings-acc">
-                            <button type="button" class="settings-acc-head" data-acc="acc-naver" aria-expanded="false">
-                                <span class="settings-acc-caret">▶</span>
-                                <span class="settings-section-title">네이버 API</span>
-                            </button>
-                            <div id="acc-naver" class="settings-acc-body" hidden>
-                                <label class="settings-field"><span class="settings-label">지도 API</span>
-                                    <input id="set-naver-enabled" class="settings-check" type="checkbox"></label>
-                                <label class="settings-field"><span class="settings-label">Client ID</span>
-                                    <input id="set-naver-id" class="settings-input" type="password" autocomplete="off" spellcheck="false"></label>
-                                <label class="settings-field"><span class="settings-label">Client Secret</span>
-                                    <input id="set-naver-secret" class="settings-input" type="password" autocomplete="off" spellcheck="false"></label>
-                                <label class="settings-field"><span class="settings-label">검색 API</span>
-                                    <input id="set-search-enabled" class="settings-check" type="checkbox"></label>
-                                <label class="settings-field"><span class="settings-label">검색 ID</span>
-                                    <input id="set-search-id" class="settings-input" type="password" autocomplete="off" spellcheck="false"></label>
-                                <label class="settings-field"><span class="settings-label">검색 Secret</span>
-                                    <input id="set-search-secret" class="settings-input" type="password" autocomplete="off" spellcheck="false"></label>
-                                <p class="settings-hint" id="hint-naver-gate">검색 API 와 아래 <b>위치</b> 섹션은 <b>지도 API</b> 가 켜져 있을 때만 동작합니다 — 지도를 끄면 함께 꺼집니다.</p>
-                            </div>
-                        </section>
-
-                        <!-- 위치 -->
+                        <!-- 위치 · 길찾기 -->
                         <section class="settings-section settings-acc">
                             <button type="button" class="settings-acc-head" data-acc="acc-loc" aria-expanded="false">
                                 <span class="settings-acc-caret">▶</span>
-                                <span class="settings-section-title">위치</span>
+                                <span class="settings-section-title">위치 · 길찾기</span>
                             </button>
                             <div id="acc-loc" class="settings-acc-body" hidden>
+                                <label class="settings-field"><span class="settings-label">길찾기(카카오)</span>
+                                    <input id="set-kakao-enabled" class="settings-check" type="checkbox"></label>
+                                <label class="settings-field"><span class="settings-label">카카오 REST 키</span>
+                                    <input id="set-kakao-key" class="settings-input" type="password" autocomplete="off" spellcheck="false"></label>
+                                <label class="settings-field"><span class="settings-label">양 끝 도보 포함</span>
+                                    <input id="set-kakao-walk" class="settings-check" type="checkbox"></label>
+                                <p class="settings-hint"><a href="https://developers.kakao.com" target="_blank" rel="noreferrer">카카오 디벨로퍼스</a>에서 앱을 만들고 카카오맵 <b>사용 설정</b>만 켜면 심사 없이 바로 됩니다. <b>이용 기간 제한이 없습니다.</b> 이 키 하나로 장소 검색·자동차·도보·대중교통이 모두 됩니다. 카카오 대중교통은 역까지 걸어가는 시간을 빼고 주기 때문에, '양 끝 도보 포함'을 켜면 도보 API 를 따로 불러 채웁니다(경로 1건당 호출 3회).</p>
+
                                 <label class="settings-field"><span class="settings-label">위치 서비스</span>
                                     <input id="set-loc-enabled" class="settings-check" type="checkbox"></label>
                                 <label class="settings-field"><span class="settings-label">GPS/IP 사용</span>
@@ -594,7 +579,7 @@
                                     <input id="set-loc-home" class="settings-input" type="text"></label>
                                 <label class="settings-field"><span class="settings-label">회사 위치</span>
                                     <input id="set-loc-work" class="settings-input" type="text"></label>
-                                <p class="settings-hint" id="hint-loc-gate" hidden>⚠ <b>네이버 API</b> 섹션의 <b>지도 API</b> 가 꺼져 있어 위치 서비스가 동작하지 않습니다.</p>
+                                <p class="settings-hint" id="hint-loc-gate" hidden>⚠ <b>길찾기(카카오)</b> 가 꺼져 있어 위치 서비스가 동작하지 않습니다.</p>
                                 <p class="settings-hint">지도 좌표 선택(지도 버튼)은 이 탭에서 지원하지 않습니다 — 주소 문자열만 편집되며 좌표는 보존됩니다.</p>
                             </div>
                         </section>

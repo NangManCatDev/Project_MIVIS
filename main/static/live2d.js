@@ -476,7 +476,7 @@
         if (state.mouthDriven) {
             target = (Date.now() - (state.mouthAt || 0) < 300) ? state.mouth : 0;
         } else {
-            // 레벨 소스가 없는 경로(pyttsx3·API 폴백)에서는 기존 근사치를 쓴다.
+            // 레벨 소스가 없는 경로(외부 서버 위임 등)에서는 기존 근사치를 쓴다.
             if (state.speaking && ++mouthTick % 6 === 0) {
                 state.mouth = 0.15 + Math.random() * 0.65;
             }

@@ -2,7 +2,7 @@
 MIVIS TTS 팩 생성 스크립트
 사용법: python build_tts_pack.py
 
-경량 배포(Electron + torch 없는 backend exe, pyttsx3)에 '고품질 음성(GPT-SoVITS)'을
+경량 배포(Electron + torch 없는 backend exe — 음성 없음)에 '고품질 음성(GPT-SoVITS)'을
 원하는 사용자만 추가할 수 있게, backend.py 를 그대로 돌릴 수 있는 '완전한 Python 환경 팩'을
 만든다. 결과: dist_tts/MivisTTS/ (zip 으로 배포 — 호스팅은 추후).
 

@@ -80,6 +80,10 @@ _WS_RETURN = {
     # 사용 기록 조회/비우기 (FR-PNL-08/09)
     "usage_list", "usage_clear",
     "calendar_today", "memory_graph", "weather",
+    # 대화 말풍선 안의 경로 지도 — [[ROUTE:id]] 마커가 좌표를 이걸로 받아 간다.
+    "route_geometry",
+    # 경로 카드 액션 — 출발지를 집으로 고정 / 경로를 기억에 저장
+    "set_home_location", "remember_route",
     "google_status", "google_connect", "google_signout",
     "tasks_list", "tasks_set_done", "tasks_add",
 }

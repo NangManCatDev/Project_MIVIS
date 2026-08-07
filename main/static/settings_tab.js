@@ -174,12 +174,12 @@
             fillLlm(_fullConfig);
             fillVoice(_fullConfig);
             fillCalendar(_fullConfig);
-            fillNaver(_fullConfig);
+            fillKakao(_fullConfig);
             fillLocation(_fullConfig);
             fillUi(_fullConfig);
             fillAgentFs(_fullConfig);
             fillUserProfile(_fullConfig);
-            applyNaverGate();
+            applyKakaoGate();
             applyPromptGate();
             if (_statusAfterLoad) { setStatus(_statusAfterLoad.msg, _statusAfterLoad.kind); _statusAfterLoad = null; }
             else setStatus('', '');
@@ -239,7 +239,7 @@
                 stateEl.className = 'ed-status ok';
                 if (btn) { btn.textContent = '경로 변경'; btn.disabled = false; }
             } else {
-                stateEl.textContent = '미설치 (기본 음성 pyttsx3)';
+                stateEl.textContent = '미설치 — 음성이 나가지 않습니다';
                 stateEl.className = 'ed-status warn';
                 if (btn) { btn.textContent = '팩 폴더 지정'; btn.disabled = false; }
             }
@@ -446,7 +446,7 @@
     }
 
     // ─── 고급 섹션 폼 채우기(음성/TTS · 캘린더 · 네이버 · 위치 · UI) ────────────
-    // config 점경로: tts.*, voice.*, calendar.*, naver.*, naver_search.*, location.*, ui.*
+    // config 점경로: tts.*, voice.*, calendar.*, kakao.*, location.*, ui.*
     // (TTS 는 voice 하위가 아니라 최상위 tts. 저장 변환 규칙은 _on_settings_save 와 일치.)
 
     function _setChecked(id, val) { var el = $(id); if (el) el.checked = !!val; }
@@ -465,7 +465,9 @@
         _setChecked('set-tts-enabled', tts.enabled !== false);      // 기본 true
         _setChecked('set-voice-enabled', voice.enabled !== false);  // 기본 true
         _setVal('set-voice-lang', voice.language || 'ko-KR');
-        _setVal('set-tts-type', tts.type || 'pyttsx3');
+        // 'sbv2-server' 는 UI 전용 값이다. 저장 config 는 type=gpt-sovits + use_api_server=true
+        // 조합으로 남는다(백엔드 라우팅이 type 을 보므로 바꿀 수 없다).
+        _setVal('set-tts-type', tts.use_api_server ? 'sbv2-server' : (tts.type || 'gpt-sovits'));
         // voice_agent → 없으면 레거시 speak_in_japanese, 그것도 없으면 false
         var va = (tts.voice_agent != null) ? tts.voice_agent
                : (tts.speak_in_japanese != null ? tts.speak_in_japanese : false);
@@ -539,16 +541,27 @@
         sel.value = (want && vals.indexOf(want) !== -1) ? want : TTS_FILE_AUTO_SENTINEL;
     }
 
-    // TTS 엔진=gpt-sovits 일 때만 모델/파일/음성에이전트 행 활성화(아니면 비활성).
+    // 행 활성/비활성.
+    //   gpt-sovits   : 모델/GPT/SoVITS + 음성에이전트 전부 활성
+    //   sbv2-server  : 합성을 외부 서버가 하므로 모델/GPT/SoVITS 는 **쓰이지 않는다** → 비활성.
+    //                  음성에이전트(한국어→일본어 대사)는 서버와 무관하므로 활성 유지.
+    // (pyttsx3 는 제거됐다 — 합성이 불가능하면 폴백 없이 무음이다.)
     function applyTtsTypeGate() {
-        var isSovits = $('set-tts-type') && $('set-tts-type').value === 'gpt-sovits';
-        var ids = ['set-tts-model', 'set-tts-gpt', 'set-tts-sovits', 'set-tts-voice-agent'];
-        ids.forEach(function (id) {
+        var v = $('set-tts-type') ? $('set-tts-type').value : 'gpt-sovits';
+        var isSovits = (v === 'gpt-sovits');
+        var isApi = (v === 'sbv2-server');
+        var gate = {
+            'set-tts-model': isSovits,
+            'set-tts-gpt': isSovits,
+            'set-tts-sovits': isSovits,
+            'set-tts-voice-agent': isSovits || isApi
+        };
+        Object.keys(gate).forEach(function (id) {
             var el = $(id);
             if (!el) return;
-            el.disabled = !isSovits;
+            el.disabled = !gate[id];
             var row = el.closest ? el.closest('.settings-field') : null;
-            if (row) row.classList.toggle('gsv-disabled', !isSovits);
+            if (row) row.classList.toggle('gsv-disabled', !gate[id]);
         });
     }
 
@@ -560,25 +573,19 @@
         _setVal('set-cal-interval', (c.update_interval_minutes != null) ? c.update_interval_minutes : 5);
     }
 
-    function fillNaver(cfg) {
-        var n = cfg.naver || {};
-        var s = cfg.naver_search || {};
-        _setChecked('set-naver-enabled', !!n.enabled);
-        _setVal('set-naver-id', n.client_id || '');
-        _setVal('set-naver-secret', n.client_secret || '');
-        _setChecked('set-search-enabled', s.enabled !== false);  // 기본 true
-        _setVal('set-search-id', s.client_id || '');
-        _setVal('set-search-secret', s.client_secret || '');
+    // 길찾기(카카오) — REST 키 하나로 장소 검색·자동차·도보·대중교통이 전부 돈다.
+    // (네이버·ODsay 는 2026-08-07 제거.)
+    function fillKakao(cfg) {
+        var k = cfg.kakao || {};
+        _setChecked('set-kakao-enabled', !!k.enabled);
+        _setVal('set-kakao-key', k.rest_api_key || '');
+        _setChecked('set-kakao-walk', k.include_access_walk !== false);   // 기본 true
     }
 
-    /** 지도 API(naver.enabled)가 마스터 게이트다 — 꺼져 있으면 검색 API 3필드와
-     *  위치 5필드가 백엔드에서 아예 초기화되지 않는다(_initialize_transport 조기 return).
-     *  화면에서는 독립 스위치처럼 보여서 "켰는데 왜 안 되지" 가 된다. 종속을 눈에 보이게.
-     */
     /** 캐릭터 인라인 본문이 있으면 '프롬프트(파일)' 콤보는 **아무 효과가 없다**.
      *  백엔드가 system_prompt_text 를 먼저 보고 있으면 파일 로드를 건너뛴다.
      *  그런데 화면에서는 고를 수 있게 열려 있어서 "골랐는데 왜 안 바뀌지" 가 된다.
-     *  종속을 눈에 보이게 한다(naver 게이트와 같은 방식). */
+     *  종속을 눈에 보이게 한다(길찾기 게이트와 같은 방식). */
     function applyPromptGate() {
         var body = $('set-char-systemprompt');
         var sel = $('set-prompt');
@@ -591,9 +598,13 @@
         if (hint) hint.hidden = !inline;
     }
 
-    function applyNaverGate() {
-        var on = _checked('set-naver-enabled');
-        ['set-search-enabled', 'set-search-id', 'set-search-secret',
+    /** 길찾기(카카오)가 마스터 게이트다 — 꺼져 있으면 위치 서비스도 백엔드에서
+     *  아예 초기화되지 않는다(_initialize_transport 가 조기 return).
+     *  화면에서는 독립 스위치처럼 보여서 "켰는데 왜 안 되지" 가 되므로 종속을 보이게 한다. */
+    function applyKakaoGate() {
+        var on = _checked('set-kakao-enabled');
+
+        ['set-kakao-key', 'set-kakao-walk',
          'set-loc-enabled', 'set-loc-gps', 'set-loc-default',
          'set-loc-home', 'set-loc-work'].forEach(function (id) {
             var el = $(id);
@@ -602,6 +613,7 @@
             var row = el.closest ? el.closest('.settings-field') : null;
             if (row) row.classList.toggle('gsv-disabled', !on);
         });
+
         var h = $('hint-loc-gate');
         if (h) h.hidden = on;
     }
@@ -836,17 +848,22 @@
         if ($('set-voice-lang')) next.voice.language = _value('set-voice-lang');
 
         next.tts = next.tts || {};
-        var ttsType = _value('set-tts-type');
+        var ttsUi = _value('set-tts-type');
+        // UI 값 'sbv2-server' → 저장은 type=gpt-sovits + use_api_server=true.
+        // 백엔드 _speak_sync 가 type 으로 분기하므로 type 자체는 gpt-sovits 여야 한다.
+        var ttsApi = (ttsUi === 'sbv2-server');
+        var ttsType = ttsApi ? 'gpt-sovits' : ttsUi;
         if (ttsType != null) next.tts.type = ttsType;
+        next.tts.use_api_server = ttsApi;
         if ($('set-tts-enabled')) next.tts.enabled = _checked('set-tts-enabled');
-        // voice_agent: gpt-sovits 일 때만 체크값, 아니면 강제 false
+        // voice_agent: gpt-sovits 계열(직접/서버)일 때만 체크값, 아니면 강제 false
         next.tts.voice_agent = (ttsType === 'gpt-sovits') ? _checked('set-tts-voice-agent') : false;
         // 빈 칸으로 기존 값을 지우지 않는다 — 캐릭터에 ttsSystemPrompt 가 없으면 칸이 비는데,
         // 그걸 그대로 쓰면 사용자가 config 에 넣어 둔 음성 프롬프트가 소멸한다.
         // 비우고 싶으면 캐릭터 프리셋 쪽에서 관리한다(그쪽은 빈 값도 그대로 저장된다).
         var _tp = $('set-tts-prompt') ? (_value('set-tts-prompt') || '').trim() : null;
         if (_tp) next.tts.system_prompt = _tp;
-        if (ttsType === 'gpt-sovits') {
+        if (ttsType === 'gpt-sovits' && !ttsApi) {
             // model_path: 선택 모델명 → _ttsModelPaths, 없으면 ""
             var mName = _value('set-tts-model');
             if (mName && _ttsModelPaths[mName]) {
@@ -863,9 +880,13 @@
             // 센티넬/빈값 → "" (자동 최신).
             next.tts.gpt_file = _fileOrAuto(_value('set-tts-gpt'));
             next.tts.sovits_file = _fileOrAuto(_value('set-tts-sovits'));
+        }
+        if (ttsType === 'gpt-sovits') {
             if (!next.tts.api_url) next.tts.api_url = 'http://localhost:9880';   // 1919
         }
-        // pyttsx3 면 model_path/gpt_file/sovits_file 를 건드리지 않음 — Tkinter 도 동일(클론값 보존).
+        // sbv2-server 면 model_path/gpt_file/sovits_file 를 건드리지 않는다(클론값 보존). 이 값들은 외부 서버가 쓰지 않는데,
+        // 저장할 때마다 목록 첫 항목으로 덮어쓰면 (팩에 Elaina 폴더가 없어 Hare 로 되돌아가는 식)
+        // API 모드를 껐을 때 엉뚱한 캐릭터 음성이 로드된다.
 
         // calendar
         next.calendar = next.calendar || {};
@@ -883,21 +904,15 @@
             next.calendar.update_interval_minutes = _numClamp(_value('set-cal-interval'), 5, 1, 1440);
         }
 
-        // naver / naver_search
-        next.naver = next.naver || {};
-        if ($('set-naver-enabled')) next.naver.enabled = _checked('set-naver-enabled');
-        if ($('set-naver-id')) next.naver.client_id = _value('set-naver-id');
-        if ($('set-naver-secret')) next.naver.client_secret = _value('set-naver-secret');
-        // 고정 상수 보강(없을 때만; 클론에 있으면 유지)
-        if (next.naver.timeout_sec == null) next.naver.timeout_sec = 10;
-        if (next.naver.retry == null) next.naver.retry = 3;
-        if (next.naver.cache_ttl_sec == null) next.naver.cache_ttl_sec = 300;
-        if (next.naver.route_time_bucket_minutes == null) next.naver.route_time_bucket_minutes = 5;
-
-        next.naver_search = next.naver_search || {};
-        if ($('set-search-enabled')) next.naver_search.enabled = _checked('set-search-enabled');
-        if ($('set-search-id')) next.naver_search.client_id = _value('set-search-id');
-        if ($('set-search-secret')) next.naver_search.client_secret = _value('set-search-secret');
+        // 길찾기(카카오) — 이 키 하나로 장소 검색·자동차·도보·대중교통이 전부 된다.
+        // (네이버·ODsay 섹션은 2026-08-07 제거. 옛 config 에 남아 있어도 클론이 그대로
+        //  들고 가지만 백엔드가 읽지 않는다.)
+        next.kakao = next.kakao || {};
+        if ($('set-kakao-enabled')) next.kakao.enabled = _checked('set-kakao-enabled');
+        if ($('set-kakao-key')) next.kakao.rest_api_key = _value('set-kakao-key');
+        if ($('set-kakao-walk')) next.kakao.include_access_walk = _checked('set-kakao-walk');
+        if (next.kakao.timeout_sec == null) next.kakao.timeout_sec = 10;
+        if (next.kakao.retry == null) next.kakao.retry = 3;
 
         // location (lat/lng 는 클론에 그대로 보존)
         next.location = next.location || {};
@@ -1008,7 +1023,7 @@
 
         // ── 고급 섹션 머지(음성/TTS · 캘린더 · 네이버 · 위치 · UI) ──────────────
         // next 는 전체 클론이라, 손대지 않는 키(tts.api_url, location.*_lat/_lng,
-        // calendar.default_range_days, naver 상수, ui.gui_backend/display_mode 등)는
+        // calendar.default_range_days, kakao 상수, ui.gui_backend/display_mode 등)는
         // 자동 보존된다(Tkinter 의 '나머지 전부 보존' 로직 대체). 모든 변환은 _on_save 와 동일.
         mergeAdvanced(next);
 
@@ -1128,8 +1143,8 @@
         if ($('set-character')) $('set-character').addEventListener('change', onCharacterChange);
         if ($('set-prompt')) $('set-prompt').addEventListener('change', refreshPromptPreview);
         if ($('set-agentfs-add')) $('set-agentfs-add').addEventListener('click', addAgentRoot);
-        // 지도 API 를 켜고 끄면 종속 필드(검색·위치)를 즉시 흐리게/되살린다.
-        if ($('set-naver-enabled')) $('set-naver-enabled').addEventListener('change', applyNaverGate);
+        // 길찾기를 켜고 끄면 종속 필드(키·위치)를 즉시 흐리게/되살린다.
+        if ($('set-kakao-enabled')) $('set-kakao-enabled').addEventListener('change', applyKakaoGate);
         // 본문을 지우거나 채우면 프롬프트 콤보의 유효/무효가 즉시 바뀐다.
         if ($('set-char-systemprompt')) $('set-char-systemprompt').addEventListener('input', applyPromptGate);
         initAvatar();

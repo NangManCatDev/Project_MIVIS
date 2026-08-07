@@ -330,22 +330,25 @@ class VoiceRecognition:
 class VoiceSynthesis:
     """음성 합성 (Text-to-Speech)"""
     
-    def __init__(self, tts_type: str = "pyttsx3", model_path: Optional[str] = None,
+    def __init__(self, tts_type: str = "gpt-sovits", model_path: Optional[str] = None,
                  api_url: Optional[str] = None,
                  gpt_file: Optional[str] = None, sovits_file: Optional[str] = None,
-                 ref_audio_dir: Optional[str] = None):
+                 ref_audio_dir: Optional[str] = None,
+                 use_api_server: bool = False):
         """
         Args:
-            tts_type: "pyttsx3" 또는 "gpt-sovits"
+            tts_type: "gpt-sovits" (유일한 엔진). 다른 값이면 음성이 나가지 않는다.
             model_path: GPT-SoVITS 모델 폴더 경로 (tts_type이 "gpt-sovits"일 때 필요)
             api_url: GPT-SoVITS API 서버 URL (선택사항, 기본값: "http://localhost:9880/tts")
+            use_api_server: True 면 라이브러리를 직접 로드하지 않고 api_url 의 HTTP
+                서버로 합성을 위임한다. 엔진 교체(예: Style-Bert-VITS2)를 Javis
+                바깥에서 처리하기 위한 스위치. 기본 False = 기존 동작 그대로.
             gpt_file: 사용할 GPT ckpt 파일명(폴더 기준). None 이면 자동(최신 epoch).
             sovits_file: 사용할 SoVITS pth 파일명(폴더 기준). None 이면 자동(정렬 마지막).
             ref_audio_dir: 캐릭터별 감정 참조오디오 루트(.../static/characters/<Name>/ref_audio).
                 None 이면 감정별 선택을 끄고 기존 5-wav32k 자동선택(_ref_audio_path)만 쓴다.
         """
         self.is_speaking = False
-        self._tts_engine = None
         self._tts_type = tts_type
         self._model_path = model_path
         # 캐릭터별 감정 참조 오디오 루트: .../static/characters/<Name>/ref_audio/<emotion>/*.wav
@@ -365,7 +368,7 @@ class VoiceSynthesis:
         self._gpt_sovits_model = None
         self._ref_audio_path = None
         self._g_model_path = None
-        self._use_api_server = False
+        self._use_api_server = bool(use_api_server)
         self._tts_pipeline = None
         self._prompt_text = None
         self._original_cwd = None
@@ -384,6 +387,10 @@ class VoiceSynthesis:
         self._ready_result: Optional[bool] = None
         self._init_started = False
 
+        # 무음 알림(고품질 음성을 못 쓸 때). 세션당 한 번만 띄운다.
+        self._silent_cb = None
+        self._silent_notified = False
+
     def initialize(self) -> bool:
         """음성 합성 초기화"""
         self._init_started = True
@@ -391,42 +398,84 @@ class VoiceSynthesis:
             if self._tts_type == "gpt-sovits":
                 result = self._initialize_gpt_sovits()
             else:
-                result = self._initialize_pyttsx3()
+                result = self._silent(f"지원하지 않는 음성 엔진: {self._tts_type}")
             self._ready_result = result
             return result
         finally:
             # 백그라운드에서 initialize 가 끝나길 기다리는 speak() 호출을 해제
             self._ready_event.set()
-    
-    def _initialize_pyttsx3(self) -> bool:
-        """pyttsx3 초기화"""
+
+    # ─── 무음 처리 ──────────────────────────────────────────────────────────
+    # 예전엔 GPT-SoVITS 를 못 쓰면 pyttsx3(Windows SAPI)로 떨어졌다. 두 가지가 나빴다:
+    #   ① 기계음이 캐릭터 목소리 자리를 대신해 몰입을 깬다.
+    #   ② 폴백이 조용해서 "고품질 음성이 안 떴다" 는 사실 자체가 묻힌다 — 소리는 나니까.
+    # 이제 소리를 내지 않고, 이유를 **세션에 한 번만** 화면으로 알린다.
+
+    def set_silent_callback(self, cb):
+        """음성이 불가능해졌을 때 사용자에게 알릴 콜백(app.py 가 채팅으로 연결)."""
+        self._silent_cb = cb
+
+    def _notify_silent_once(self, reason: str):
+        """무음 사유를 세션당 한 번만 알린다(매번 띄우면 성가시다)."""
+        if self._silent_notified or not self._silent_cb:
+            return
+        self._silent_notified = True
         try:
-            import pyttsx3
-            self._tts_engine = pyttsx3.init()
-            
-            # 음성 속도 설정
-            rate = self._tts_engine.getProperty('rate')
-            self._tts_engine.setProperty('rate', rate - 20)  # 조금 느리게
-            
-            # 음성 선택 (한국어 가능한 음성)
-            voices = self._tts_engine.getProperty('voices')
-            for voice in voices:
-                if 'korean' in voice.name.lower() or 'ko' in voice.id.lower():
-                    self._tts_engine.setProperty('voice', voice.id)
-                    break
-            
-            logger.info("음성 합성 초기화 완료 (pyttsx3)")
-            return True
-        except ImportError:
-            logger.error("pyttsx3 라이브러리가 설치되지 않았습니다.")
-            logger.error("pip install pyttsx3")
-            return False
+            self._silent_cb(reason)
         except Exception as e:
-            logger.error(f"음성 합성 초기화 실패: {e}")
-            return False
-    
+            logger.debug("무음 알림 실패: %s", e)
+
+    def _silent(self, reason: str) -> bool:
+        """음성을 포기하고 무음으로 진행. 항상 False 를 돌려준다."""
+        logger.warning("음성 합성 불가 — 무음으로 진행: %s", reason)
+        self._notify_silent_once(reason)
+        return False
+
+    def _api_base(self) -> str:
+        """`/health` 등을 붙일 서버 베이스 URL. `_api_url` 은 `/tts` 로 끝날 수 있다."""
+        base = (self._api_url or "").rstrip("/")
+        if base.endswith("/tts"):
+            base = base[: -len("/tts")]
+        return base
+
+    def _wait_api_server(self, timeout: float = 90.0) -> bool:
+        """API 서버가 응답할 때까지 대기.
+
+        외부 엔진 서버는 모델 로드+웜업에 십수 초가 걸린다. 기다리지 않으면
+        **첫 발화만 서버 기동을 앞질러** ConnectionError 로 무음이 된다
+        (실측: 서버 준비 1초 전에 요청이 나갔다).
+
+        이 함수는 백그라운드 초기화 스레드에서 돌고, `speak()` 는 `_ready_event`
+        를 기다리므로 UI 기동을 막지 않으면서 첫 발화만 자연스럽게 늦춘다.
+        타임아웃되어도 True 경로를 유지한다 — 서버가 늦게 떠도 다음 발화부터
+        정상 동작하고, 그동안의 발화만 소리 없이 지나간다.
+        """
+        import time as _t
+        import urllib.request
+
+        url = self._api_base() + "/health"
+        deadline = _t.time() + timeout
+        while _t.time() < deadline:
+            try:
+                with urllib.request.urlopen(url, timeout=2) as r:
+                    if r.status == 200:
+                        logger.info("TTS API 서버 준비 확인: %s", url)
+                        return True
+            except Exception:
+                pass
+            _t.sleep(1.0)
+        logger.warning("TTS API 서버가 %.0f초 내에 응답하지 않음 — 첫 발화가 폴백될 수 있음",
+                       timeout)
+        return False
+
     def _initialize_gpt_sovits(self) -> bool:
         """GPT-SoVITS 초기화 (직접 라이브러리 사용)"""
+        # API 서버 위임 모드: 라이브러리·가중치를 전혀 건드리지 않는다.
+        # _tts_pipeline 을 None 으로 두면 _speak_gpt_sovits 가 HTTP 경로로 떨어진다.
+        if self._use_api_server:
+            logger.info(f"TTS를 API 서버에 위임합니다: {self._api_url}")
+            self._wait_api_server()
+            return True
         try:
             import sys
             import os
@@ -436,8 +485,7 @@ class VoiceSynthesis:
             gpt_sovits_path = _app_root() / "GPT-SoVITS"
             if not gpt_sovits_path.exists():
                 logger.error(f"GPT-SoVITS 경로를 찾을 수 없습니다: {gpt_sovits_path}")
-                logger.warning("pyttsx3로 폴백합니다.")
-                return self._initialize_pyttsx3()
+                return self._silent("고품질 음성(GPT-SoVITS) 폴더를 찾을 수 없습니다")
             
             # sys.path에 GPT-SoVITS 경로 추가
             now_dir = str(gpt_sovits_path)
@@ -464,9 +512,8 @@ class VoiceSynthesis:
             
             if not model_path.exists():
                 logger.error(f"GPT-SoVITS 모델 경로를 찾을 수 없습니다: {model_path}")
-                logger.warning("pyttsx3로 폴백합니다.")
                 os.chdir(original_cwd)
-                return self._initialize_pyttsx3()
+                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
             
             # export 가중치 폴더(캐릭터별 epoch 여러 개). 지정 파일은 여기서 해석한다.
             root_dir = _app_root()
@@ -504,9 +551,8 @@ class VoiceSynthesis:
 
             if gpt_model is None:
                 logger.error(f"GPT 모델 파일을 찾을 수 없습니다: {gpt_model_ckpt_dir}")
-                logger.warning("pyttsx3로 폴백합니다.")
                 os.chdir(original_cwd)
-                return self._initialize_pyttsx3()
+                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
 
             # SoVITS 모델 찾기 — GPT 와 같은 규칙(지정 → export 최신 → 학습 체크포인트).
             sovits_model_dir = model_path / "logs_s2_v2Pro"
@@ -530,9 +576,8 @@ class VoiceSynthesis:
 
             if sovits_model is None:
                 logger.error(f"SoVITS 모델 파일을 찾을 수 없습니다: {sovits_model_dir}")
-                logger.warning("pyttsx3로 폴백합니다.")
                 os.chdir(original_cwd)
-                return self._initialize_pyttsx3()
+                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
             
             # 3~10초 범위의 참조 오디오 찾기
             wav_dir = model_path / "5-wav32k"
@@ -584,9 +629,8 @@ class VoiceSynthesis:
             
             if ref_audio is None:
                 logger.error("3~10초 범위의 참조 오디오를 찾을 수 없습니다!")
-                logger.warning("pyttsx3로 폴백합니다.")
                 os.chdir(original_cwd)
-                return self._initialize_pyttsx3()
+                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
             
             self._ref_audio_path = str(ref_audio.resolve())
             self._prompt_text = prompt_text
@@ -644,16 +688,14 @@ class VoiceSynthesis:
                 
             except ImportError as e:
                 logger.error(f"GPT-SoVITS 라이브러리 import 실패: {e}")
-                logger.warning("pyttsx3로 폴백합니다.")
                 os.chdir(original_cwd)
-                return self._initialize_pyttsx3()
+                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
             except Exception as e:
                 logger.error(f"TTS 파이프라인 초기화 실패: {e}")
                 import traceback
                 traceback.print_exc()
-                logger.warning("pyttsx3로 폴백합니다.")
                 os.chdir(original_cwd)
-                return self._initialize_pyttsx3()
+                return self._silent("고품질 음성(GPT-SoVITS) 초기화 실패")
             
         except Exception as e:
             logger.error(f"GPT-SoVITS 초기화 실패: {e}")
@@ -661,8 +703,7 @@ class VoiceSynthesis:
             traceback.print_exc()
             if hasattr(self, '_original_cwd'):
                 os.chdir(self._original_cwd)
-            logger.warning("pyttsx3로 폴백합니다.")
-            return self._initialize_pyttsx3()
+            return self._silent("고품질 음성(GPT-SoVITS) 초기화 중 오류")
     
     def _warmup(self):
         """더미 1회 합성으로 CUDA 커널 컴파일·cuDNN autotune·g2p 로딩을 미리 끝낸다.
@@ -777,7 +818,7 @@ class VoiceSynthesis:
 
         GPT-SoVITS TTS 객체의 set_gpt_weights/set_sovits_weights 를 _tts_lock 으로
         직렬화해 호출한다(진행 중 합성과 충돌 방지). 무거운 full initialize() 회피.
-        파이프라인이 안 떠 있으면(teardown 상태/pyttsx3) False — 호출부가 config 영속 +
+        파이프라인이 안 떠 있으면(teardown 상태) False — 호출부가 config 영속 +
         재구축/재시작 안내로 폴백한다.
 
         Args:
@@ -895,9 +936,9 @@ class VoiceSynthesis:
             logger.info("TTS 초기화 완료 대기 중...")
             self._ready_event.wait()
 
-        # 이미 초기화됐으면 재초기화 금지. gpt-sovits 는 _tts_pipeline, pyttsx3 는 _tts_engine 을
-        # 쓰는데, 기존엔 _tts_engine 만 봐서 gpt-sovits 가 매 발화마다 모델 전체를 재로딩하던 버그.
-        if not (self._tts_pipeline or self._tts_engine):
+        # 이미 초기화됐으면 재초기화 금지 — 안 그러면 발화마다 모델 전체를 다시 로딩한다.
+        # API 위임 모드에서는 _tts_pipeline 이 None 이라 _use_api_server 도 함께 본다.
+        if not (self._tts_pipeline or self._use_api_server):
             if not self.initialize():
                 return False
 
@@ -931,21 +972,13 @@ class VoiceSynthesis:
                 if self._tts_type == "gpt-sovits":
                     self._speak_gpt_sovits(text, emotion)
                 else:
-                    self._speak_pyttsx3(text)
+                    self._silent(f"지원하지 않는 음성 엔진: {self._tts_type}")
 
             self.is_speaking = False
         except Exception as e:
             logger.error(f"음성 재생 오류: {e}")
             self.is_speaking = False
-    
-    def _speak_pyttsx3(self, text: str):
-        """pyttsx3로 음성 재생"""
-        if not self._tts_engine:
-            if not self._initialize_pyttsx3():
-                return
-        self._tts_engine.say(text)
-        self._tts_engine.runAndWait()
-    
+
     def _speak_gpt_sovits(self, text: str, emotion: Optional[str] = None):
         """GPT-SoVITS로 음성 재생 (직접 라이브러리 사용)"""
         try:
@@ -1108,16 +1141,15 @@ class VoiceSynthesis:
                 except ImportError:
                     logger.error("requests 모듈이 설치되지 않았습니다.")
                     logger.error("다음 명령어로 설치하세요: pip install requests")
-                    logger.warning("pyttsx3로 폴백합니다.")
-                    self._speak_pyttsx3(text)
+                    self._silent("requests 모듈이 없어 음성 서버를 부를 수 없습니다")
                     return
-                
+
                 try:
                     import tempfile
                     import os
                 except ImportError:
                     logger.error("필수 모듈을 import할 수 없습니다.")
-                    self._speak_pyttsx3(text)
+                    self._silent("필수 모듈을 불러오지 못했습니다")
                     return
                 
                 try:
@@ -1180,7 +1212,7 @@ class VoiceSynthesis:
                         
                         if not audio_data or len(audio_data) < 100:
                             logger.error(f"GPT-SoVITS API 응답이 비어있거나 너무 짧습니다: {len(audio_data) if audio_data else 0} bytes")
-                            self._speak_pyttsx3(text)
+                            self._silent("음성 서버가 빈 오디오를 돌려줬습니다")
                             return
                         
                         # 임시 파일로 저장
@@ -1215,51 +1247,34 @@ class VoiceSynthesis:
                             pass
                     else:
                         logger.error(f"GPT-SoVITS API 오류: {response.status_code} - {response.text}")
-                        # 폴백: pyttsx3 사용
-                        self._speak_pyttsx3(text)
-                        
+                        self._silent(f"음성 서버가 오류를 돌려줬습니다 ({response.status_code})")
+
                 except requests.exceptions.ConnectionError as e:
                     logger.error(f"GPT-SoVITS API 서버에 연결할 수 없습니다: {e}")
-                    logger.error("API 서버가 실행 중인지 확인하세요: python start_gpt_sovits_server.py")
-                    logger.warning("pyttsx3로 폴백합니다.")
-                    # 폴백: pyttsx3 사용
-                    self._speak_pyttsx3(text)
+                    self._silent("음성 서버에 연결하지 못했습니다")
                 except requests.exceptions.Timeout as e:
                     logger.error(f"GPT-SoVITS API 서버 응답 시간 초과 (60초): {e}")
                     logger.warning("서버가 모델을 로드하는 중일 수 있습니다. 잠시 후 다시 시도하세요.")
-                    logger.warning("pyttsx3로 폴백합니다.")
-                    self._speak_pyttsx3(text)
+                    self._silent("음성 서버 응답이 없습니다(모델 로딩 중일 수 있음)")
                 except requests.exceptions.ChunkedEncodingError as e:
                     logger.error(f"GPT-SoVITS API 응답 수신 중 오류: {e}")
-                    logger.warning("서버가 응답을 생성하는 중 문제가 발생했습니다.")
-                    logger.warning("pyttsx3로 폴백합니다.")
-                    self._speak_pyttsx3(text)
+                    self._silent("음성 데이터를 받는 중 끊겼습니다")
                 except requests.exceptions.RequestException as e:
                     logger.error(f"GPT-SoVITS API 서버 오류: {e}")
-                    logger.warning("pyttsx3로 폴백합니다.")
-                    # 폴백: pyttsx3 사용
-                    self._speak_pyttsx3(text)
-            
+                    self._silent("음성 서버 요청이 실패했습니다")
+
             else:
                 logger.error("GPT-SoVITS가 초기화되지 않았습니다.")
-                # 폴백: pyttsx3 사용
-                self._speak_pyttsx3(text)
-                    
+                self._silent("고품질 음성이 초기화되지 않았습니다")
+
         except Exception as e:
             logger.error(f"GPT-SoVITS 음성 재생 오류: {e}")
             import traceback
             traceback.print_exc()
-            # 폴백: pyttsx3 사용
-            self._speak_pyttsx3(text)
+            self._silent("음성 재생 중 오류가 발생했습니다")
     
     def stop(self):
         """음성 재생 중지"""
-        if self._tts_engine:
-            try:
-                self._tts_engine.stop()
-                self.is_speaking = False
-            except:
-                pass
         # pygame 재생 중지
         try:
             import pygame

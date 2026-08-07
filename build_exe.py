@@ -13,7 +13,9 @@ extraResources 로 동봉해 배포 폴더(Mivis/)에 넣는다.
     배포에서 자동 제외된다(정책: 배포 시 비활성).
   · TTS(GPT-SoVITS)는 동봉하지 않는다 — torch+CUDA+pretrained 가 35GB 라 첫 설치 부담.
     원하는 사용자만 앱 내 'TTS 설치'로 따로 받는다. voice.py 는 torch/GPT_SoVITS import 를
-    함수 내부 try/except 로 감싸 미설치 시 pyttsx3 로 폴백하므로 --exclude-module 해도 안전.
+    함수 내부 try/except 로 감싸므로 --exclude-module 해도 안전하다.
+    **팩이 없으면 음성이 나가지 않는다**(화면 답변은 정상). 예전엔 pyttsx3 로 폴백했지만
+    기계음이 캐릭터 목소리를 대신하는 데다 고품질 음성 미기동을 가려 버려서 제거했다.
   · 결과 백엔드는 수백MB 수준(torch 없음).
 """
 import PyInstaller.__main__
@@ -120,7 +122,9 @@ def build_backend(exe_name: str = "MivisBackend", console_mode: bool = True):
         "--hidden-import=main.calendar_service",
         "--hidden-import=main.calendar_client",
         "--hidden-import=main.location_service",
-        "--hidden-import=main.naver_api_client",
+        # 길찾기: 카카오 단독(2026-08-07 네이버·ODsay 제거).
+        "--hidden-import=main.kakao_map_client",
+        "--hidden-import=main.kakao_transit_client",
         "--hidden-import=main.transport_service",
         "--hidden-import=main.transport_dto",
         "--hidden-import=main.conversation_state_tracker",
@@ -130,11 +134,8 @@ def build_backend(exe_name: str = "MivisBackend", console_mode: bool = True):
         "--hidden-import=main.followup_analyzer",
         "--hidden-import=main.user_mode",
         "--hidden-import=main.character_manager",
-        # 기본 TTS(pyttsx3) + STT — 가벼움, 유지
+        # STT — 가벼움, 유지. (TTS 는 GPT-SoVITS 팩 전용이라 여기 동봉하지 않는다.)
         "--hidden-import=speech_recognition",
-        "--hidden-import=pyttsx3",
-        "--hidden-import=pyttsx3.drivers",
-        "--hidden-import=pyttsx3.drivers.sapi5",
         # LLM
         "--hidden-import=openai",
         "--hidden-import=anthropic",
@@ -178,7 +179,7 @@ def _print_guide():
     print("  npm run dist           # Mivis 배포 폴더 생성(backend 동봉)")
     print("")
     print("TTS(GPT-SoVITS)는 이 백엔드에 포함되지 않습니다.")
-    print("기본 음성은 pyttsx3(SAPI), 고품질 음성은 앱 내 설정에서 별도 설치.")
+    print("음성은 GPT-SoVITS 팩 전용 — 앱 내 설정에서 별도 설치(없으면 무음).")
     print("=" * 50)
 
 

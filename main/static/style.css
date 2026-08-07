@@ -1558,6 +1558,184 @@ button:active { transform: scale(.92); }
     letter-spacing: 0.077rem;
 }
 
+/* ─── 경로 지도(출발/도착 마커 + 폴리라인) ─────────── */
+/* 출발 A / 도착 B 핀. 네이버 마커는 HTML 을 content 로 받으므로 여기서 모양을 정한다.
+   (Leaflet 폴백은 기본 핀을 쓴다 — 아이콘 이미지를 번들에 넣지 않기 위해서다.) */
+.route-pin {
+    width: 1.38rem;
+    height: 1.38rem;
+    border-radius: 50%;
+    color: #0b1020;
+    font-size: 0.77rem;
+    font-weight: 700;
+    line-height: 1.38rem;
+    text-align: center;
+    border: 2px solid rgba(255, 255, 255, .85);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .45);
+}
+
+/* 지도 아래 한 줄 요약(교통편 · 소요 · 출발/도착 · 환승 · 요금). */
+.route-summary {
+    font-size: 0.8rem;
+    color: var(--text-body);
+    opacity: .85;
+    margin: 0.15rem 0 0.46rem;
+    letter-spacing: 0.046rem;
+    display: flex;
+    align-items: center;
+    gap: 0.46rem;
+    flex-wrap: wrap;
+}
+
+/* ─── 경로 카드 ─────────────────────────────────────
+   길찾기 답변은 '얼마나 · 언제 · 얼마' 를 한눈에 비교하는 성격이라 문장보다 표가 낫다. */
+.route-card {
+    margin: 0.62rem 0 0.31rem;
+    padding: 0.85rem;
+    border: 1px solid var(--glass-bdr);
+    border-radius: 0.92rem;
+    background: rgba(var(--bg-rgb), 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 0.62rem;
+}
+
+.rc-head { display: flex; align-items: center; gap: 0.46rem; flex-wrap: wrap; }
+.rc-mode {
+    font-size: 0.78rem; font-weight: 600; color: var(--mint);
+    background: rgba(var(--lav-rgb), .16);
+    border-radius: 999px; padding: 0.12rem 0.62rem;
+}
+.rc-live { font-size: 0.7rem; color: var(--text-dim); letter-spacing: .04rem; }
+
+.rc-ends { display: flex; align-items: center; gap: 0.38rem; flex-wrap: wrap; font-size: 0.85rem; }
+.rc-dot { width: 0.46rem; height: 0.46rem; border-radius: 50%; flex-shrink: 0; }
+.rc-dot-a { background: var(--text-dim); }
+.rc-dot-b { background: var(--mint); }
+.rc-end { color: var(--text-body); }
+.rc-end-to { font-weight: 600; }
+.rc-arrow { color: var(--text-dim); margin: 0 0.15rem; }
+
+/* 큰 숫자 줄 — 줄바꿈되게 두어 좁은 폭에서도 안 깨진다. */
+.rc-stats { display: flex; gap: 1.1rem; flex-wrap: wrap; align-items: flex-end; }
+.rc-stat-v { font-size: 1.32rem; font-weight: 700; color: var(--text-strong, var(--text-body)); line-height: 1.15; }
+.rc-stat-l { font-size: 0.68rem; color: var(--text-dim); letter-spacing: .06rem; margin-top: 0.08rem; }
+
+.rc-chips { display: flex; gap: 0.31rem; flex-wrap: wrap; }
+.rc-chip {
+    font-size: 0.7rem; color: var(--text-dim);
+    border: 1px solid var(--glass-bdr); border-radius: 999px;
+    padding: 0.08rem 0.5rem;
+}
+.rc-chip-ok { color: var(--mint); border-color: rgba(var(--lav-rgb), .45); }
+
+/* 대안 경로 탭 — 가로 스크롤로 좁은 폭에서도 잘리지 않게. */
+.rc-tabs { display: flex; gap: 0.38rem; overflow-x: auto; padding-bottom: 0.15rem; }
+.rc-tab {
+    flex: 0 0 auto; text-align: left; cursor: pointer;
+    font: inherit; color: var(--text-dim);
+    background: transparent; border: 1px solid var(--glass-bdr);
+    border-radius: 0.62rem; padding: 0.31rem 0.62rem;
+}
+.rc-tab:hover { background: rgba(var(--lav-rgb), .1); }
+.rc-tab.on { color: var(--mint); border-color: var(--mint); background: rgba(var(--lav-rgb), .14); }
+.rc-tab-l { display: block; font-size: 0.74rem; font-weight: 600; }
+.rc-tab-v { display: block; font-size: 0.68rem; opacity: .85; }
+
+/* 단계 목록 — 기본 6개만 보이고 '전체 N단계 보기' 로 펼친다. */
+/* 단계 목록 — 아이콘 칩 + 세로 연결선(타임라인). */
+.rc-steps {
+    display: flex; flex-direction: column;
+    font-size: 0.8rem;
+    position: relative;
+}
+.rc-step {
+    display: flex; align-items: center; gap: 0.62rem;
+    padding: 0.31rem 0.46rem;
+    border-radius: 0.62rem;
+    color: var(--text-body);
+    position: relative;
+}
+
+/* 아이콘 칩. 폭이 고정이라 문구가 세로로 가지런히 선다. */
+.rc-step-ic {
+    flex-shrink: 0;
+    width: 1.85rem; height: 1.85rem;
+    display: flex; align-items: center; justify-content: center;
+    border-radius: 0.62rem;
+    background: rgba(var(--lav-rgb), .14);
+    border: 1px solid var(--glass-bdr);
+    font-size: 0.88rem;
+    color: var(--mint);
+    position: relative; z-index: 1;   /* 연결선 위로 */
+}
+
+/* 칩과 칩을 잇는 세로선 — 경로가 이어진다는 느낌을 준다.
+   마지막 줄에는 긋지 않는다(선이 허공으로 빠진다). */
+.rc-step::before {
+    content: '';
+    position: absolute;
+    left: 1.38rem;                 /* 칩 중앙 (0.46 패딩 + 1.85/2) */
+    top: 50%; bottom: -0.31rem;
+    width: 1px;
+    background: var(--glass-bdr);
+}
+.rc-step:last-child::before { display: none; }
+
+.rc-ic-start { color: var(--text-dim); }
+.rc-ic-goal  { color: var(--pink); border-color: rgba(var(--rose-rgb), .4); }
+.rc-ic-highway, .rc-ic-subway, .rc-ic-bus { color: var(--mint); }
+.rc-ic-walk  { color: var(--text-dim); }
+
+/* 동작(굵게) + 부연(흐리게)을 한 줄에. 좁으면 부연이 줄바꿈된다. */
+.rc-step-body { flex: 1; min-width: 0; display: flex; align-items: baseline;
+                gap: 0.31rem; flex-wrap: wrap; }
+.rc-step-act { font-weight: 600; color: var(--text-body); }
+.rc-step-det { color: var(--text-dim); font-size: 0.75rem; }
+
+/* 거리는 오른쪽 정렬 — 숫자를 세로로 훑을 수 있게. */
+.rc-step-d {
+    flex-shrink: 0;
+    color: var(--lav, var(--mint));
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+}
+
+/* 긴 고속도로·탑승 구간은 배경을 줘서 '여기가 본 구간' 임을 보이게 한다. */
+.rc-step-hl { background: rgba(var(--lav-rgb), .09); }
+.rc-step-more { display: none; }
+.rc-steps.all .rc-step-more { display: flex; }
+
+.rc-more, .rc-act {
+    font: inherit; font-size: 0.74rem; cursor: pointer;
+    color: var(--mint); background: transparent;
+    border: 1px solid var(--glass-bdr); border-radius: 0.62rem;
+    padding: 0.23rem 0.62rem;
+}
+.rc-more:hover, .rc-act:hover { background: rgba(var(--lav-rgb), .16); }
+.rc-more { align-self: flex-start; }
+.rc-act:disabled { opacity: .55; cursor: default; }
+
+.rc-actions { display: flex; gap: 0.38rem; flex-wrap: wrap; }
+.rc-note { font-size: 0.7rem; color: var(--text-dim); line-height: 1.5; }
+
+/* 실제 지도 서비스 화면을 브라우저 페인에 여는 버튼. */
+.route-open-map {
+    font: inherit;
+    font-size: 0.75rem;
+    color: var(--mint);
+    background: transparent;
+    border: 1px solid var(--glass-bdr);
+    border-radius: 0.62rem;
+    padding: 0.08rem 0.46rem;
+    cursor: pointer;
+    letter-spacing: 0.046rem;
+}
+
+.route-open-map:hover {
+    background: rgba(var(--lav-rgb), .18);
+}
+
 /* ─── 생각 중 인디케이터 ──────────────────────────── */
 #thinking-indicator,
 .thinking-indicator {
@@ -1674,7 +1852,38 @@ button:active { transform: scale(.92); }
     padding: 0.4rem 0.7rem;
     border-bottom: 1px solid var(--glass-bdr);
     background: rgba(var(--rose-rgb), 0.05);
+    /* 버튼으로 바뀌었지만 생김새는 그대로 — 기본 버튼 스타일을 지운다. */
+    width: 100%;
+    border-top: 0; border-left: 0; border-right: 0;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
 }
+.agent-act-head:hover { background: rgba(var(--rose-rgb), 0.11); }
+.agent-act-caret { color: var(--teal); letter-spacing: 0; }
+
+/* 접혔을 때 머리글에 보이는 최근 활동 한 줄. */
+.agent-act-last {
+    margin-left: auto;
+    color: var(--text-dim);
+    letter-spacing: 0;
+    text-transform: none;
+    font-size: 0.66rem;
+    max-width: 55%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: none;
+}
+
+/* 접힘: 로그를 숨기고 패널이 머리글 높이만 차지하게 한다
+   (flex 항목이라 flex-basis 를 줄이지 않으면 자리를 계속 잡는다). */
+.agent-activity.folded { flex: 0 0 auto; }
+.agent-activity.folded .agent-act-log { display: none; }
+.agent-activity.folded .agent-act-head { border-bottom: 0; }
+.agent-activity.folded .agent-act-last { display: block; }
 .agent-act-log {
     flex: 1;
     min-height: 0;
@@ -2248,7 +2457,7 @@ button:active { transform: scale(.92); }
     accent-color: var(--teal);
     cursor: pointer;
 }
-/* gpt-sovits 전용 행 비활성화(엔진이 pyttsx3 일 때) */
+/* gpt-sovits 전용 행 비활성화(외부 서버 모드 등 해당 없는 엔진일 때) */
 .settings-field.gsv-disabled { opacity: 0.45; }
 .settings-input:disabled,
 .settings-check:disabled { opacity: 0.45; cursor: not-allowed; }
