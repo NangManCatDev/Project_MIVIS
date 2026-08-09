@@ -134,6 +134,10 @@ class IntentionStore:
         # 재진입 가능해야 한다 — create() 안에서 next_id() 가 다시 _tx() 를 부른다.
         self._lock = threading.RLock()
         self.wal_enabled = False
+        # 상태 전이가 **커밋된 뒤** 불린다: (intention, from_status, trigger).
+        # ORC-603 이 "발화 요청은 전이 시점에만" 을 요구하는데, 전이는 도구·규칙·
+        # sweeper 세 경로에서 일어난다. 여기 한 곳에 걸어야 셋 다 덮인다.
+        self.on_transition = None
         self._conn.execute("PRAGMA busy_timeout = %d" % int(timeout * 1000))
         if wal:
             self._enable_wal()
@@ -496,10 +500,19 @@ class IntentionStore:
                                  (intention_id,))
                 self._event(conn, intention_id, cid, frm, to, trigger, reason)
                 self._refresh_mirror(conn, cid)        # 같은 트랜잭션 — ORC-904
-            return True
         except Exception as e:
             logger.error("transition 실패(%s → %s): %s", intention_id, to, e, exc_info=True)
             return False
+
+        # 콜백은 **커밋 뒤·락 밖**에서 부른다. 트랜잭션 안에서 부르면 (a) 콜백이 느릴 때
+        # 다른 스레드의 쓰기가 통째로 막히고, (b) 콜백이 store 를 다시 만지면 자기
+        # 트랜잭션에 얹혀 예상 못 한 원자성을 만든다.
+        if self.on_transition:
+            try:
+                self.on_transition(self.get(intention_id), frm, trigger)
+            except Exception as e:
+                logger.debug("전이 콜백 실패(무시): %s", e)
+        return True
 
     def touch(self, intention_id: str, *, advanced: bool = False,
               miss_streak: Optional[int] = None,

@@ -207,6 +207,29 @@
                     '능동발화: ' + parts.join(' · ') + (d.content ? ' — “' + d.content + '”' : ''));
                 dec.appendChild(dd);
             }
+            // 발화 게이트 집계 (§15.3). **감추지 않는다**(ORC-704) — intention 발화가
+            // 기본 모드에서 100% 거부되고 있었는데 그 사실이 어디에도 안 보였다.
+            var ps = state.proactive_stats;
+            if (ps && (ps.allowed || ps.denied || ps.deferred)) {
+                var line = '발화 게이트: 허용 ' + (ps.allowed || 0)
+                         + ' · 거부 ' + (ps.denied || 0)
+                         + ' · 지연 ' + (ps.deferred || 0)
+                         + (ps.allow_rate != null ? ' (허용률 ' + Math.round(ps.allow_rate * 100) + '%)' : '');
+                var el = _mk('div', 'bdi-intent-decision', line);
+                // 요청이 있었는데 하나도 못 나갔으면 게이트가 과도하다는 신호다.
+                if (ps.allowed === 0 && ps.denied > 0) el.className += ' is-warn';
+                dec.appendChild(el);
+                var why = [];
+                for (var k in ps.counts) {
+                    if (ps.counts.hasOwnProperty(k) && k.indexOf(':DENY') >= 0) {
+                        why.push(k.replace(':DENY:', ' → ').replace(':DENY', ' → 거부')
+                                 + ' ×' + ps.counts[k]);
+                    }
+                }
+                if (why.length) {
+                    dec.appendChild(_mk('div', 'bdi-intent-reason', '거부 사유: ' + why.join(', ')));
+                }
+            }
         }
         // 실효 프롬프트
         if ($('bdi-effective-prompt')) $('bdi-effective-prompt').value = state.effective_prompt || '';

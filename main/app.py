@@ -3297,32 +3297,61 @@ class MivisApp:
             parsed["updated_at"] = datetime.now().isoformat()
             parsed["turn"] = turn
             self.state_tracker.set_intention(conversation_id, parsed)
-            # I→능동발화: '먼저 말 걸 행동'(proactive)이면 그 행동을 능동발화로 요청한다.
-            # 실제 발화 여부는 UtteranceDecisionEngine 의 침묵/쿨다운 게이트가 결정(스팸 방지).
-            if parsed.get("proactive"):
-                self._request_proactive_from_intention(conversation_id, parsed)
+            # ORC-603 — 여기서 능동발화를 요청하지 **않는다.** 예전에는 사후 추출이
+            # proactive 를 낼 때마다, 즉 **매 턴** 요청했다. 그러면 같은 일을 두고
+            # 턴마다 말을 걸겠다고 신청하는 꼴이라 게이트가 없으면 스팸이 되고,
+            # 게이트가 있으면 대부분 버려져 dedupe 키만 오염된다.
+            # 요청은 **상태가 실제로 바뀔 때** 한 번만 낸다(_on_intention_transition).
         except Exception as e:
             self.logger.debug("intention 추출 실패(무시): %s", e)
 
-    def _request_proactive_from_intention(self, conversation_id: str, intention: dict):
-        """Intention(proactive=true)의 action 을 캐릭터 말투 1문장으로 바꿔 능동발화로 요청한다.
-        엔진 게이트(침묵 N분·쿨다운·중복키·모드)를 그대로 통과해야 실제 발화된다 — 즉 사용자가
-        한동안 조용할 때만 AI 가 먼저 말을 건다. 변환/요청 실패는 조용히 무시(부가 기능)."""
+    # 선제 발화를 낼 전이 (ORC-603). **매 턴이 아니라 여기서만** 낸다.
+    _SPEAK_ON = ("completed", "failed")
+
+    def _on_intention_transition(self, intention, from_status: str, trigger: str) -> None:
+        """의도 상태가 바뀐 **직후** 불린다 (ORC-603).
+
+        도구·규칙·sweeper 세 경로가 전부 `store.transition()` 을 지나므로 여기 하나만
+        걸면 된다. 그리고 **절대 블로킹하면 안 된다** — `finish_intention` 은
+        chat_stream 툴 루프 안에서 실행되고, 그 루프는 사용자가 첫 글자를 기다리는
+        경로다(ORC-209). 문장 생성은 LLM 호출이므로 데몬 스레드로 던진다.
+        """
+        try:
+            if intention is None or intention.status not in self._SPEAK_ON:
+                return
+            if not (intention.proactive and self.utterance_engine):
+                return
+            threading.Thread(
+                target=self._request_proactive_from_intention,
+                args=(intention.conversation_id, intention),
+                name="proactive-intention", daemon=True).start()
+        except Exception as e:
+            self.logger.debug("전이 후 선제발화 요청 실패(무시): %s", e)
+
+    def _request_proactive_from_intention(self, conversation_id: str, intention):
+        """의도의 목표를 캐릭터 말투 1문장으로 바꿔 능동발화로 요청한다.
+
+        엔진 게이트(침묵 3분·쿨다운·중복키·모드)를 그대로 통과해야 실제 발화된다 —
+        즉 사용자가 한동안 조용할 때만 AI 가 먼저 말을 건다. 새 규칙을 만들지 않는다(§14.3).
+        변환/요청 실패는 조용히 무시(부가 기능).
+        """
         if not self.utterance_engine:
             return
-        action = (intention.get("action") or "").strip()
+        action = (getattr(intention, "goal", "") or "").strip()
+        done = intention.status == "completed"
         if not action:
             return
         try:
-            # action(건조한 행동 서술)을 캐릭터가 먼저 건넬 자연스러운 한 문장으로 변환.
+            # 건조한 목표 서술을 캐릭터가 먼저 건넬 자연스러운 한 문장으로 변환.
             phrase = self.llm_client.complete(
                 system_prompt=(
                     "너는 AI 조수가 사용자에게 '먼저 말을 거는' 한 문장을 만든다.\n"
-                    "아래 '하려는 행동'을, 사용자가 한동안 조용한 상황에서 자연스럽게 먼저 꺼내는\n"
-                    "짧고 부담 없는 한 문장(한국어)으로 바꿔라. 한 문장만, 따옴표·설명 없이 출력.\n"
-                    "예: 행동='기술적 세부사항을 제공한다' → '"
-                    + self._user_call() + ", 아까 그 프로젝트 더 깊이 들어가 볼까요?'"),
-                user_content="하려는 행동: " + action,
+                    + ("아래 작업을 **끝냈다**고 알리는" if done
+                       else "아래 작업을 **끝내지 못했다**고 알리는") + " 짧고 부담 없는\n"
+                    "한 문장(한국어)으로 바꿔라. 한 문장만, 따옴표·설명 없이 출력.\n"
+                    "예: 작업='논문 세 편 비교' → '"
+                    + self._user_call() + ", 아까 말씀하신 논문 비교 정리해 뒀어요.'"),
+                user_content="작업: " + action,
                 max_tokens=80,
                 temperature=0.7,
             )
@@ -3335,13 +3364,18 @@ class MivisApp:
             req = UtteranceRequest(
                 trigger_type="intention",
                 priority="normal",
-                # 중복 방지: 같은 turn 의 같은 intention 은 한 번만(재추출 시 turn 증가로 키 갱신).
-                dedupe_key="intention:%s:%s" % (conversation_id, intention.get("turn", 0)),
+                # ORC-602 — 키를 **전이 기준**으로. 예전 키는 `intention:{cid}:{turn}` 이라
+                # 턴 기반이었고, DENY 도 키를 processed_keys 에 등록하므로
+                # **화이트리스트를 고쳐도 이미 오염된 키는 영영 못 나갔다.**
+                # 전이 기준이면 새 전이는 언제나 새 키라 오염이 자기 자신에 갇힌다.
+                dedupe_key="intention:%s:%s:%s" % (
+                    intention.id, intention.status, intention.closed_at or intention.updated_at),
                 ttl_seconds=ttl,
                 context={"message": phrase, "conversation_id": conversation_id},
             )
             self.utterance_engine.request_utterance(req)
-            self.logger.info("Intention 능동발화 요청[%s]: %s", conversation_id, phrase[:40])
+            self.logger.info("Intention 능동발화 요청[%s] %s(%s): %s",
+                             conversation_id, intention.id, intention.status, phrase[:40])
         except Exception as e:
             self.logger.debug("intention 능동발화 요청 실패(무시): %s", e)
 
@@ -3461,6 +3495,15 @@ class MivisApp:
         except Exception:
             pass
         last_decision = (self._sessions.get(cid, {}) if cid else {}).get("last_bdi_decision")
+        # §15.3 — 선제발화 발생률 / DENY 사유 분포. 감추지 않는다(ORC-704):
+        # intention 발화는 기본 모드에서 100% 거부되고 있었는데 그 사실이 어디에도
+        # 보이지 않아 아무도 몰랐다.
+        proactive_stats = {}
+        try:
+            if getattr(self, "utterance_engine", None):
+                proactive_stats = self.utterance_engine.decision_stats()
+        except Exception:
+            pass
         return {
             "conversation_id": cid,   # 어느 세션의 BDI 인지(라이브 푸시 시 탭이 맞는지 검사용)
             "beliefs": beliefs or {},
@@ -3469,6 +3512,7 @@ class MivisApp:
             "mode": mode,
             "last_decision": last_decision,
             "effective_prompt": effective,
+            "proactive_stats": proactive_stats,   # {counts, allowed, denied, deferred, recent}
         }
 
     def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> Dict[str, Any]:
@@ -3833,6 +3877,16 @@ class MivisApp:
                 if self.gui:
                     self.gui.add_mivis_message("설정이 저장되었습니다. (LLM API 키가 설정되지 않았습니다)")
             
+            # P0-6 — 선제 발화 모드. 설정에서 바꾼 값이 **실제로 반영되는** 유일한 지점.
+            # 기동 때만 읽으면 앱을 껐다 켜야 바뀐다.
+            if self.user_mode_manager:
+                try:
+                    _m = self.user_mode_manager.apply_config(self.config)
+                    if _m:
+                        self.logger.info("선제 발화 모드 적용: %s", _m.value)
+                except Exception as e:
+                    self.logger.warning("user_mode 적용 실패(무시): %s", e)
+
             # 음성 설정 업데이트
             voice_config = self.config.get("voice", {})
             if not voice_config.get("enabled", True):
@@ -3956,6 +4010,9 @@ class MivisApp:
             from .bdi.store import IntentionStore
             store = IntentionStore(self.state_db_path())
             store.migrate()
+            # ORC-603 — 발화 요청은 상태 전이 시점에만. 도구·규칙·sweeper 세 경로가
+            # 전부 store.transition() 을 지나므로 여기 한 곳에 건다.
+            store.on_transition = self._on_intention_transition
             self.state_tracker.attach_intention_store(store)
             self.intention_store = store
             self.logger.info("Intention 저장소: %s", store.stats())
@@ -4015,6 +4072,9 @@ class MivisApp:
 
             # 2. 사용자 모드 관리자 초기화
             self.user_mode_manager = UserModeManager(self.state_db_path())
+            # P0-6 — config 의 proactive.user_mode 를 실제로 반영한다.
+            # 이 한 줄이 없어서 설정 파일에 값을 적어도 아무 일도 일어나지 않았다.
+            self.user_mode_manager.apply_config(self.config)
 
             # 3. 발화 결정 엔진 초기화 (활성 세션 getter 주입 → 능동발화를 활성 탭에 귀속)
             self.utterance_engine = UtteranceDecisionEngine(

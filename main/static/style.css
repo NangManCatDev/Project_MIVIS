@@ -2644,6 +2644,10 @@ button:active { transform: scale(.92); }
     border-top: 1px solid var(--glass-bdr);
     padding-top: 0.35rem;
 }
+/* 발화 요청이 있었는데 하나도 못 나갔다 = 게이트가 과도하다는 신호 (ORC-704).
+   지표를 감추지 않는다 — 이 상태가 눈에 안 보여서 intention 발화가 죽어 있는 줄
+   아무도 몰랐다. */
+.bdi-intent-decision.is-warn { color: var(--warn); }
 
 /* ── 메모리(belief) 카드 UI — 카테고리 칩 + 편집 카드 + 추가/저장 ── */
 .bdi-memory { display: flex; flex-direction: column; gap: 0.6rem; }

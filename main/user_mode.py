@@ -121,6 +121,41 @@ class UserModeManager:
         # 데이터베이스에서 로드
         return self._load_mode_from_db()
     
+    @staticmethod
+    def parse(value) -> Optional[UserMode]:
+        """문자열/Enum 을 UserMode 로. 못 알아들으면 None (P0-6 설정 경로용).
+
+        `str(UserMode.NORMAL)` 은 `"UserMode.NORMAL"` 이라 그 형태로 저장된 값도 받는다 —
+        실제로 BDI 탭이 그 형태를 내보내고 있었다.
+        """
+        if isinstance(value, UserMode):
+            return value
+        s = str(value or "").strip().lower()
+        if s.startswith("usermode."):
+            s = s.split(".", 1)[1]
+        for m in UserMode:
+            if s == m.value:
+                return m
+        return None
+
+    def apply_config(self, config: dict) -> Optional[UserMode]:
+        """P0-6 — `config.json` 의 `proactive.user_mode` 를 실제로 반영한다.
+
+        이 코드가 없어서 설정 파일에 값을 적어도 아무 일도 일어나지 않았다.
+        값이 없거나 못 알아들으면 **DB 에 저장된 현재 모드를 그대로 둔다** — 설정에
+        안 적었다고 사용자가 앱에서 고른 모드를 되돌리면 안 된다.
+        """
+        raw = ((config or {}).get("proactive", {}) or {}).get("user_mode")
+        if raw in (None, ""):
+            return None
+        mode = self.parse(raw)
+        if mode is None:
+            logger.warning("proactive.user_mode 값을 못 알아들음: %r (무시)", raw)
+            return None
+        if mode != self.get_current_mode():
+            self.set_mode(mode)
+        return mode
+
     def set_mode(self, mode: UserMode, session_override: bool = False):
         """
         모드 설정
@@ -156,7 +191,11 @@ class UserModeManager:
         
         elif mode == UserMode.NORMAL:
             # normal 모드: 이벤트 + 조건부 후속 질문 (종결형 아님은 FollowupAnalyzer에서 판단)
-            return trigger_type in ("event", "followup", "system")
+            #
+            # ORC-601 — "intention" 이 여기 없어서 **기본 모드에서 항상 DENY** 였다.
+            # 즉 Intention 의 proactive 필드가 사실상 아무 일도 하지 않았다.
+            # QUIET 은 계속 거부한다(위 분기) — 조용히 있으라는 뜻을 뒤집지 않는다.
+            return trigger_type in ("event", "followup", "system", "intention")
         
         elif mode == UserMode.PROACTIVE:
             # proactive 모드: 모든 발화 허용 (침묵 조건만 적용)

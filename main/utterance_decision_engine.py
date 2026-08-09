@@ -7,7 +7,7 @@ import threading
 import queue
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Any, Set
+from typing import Optional, Dict, Any, List, Set
 from datetime import datetime, timedelta
 import time
 
@@ -103,8 +103,48 @@ class UtteranceDecisionEngine:
         self.max_recent_turns = silence_config.get("max_recent_turns", 5)
         self.max_retry_count = proactive_config.get("queue", {}).get("max_retry_count", 3)
         self.cleanup_interval_seconds = proactive_config.get("queue", {}).get("cleanup_interval_seconds", 60)
-        
+
+        # 판정 집계 (설계서 §15.3 — "선제발화 발생률 / DENY 사유 분포").
+        # 이게 없으면 게이트가 과도한지 아무도 모른다. 실제로 intention 발화는 기본
+        # 모드에서 100% DENY 였는데 그 사실이 로그에 debug 로만 남아 보이지 않았다.
+        self.decision_counts: Dict[str, int] = {}
+        self.last_decisions: List[Dict[str, Any]] = []      # 최근 20건(꼬리)
+        self._stats_lock = threading.Lock()
+
         logger.info("발화 결정 엔진 초기화 완료")
+
+    def _record(self, request: "UtteranceRequest", result: str, reason: str = "") -> None:
+        """판정 하나를 집계한다. 실패해도 발화 경로를 막지 않는다."""
+        key = "%s:%s%s" % (request.trigger_type, result, (":" + reason) if reason else "")
+        try:
+            with self._stats_lock:
+                self.decision_counts[key] = self.decision_counts.get(key, 0) + 1
+                self.last_decisions.append({
+                    "at": datetime.now().isoformat(timespec="seconds"),
+                    "trigger": request.trigger_type,
+                    "result": result,
+                    "reason": reason,
+                    "dedupe_key": request.dedupe_key,
+                })
+                del self.last_decisions[:-20]
+        except Exception:
+            pass
+
+    def decision_stats(self) -> Dict[str, Any]:
+        """BDI 탭이 읽는 요약 (§15.3). 게이트가 과도한지 눈에 보이게 한다."""
+        with self._stats_lock:
+            counts = dict(self.decision_counts)
+            recent = list(self.last_decisions)
+        allowed = sum(v for k, v in counts.items() if ":ALLOW" in k)
+        denied = sum(v for k, v in counts.items() if ":DENY" in k)
+        deferred = sum(v for k, v in counts.items() if ":DEFER" in k)
+        return {
+            "counts": counts,
+            "allowed": allowed, "denied": denied, "deferred": deferred,
+            "allow_rate": (round(allowed / (allowed + denied), 3)
+                           if (allowed + denied) else None),
+            "recent": recent,
+        }
     
     def start(self):
         """소비자 루프 시작"""
@@ -203,12 +243,16 @@ class UtteranceDecisionEngine:
             # 발화 실행
             self._execute_utterance(request)
             self.processed_keys.add(request.dedupe_key)
-            
+            self._record(request, "ALLOW")
+
         elif decision.result == UtteranceDecisionResult.DENY:
-            # 폐기
-            logger.debug(f"발화 요청 폐기: {request.dedupe_key}, reason={decision.reason}")
+            # 폐기. **debug 가 아니라 info** 다 — intention 발화가 기본 모드에서
+            # 100% 거부되고 있었는데 그 사실이 debug 에 묻혀 아무도 못 봤다.
+            logger.info("발화 요청 폐기: %s, reason=%s",
+                        request.dedupe_key, decision.reason)
             self.processed_keys.add(request.dedupe_key)
-            
+            self._record(request, "DENY", decision.reason or "")
+
         elif decision.result == UtteranceDecisionResult.DEFER:
             # 지연
             if request.retry_count >= self.max_retry_count:
@@ -217,9 +261,11 @@ class UtteranceDecisionEngine:
                     f"reason=max_retries_exceeded, retry_count={request.retry_count}"
                 )
                 self.processed_keys.add(request.dedupe_key)
+                self._record(request, "DENY", "max_retries_exceeded")
             else:
                 request.deferred_until = decision.deferred_until
                 request.defer_reason = decision.reason
+                self._record(request, "DEFER", decision.reason or "")
                 # 다시 큐에 넣기
                 self.request_queue.put(request)
                 logger.debug(
