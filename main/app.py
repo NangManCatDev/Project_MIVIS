@@ -1917,10 +1917,23 @@ class MivisApp:
     # 관계도/목표 + 에피소드). 'long' 을 기본값으로(레거시 문자열 사실은 장기기억으로 본다).
     _BELIEF_CATEGORIES = ("long", "short", "relation", "goal", "episode")
 
+    # 사실의 출처. 'ai' 만 자동추출의 재생성 대상이고 나머지는 보존된다.
+    #   ai     — belief 추출기가 만든 것. 매 턴 목록 전체가 재생성되므로 밀려날 수 있다.
+    #   manual — 사람이 BDI 탭에서 입력.
+    #   route  — 사용자가 "여기 기억해줘" 로 남긴 장소·경로.
+    #   tool   — 도구가 명시적으로 남긴 사실.
+    # manual/route/tool 을 보존하는 곳은 _extract_and_persist_beliefs 의 prev_keep 이다.
+    _BELIEF_SOURCES = ("ai", "manual", "route", "tool")
+    _BELIEF_KEEP_SOURCES = ("manual", "route", "tool")
+
     @classmethod
     def _norm_belief_fact(cls, item) -> Optional[Dict[str, Any]]:
         """facts 항목을 {text, category, source} 로 정규화. 문자열(레거시)·dict 둘 다 허용.
-        text 가 비면 None(=버림). category 는 화이트리스트, source 는 ai/manual."""
+        text 가 비면 None(=버림). category 는 화이트리스트, source 는 _BELIEF_SOURCES.
+
+        ⚠ source 화이트리스트에서 빠진 값은 'ai' 로 뭉개진다 = 자동추출이 밀어내도 되는
+          것으로 분류된다. 사람이나 시스템이 명시적으로 남긴 사실(route/tool)이 여기
+          빠지면 다음 추출 때 조용히 사라진다."""
         if isinstance(item, str):
             text = item.strip()
             return {"text": text, "category": "long", "source": "ai"} if text else None
@@ -1932,7 +1945,7 @@ class MivisApp:
             if cat not in cls._BELIEF_CATEGORIES:
                 cat = "long"
             src = str(item.get("source") or "ai").lower()
-            if src not in ("ai", "manual"):
+            if src not in cls._BELIEF_SOURCES:
                 src = "ai"
             return {"text": text, "category": cat, "source": src}
         return None
@@ -2190,11 +2203,17 @@ class MivisApp:
             facts = self._norm_belief_facts(prev.get("facts"))
             if any(f.get("text") == fact for f in facts):
                 return {"ok": True, "reason": "이미 저장돼 있습니다"}
-            facts.append({"text": fact, "kind": "long"})
+            # source='route' 로 남겨야 자동추출의 재생성 대상에서 빠진다.
+            # ('kind' 는 _norm_belief_fact 가 모르는 키라 category/source 가 기본값으로
+            #  뭉개졌고, 그 결과 source='ai' 가 되어 다음 추출 때 밀려났다.)
+            facts.append({"text": fact, "category": "long", "source": "route"})
             self.state_tracker.set_beliefs(cid, {
                 "facts": facts,
                 "updated_at": datetime.now().isoformat(),
-                "turn": prev.get("turn"),
+                # prev 에 turn 이 없으면 .get 은 None 을 준다. 그대로 저장하면 다음
+                # 추출의 int(prev.get("turn", 0)) 이 '키가 있으므로' 기본값을 안 쓰고
+                # int(None) 으로 죽는다 → B→D→I 데몬이 통째로 멈춘다.
+                "turn": int(prev.get("turn") or 0),
             })
             self._push_bdi_update(cid)
             self.logger.info("경로를 기억에 저장: %s", fact)
@@ -2712,9 +2731,12 @@ class MivisApp:
         try:
             prev = self.state_tracker.get_beliefs(conversation_id) or {}
             prev_all = self._norm_belief_facts(prev.get("facts"))
-            # 사람이 직접 넣은(manual) 항목은 자동추출이 건드리지 않는다(보존).
-            # LLM 에는 ai 항목만 '기존 사실'로 보여줘 그 위에서 갱신하게 한다.
-            prev_manual = [f for f in prev_all if f["source"] == "manual"]
+            # 사람·시스템이 명시적으로 남긴 항목(manual/route/tool)은 자동추출이
+            # 건드리지 않는다(보존). LLM 에는 ai 항목만 '기존 사실'로 보여줘 그 위에서
+            # 갱신하게 한다 — 보존 항목을 prev_ai 에 넣으면 재생성 대상이 되어
+            # 원래 문제로 되돌아간다.
+            prev_keep = [f for f in prev_all
+                         if f["source"] in self._BELIEF_KEEP_SOURCES]
             # 기존 ai 사실은 {text,category} 로 줘서 LLM 이 분류 맥락을 이어가게 한다.
             prev_ai = [{"text": f["text"], "category": f["category"]}
                        for f in prev_all if f["source"] == "ai"]
@@ -2733,10 +2755,10 @@ class MivisApp:
             facts = self._parse_belief_facts(raw)
             if facts is None:
                 return   # 파싱 실패 → 기존 belief 유지(덮어쓰지 않음)
-            # 새 ai 항목(최대 4개, LLM 이 분류한 category 그대로) + 보존한 manual 항목.
+            # 새 ai 항목(최대 4개, LLM 이 분류한 category 그대로) + 보존 항목(manual/route/tool).
             new_ai = facts[:4]    # _parse_belief_facts 가 이미 {text,category,source=ai} 로 정규화
-            merged = prev_manual + new_ai
-            turn = int(prev.get("turn", 0)) + 1
+            merged = prev_keep + new_ai
+            turn = int(prev.get("turn") or 0) + 1
             beliefs = {"facts": merged, "updated_at": datetime.now().isoformat(), "turn": turn}
             self.state_tracker.set_beliefs(conversation_id, beliefs)
             self._trace_into(tr, "belief_persist", "belief %d개 저장" % len(beliefs["facts"]))
@@ -2749,7 +2771,9 @@ class MivisApp:
             # BDI 탭 라이브 갱신 푸시(belief+desire+intention 갱신 후 한 번에).
             self._push_bdi_update(conversation_id)
         except Exception as e:
-            self.logger.debug("belief 추출 실패(무시): %s", e)
+            # B→D→I 사슬 전체가 이 try 안에 있다 — 여기서 죽으면 belief·desire·intention 이
+            # 함께 멈추고, 그 상태가 다음 턴에도 반복된다. debug 로 두면 아무도 못 본다.
+            self.logger.warning("belief 추출 실패(이번 턴 B→D→I 건너뜀): %s", e, exc_info=True)
 
     def _extract_and_persist_desires(self, conversation_id: str, facts: list,
                                      user_message: str, ai_response: str):
@@ -2775,7 +2799,7 @@ class MivisApp:
             items = self._parse_desire_items(raw)
             if items is None:
                 return None   # 파싱 실패 → 기존 유지(intention 단계는 기존 desire 로 진행)
-            turn = int(prev.get("turn", 0)) + 1
+            turn = int(prev.get("turn") or 0) + 1
             desires = {"items": items[:2], "updated_at": datetime.now().isoformat(), "turn": turn}
             self.state_tracker.set_desires(conversation_id, desires)
             return desires["items"]
@@ -2809,7 +2833,7 @@ class MivisApp:
             parsed = self._parse_intention(raw)
             if parsed is None:
                 return   # 파싱 실패 → 기존 유지
-            turn = int((self.state_tracker.get_intention(conversation_id) or {}).get("turn", 0)) + 1
+            turn = int((self.state_tracker.get_intention(conversation_id) or {}).get("turn") or 0) + 1
             parsed["updated_at"] = datetime.now().isoformat()
             parsed["turn"] = turn
             self.state_tracker.set_intention(conversation_id, parsed)
@@ -3005,7 +3029,7 @@ class MivisApp:
             beliefs = {
                 "facts": norm,
                 "updated_at": datetime.now().isoformat(),
-                "turn": int(prev.get("turn", 0)),
+                "turn": int(prev.get("turn") or 0),
             }
             self.state_tracker.set_beliefs(cid, beliefs)
             self._push_bdi_update(cid)
