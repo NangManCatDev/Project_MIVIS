@@ -210,6 +210,12 @@
         aiDot(); refreshStatus();
     }
 
+    // 'AI 작업' 패널은 오랫동안 **공급원이 없었다**(TTS 학습이 외부 프로젝트로 빠진 뒤).
+    // 이제 IntentionRunner 의 백그라운드 run 이 실데이터다 — bdi_progress.js 의
+    // bdiRun 핸들러가 이걸 부른다. 노출하지 않으면 패널이 영영 "없습니다" 로 남는다.
+    window.MivisPanels = window.MivisPanels || {};
+    window.MivisPanels.aiJob = jobSet;
+
     function loadTasks(force) {
         var a = api();
         if (!a || typeof a.tasks_list !== 'function') return;

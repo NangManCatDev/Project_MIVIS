@@ -269,6 +269,19 @@
     function onBdiRun(rec) {
         if (!rec || !rec.run_id) return;
         var phase = rec.phase || 'start';
+        // 'AI 작업' 패널에도 같은 사건을 넘긴다. 그 패널은 공급원이 없어 늘
+        // "실행 중인 AI 작업이 없습니다" 였는데, 백그라운드 run 이 바로 그 데이터다.
+        if (window.MivisPanels && MivisPanels.aiJob) {
+            try {
+                MivisPanels.aiJob(rec.run_id, {
+                    name: rec.goal || rec.intention_id || '작업',
+                    state: phase === 'start' ? 'run'
+                         : phase === 'end' ? 'done'
+                         : phase === 'cancelled' ? 'wait' : 'fail',
+                    stage: phase === 'start' ? '진행 중…' : (rec.summary || ''),
+                });
+            } catch (e) { /* noop */ }
+        }
         if (phase === 'start') {
             BG[rec.run_id] = rec.goal || '작업';
             if (!running) runStart(rec.goal || '작업');

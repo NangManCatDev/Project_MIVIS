@@ -63,6 +63,10 @@ class AgentRegistry:
         뭉개서 `unknown` 으로 기록하면 그 정보가 사라진다.
         """
         cap = (capability or "").strip()
+        # 'none' 은 enum 의 탈출구다(ORC-506-c). 도구 쪽에서 이미 걸러지지만 여기서도
+        # 막는다 — 저장된 옛 행이나 manual 생성이 그대로 들어올 수 있다.
+        if cap.lower() in ("none", "null", "없음"):
+            cap = ""
         if not cap:
             return self._fallback, None                       # 1. 미지정
         agent = self._by_capability.get(cap)

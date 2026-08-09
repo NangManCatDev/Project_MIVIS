@@ -1787,11 +1787,18 @@ class MivisApp:
                 pass
 
         # Agent Workspace 활동 패널 초기화(이전 턴 기록 지움). 탭이 없으면 렌더러에서 no-op.
-        if self.gui is not None and hasattr(self.gui, "_send"):
-            try:
-                self.gui._send("agentReset")
-            except Exception:
-                pass
+        # 파일 워크스페이스도 함께 — 이걸 안 불러서 "AI 파일 읽기" 탭이 몇 시간 전
+        # 내용을 그대로 달고 있었다(실측). 렌더러 쪽에서 탭을 새로 만들지도,
+        # 포커스를 뺏지도 않도록 고친 뒤라 매 턴 불러도 안전하다.
+        if self.gui is not None:
+            for _fn in ("agentReset", "agentFileReset"):
+                try:
+                    if hasattr(self.gui, "push_js"):
+                        self.gui.push_js(_fn)
+                    elif hasattr(self.gui, "_send"):
+                        self.gui._send(_fn)
+                except Exception:
+                    pass
 
         streaming_started = [False]
 
@@ -3639,18 +3646,33 @@ class MivisApp:
             self.logger.debug("전이 후 선제발화 요청 실패(무시): %s", e)
 
     def _request_proactive_from_intention(self, conversation_id: str, intention):
-        """의도의 목표를 캐릭터 말투 1문장으로 바꿔 능동발화로 요청한다.
+        """작업이 끝났음을 **결과와 함께** 알린다.
 
-        엔진 게이트(침묵 3분·쿨다운·중복키·모드)를 그대로 통과해야 실제 발화된다 —
-        즉 사용자가 한동안 조용할 때만 AI 가 먼저 말을 건다. 새 규칙을 만들지 않는다(§14.3).
-        변환/요청 실패는 조용히 무시(부가 기능).
+        ⚠ 예전에는 문장을 `goal` 에서 만들었다. 그래서 Agent 가 *"저는 그건 못 합니다"*
+        라고 거절해도 **"논문들 찾았어요"** 라고 말했다 — 시스템이 사용자에게 거짓말을
+        했고, 그 뒤로 아무리 기다려도 결과가 안 왔다(실측). 목표는 *하려던 것*이지
+        *한 것*이 아니다. 이제 **결과 요약(status_reason)** 을 재료로 쓴다.
+
+        그리고 결과가 길면 문장 하나로 뭉개지 않고 **본문을 그대로 화면에 붙인다** —
+        사용자가 원한 것은 "찾았다는 소식" 이 아니라 찾은 것 자체다.
+
+        엔진 게이트(침묵 3분·쿨다운·중복키·모드)를 그대로 통과해야 실제 발화된다(§14.3).
         """
         if not self.utterance_engine:
             return
-        action = (getattr(intention, "goal", "") or "").strip()
+        goal = (getattr(intention, "goal", "") or "").strip()
+        outcome = (getattr(intention, "status_reason", "") or "").strip()
         done = intention.status == "completed"
-        if not action:
+        if not (goal or outcome):
             return
+        # 결과 본문 — 발화는 짧게 가되, 실물은 화면에 남긴다(ORC-515 는 '발화' 경로를
+        # 규정하지, 결과를 감추라는 뜻이 아니다).
+        if done and len(outcome) > 80 and self.gui:
+            try:
+                self.gui.add_mivis_message(
+                    "[작업 완료] %s\n\n%s" % (goal, outcome), conversation_id)
+            except Exception:
+                pass
         try:
             # 건조한 목표 서술을 캐릭터가 먼저 건넬 자연스러운 한 문장으로 변환.
             phrase = self.llm_client.complete(
@@ -3659,9 +3681,11 @@ class MivisApp:
                     + ("아래 작업을 **끝냈다**고 알리는" if done
                        else "아래 작업을 **끝내지 못했다**고 알리는") + " 짧고 부담 없는\n"
                     "한 문장(한국어)으로 바꿔라. 한 문장만, 따옴표·설명 없이 출력.\n"
+                    "**결과에 근거해서만 말해라.** 못 했거나 담당이 아니었으면 못 했다고 "
+                    "말하고, 했다고 지어내지 마라.\n"
                     "예: 작업='논문 세 편 비교' → '"
                     + self._user_call() + ", 아까 말씀하신 논문 비교 정리해 뒀어요.'"),
-                user_content="작업: " + action,
+                user_content="작업: %s\n결과: %s" % (goal, outcome[:400] or "(결과 없음)"),
                 max_tokens=80,
                 temperature=0.7,
             )

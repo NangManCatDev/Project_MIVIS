@@ -107,13 +107,17 @@
 
     // ── 백엔드가 호출하는 함수들 ──────────────────────────────────────────────
 
-    // 새 작업 시작 — 로그/뷰어 초기화(탭은 유지).
+    // 새 작업 시작 — 로그/뷰어 초기화.
+    //
+    // ⚠ **없으면 만들지 않고, 포커스도 뺏지 않는다.** 예전에는 ensureWorkspace()로
+    //   pane 을 만들고 activatePane 으로 화면을 가져갔다. 그 상태로 매 턴 부르면
+    //   파일을 안 읽는 턴에도 빈 파일 탭이 튀어나오고 사용자가 보던 곳을 빼앗는다.
+    //   그래서 아무도 부르지 못했고, 결과적으로 이 탭은 **몇 시간 전 내용을 그대로**
+    //   달고 있었다(실측). 부작용을 없애야 부를 수 있다.
     window.agentFileReset = function () {
-        ensureWorkspace();
-        if (!ws) return true;
+        if (!ws || !document.getElementById(ws.pid)) return true;
         clearViewer();
         ws.log.innerHTML = '';
-        window.activatePane(ws.pid);
         return true;
     };
 

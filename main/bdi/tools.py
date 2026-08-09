@@ -33,6 +33,9 @@ GROUP_ACTIVE = "intention_active"   # advance / finish / fail / update — activ
 
 MAX_ACTIVE = 3                      # ORC-108
 
+# capability enum 의 '해당 없음' 값 (ORC-506-c). 이 값이 오면 미지정과 똑같이 다룬다.
+NO_CAPABILITY = "none"
+
 # 의도 도구 자신의 이름들. 근거 판정에서 제외한다 — `advance_intention` 이 돌았다는
 # 사실은 그 안에서 모델이 한 주장의 근거가 될 수 없다(자기 참조).
 _INTENTION_TOOLS = ("start_intention", "resume_intention", "advance_intention",
@@ -117,9 +120,12 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         if not goal:                                    # ORC-203
             return ("작업을 시작하려면 goal 이 필요합니다. "
                     "무엇을 이루려는지 한 문장으로 goal 에 적어 다시 호출하세요.")
+        cap = _s(capability, 60)
+        if cap.lower() in (NO_CAPABILITY, "null", "없음"):
+            cap = ""                        # ORC-506-c — 'none' 은 미지정과 같다
         it = store.create(
             cid, goal, max_active=MAX_ACTIVE, status="active", source="tool",
-            capability=_s(capability, 60) or None,
+            capability=cap or None,
             done_when=_s(done_when) or None,
             done_signals=done_signals if isinstance(done_signals, dict) else None,
             proactive=bool(proactive), reason=_s(reason),
@@ -259,9 +265,18 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
     # 2차 방어다. 둘 다 필요하다 — 스키마를 안 지키는 모델이 있다.
     # ⚠ enum 이 바뀌면 tools= 해시가 바뀐다. Agent 등록·해제는 payload_baseline
     #   재채취를 요구한다(ORC-R1-b 연동).
-    _cap_schema = _str("담당 전문 능력. 확실하지 않으면 생략하라.")
+    # ⚠ enum 에는 **빠져나갈 값이 반드시 있어야 한다.**
+    #   실사용에서 이것 때문에 크게 틀렸다: 등록된 능력이 ['calendar','schedule'] 둘뿐인데
+    #   모델이 "Project Jarvis 관련 논문 찾기" 에 `schedule` 을 골랐고, CalendarAgent 가
+    #   배정돼 "저는 일정만 봅니다" 로 끝났다. **선택지에 없는 일을 시키면 모델은
+    #   생략하지 않고 가장 가까운 것을 고른다.** 자유 문자열이었다면 폴백으로 갔을 것을,
+    #   enum 이 오히려 틀린 확신을 만들었다.
+    #   그래서 'none' 을 넣고 설명에서 그것을 **기본값처럼** 제시한다(ORC-506-c).
+    _cap_schema = _str("담당 전문 능력. **목록에 딱 맞는 것이 없으면 반드시 'none'** 을 "
+                       "고르거나 생략하라 — 억지로 비슷한 것을 고르면 엉뚱한 담당자에게 "
+                       "넘어가 작업이 실패한다.")
     if capabilities:
-        _cap_schema = dict(_cap_schema, enum=sorted(capabilities))
+        _cap_schema = dict(_cap_schema, enum=sorted(capabilities) + [NO_CAPABILITY])
 
     llm_client.register_function(
         "start_intention",

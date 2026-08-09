@@ -70,6 +70,22 @@ class CalendarAgent:
                                "다음 동작은 확인이 필요합니다: "
                                + ", ".join(ctx.pending_approval))
 
+        # **자기 도구를 하나도 안 썼으면 그 일을 한 것이 아니다.**
+        #
+        # 실사용에서 이걸로 크게 틀렸다: capability enum 에 탈출구가 없어 모델이
+        # "논문 찾기" 에 `schedule` 을 골랐고, 이 Agent 가 배정돼 캘린더 도구를
+        # 하나도 안 쓴 채 *"저는 일정만 봅니다"* 라고 정중히 거절했다. 그런데 응답이
+        # 비어 있지 않다는 이유로 **completed** 로 닫혔고, 선제 발화는 목표 문장에서
+        # 만들어져 *"논문들 찾았어요"* 라고 말했다 — 시스템이 사용자에게 거짓말을 했다.
+        #
+        # 거절은 자연어라 문구로 잡을 수 없다. 대신 **구조로 잡는다**: 전문 Agent 가
+        # 자기 도구를 한 번도 안 불렀다면 담당이 아니었다는 뜻이다.
+        if ctx.budget.tool_calls == 0:
+            logger.info("CalendarAgent: 캘린더 도구를 쓰지 않고 끝남 — 담당 아님으로 처리")
+            return AgentResult(
+                "failed", "",
+                error="이 작업은 일정 담당이 처리할 수 있는 종류가 아닙니다(도구 미사용).")
+
         ctx.remember("artifact", text[:1000], source_tool=self.name)
         return AgentResult("completed", text[:500], findings=[{"text": text[:500]}])
 
