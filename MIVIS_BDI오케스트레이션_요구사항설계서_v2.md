@@ -1,7 +1,7 @@
 
 # MIVIS BDI 오케스트레이션 요구사항 설계서
 
-**문서 버전:** v2.2
+**문서 버전:** v2.3
 **작성일:** 2026-08-09
 **대상 시스템:** MIVIS
 **상태:** 설계 완료 — 구현 착수 가능
@@ -13,6 +13,7 @@
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | v2.0           | 최초 작성 — Intention 오케스트레이션 8단계 경로. v1이 비워 둔 전이 트리거·실행 모델·마이그레이션·폐기 조건을 채움                                                                                                                                                                                                                                                                                                                  |
 | v2.1           | Belief 지식 층 설계 추가. 도구 스코핑 오용 금지. Neo4j 검토 결론(부록 G)                                                                                                                                                                                                                                                                                                                                                               |
+| **v2.3** | **코드 정밀 대조 감사 반영** — 설계서의 코드 관련 주장 311건을 실제 저장소와 대조해 확증된 불일치를 수정했다. **P0-5 는 '빈 인자'가 아니라 턴 전체 실패**(`tool_use` 블록 누락 → 400), **P0-7 은 3개소가 아니라 4개소**(`turn: None` 이 B→D→I 데몬을 영구 정지), **프롬프트 해시는 BDI 기여분만**(history·환경 블록·캘린더가 섞여 계산 불가였다), **§13.3 푸시 표는 `bdi_progress.js` 실물과 3행 모두 달랐다**(`runStart` 는 문자열, `actFail` 은 인덱스), **`group`/`requires_approval` 은 사이드맵에 둔다**(정의 dict 에 넣으면 OpenAI 와이어로 샌다), Phase 0 종료조건 4 의 vacuous 통과 차단, **trace `dur_ms` + 30턴 링버퍼를 Phase 0 으로** 끌어옴 |
 | **v2.2** | **외부 리뷰 3건 + 자체 다각 검증 반영(부록 H).** §9.4 재개 보완이 ORC-R1을 다시 깨던 것을 해소 — `suspended` 한 줄 알림을 폐기하고 재개 정보를 **도구 반환값**으로 옮김(**ORC-312-a·c**). 사후 추출을 `intentions` 테이블이 아니라 **KV에만** 두어 행 무한 누적 차단(**ORC-107-a**). `next_id` 트랜잭션(**ORC-910-b**), `done_signals` 수명 누적치 주입(**ORC-306-a-1**), 재개 시 `miss_streak` 리셋(**ORC-311-a**), HI/LO 홀드아웃 분리, Phase 3에 3중 계측 재검증 추가. 이하 v2.2 초기 반영분: |
 | | **외부 리뷰 2건 반영.** ORC-R1이 자기 위반을 못 보던 구조 수정(§4 3중 계측), Phase 6 종료조건이 vacuous하던 문제 수정(6a/6b 분리), 스키마 결함 3건(cid 캐스케이드·ID 시퀀스·`suspicious_advance`), 미정의 4건(`done_signals` 평가기·HI/LO 수치·`session_state` 단일 writer·`on_tool_call` ms) 해소. **P0-7을 Phase 0으로 앞당김.** Belief identity를 범위 밖으로 이동(부록 I). 정본 계층 선언(§1.4) |
 
@@ -226,11 +227,36 @@ Belief facts는 이미 **범용 지식 저장소로 쓰이기 시작했다.** �
 
 **ORC-R1-d** 비활성 턴에 대해 다음 셋을 **각각** 기록·비교한다. 하나로 뭉치지 않는다.
 
-| 계측     | 방법                                                                                  | 통과 조건                                  |
-| -------- | ------------------------------------------------------------------------------------- | ------------------------------------------ |
-| 프롬프트 | `_effective_system_prompt(suffix)` + few_shot + history를 이어붙인 문자열의 SHA-256 | `payload_baseline`과 **완전 일치** |
-| 도구     | `tools=` 배열을 이름 정렬 후 직렬화한 문자열의 SHA-256                              | 레지스트리가 같으면**완전 일치**     |
-| 콜 수    | 그 턴의 OpenAI API 호출 횟수 (`chat_stream` 내부 라운드 + 데몬)                     | 기준선과**동일**                     |
+| 계측 | 방법 | 통과 조건 |
+|---|---|---|
+| **프롬프트(BDI 축)** | `app.py :: _llm_chat_thread` 의 `bdi_suffix` 조립 지점에서 **BDI 기여분만** — `belief + desire + intention` 블록을 이어붙인 문자열의 SHA-256. 기여분이 없으면 빈 문자열의 해시 | `payload_baseline.prompt_bdi`와 **완전 일치** |
+| 도구 | `tools=` 배열을 이름 정렬 후 직렬화한 문자열의 SHA-256 | 레지스트리가 같으면 **완전 일치** |
+| 콜 수 | **고정분** = `chat_stream` 라운드 1 + 데몬 3 = **4** | 기준선과 **동일** (조건부 가산 제외 — §22 Phase 3) |
+
+**ORC-R1-d-1 프롬프트 전체를 해시하지 않는다.** 다음은 BDI 오케스트레이션의 산물이
+아니므로 **해시 대상이 아니고**, 토큰 수만 `payload_tokens`로 기록해 회귀 판정에 쓰지 않는다.
+
+| 제외 대상 | 왜 매 턴 변하는가 |
+|---|---|
+| `history` | `chat_stream`이 이번 턴 user 메시지를 먼저 append하고 `_recent_within_budget`이 토큰 예산 역순으로 자른다 — 담기는 집합이 대화 길이마다 다르다 |
+| `profile` · `second` · `usage` · `call_rule` | 환경 블록. 사용 기록·기기 이벤트·시간에 의존한다(부록 F.1이 "가변"으로 적은 것들) |
+| `few_shot` | 캐릭터 활성화로 교체된다 |
+| `system_prompt` | **캘린더 실제 일정이 구워진다** — `_add_calendar_context_to_prompt` |
+
+**ORC-R1-d-2 `bdi_suffix` 조립을 dict로 바꾼다.** 현재는 7블록이 단일 문자열로 이어붙여져
+있어 BDI 기여분만 떼어낼 수 없다.
+
+```python
+def _suffix_blocks(self, cid) -> dict:      # profile/belief/desire/intention/second/usage/call_rule
+    ...
+bdi_suffix = "".join(blocks.values())       # 프롬프트는 그대로
+prompt_bdi = blocks["belief"] + blocks["desire"] + blocks["intention"]   # 해시 대상
+```
+
+**ORC-R1-d-3 `get_bdi_state().effective_prompt`를 계측 소스로 쓰지 않는다.**
+그 값은 `second`·`usage` 두 블록을 빠뜨린 5블록이라 실제 프롬프트와 다르다.
+계측은 조립 지점에서 직접 뜬다. (그 필드는 표시용이므로 이름을 `effective_prompt_partial`로
+바꾸거나 누락 두 블록을 채운다.)
 
 **ORC-R1-e** 셋 중 하나라도 어긋나면 **Phase를 진행하지 않는다.** 그리고
 *"지연이 안 늘었으니 괜찮다"* 로 넘어가지 않는다 — 지연은 ORC-R2의 관심사이고,
@@ -1143,14 +1169,38 @@ class IntentionRunner:
 
 ## 13.3 진행 스트리밍 — 마침내 `MivisBDI`를 켠다
 
-| 푸시          | payload                                 | 매핑되는 프런트 진입점                         |
-| ------------- | --------------------------------------- | ---------------------------------------------- |
-| `bdiRun`    | `{phase, run_id, intention_id, goal}` | `window.MivisBDI.runStart`                   |
-| `bdiAct`    | `{run_id, name, state, ms}`           | `MivisBDI.actGo` / `actFail` / `actLoop` |
-| `bdiReplan` | `{run_id, reason}`                    | `MivisBDI.actReplan`                         |
+| 푸시 | payload | 프런트 진입점 | 어댑터가 할 일 |
+|---|---|---|---|
+| `bdiRun` `phase:'start'` | `{run_id, intention_id, goal}` | `MivisBDI.runStart(text)` | **문자열 1개**로 풀어서 전달 |
+| `bdiRun` `phase:'end'\|'cancelled'\|'failed'` | `{run_id, summary}` | `MivisBDI.runEnd(text)` | 동상 |
+| `bdiAct` `state:'go'` | `{run_id, name, elapsed_ms}` | `MivisBDI.actGo(name)` | 이름만 전달 |
+| `bdiAct` `state:'fail'\|'loop'` | `{run_id, name, elapsed_ms}` | `actFail(idx,msg)` / `actLoop(idx)` | **이름→인덱스 변환 필요** |
+| `bdiReplan` | `{run_id, reason}` | `MivisBDI.actReplan(reason)` | 그대로 |
 
-`bdi_progress.js`가 노출해 둔 진입점과 **1:1로 대응**한다. 프런트 변경은 얇은 어댑터 하나다.
-`ms`는 `on_tool_call`의 네 번째 인자에서 온다(ORC-205).
+**1:1이 아니다.** `bdi_progress.js` 실물과 어긋나는 지점이 셋이고, 어댑터가 이를 흡수해야 한다.
+
+**ORC-513-a** `runStart`/`runEnd`는 **payload 객체가 아니라 화면에 그대로 찍히는 문자열 1개**를
+받는다(`setIntent` → `MivisFocusIntent`). 객체를 넘기면 `[object Object]`가 표시된다.
+그리고 `runStart`는 **시작 전용**으로 `ACT=[]`·`curA=-1`로 큐를 비우므로,
+`phase:'end'`를 `runStart`에 보내면 **실행이 리셋된다.** 종료는 `runEnd`다.
+
+**ORC-513-b** `actFail(idx, msg)`·`actLoop(idx)`는 **숫자 인덱스**를 받는다.
+`typeof idx === 'number'`가 거짓이면 **엉뚱한 현재 액션(`ACT[curA]`)** 을 칠한다.
+이름→인덱스 조회는 외부에 없다(`ACT`/`curA`는 IIFE 클로저). 따라서 둘 중 하나가 필요하다.
+
+```
+(a) bdi_progress.js 에 actIndexOf(name) 를 추가해 window.MivisBDI 로 공개, 또는
+(b) actFail/actLoop 이 문자열도 받도록 오버로드
+```
+
+**ORC-513-c** `bdi_progress.js`에는 **run 개념도 ms 수신부도 없다.** 큐는 전역 하나이고
+소요는 프런트가 만든다(`(Date.now()-t0)/1000` = run 시작 이후 **누적 초**).
+게다가 그 단일 큐는 이미 채팅 턴에 결박돼 있다 — `setThinking→runStart`,
+`finishStreaming→runEnd`. 따라서 Phase 6a에서 run 진행을 그리려면
+**`a.ms`(누적 초)와 별개로 `a.durMs`를 두고** `bdiAct.elapsed_ms`를 거기 싣는다.
+`run_id`는 **턴 내 도구 호출에서는 `null`** 이다(Runner는 Phase 6a에서야 생긴다).
+
+`elapsed_ms`는 `on_tool_call`의 네 번째 인자에서 온다(ORC-205).
 
 **ORC-513** 푸시는 Py→JS 단방향이므로 preload allowlist가 필요 없다(`bdiUpdate` 선례).
 **ORC-514** `on_tool_call` 훅이 **턴 내 도구 호출도** 같은 `bdiAct` 이벤트를 낸다.
@@ -1460,19 +1510,38 @@ BDI 실패 → 기존 상태 유지 → 현행 LLM 경로로 폴백 → 사용�
 | **P0-2** | DENY도 dedupe 키를 영구 오염시킨다                                                                                       | P0-1을 고쳐도 오염된 키는 못 나감                                                | ORC-602               | 5           |
 | **P0-3** | `delete_conversation`이 `desires:`/`intention:` KV를 안 지운다                                                     | 영구 누수.`clear_beliefs`는 셋 다 지워 **두 경로가 불일치**              | ORC-909               | 1           |
 | **P0-4** | 설정 저장 시 도구가 중복 등록된다 — `_initialize_llm` 후 캘린더·교통을 재등록하는데 `register_function`은 append만 한다 | 저장 1회마다 **캘린더 5 + 교통 1 = 6개**가 2벌이 된다(에이전트 8개는 무관). `_initialize_llm`이 클라이언트를 재생성해 정의를 리셋하므로 **저장 횟수에 비례해 늘지는 않는다.** 그래도 **ORC-R1-d 도구 해시를 깨뜨린다** | `_defs_for()` 이름 기준 dedup | **0** |
-| **P0-5** | Anthropic 경로의 도구 인자가 항상 빈 dict (도달 불가`elif`)                                                            | provider 전환 시`start_intention()`이 goal 없이 호출돼 쓰레기 행               | ORC-203               | 0           |
+| **P0-5** | **Anthropic 경로에서 도구를 부르는 턴이 통째로 실패한다.** 도달 불가 `elif` 로 인자가 안 쌓이고(빈 dict), 게다가 `tool_result` 앞 assistant 턴에 **`tool_use` 블록이 통째로 빠져** 메시지 규약 위반(400) | 응답이 `None` 으로 끝나 화면에 「응답 생성에 실패했습니다」. 인자 없는 쓰레기 행도 함께 생긴다(도구는 이미 실행됨) | ORC-203 + `tool_use` 블록 복원 + 델타 누적 | 0 |
 | **P0-6** | `config.json`의 `proactive.user_mode`를 읽는 코드가 없고 `set_mode` 호출부도 없음                                  | 런타임 모드 변경 경로 부재                                                       | 설정 저장 경로 배선   | 5           |
 | **P0-7** | **경로 기억이 belief에서 밀려난다** — `kind` 오기로 `source='ai'`가 되어 `prev_manual` 필터가 보존하지 않음 | **사용자가 명시한 장소가 사라질 수 있다. 실데이터 손실 진행 중**           | 아래 §19.1           | **0** |
 
-## 19.1 P0-7 — `main/app.py` 3개소 최소 수정
+## 19.1 P0-7 — `main/app.py` 4개소 최소 수정
 
 **identity 설계 없이 독립적으로 해결된다.** 다른 어떤 Phase도 기다리지 않는다.
 
-| 파일                                        | 현재                                                | 수정                                                      |
-| ------------------------------------------- | --------------------------------------------------- | --------------------------------------------------------- |
-| `app.py` 경로 기억 저장부                 | `{"text": fact, "kind": "long"}`                  | `{"text": fact, "category": "long", "source": "route"}` |
-| `app.py` `_norm_belief_fact`            | `if src not in ("ai","manual"): src = "ai"`       | 화이트리스트에`"route"`, `"tool"` 추가                |
-| `app.py` `_extract_and_persist_beliefs` | `prev_manual = [f … if f["source"] == "manual"]` | `f["source"] in ("manual", "route", "tool")`            |
+| 수정 지점 | 현재 | 수정 |
+|---|---|---|
+| `app.py` 경로 기억 저장부 | `{"text": fact, "kind": "long"}` | `{"text": fact, "category": "long", "source": "route"}` |
+| `app.py` `_norm_belief_fact` | `if src not in ("ai","manual"): src = "ai"` | 화이트리스트에 `"route"`, `"tool"` 추가 |
+| `app.py` `_extract_and_persist_beliefs` | `prev_manual = [f … if f["source"] == "manual"]` | `f["source"] in ("manual", "route", "tool")` |
+| **`app.py` 경로 기억 저장부 (turn)** | `"turn": prev.get("turn")` | **`"turn": int(prev.get("turn") or 0)`** |
+
+### 4번째 지점 — 같은 블록이 B→D→I 데몬을 영구 정지시킨다
+
+`prev`에 `turn` 키가 없으면 `.get`은 `None`을 준다. 그대로 저장하면 다음 추출의
+`int(prev.get("turn", 0))`이 **키가 존재하므로 기본값 0을 쓰지 않고** `int(None)`으로 죽는다.
+
+그 줄은 `set_beliefs` **앞**이라 belief·desire·intention이 **함께 무산**되고,
+`turn`이 `None`으로 남아 **이후 모든 턴에서 반복**된다. 예외는 `logger.debug`가 삼킨다.
+
+즉 **경로를 기억시키면 그 대화의 BDI가 조용히 영구 정지한다.** `bdi_save_beliefs`도
+같은 자리에서 죽어 `{"ok": False}`를 돌려준다.
+
+**함께 고칠 것:**
+
+- `turn`을 읽는 **모든 지점**(belief·desire·intention 추출, `bdi_save_beliefs`)을
+  `int(x or 0)`으로. 이미 `None`이 저장된 DB도 다음 턴에 **자가 복구**된다.
+- `_extract_and_persist_beliefs`의 실패 로그를 **`debug` → `warning`(+`exc_info`)**.
+  이 결함이 조용히 숨어 있던 이유다.
 
 **주의 3가지:**
 
@@ -1610,24 +1679,42 @@ active intention이 생기면 *"지금 무슨 작업 중인가"* 라는 축이 �
 
 **내용**
 
-- **P0-7 수정 (`main/app.py` 3개소, §19.1)** — 실데이터 손실을 즉시 멈춘다. 다른 어떤 것도 기다리지 않는다
+- **P0-7 수정 (`main/app.py` 4개소, §19.1)** — 실데이터 손실 + **B→D→I 데몬 영구 정지**를
+  즉시 멈춘다. 다른 어떤 것도 기다리지 않는다. 실패 로그도 `debug` → `warning` 으로 올린다
 - **P0-4 수정** — 설정 저장 시 도구 중복 등록. ORC-R1-d의 도구 해시가 성립하려면 선행되어야 한다
-- P0-5 수정 — Anthropic 델타 누적 (provider 전환 시 대비)
+- P0-5 수정 — 델타 누적 + **`tool_result` 직전 assistant 턴에 `tool_use` 블록 복원**
+  (비스트리밍 `chat()` 과 같은 형태로. 델타만 고치면 도구 턴은 여전히 400 으로 죽는다)
 - `llm_client`에 `on_tool_call(name, args, result, ms)` 훅 + `tool_groups`/`group`/
   `requires_approval` 인자. **전부 기본값 → 기존 14개 등록·호출부 무수정**
 - **첫 토큰 지연 계측** (`llm_call` → 첫 `on_chunk`) + **`latency_baseline` 30턴 채취·커밋**
 - 3중 계측 배관 (프롬프트 해시 / `tools=` 해시 / 턴당 콜 수) — 값 비교는 Phase 2부터
 - `bdiAct` 푸시 → `MivisBDI.actGo`/`actFail` 연결
 - `expected_tools` + `RoutingScore` 산출기 — 값은 아직 무의미하지만 배관을 지금 깐다
+- **trace 스키마 확장 (A4)** — Phase 1·2 게이트의 **유일한 데이터 원천**이라 여기서 깐다.
+  현재 `_trace_into` 의 `ms` 는 **턴 시작 이후 누적**이고 `int()` 절삭이라 5ms 예산을
+  ±20% 로 판정한다. 게다가 `_trace_end` 가 `last_turn_trace` 를 **매 턴 덮어써** 표본이
+  1턴뿐이고, `p95` 를 뽑는 코드가 저장소에 없다.
+  → step 스키마를 `{stage, ms(누적), dur_ms(직전 단계 대비 델타, float), summary}` 로 바꾸고,
+  `_trace_end` 는 **최근 N턴(N≥30) 링버퍼**에 단계별 `dur_ms` 를 적재한다.
+  p95 산출은 `MivisApp` 이 하고 `get_last_turn_trace` 와 **별도 API** 로 노출한다.
+  `bdi_tab.js` 의 단계 시간 표시도 `dur_ms` 로 바꾼다.
 
 **종료 조건**
 
-1. **경로 기억이 belief 추출을 20턴 겪어도 남아 있다** (P0-7 재현 불가)
+1. **경로 기억이 belief 추출을 20턴 겪어도 남아 있다** (P0-7 재현 불가).
+   단 **위양성을 배제해야 한다** — 같은 20턴 동안 `beliefs.turn` 이 **20 이상 증가**했음을
+   함께 확인한다. 데몬이 죽어 있어도 사실은 "살아남기" 때문이다(§19.1 4번째 지점).
+   그리고 경로·장소를 **한 번도 언급하지 않는** 20턴이어야 한다(재언급이 있으면
+   추출기가 그 사실을 다시 만들어 내 수정 없이도 통과한다)
 2. 설정을 저장한 뒤 `tools=` 배열에 중복 이름이 없다 (캘린더 5 + 교통 1이 2벌이 되던 것)
 3. `latency_baseline` 파일이 저장소에 커밋돼 있고, 이번 빌드의 첫 토큰 p95가
    `min(기준선×1.05, 기준선+30ms)` 이내. **표본 30턴 이상**
-4. 도구를 부르는 대화에서 상태바 액션 큐가 채워지고 `ms`가 표시된다
-5. 3중 계측 값이 로그로 남는다 (비교는 아직 안 함)
+4. **이름이 붙은 도구 액션**(예: '파일 읽기', '웹 본문 읽기')이 큐에 나타나고
+   그 액션에 `dur_ms` 가 표시된다.
+   ⚠ **'에이전트 작업'은 근거로 삼지 않는다** — `agentWrite` 가 스트리밍 청크마다
+   나가므로 도구를 하나도 안 불러도 항상 생긴다(= vacuous 통과)
+5. 3중 계측 값이 로그로 남는다 (비교는 Phase 2부터)
+6. trace step 에 `dur_ms` 가 실리고 링버퍼에 30턴 이상 쌓인다 (A4 — Phase 1·2 게이트의 전제)
 
 **폐기 조건** — 훅 추가만으로 첫 토큰 p95가 임계를 넘으면 훅을 비동기 큐로 돌리고 재측정.
 표본이 30턴 미만이면 **통과로 판정하지 않는다.**
@@ -1927,7 +2014,7 @@ v2.2가 더한 한 문장:
 | `LLMClient._execute_function`                                  | **허용 목록 검사 없음** (ORC-207), 실패도 문자열 반환                                   |
 | `OpenAILLMClient.chat_stream`                                  | `tools=`를 **호출당 생성**. `_MAX_TOOL_ROUNDS=6`. 도구 결과는 로컬 `messages`에만 |
 | `OpenAILLMClient.complete` / `complete_stream`               | 도구·history 없음                                                                            |
-| `AnthropicLLMClient.chat_stream`                               | tool 라운드 1회 고정,**도달 불가 `elif`로 인자 누적 실패** (P0-5)                     |
+| `AnthropicLLMClient.chat_stream` | tool 라운드 1회 고정, **도달 불가 `elif` 로 인자 누적 실패 + `tool_use` 블록 누락 → 그 1회조차 400 으로 실패** (P0-5). 비스트리밍 `chat()` 은 정상 |
 
 ## A.3 저장소 — `main/conversation_state_tracker.py`, `main/state_paths.py`
 
@@ -1990,9 +2077,17 @@ v2.2가 더한 한 문장:
 def register_function(self, name: str, description: str, parameters: Dict[str, Any],
                       func: Callable, *, group: str = "core",
                       requires_approval: bool = False) -> None: ...
+    # ⚠ group/requires_approval 을 정의 dict 에 넣지 **않는다**. 그 dict 는 OpenAI 경로에서
+    #   가공 없이 그대로 와이어에 실리므로(FunctionDefinition 은 TypedDict = 런타임 검증 없음)
+    #   여분 키가 전송되고, provider 별 payload 가 비대칭이 되며, ORC-R1-d 도구 해시가
+    #   **그룹 배정을 바꾸기만 해도** 흔들린다.
+    self.function_meta: Dict[str, Dict[str, Any]]     # name -> {group, requires_approval}
 
 def _defs_for(self, allowed_groups: Optional[Sequence[str]]) -> List[Dict[str, Any]]:
-    """None → 전체. 이름 기준 dedup 포함(P0-4). 빈 결과는 [] 가 아니라 None 을 쓰게 한다."""
+    """function_meta 로 걸러 **{name, description, parameters} 3키 dict 만** 돌려준다.
+    None → 전체. 이름 기준 dedup 포함(P0-4). 빈 결과는 [] 가 아니라 None 을 쓰게 한다."""
+
+def tools_in_group(self, group: str) -> Set[str]: ...   # function_meta 의 역색인 (§15.4)
 
 def chat_stream(self, message: str,
                 on_chunk: Optional[Callable[[str], None]] = None,
