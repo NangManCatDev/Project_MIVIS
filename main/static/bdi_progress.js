@@ -174,12 +174,46 @@
                 : a.state === 'done' ? '✓' : a.state === 'fail' ? '!' : a.state === 'cur' ? '▸' : '·'));
             row.appendChild(el('span', 'act-n', a.name));
             if (a.loop > 1) row.appendChild(el('span', 'act-x', '×' + a.loop));
-            if (a.ms) row.appendChild(el('span', 'act-t', a.ms + 's'));
+            // durMs = 그 도구 **한 번**의 실행 시간(백엔드 on_tool_call 제공).
+            // a.ms = run 시작 이후 **누적 초**(프런트 자체 계산). 둘은 다른 값이다.
+            if (a.durMs != null) row.appendChild(el('span', 'act-t', a.durMs + 'ms'));
+            else if (a.ms) row.appendChild(el('span', 'act-t', a.ms + 's'));
             if (a.msg) row.title = a.msg;
             q.appendChild(row);
         });
 
         if (!ACT.length) q.appendChild(el('div', 'act empty-inline', running ? '액션 대기' : '대기 중'));
+    }
+
+    // ── 백엔드 bdiAct 어댑터 ─────────────────────────────────────────────────
+    // 설계서 §13.3 은 payload {run_id, name, state, elapsed_ms} 를 보내지만
+    // 이 모듈의 실물 시그니처는 actGo(name) / actFail(idx, msg) / actLoop(idx) 다.
+    // actFail·actLoop 는 **숫자 인덱스**를 받고, 숫자가 아니면 엉뚱한 현재 액션을
+    // 칠한다. 그래서 이름->인덱스 변환을 여기서 해 준다 (ORC-513-b).
+
+    function actIndexOf(name) {
+        for (var i = ACT.length - 1; i >= 0; i--) {
+            if (ACT[i].name === name) return i;
+        }
+        return -1;
+    }
+
+    function onBdiAct(rec) {
+        if (!rec || !rec.name) return;
+        var st = rec.state || 'go';
+        var idx;
+        if (st === 'fail' || st === 'loop') {
+            idx = actIndexOf(rec.name);
+            if (idx === -1) idx = actGo(rec.name);      // 없으면 만들고 나서 표시
+            if (st === 'fail') actFail(idx, rec.msg);
+            else actLoop(idx);
+        } else {
+            idx = actGo(rec.name);
+        }
+        if (idx >= 0 && ACT[idx] && rec.elapsed_ms != null) {
+            ACT[idx].durMs = rec.elapsed_ms;
+            render();
+        }
     }
 
     // ── 실제 신호에 연결 ─────────────────────────────────────────────────────
@@ -217,10 +251,14 @@
         ].forEach(function (p) { wrap(p[0], function () { actGo(p[1]); }); });
     }
 
+    // 백엔드 푸시 진입점. preload 가 window[fn] 을 그대로 부르므로 allowlist 불필요.
+    window.bdiAct = onBdiAct;
+
     window.MivisBDI = {
         runStart: runStart, runEnd: runEnd,
         actAdd: actAdd, actGo: actGo, actFail: actFail,
         actLoop: actLoop, actReplan: actReplan,
+        actIndexOf: actIndexOf,          // 이름->인덱스 (ORC-513-b)
         isRunning: function () { return running; }
     };
 

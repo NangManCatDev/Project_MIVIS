@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 import threading
+import math
 import time
 from typing import Optional, Dict, Any, Callable
 from pathlib import Path
@@ -1708,9 +1709,20 @@ class MivisApp:
         try:
             full_response = [""]  # 클로저용 누적 버퍼
 
+            # ── 첫 토큰 지연 계측 (Phase 0-a, ORC-R2) ──────────────────────────
+            # 기존 'stream' trace 단계는 스트리밍 **완료** 시점이라 첫 토큰 지표가 아니다.
+            # llm_call 직전 시각을 잡아 두고 첫 on_chunk 에서 델타를 재 별도 단계로 남긴다.
+            _llm_t0 = [0.0]          # llm_call 직전 monotonic
+            _first_token = [False]
+
             def on_chunk(chunk: str):
                 """스트리밍 청크 처리 — 이 세션 pane 에 한국어 답변을 표시."""
                 full_response[0] += chunk
+                if not _first_token[0]:
+                    _first_token[0] = True
+                    if cid and _llm_t0[0]:
+                        self._trace(cid, "first_token", "첫 토큰까지 %dms"
+                                    % int((time.monotonic() - _llm_t0[0]) * 1000))
                 if self.gui:
                     if len(full_response[0]) == len(chunk):   # 첫 청크
                         self.gui.start_mivis_message_streaming(cid)
@@ -1751,9 +1763,28 @@ class MivisApp:
             if cid:
                 self._trace(cid, "llm_call", "LLM 스트리밍 호출")
             sess_history = sess["history"] if sess is not None else None
+            # ── 이번 턴에 실제로 돈 도구 (ORC-205) ────────────────────────────
+            # 관련성 신호(§10) · working memory breadcrumb(§11) · 진행 스트리밍(§13.3) ·
+            # 예측 정확도(§15.4) 가 전부 이 하나의 수집분에서 나온다.
+            turn_tools = []
+
+            def on_tool_call(name: str, args: dict, result: str, elapsed_ms: int):
+                turn_tools.append({"name": name, "ms": elapsed_ms})
+                # 상태바 액션 큐(FR-BDI). run 개념은 Phase 6a 에서 생기므로 지금은 run_id=None.
+                if self.gui is not None and hasattr(self.gui, "bdi_act"):
+                    try:
+                        self.gui.bdi_act(name, "go", elapsed_ms, run_id=None)
+                    except Exception:
+                        pass
+
+            _llm_t0[0] = time.monotonic()
             response = self.llm_client.chat_stream(message, on_chunk=on_chunk,
                                                    system_suffix=bdi_suffix,
-                                                   history=sess_history)
+                                                   history=sess_history,
+                                                   on_tool_call=on_tool_call)
+            if cid and turn_tools:
+                self._trace(cid, "tools", "도구 %d회: %s" % (
+                    len(turn_tools), ", ".join(t["name"] for t in turn_tools)))
             if cid:
                 self._trace(cid, "stream", "응답 스트리밍 완료")
 
@@ -1855,28 +1886,46 @@ class MivisApp:
     # 흐름 추적: 한 턴의 처리 단계를 _last_turn_trace 로 남겨 BDI 탭/흐름도 시각화에 노출.
 
     # 사용자 메시지 한 턴이 거치는 표준 단계명(흐름도와 trace 가 공유). BDI 탭이 이 순서로 그린다.
+    # ⚠ 이 목록은 **현재 아무도 참조하지 않는다**(프런트도 자체 사본을 쓴다).
+    #   실제 단계 집합은 _trace()/_trace_into() 호출부의 문자열 리터럴이 정한다.
+    #   ORC-702 가 "백엔드가 단계 목록·라벨을 응답에 실어 보낸다"로 바꿀 때까지는
+    #   문서용 참고 목록이다 — 새 단계를 넣으면 여기도 같이 갱신한다.
     TRACE_STAGES = [
-        "receive", "belief_load", "llm_call", "stream",
+        "receive", "belief_load", "llm_call", "first_token", "stream", "tools",
         "state_update_ai", "belief_extract", "belief_persist", "proactive_eval",
     ]
+
+    # 단계별 소요(dur_ms) 표본을 몇 턴까지 보관할지. p95 를 뽑으려면 최소 30턴이 필요하다
+    # (설계서 ORC-R2-b: 표본 30턴 미만이면 판정 불가).
+    TRACE_RING_SIZE = 60
 
     def _trace_begin(self, conversation_id: str, message: str):
         """이번 턴 추적 시작(해당 세션) — 단계 로그를 새로 연다."""
         self._session(conversation_id)["turn_trace"] = {
             "message": (message or "")[:120],
             "t0": time.monotonic(),
+            "t_last": time.monotonic(),   # 직전 단계 시각 — dur_ms 계산용
             "steps": [],
         }
 
     def _trace_into(self, tr, stage: str, summary: str = ""):
         """지정한 turn dict 에 단계 1건 추가(스레드 안전: list.append 는 CPython 원자적).
         belief 추출 데몬이 _trace_end 이후 도착해도 '자기가 태어난 turn dict'(=last_turn_trace 와
-        동일 객체)에 직접 append 하므로 올바른 턴에 들어가고 다른 세션/턴으로 새지 않는다."""
+        동일 객체)에 직접 append 하므로 올바른 턴에 들어가고 다른 세션/턴으로 새지 않는다.
+
+        ms   = 턴 시작 이후 **누적**(화면 타임라인용, 기존 의미 유지)
+        dur_ms = **직전 단계 대비 델타** = 그 단계가 실제로 쓴 시간. 게이트 판정은 이걸 쓴다.
+               int() 절삭은 5ms 예산을 ±20% 로 판정하므로 float 로 남긴다.
+        """
         if not tr:
             return
+        now = time.monotonic()
+        prev = tr.get("t_last") or tr["t0"]
+        tr["t_last"] = now
         tr["steps"].append({
             "stage": stage,
-            "ms": int((time.monotonic() - tr["t0"]) * 1000),
+            "ms": int((now - tr["t0"]) * 1000),
+            "dur_ms": round((now - prev) * 1000, 3),
             "summary": summary,
         })
 
@@ -1885,12 +1934,52 @@ class MivisApp:
         self._trace_into(self._session(conversation_id).get("turn_trace"), stage, summary)
 
     def _trace_end(self, conversation_id: str):
-        """해당 세션의 턴 추적 마감 → last_turn_trace 로 참조 이동(BDI 탭이 읽음)."""
+        """해당 세션의 턴 추적 마감 → last_turn_trace 로 참조 이동(BDI 탭이 읽음).
+
+        예전에는 last_turn_trace 를 **매 턴 덮어써** 표본이 항상 1턴이었다. 그러면
+        어떤 단계의 p95 도 뽑을 수 없다(설계서 A4). 마감할 때 단계별 dur_ms 를
+        링버퍼에 적재해 최근 N턴 표본을 유지한다.
+        """
         s = self._session(conversation_id)
         tr = s.get("turn_trace")
         if tr is not None:
             s["last_turn_trace"] = tr
             s["turn_trace"] = None
+            ring = s.setdefault("stage_ring", {})
+            for st in tr.get("steps") or []:
+                name = st.get("stage")
+                if not name:
+                    continue
+                buf = ring.setdefault(name, [])
+                buf.append(st.get("dur_ms", 0.0))
+                if len(buf) > self.TRACE_RING_SIZE:
+                    del buf[:len(buf) - self.TRACE_RING_SIZE]
+
+    @staticmethod
+    def _percentile(values: list, pct: float) -> Optional[float]:
+        """가장 가까운 순위(nearest-rank) p 백분위. 표본이 없으면 None."""
+        vals = sorted(v for v in (values or []) if v is not None)
+        if not vals:
+            return None
+        k = max(1, math.ceil(pct / 100.0 * len(vals)))
+        return round(vals[min(k, len(vals)) - 1], 3)
+
+    def get_stage_stats(self, conversation_id: str = None) -> Dict[str, Any]:
+        """단계별 소요 통계(표본 수·p50·p95). 게이트 판정의 데이터 원천이다.
+
+        get_last_turn_trace 와 **별도 API** 다 — 저쪽은 화면용 1턴 스냅숏이고
+        이쪽은 여러 턴 표본이라 수명이 다르다.
+        """
+        cid = conversation_id or self._active_cid
+        ring = (self._session(cid).get("stage_ring") or {}) if cid else {}
+        out = {}
+        for name, buf in ring.items():
+            out[name] = {
+                "n": len(buf),
+                "p50": self._percentile(buf, 50),
+                "p95": self._percentile(buf, 95),
+            }
+        return {"conversation_id": cid, "ring_size": self.TRACE_RING_SIZE, "stages": out}
 
     def get_last_turn_trace(self, conversation_id: str = None) -> Dict[str, Any]:
         """해당(없으면 활성) 세션의 최근 턴 흐름. 내부값 t0 는 노출하지 않는다."""
@@ -1909,6 +1998,7 @@ class MivisApp:
                 "turn_trace": None,
                 "last_bdi_decision": None,
                 "current_user_message": "",
+                "stage_ring": {},      # stage -> [dur_ms, ...] 최근 N턴 (A4)
             }
             self._sessions[cid] = s
         return s

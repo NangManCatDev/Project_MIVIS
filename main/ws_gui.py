@@ -322,6 +322,17 @@ class MivisWsGUI:
         """부팅 로그 한 줄 → 부팅 화면 우측 콘솔(FR-LOG). level: DEBUG/INFO/OK/WARN/ERROR."""
         self._send("bootLog", {"level": level, "tag": tag, "msg": msg})
 
+    def bdi_act(self, name: str, state: str = "go", elapsed_ms: int = 0,
+                run_id: Optional[str] = None):
+        """도구 실행 1건 → 상태바 액션 큐(FR-BDI, 설계서 §13.3).
+
+        run_id 는 Runner 가 생기는 Phase 6a 전까지 **None** 이다(턴 내 도구 호출).
+        elapsed_ms 는 그 도구 한 번의 실행 시간 — 프런트의 누적 초(a.ms)와 다른 값이라
+        어댑터가 durMs 로 따로 싣는다(ORC-513-c).
+        """
+        self._send("bdiAct", {"run_id": run_id, "name": name,
+                              "state": state, "elapsed_ms": int(elapsed_ms or 0)})
+
     def boot_done(self, elapsed_ms: Optional[int] = None):
         self._send("bootDone", {"elapsedMs": int(elapsed_ms) if elapsed_ms is not None else None})
 
