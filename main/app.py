@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 import threading
+import hashlib
 import math
 import time
 from typing import Optional, Dict, Any, Callable
@@ -1738,22 +1739,11 @@ class MivisApp:
 
             # BDI 주입: 이 세션이 직전 턴까지 파악한 Belief(사실) + Desire(목표)를 system_suffix 로
             # 덧붙인다(격리). B→D 사슬이 응답에 실제로 영향을 주게 한다.
-            belief_block = self._format_belief_block(cid) if cid else ""
-            desire_block = self._format_desire_block(cid) if cid else ""
-            intention_block = self._format_intention_block(cid) if cid else ""
-            # 사용자가 설정에 직접 적어 둔 자기 정보 — 세션 무관 전역이라 cid 게이트가 없다.
-            # 순서상 맨 앞: 정적 사실(누구인가) → 세션 사실(belief) → 목표(desire) →
-            # 이번 행동(intention) → 환경(second/usage) 으로 범위가 좁아진다.
-            profile_block = self._format_user_profile_block()
-            # IPC-03: 세컨드 스크린 기기 이벤트도 같은 suffix 에 얹는다(세션 무관 전역 사실).
-            second_block = self._format_second_events_block()
-            # FR-PNL-08/09: 최근 작업 폴더·자주 여는 항목 — "요즘 뭐 했지?" 가 성립하게 한다.
-            usage_block = self.usage.summary_for_llm(who=self._user_call()) if self.usage else ""
-            # 호칭 규칙은 **맨 뒤**다. system_suffix 는 시스템 프롬프트 뒤에 이어 붙으므로
-            # 여기가 프롬프트 전체의 꼬리 = 가장 최근 지시가 된다(recency).
-            call_rule_block = self._format_call_name_rule()
-            bdi_suffix = (profile_block + belief_block + desire_block + intention_block
-                          + second_block + usage_block + call_rule_block) or None
+            # 블록을 **dict 로** 조립한다(ORC-R1-d-2). 이어붙인 문자열만 있으면
+            # BDI 기여분만 떼어낼 수 없어 3중 계측의 프롬프트 축이 성립하지 않는다.
+            _blocks = self._suffix_blocks(cid)
+            belief_block = _blocks["belief"]
+            bdi_suffix = "".join(_blocks.values()) or None
             beliefs_now = (self.state_tracker.get_beliefs(cid) if (self.state_tracker and cid) else {})
             if cid:
                 self._trace(cid, "belief_load",
@@ -1785,6 +1775,18 @@ class MivisApp:
             if cid and turn_tools:
                 self._trace(cid, "tools", "도구 %d회: %s" % (
                     len(turn_tools), ", ".join(t["name"] for t in turn_tools)))
+
+            # ORC-R1-d 3중 계측 — Phase 0 은 기록만 한다(비교는 payload_baseline 이
+            # 생기는 Phase 2 종료 시점부터). 활성 의도 유무를 함께 남겨야 나중에
+            # '비활성 턴' 표본만 골라낼 수 있다.
+            try:
+                _probe = self.payload_probe(cid)
+                self.logger.info(
+                    "[payload_probe] bdi=%s tools=%s n_tools=%d bdi_len=%d calls=%s",
+                    _probe["prompt_bdi_sha256"][:12], _probe["tools_sha256"][:12],
+                    _probe["tool_count"], _probe["prompt_bdi_len"], _probe["api_calls"])
+            except Exception as _e:
+                self.logger.debug("payload_probe 실패(무시): %s", _e)
             if cid:
                 self._trace(cid, "stream", "응답 스트리밍 완료")
 
@@ -2757,6 +2759,58 @@ class MivisApp:
         return ("\n\n[" + who + " 직접 알려준 자기 정보]\n" + body +
                 "\n(" + who + " 설정에 직접 적어 둔 내용입니다. 항상 사실로 취급하되, "
                 "묻지 않으면 굳이 먼저 나열하지 마세요. 말투·성격은 당신의 캐릭터를 유지하세요.)")
+
+    # system_suffix 를 이루는 블록들. **순서가 의미를 갖는다** —
+    #   정적 사실(누구인가) → 세션 사실(belief) → 목표(desire) → 이번 행동(intention)
+    #   → 환경(second/usage) → 호칭 규칙. 호칭이 맨 뒤인 이유는 system_suffix 가
+    #   시스템 프롬프트 뒤에 붙어 여기가 프롬프트 꼬리 = 가장 최근 지시이기 때문이다.
+    # 이 중 BDI 오케스트레이션의 산물은 belief/desire/intention 셋뿐이고,
+    # 나머지 넷은 환경 블록이라 BDI 와 무관하게 매 턴 변한다(ORC-R1-d-1).
+    SUFFIX_BDI_KEYS = ("belief", "desire", "intention")
+
+    def _suffix_blocks(self, conversation_id: str) -> Dict[str, str]:
+        """system_suffix 를 이루는 블록을 이름표와 함께 돌려준다(삽입 순서 = 주입 순서)."""
+        cid = conversation_id
+        return {
+            "profile":   self._format_user_profile_block(),
+            "belief":    self._format_belief_block(cid) if cid else "",
+            "desire":    self._format_desire_block(cid) if cid else "",
+            "intention": self._format_intention_block(cid) if cid else "",
+            "second":    self._format_second_events_block(),
+            "usage":     (self.usage.summary_for_llm(who=self._user_call())
+                          if self.usage else ""),
+            "call_rule": self._format_call_name_rule(),
+        }
+
+    def payload_probe(self, conversation_id: str = None) -> Dict[str, Any]:
+        """ORC-R1-d 3중 계측. 비활성 턴에서 이 값이 기준선과 같아야 한다.
+
+        프롬프트 축은 **BDI 기여분(belief+desire+intention)만** 해시한다. 환경 블록·
+        history·캘린더가 구워진 system_prompt 는 BDI 와 무관하게 매 턴 변해서
+        전체를 해시하면 어떤 턴에서도 일치할 수 없다(ORC-R1-d-1).
+        """
+        cid = conversation_id or self._active_cid
+        blocks = self._suffix_blocks(cid) if cid else {}
+        prompt_bdi = "".join(blocks.get(k, "") for k in self.SUFFIX_BDI_KEYS)
+
+        defs = []
+        if self.llm_client is not None:
+            defs = self.llm_client._defs_for(None) or []
+        tool_names = sorted(d["name"] for d in defs)
+        tools_blob = json.dumps(
+            sorted(defs, key=lambda d: d["name"]), ensure_ascii=False, sort_keys=True)
+
+        return {
+            "conversation_id": cid,
+            "prompt_bdi_sha256": hashlib.sha256(prompt_bdi.encode("utf-8")).hexdigest(),
+            "prompt_bdi_len": len(prompt_bdi),
+            "tools_sha256": hashlib.sha256(tools_blob.encode("utf-8")).hexdigest(),
+            "tool_count": len(defs),
+            "tool_names": tool_names,
+            # 참고값 — 회귀 판정에 쓰지 않는다(가변으로 알려진 축).
+            "payload_tokens": {k: len(v) for k, v in blocks.items()},
+            "api_calls": getattr(self.llm_client, "api_calls", None),
+        }
 
     def _format_belief_block(self, conversation_id: str) -> str:
         """다음 턴 system_suffix 로 붙일 belief 블록(해당 세션). 사실만, 말투 지시 없음.

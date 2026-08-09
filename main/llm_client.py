@@ -72,6 +72,10 @@ class LLMClient:
         # 메타를 정의에 인라인하면 ① provider 별 payload 가 비대칭이 되고
         # ② 그룹 배정을 바꾸기만 해도 tools= 해시가 흔들린다.
         self.function_meta: Dict[str, Dict[str, Any]] = {}
+        # 이 클라이언트가 실제로 낸 API 호출 누적 수(ORC-R1-d 3중 계측의 콜 수 축).
+        # ⚠ 인스턴스 전역 카운터라 **동시 턴에서는 델타가 섞인다**. Phase 0 은 기록만
+        #   하고, 정확한 턴별 계수가 필요해지면 호출 스코프 카운터로 승격한다.
+        self.api_calls = 0
     
     def initialize(self) -> bool:
         """LLM 클라이언트 초기화"""
@@ -266,6 +270,7 @@ class OpenAILLMClient(LLMClient):
                  max_tokens: int = 300, temperature: float = 0.8) -> str:
         """대화 기록·도구 없이 1회성 호출(음성 에이전트 등 보조 생성용)."""
         try:
+            self.api_calls += 1        # ORC-R1-d 콜 수 계측
             resp = self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "system", "content": system_prompt},
@@ -282,6 +287,7 @@ class OpenAILLMClient(LLMClient):
                         on_chunk=None, max_tokens: int = 300, temperature: float = 0.8) -> str:
         """1회성 스트리밍 호출 — 델타를 on_chunk 로 흘리며 전체 텍스트 반환(음성 에이전트 조기 발화용)."""
         try:
+            self.api_calls += 1        # ORC-R1-d 콜 수 계측
             stream = self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "system", "content": system_prompt},
@@ -319,6 +325,7 @@ class OpenAILLMClient(LLMClient):
             if _defs:
                 tools = [{"type": "function", "function": func_def} for func_def in _defs]
 
+            self.api_calls += 1        # ORC-R1-d 콜 수 계측
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=messages,
@@ -347,6 +354,7 @@ class OpenAILLMClient(LLMClient):
                     })
                 
                 # 함수 실행 결과를 포함하여 다시 호출
+                self.api_calls += 1        # ORC-R1-d 콜 수 계측
                 response = self.client.chat.completions.create(
                     model=self.model,
                     messages=messages,
@@ -406,6 +414,7 @@ class OpenAILLMClient(LLMClient):
             _MAX_TOOL_ROUNDS = 6
             final_text = ""
             for _round in range(_MAX_TOOL_ROUNDS):
+                self.api_calls += 1        # ORC-R1-d 콜 수 계측
                 stream = self.client.chat.completions.create(
                     model=self.model,
                     messages=messages,
@@ -473,6 +482,7 @@ class OpenAILLMClient(LLMClient):
                 final_text = text_this
                 if not final_text.strip():
                     try:
+                        self.api_calls += 1        # ORC-R1-d 콜 수 계측
                         stream2 = self.client.chat.completions.create(
                             model=self.model,
                             messages=messages,
@@ -543,6 +553,7 @@ class AnthropicLLMClient(LLMClient):
                 tools = [{"name": d["name"], "description": d["description"],
                           "input_schema": d["parameters"]} for d in _defs]
 
+            self.api_calls += 1        # ORC-R1-d 콜 수 계측
             response = self.client.messages.create(
                 model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
                 max_tokens=500,
@@ -575,6 +586,7 @@ class AnthropicLLMClient(LLMClient):
                     })
                 
                 # 함수 실행 결과를 포함하여 다시 호출
+                self.api_calls += 1        # ORC-R1-d 콜 수 계측
                 response = self.client.messages.create(
                     model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
                     max_tokens=500,
@@ -624,6 +636,7 @@ class AnthropicLLMClient(LLMClient):
                           "input_schema": d["parameters"]} for d in _defs]
 
             # Anthropic은 스트리밍 지원
+            self.api_calls += 1        # ORC-R1-d 콜 수 계측
             with self.client.messages.stream(
                 model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
                 max_tokens=500,
@@ -709,6 +722,7 @@ class AnthropicLLMClient(LLMClient):
                     messages.append({"role": "user", "content": result_blocks})
                     
                     # 함수 실행 결과를 포함하여 다시 호출 (스트리밍)
+                    self.api_calls += 1        # ORC-R1-d 콜 수 계측
                     with self.client.messages.stream(
                         model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
                         max_tokens=500,
