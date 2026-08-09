@@ -1792,6 +1792,10 @@ class MivisApp:
                                                    history=sess_history,
                                                    tool_exclude=turn_tool_exclude,
                                                    on_tool_call=on_tool_call)
+            if cid:
+                # 재숙고(§9)가 "이번 턴에 advance 를 불렀는가" 를 읽는다. 데몬으로 인자를
+                # 흘려보내는 대신 세션 dict 에 둔다 — turn_trace 와 같은 방식이다.
+                self._session(cid)["turn_tools"] = [t["name"] for t in turn_tools]
             if cid and turn_tools:
                 self._trace(cid, "tools", "도구 %d회: %s" % (
                     len(turn_tools), ", ".join(t["name"] for t in turn_tools)))
@@ -1920,7 +1924,7 @@ class MivisApp:
     TRACE_STAGES = [
         "receive", "belief_load", "intention_load", "llm_call", "first_token",
         "stream", "tools", "state_update_ai", "belief_extract", "belief_persist",
-        "proactive_eval",
+        "reconsider", "proactive_eval",
     ]
 
     # 단계별 소요(dur_ms) 표본을 몇 턴까지 보관할지. p95 를 뽑으려면 최소 30턴이 필요하다
@@ -3005,16 +3009,117 @@ class MivisApp:
             self._trace_into(tr, "belief_persist", "belief %d개 저장" % len(beliefs["facts"]))
             # B→D→I 사슬: Belief 위에서 Desire(목표), 그 위에서 Intention(다음 행동)을
             # 같은 데몬 스레드에서 이어 추론한다.
+            # 재숙고 신호 5 는 desire 의 **변화**를 본다 — 추출이 덮어쓰기 전에 읽어 둔다.
+            # (데몬 스레드라 지연 예산이 없다. SELECT 한 번.)
+            prev_desire = {(d or {}).get("text", "") for d in
+                           (self.state_tracker.get_desires(conversation_id) or {}).get("items", [])}
             desire_items = self._extract_and_persist_desires(
                 conversation_id, merged, user_message, ai_response)
             self._extract_and_persist_intention(
                 conversation_id, merged, desire_items, user_message, ai_response)
+            # 재숙고 — 활성 의도를 계속 붙들 것인가 (§9). **LLM 을 부르지 않는다.**
+            # belief/desire 갱신 뒤에 두는 이유: 신호 4·5 가 그 변화를 재료로 쓴다.
+            self._reconsider_intentions(
+                conversation_id, user_message, tr,
+                prev_facts=prev_all, new_facts=merged,
+                prev_desire=prev_desire,
+                new_desire={(d or {}).get("text", "") for d in (desire_items or [])})
             # BDI 탭 라이브 갱신 푸시(belief+desire+intention 갱신 후 한 번에).
             self._push_bdi_update(conversation_id)
         except Exception as e:
             # B→D→I 사슬 전체가 이 try 안에 있다 — 여기서 죽으면 belief·desire·intention 이
             # 함께 멈추고, 그 상태가 다음 턴에도 반복된다. debug 로 두면 아무도 못 본다.
             self.logger.warning("belief 추출 실패(이번 턴 B→D→I 건너뜀): %s", e, exc_info=True)
+
+    # belief 사실 중 '목표' 로 볼 카테고리. 신호 4 는 이것만 본다 — 전체 사실을 보면
+    # 취향·환경 같은 잡음이 매 턴 바뀌어 재계획이 끝없이 발화한다.
+    _GOAL_CATEGORIES = ("goal", "plan", "task")
+
+    def _reconsider_intentions(self, conversation_id: str, user_message: str, tr=None,
+                               *, prev_facts=None, new_facts=None,
+                               prev_desire=None, new_desire=None) -> None:
+        """활성/멈춘 의도를 재숙고한다 (설계서 §9). **LLM 을 한 번도 부르지 않는다.**
+
+        여기가 §8.2 가 말한 "완료 판정으로는 안 풀리는 케이스" 의 답이다 — 사용자가
+        딴 데로 돌려 사실상 끝난 의도는 아무도 닫아 주지 않으므로, 규칙이 **강등**한다.
+        최악의 오판이라도 손해는 "탭에 회색으로 남음" 뿐이다(§6.4).
+
+        실패는 전부 삼킨다(ORC-R5) — 재숙고가 죽어서 B→D→I 사슬을 멈추면 안 된다.
+        """
+        store = getattr(self, "intention_store", None)
+        if not (store and conversation_id):
+            return
+        try:
+            from .bdi import policy
+
+            def goals_of(facts):
+                return {f.get("text", "") for f in (facts or [])
+                        if f.get("category") in self._GOAL_CATEGORIES}
+
+            turn = policy.TurnContext(
+                user_message=user_message or "",
+                tools_called=set(self._session(conversation_id).get("turn_tools") or []),
+                belief_goals=goals_of(new_facts),
+                prev_belief_goals=goals_of(prev_facts),
+                desire_items=set(new_desire or ()),
+                prev_desire_items=set(prev_desire or ()),
+            )
+
+            acted = []
+            for it in store.active(conversation_id, limit=self.ACTIVE_INJECT_FULL + 2):
+                # ORC-306 — done_signals 평가는 **재숙고 직전**에. 참이면 LLM 없이 닫는다.
+                if policy.evaluate_done_signals(
+                        it, turn, store.memory(it.id, limit=20),
+                        tool_calls_lifetime=self._lifetime_tools(store, it.id),
+                        advance_count=self._advance_count(store, it.id)):
+                    store.transition(it.id, "completed", "done_signals 충족", "rule")
+                    acted.append("%s→완료(술어)" % it.id)
+                    continue
+
+                d = policy.should_reconsider(it, turn)
+                if d.miss_streak != it.miss_streak:
+                    store.touch(it.id, miss_streak=d.miss_streak)
+                if d.action == "DROP":
+                    store.transition(it.id, "dropped", d.reason, "rule")
+                    acted.append("%s→중단" % it.id)
+                elif d.action == "SUSPEND":
+                    store.transition(it.id, "suspended", d.reason, "rule")
+                    acted.append("%s→보류" % it.id)
+                elif d.action == "NEEDS_REPLAN":
+                    # **여기서 LLM 재계획을 돌리지 않는다.** 대부분은 사용자가 "그거 말고
+                    # X" 라고 말한 그 턴에 모델이 update_intention 을 이미 불렀다(§9.5).
+                    # 데몬 재계획은 '사용자가 말하지 않은 변화' 용이고 Phase 6 이후다.
+                    # 지금은 사실만 기록한다 — 쓰래싱 여부를 먼저 재기 위해서.
+                    store.touch(it.id, replanned=True)
+                    acted.append("%s→재계획필요(%s)" % (it.id, d.reason))
+
+            # 재개 (ORC-312 경로 1·2). 경로 3(모델의 resume_intention)은 도구 쪽이다.
+            # 후보 전체를 한 번에 넘긴다 — 하나씩 판정하면 "아까 그거 계속" 같은
+            # 패턴이 **아무 의도에나** 참이 되어 엉뚱한 작업이 되살아난다.
+            cands = [x for x in store.by_status(conversation_id, "suspended", limit=10)
+                     if x.source in ("tool", "manual")]          # ORC-312-c
+            target = policy.pick_resume_target(cands, user_message or "")
+            if target is not None:
+                store.touch(target.id, miss_streak=0)            # ORC-311-a
+                if store.transition(target.id, "active", "주제 복귀", "rule"):
+                    acted.append("%s→재개" % target.id)
+
+            self._trace_into(tr, "reconsider",
+                             ", ".join(acted) if acted else "변화 없음")
+        except Exception as e:
+            self.logger.debug("재숙고 실패(무시): %s", e, exc_info=True)
+
+    @staticmethod
+    def _lifetime_tools(store, intention_id: str) -> set:
+        """이 의도 수명 중 호출된 도구 이름 (ORC-306-a-1 — policy 는 DB 를 모른다)."""
+        return {(m.get("source_tool") or "") for m in store.memory(intention_id, limit=100)
+                if m.get("source_tool")}
+
+    @staticmethod
+    def _advance_count(store, intention_id: str) -> int:
+        """advance 호출 횟수. 기억의 decision 항목 수로 센다."""
+        return sum(1 for m in store.memory(intention_id, limit=100)
+                   if m.get("kind") == "decision")
 
     def _extract_and_persist_desires(self, conversation_id: str, facts: list,
                                      user_message: str, ai_response: str):
@@ -3762,17 +3867,9 @@ class MivisApp:
             register_intention_tools(
                 self.llm_client, self.intention_store,
                 get_cid=lambda: self._active_cid,
-                on_change=self._push_bdi_state)
+                on_change=self._push_bdi_update)
         except Exception as e:
             self.logger.warning("의도 도구 등록 실패(BDI 도구 없이 계속): %s", e, exc_info=True)
-
-    def _push_bdi_state(self, conversation_id: str) -> None:
-        """의도가 바뀌었을 때 BDI 탭을 라이브로 갱신. 실패는 무시(부가 표시)."""
-        try:
-            if self.gui:
-                self.gui.bdi_update(self.get_bdi_state(conversation_id))
-        except Exception:
-            pass
 
     def _initialize_proactive_conversation(self):
         """능동적 대화 컴포넌트 초기화"""

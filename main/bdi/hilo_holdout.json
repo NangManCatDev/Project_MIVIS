@@ -1,0 +1,62 @@
+{
+  "_about": "HI/LO 임계 확정용 라벨 40턴 (설계서 §22 Phase 3 종료조건 7).",
+  "_honesty": [
+    "이 데이터는 실제 사용 로그가 아니라 **손으로 쓴 합성 문장**이다. 규칙의 출력을",
+    "보지 않고 먼저 작성한 뒤 split 을 나눴고, holdout 은 튜닝이 끝난 뒤 한 번만 돌렸다.",
+    "따라서 이것이 검증하는 것은 '임계값이 튜닝에 안 쓰인 문장에도 일반화되는가' 이지,",
+    "'실사용에서 옳은 값인가' 가 아니다. 후자는 실제 대화 로그로만 확정할 수 있다.",
+    "실로그가 생기면 이 파일을 교체하고 §22 종료조건 7 을 다시 돌릴 것."
+  ],
+  "_labels": {
+    "related": "이 발화는 그 목표의 진행이다 — miss 로 세면 안 된다(suspend 오탐)",
+    "unrelated": "완전히 다른 화제다 — miss 로 세어야 한다",
+    "resume": "멈춘 작업으로 돌아오는 발화 — should_resume 이 참이어야 한다",
+    "abort": "명시적 중단 — DROP",
+    "switch": "명시적 전환 — NEEDS_REPLAN"
+  },
+  "turns": [
+    {"goal": "논문 세 편을 찾아 비교", "message": "논문 비교는 어디까지 됐어?", "label": "related", "split": "tune"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "세 번째 논문도 찾았어?", "label": "related", "split": "holdout"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "그 논문들 결론이 서로 다르던데", "label": "related", "split": "tune"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "비교표에 인용 수도 넣어줘", "label": "related", "split": "holdout"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "첫 논문 저자가 누구였지", "label": "related", "split": "tune"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "지금 몇 시야?", "label": "unrelated", "split": "tune"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "오늘 날씨 어때", "label": "unrelated", "split": "holdout"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "저녁 뭐 먹을까", "label": "unrelated", "split": "tune"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "노래 좀 틀어줘", "label": "unrelated", "split": "holdout"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "아까 논문 얘기 계속하자", "label": "resume", "split": "tune"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "그거 이어서 하자", "label": "resume", "split": "holdout"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "그만", "label": "abort", "split": "tune"},
+    {"goal": "논문 세 편을 찾아 비교", "message": "논문 말고 그냥 요약만 해줘", "label": "switch", "split": "holdout"},
+
+    {"goal": "다음 주 발표 자료 만들기", "message": "발표 자료 몇 장까지 됐어", "label": "related", "split": "tune"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "발표에 그래프도 넣자", "label": "related", "split": "holdout"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "자료 순서를 좀 바꾸고 싶은데", "label": "related", "split": "tune"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "발표 시간이 15분이래", "label": "related", "split": "holdout"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "내일 비 와?", "label": "unrelated", "split": "tune"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "친구 생일 선물 뭐가 좋을까", "label": "unrelated", "split": "holdout"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "커피 마시고 싶다", "label": "unrelated", "split": "tune"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "아까 하던 발표 자료 다시 보자", "label": "resume", "split": "holdout"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "발표 자료 이어서 만들자", "label": "resume", "split": "tune"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "그건 취소", "label": "abort", "split": "holdout"},
+    {"goal": "다음 주 발표 자료 만들기", "message": "발표 자료 대신 대본부터 써줘", "label": "switch", "split": "tune"},
+
+    {"goal": "이사할 동네 세 곳 비교", "message": "동네 세 곳 비교 결과 알려줘", "label": "related", "split": "tune"},
+    {"goal": "이사할 동네 세 곳 비교", "message": "그 동네들 전세가는 어때", "label": "related", "split": "holdout"},
+    {"goal": "이사할 동네 세 곳 비교", "message": "이사 갈 곳 후보 하나 더 추가해줘", "label": "related", "split": "tune"},
+    {"goal": "이사할 동네 세 곳 비교", "message": "세 동네 중에 교통이 제일 좋은 데는", "label": "related", "split": "holdout"},
+    {"goal": "이사할 동네 세 곳 비교", "message": "유튜브 켜줘", "label": "unrelated", "split": "tune"},
+    {"goal": "이사할 동네 세 곳 비교", "message": "이번 주말에 영화 볼까", "label": "unrelated", "split": "holdout"},
+    {"goal": "이사할 동네 세 곳 비교", "message": "환율 얼마야", "label": "unrelated", "split": "tune"},
+    {"goal": "이사할 동네 세 곳 비교", "message": "아까 그 동네 비교 계속", "label": "resume", "split": "holdout"},
+    {"goal": "이사할 동네 세 곳 비교", "message": "이건 필요없어", "label": "abort", "split": "tune"},
+
+    {"goal": "파이썬 스크립트 버그 고치기", "message": "그 버그 아직 안 고쳐졌어?", "label": "related", "split": "holdout"},
+    {"goal": "파이썬 스크립트 버그 고치기", "message": "스크립트 다시 돌려봤는데 또 에러야", "label": "related", "split": "tune"},
+    {"goal": "파이썬 스크립트 버그 고치기", "message": "파이썬 버전 문제일 수도 있어", "label": "related", "split": "holdout"},
+    {"goal": "파이썬 스크립트 버그 고치기", "message": "점심 추천해줘", "label": "unrelated", "split": "tune"},
+    {"goal": "파이썬 스크립트 버그 고치기", "message": "오늘 뉴스 뭐 있어", "label": "unrelated", "split": "holdout"},
+    {"goal": "파이썬 스크립트 버그 고치기", "message": "아까 그 스크립트 다시 보자", "label": "resume", "split": "tune"},
+    {"goal": "파이썬 스크립트 버그 고치기", "message": "버그 말고 새로 짜는 게 낫겠다", "label": "switch", "split": "holdout"}
+  ]
+}

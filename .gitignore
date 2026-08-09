@@ -109,6 +109,9 @@ ENV/
 !BDI_edu/knowledge/_manifest.json
 # 예외: 캐릭터 프리셋 정의(비밀 아님, 캐릭터 로드에 필요)
 !main/static/characters/**/preset.json
+# 예외: BDI 주제유사도 임계(HI/LO)의 근거 데이터(비밀 아님, 합성 문장 40턴).
+# 이게 없으면 policy.py 의 상수가 근거 없는 숫자가 되고 이후 Phase 회귀도 못 돈다.
+!main/bdi/hilo_holdout.json
 
 *.log
 logs/

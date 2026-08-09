@@ -55,7 +55,7 @@
     //   보내는 나머지 절반은 Phase 7.)
     var MAIN = ['receive', 'belief_load', 'intention_load', 'llm_call', 'first_token',
                 'stream', 'tools', 'state_update_ai', 'proactive_eval'];
-    var BRANCH = { state_update_ai: ['belief_extract', 'belief_persist'] };  // 데몬 옆가지
+    var BRANCH = { state_update_ai: ['belief_extract', 'belief_persist', 'reconsider'] };
     var DIAMOND = { proactive_eval: true };                                   // 분기 판단
     var LABELS = {
         receive: '메시지 수신',
@@ -68,9 +68,11 @@
         state_update_ai: '상태 기록',
         belief_extract: '신념 추출',
         belief_persist: '신념 저장',
+        reconsider: '의도 재숙고',
         proactive_eval: '능동발화 판단',
     };
-    var ASYNC = { belief_extract: true, belief_persist: true };   // 데몬 스레드(비동기) 단계
+    // 데몬 스레드(비동기) 단계
+    var ASYNC = { belief_extract: true, belief_persist: true, reconsider: true };
 
     // 흐름도 줌 — SVG 컨테이너 폭(px)을 배율로 조절(viewBox 고정이라 비율 유지하며 확대/축소).
     var FLOW_MIN = 240, FLOW_MAX = 900, FLOW_STEP = 80;
