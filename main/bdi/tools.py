@@ -33,19 +33,47 @@ GROUP_ACTIVE = "intention_active"   # advance / finish / fail / update — activ
 
 MAX_ACTIVE = 3                      # ORC-108
 
+# 의도 도구 자신의 이름들. 근거 판정에서 제외한다 — `advance_intention` 이 돌았다는
+# 사실은 그 안에서 모델이 한 주장의 근거가 될 수 없다(자기 참조).
+_INTENTION_TOOLS = ("start_intention", "resume_intention", "advance_intention",
+                    "finish_intention", "fail_intention", "update_intention")
+
 
 def _s(v, limit=500) -> str:
     return (str(v).strip() if v is not None else "")[:limit]
 
 
 def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[str]],
-                             on_change: Optional[Callable[[str], None]] = None) -> None:
+                             on_change: Optional[Callable[[str], None]] = None,
+                             get_turn_tools: Optional[Callable[[], List[str]]] = None) -> None:
     """의도 도구 6개를 등록한다.
 
     get_cid  — 지금 턴의 conversation_id 를 돌려주는 콜러블. 인자로 받지 않는 이유는
                모델이 cid 를 지어내는 것을 막기 위해서다(그리고 알 필요도 없다).
     on_change — 상태가 바뀐 뒤 불린다(BDI 탭 라이브 갱신용). 실패해도 무시한다.
+    get_turn_tools — **이번 턴에 지금까지 실행된 도구 이름들.** findings 의 근거
+               표시에 쓴다(§11.6). 아래 `_evidence` 참조.
     """
+
+    def _evidence() -> Optional[str]:
+        """이번 턴 findings 에 붙일 근거 도구 이름. 없으면 None.
+
+        **왜 필요한가.** `source_tool` 이 비면 §11.6 이 그 행을 '순수 모델 주장' 으로
+        보고 **가장 먼저 축출**한다. 그런데 findings 를 전부 무근거로 두면 모델이
+        고른 발견이 단순 도구 호출 로그(breadcrumb)보다 먼저 버려진다 — 가치 순서가
+        거꾸로다. 그리고 프롬프트의 `(미확인)` 표시가 모든 줄에 붙어 신호를 잃는다.
+
+        같은 턴에 실제로 도구가 돌았으면 그 이름을 근거로 남긴다. 강한 증거는
+        아니지만 "아무 근거 없음" 과 "무언가를 읽고 한 말" 은 분명히 다르다.
+        도구가 하나도 안 돌았으면 그것은 정말로 모델의 주장이므로 None 이다.
+        """
+        if not get_turn_tools:
+            return None
+        try:
+            names = [n for n in (get_turn_tools() or []) if n not in _INTENTION_TOOLS]
+        except Exception:
+            return None
+        return names[-1] if names else None
 
     def _notify(cid: str) -> None:
         if on_change and cid:
@@ -132,12 +160,13 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         # §11.4 쓰기 경로 ① — 모델의 의도적 기록. Phase 4 가 이것을 프롬프트로
         # 읽어 들이기 전까지는 **쌓이기만 한다.** 지금 버리면 Phase 4 가 시작할 때
         # 참고할 과거가 하나도 없다.
+        src = _evidence()
         if note:
-            store.add_memory(it.id, cid, "decision", note)
+            store.add_memory(it.id, cid, "decision", note, source_tool=src)
         for f in (findings or [])[:5]:
             t = _s(f, 500)
             if t:
-                store.add_memory(it.id, cid, "finding", t)
+                store.add_memory(it.id, cid, "finding", t, source_tool=src)
         # ORC-311-a — 진전이 있었으니 '무관' 연속 카운터를 끊는다.
         store.touch(it.id, advanced=True, miss_streak=0)
         _notify(cid)

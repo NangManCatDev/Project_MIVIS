@@ -42,6 +42,15 @@ PACK_NAMES = ("MivisTTS", "JavisTTS")
 # None 이 **유효한 값**(=아무 것도 빼지 않음)이라 기본값으로 쓸 수 없다.
 _UNSET = object()
 
+
+def _size_hint(n: int) -> str:
+    """결과 크기를 한 조각으로. **내용은 담지 않는다**(ORC-403)."""
+    if n <= 0:
+        return "빈 결과"
+    if n < 1024:
+        return "%dB" % n
+    return "%.1fKB" % (n / 1024.0)
+
 # BDI Belief 추출용 프롬프트(별도 cheap 호출). 캐릭터 말투 금지 — 건조한 사실만, JSON 으로.
 BELIEF_EXTRACT_PROMPT = (
     "너는 대화에서 '사용자(선생님)에 대한 지속적 사실'을 뽑아 카테고리로 분류하는 추출기다.\n"
@@ -1763,10 +1772,13 @@ class MivisApp:
             # ORC-701 — 이 조회가 ORC-R3(5ms 예산) 안에 드는지를 가정이 아니라 측정으로.
             # 여기 있는 것은 인덱스 SELECT 1회 + 문자열 조립뿐이어야 한다.
             turn_tool_exclude = self._turn_tool_exclude(cid)
+            # ORC-405 — 의도 블록이 먹은 토큰만큼 history 예산에서 뺀다. 이미 조립된
+            # 블록을 재는 것이라 추가 조회가 없다.
+            work_tokens = len(_blocks.get("intention", "")) // 3
             if cid:
                 self._trace(cid, "intention_load",
                             "활성 의도 없음(의도 도구 4개 제외)" if turn_tool_exclude
-                            else "활성 의도 있음(의도 도구 6개 노출)")
+                            else "활성 의도 %d토큰 주입, history 예산 차감" % work_tokens)
 
             # 스트리밍 모드로 LLM 호출 — 이 세션의 history 를 인자로 전달(세션별 격리, 동시성 안전).
             if cid:
@@ -1776,26 +1788,38 @@ class MivisApp:
             # 관련성 신호(§10) · working memory breadcrumb(§11) · 진행 스트리밍(§13.3) ·
             # 예측 정확도(§15.4) 가 전부 이 하나의 수집분에서 나온다.
             turn_tools = []
+            if cid:
+                # 턴 시작에 비운다 — 안 비우면 직전 턴에 돈 도구가 이번 턴 findings 의
+                # 근거로 붙고, 재숙고의 "advance 를 불렀는가" 도 지난 턴 값을 본다.
+                self._session(cid)["turn_tools"] = []
 
             def on_tool_call(name: str, args: dict, result: str, elapsed_ms: int):
                 turn_tools.append({"name": name, "ms": elapsed_ms})
+                if cid:
+                    # 턴이 끝난 뒤가 아니라 **즉시** 반영한다 — 같은 툴 루프 안에서
+                    # advance_intention 이 이 목록을 근거로 읽기 때문이다.
+                    self._session(cid)["turn_tools"] = [t["name"] for t in turn_tools]
                 # 상태바 액션 큐(FR-BDI). run 개념은 Phase 6a 에서 생기므로 지금은 run_id=None.
                 if self.gui is not None and hasattr(self.gui, "bdi_act"):
                     try:
                         self.gui.bdi_act(name, "go", elapsed_ms, run_id=None)
                     except Exception:
                         pass
+                if name in self._NO_CRUMB:
+                    # 의도 도구가 불린 턴 = 모델이 이 작업을 실제로 진행한 턴.
+                    # 흐름도에서 "이번 턴이 그 작업의 실행이었나" 가 눈에 보이게 한다.
+                    self._trace(cid, "intention_advance", "%s (%dms)" % (name, elapsed_ms))
+                # §11.4 쓰기 경로 ② — 자동 breadcrumb. 모델이 findings 를 하나도 안
+                # 남겨도 "뭘 읽었는지" 는 보장된다.
+                self._breadcrumb(cid, name, args, result)
 
             _llm_t0[0] = time.monotonic()
             response = self.llm_client.chat_stream(message, on_chunk=on_chunk,
                                                    system_suffix=bdi_suffix,
                                                    history=sess_history,
                                                    tool_exclude=turn_tool_exclude,
-                                                   on_tool_call=on_tool_call)
-            if cid:
-                # 재숙고(§9)가 "이번 턴에 advance 를 불렀는가" 를 읽는다. 데몬으로 인자를
-                # 흘려보내는 대신 세션 dict 에 둔다 — turn_trace 와 같은 방식이다.
-                self._session(cid)["turn_tools"] = [t["name"] for t in turn_tools]
+                                                   on_tool_call=on_tool_call,
+                                                   reserve_tokens=work_tokens)
             if cid and turn_tools:
                 self._trace(cid, "tools", "도구 %d회: %s" % (
                     len(turn_tools), ", ".join(t["name"] for t in turn_tools)))
@@ -1923,8 +1947,8 @@ class MivisApp:
     #   Phase 7 에 없앤다. 그전까지는 여기와 저기 둘 다 고쳐야 화면에 나타난다).
     TRACE_STAGES = [
         "receive", "belief_load", "intention_load", "llm_call", "first_token",
-        "stream", "tools", "state_update_ai", "belief_extract", "belief_persist",
-        "reconsider", "proactive_eval",
+        "stream", "tools", "intention_advance", "state_update_ai",
+        "belief_extract", "belief_persist", "reconsider", "proactive_eval",
     ]
 
     # 단계별 소요(dur_ms) 표본을 몇 턴까지 보관할지. p95 를 뽑으려면 최소 30턴이 필요하다
@@ -2800,6 +2824,10 @@ class MivisApp:
 
     # ORC-317 — 활성 의도가 여러 개일 때 전체 블록으로 주입할 개수. 나머지는 한 줄.
     ACTIVE_INJECT_FULL = 2
+    # ORC-404 — 의도당 주입할 기억 수와 블록 전체의 하드 캡(토큰).
+    MEMORY_INJECT_FINDINGS = 6
+    MEMORY_INJECT_CRUMBS = 8
+    INTENTION_CONTEXT_BUDGET = 800
 
     def _suffix_blocks(self, conversation_id: str) -> Dict[str, str]:
         """system_suffix 를 이루는 블록을 이름표와 함께 돌려준다(삽입 순서 = 주입 순서)."""
@@ -2919,15 +2947,101 @@ class MivisApp:
         for it in live[:self.ACTIVE_INJECT_FULL]:      # ORC-317 상위 N개만 전체
             tail = (" · 끝나는 조건: " + it.done_when) if it.done_when else ""
             lines.append("- %s · %s%s" % (it.id, it.goal, tail))
+            lines.extend(self._memory_lines(store, it.id))
         for it in live[self.ACTIVE_INJECT_FULL:]:      # 나머지는 한 줄 요약
             lines.append("- %s · %s" % (it.id, it.goal[:40]))
         ids = ", ".join(x.id for x in live)
-        return ("\n\n[진행 중인 작업]\n" + "\n".join(lines) +
+        body = self._fit_work_lines(lines)
+        return ("\n\n[진행 중인 작업]\n" + "\n".join(body) +
                 "\n규칙:\n"
                 " · 이번 발화가 이 작업의 진행이면 이어서 하고 advance_intention 을 호출한다.\n"
                 " · 무관한 질문이면 이 작업을 언급하지 말고 평소대로 답한다. "
                 "(그래도 작업은 유지된다)\n"
                 " · 작업이 끝났으면 finish_intention 을 호출한다. (id: %s)" % ids)
+
+    # breadcrumb 을 남기지 않는 도구. 의도 도구 자신의 호출을 기억에 적으면
+    # "advance 했다" 가 기억으로 쌓여 다음 턴 프롬프트를 자기 참조로 채운다.
+    _NO_CRUMB = ("start_intention", "resume_intention", "advance_intention",
+                 "finish_intention", "fail_intention", "update_intention")
+
+    def _breadcrumb(self, conversation_id: str, name: str, args: dict, result) -> None:
+        """도구 호출 한 줄을 활성 의도의 기억에 적는다 (ORC-403).
+
+        **결과 페이로드를 절대 넣지 않는다.** 넣으면 (a) 호출당 15토큰이 수천 토큰이 되고
+        (b) 그 내용이 다음 턴 프롬프트로 되돌아와 같은 것을 두 번 싣는다. 남기는 것은
+        *무엇을 불렀는가* 와 *결과가 얼마나 컸는가* 뿐이다 — 모델이 "아 그건 이미
+        읽었지" 를 알기에는 그것으로 충분하고, 내용이 필요하면 다시 부르면 된다.
+        """
+        store = getattr(self, "intention_store", None)
+        if not (store and conversation_id) or name in self._NO_CRUMB:
+            return
+        try:
+            live = store.active(conversation_id, limit=1)
+            if not live:
+                return                      # 활성 의도가 없으면 매달 곳이 없다
+            # 인자는 **키와 짧은 값**만. 경로·질의어 정도는 남아야 "뭘 읽었는지" 가 된다.
+            bits = []
+            for k, v in list((args or {}).items())[:3]:
+                s = str(v)
+                bits.append("%s=%s" % (k, s[:30] + ("…" if len(s) > 30 else "")))
+            size = len(result) if isinstance(result, str) else 0
+            store.add_memory(live[0].id, conversation_id, "breadcrumb",
+                             "%s(%s) → %s" % (name, ", ".join(bits), _size_hint(size)),
+                             source_tool=name)
+        except Exception as e:
+            self.logger.debug("breadcrumb 실패(무시): %s", e)
+
+    def _memory_lines(self, store, intention_id: str) -> list:
+        """이 의도에 대해 지금까지 알아낸 것 (ORC-404).
+
+        **이게 없으면 의도는 이름표일 뿐이다.** `chat_stream` 은 도구 호출/결과를
+        로컬 messages 에만 쌓고 세션 history 에는 최종 텍스트만 넣는다 — 즉
+        *"이전 턴에 뭘 읽었는지"* 가 다음 턴에 **존재하지 않는다**(§11.1).
+        raw tool 메시지를 history 에 넣는 것은 불가능하다(ORC-401: 임의 지점 트림 →
+        고아 tool 메시지 → API 400). 그래서 의도에 매달아 여기서 다시 꺼낸다.
+        """
+        out = []
+        try:
+            notes = store.memory(intention_id, limit=self.MEMORY_INJECT_FINDINGS,
+                                 kinds=("decision", "finding", "artifact"))
+            crumbs = store.memory(intention_id, limit=self.MEMORY_INJECT_CRUMBS,
+                                  kinds=("breadcrumb",))
+        except Exception as e:
+            self.logger.debug("의도 기억 조회 실패(무시): %s", e)
+            return out
+        for m in notes:
+            # 근거 없는 주장(source_tool=NULL)은 표시를 달리한다 — 모델이 자기
+            # 추측을 다음 턴에 사실로 되받는 것을 조금이라도 늦춘다(§11.6).
+            mark = "" if m.get("source_tool") else "(미확인) "
+            out.append("    · %s%s" % (mark, (m.get("text") or "")[:200]))
+        for m in crumbs:
+            out.append("    · [%s] %s" % (m.get("source_tool") or "도구",
+                                          (m.get("text") or "")[:120]))
+        return out
+
+    def _fit_work_lines(self, lines: list) -> list:
+        """ORC-404 하드 캡. 넘치면 **breadcrumb → 오래된 finding** 순으로 버린다.
+
+        `goal` 줄(`- I-…`)은 **절대 버리지 않는다.** 목표가 사라지면 그 밑의 단서들이
+        무엇에 관한 것인지 알 수 없어져, 토큰만 쓰고 아무것도 알려주지 않는 블록이 된다.
+        """
+        def cost(rows):
+            return sum(len(r) for r in rows) // 3      # 한국어 대략 3자/토큰
+        if cost(lines) <= self.INTENTION_CONTEXT_BUDGET:
+            return lines
+        kept = list(lines)
+        for probe in ("    · [",):                     # 1순위: breadcrumb
+            for i in range(len(kept) - 1, -1, -1):
+                if cost(kept) <= self.INTENTION_CONTEXT_BUDGET:
+                    break
+                if kept[i].startswith(probe):
+                    kept.pop(i)
+        for i in range(len(kept) - 1, -1, -1):         # 2순위: 오래된 finding/decision
+            if cost(kept) <= self.INTENTION_CONTEXT_BUDGET:
+                break
+            if kept[i].startswith("    · ") and not kept[i].startswith("- "):
+                kept.pop(i)
+        return kept
 
     def has_active_intention(self, conversation_id: str) -> bool:
         """이번 턴에 의도 도구 넷을 노출할지 가르는 **유일한** 조건 (ORC-202).
@@ -3867,7 +3981,8 @@ class MivisApp:
             register_intention_tools(
                 self.llm_client, self.intention_store,
                 get_cid=lambda: self._active_cid,
-                on_change=self._push_bdi_update)
+                on_change=self._push_bdi_update,
+                get_turn_tools=lambda: (self._session(self._active_cid) or {}).get("turn_tools"))
         except Exception as e:
             self.logger.warning("의도 도구 등록 실패(BDI 도구 없이 계속): %s", e, exc_info=True)
 

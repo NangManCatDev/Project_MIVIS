@@ -33,6 +33,16 @@ def _approx_tokens(text) -> int:
         return max(1, len(s) // 2)
 
 
+# history 에 실제로 쓸 수 있는 예산. system_suffix 가 먹은 만큼 뺀다(ORC-405).
+# 바닥을 두는 이유: 의도 블록이 아무리 커도 **직전 대화 몇 마디는 남아야** 한다.
+# 예산이 0 이 되면 _recent_within_budget 이 최근 1개만 남겨 대화가 뚝 끊긴다.
+_HISTORY_FLOOR = 1500
+
+
+def _history_budget(reserve_tokens: int = 0) -> int:
+    return max(_HISTORY_FLOOR, _RECENT_TOKEN_BUDGET - max(0, int(reserve_tokens or 0)))
+
+
 def _recent_within_budget(hist: list, budget: int = _RECENT_TOKEN_BUDGET) -> list:
     """history 의 뒤(최근)에서부터 토큰 예산 안에 들어오는 메시지들만 시간순으로 반환.
     개수 기준 [-10:] 을 대체한다. 최소 1개(가장 최근)는 예산을 넘더라도 보장한다."""
@@ -91,7 +101,8 @@ class LLMClient:
                     tool_groups: Optional[Sequence[str]] = None,
                     tool_exclude: Optional[Sequence[str]] = None,
                     on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
-                    background: bool = False) -> Optional[str]:
+                    background: bool = False,
+                    reserve_tokens: int = 0) -> Optional[str]:
         """스트리밍 모드로 LLM과 대화
 
         system_suffix: 이번 호출에 한해 시스템 프롬프트 뒤에 덧붙일 지시문
@@ -100,6 +111,7 @@ class LLMClient:
         history: 이 세션의 대화 기록 리스트(멀티세션). None 이면 전역 history 사용.
         tool_groups: 이번 호출에 노출·실행을 허용할 도구 그룹. None 이면 전체.
         tool_exclude: 그 뒤에 빼는 그룹. 화이트리스트로는 'A 빼고 전부'를 쓸 수 없다.
+        reserve_tokens: system_suffix 가 이미 먹은 토큰. history 예산에서 뺀다(ORC-405).
         on_tool_call: 도구 실행마다 (name, args, result, elapsed_ms) 로 불린다.
         background: True 면 requires_approval 도구를 실행하지 않는다.
 
@@ -394,7 +406,8 @@ class OpenAILLMClient(LLMClient):
                     tool_groups: Optional[Sequence[str]] = None,
                     tool_exclude: Optional[Sequence[str]] = None,
                     on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
-                    background: bool = False) -> Optional[str]:
+                    background: bool = False,
+                    reserve_tokens: int = 0) -> Optional[str]:
         """스트리밍 모드로 OpenAI와 대화.
         history 가 주어지면 그 세션 history 리스트에 기록·참조(멀티세션 격리, 동시성 안전).
         없으면 전역 self.conversation_history 사용(하위호환).
@@ -416,7 +429,9 @@ class OpenAILLMClient(LLMClient):
             # API 호출
             messages = [{"role": "system", "content": self._effective_system_prompt(system_suffix)}]
             messages.extend(self.few_shot)                     # 고정 few-shot(말투 샘플)
-            messages.extend(_recent_within_budget(hist))       # 이 세션 토큰 예산 내 최근 대화
+            # ORC-405 — 활성 의도 블록이 먹은 만큼 history 예산을 줄인다.
+            # 빼지 않으면 장기 의도가 조용히 컨텍스트 한계를 넘긴다.
+            messages.extend(_recent_within_budget(hist, _history_budget(reserve_tokens)))
 
             # Function Calling 지원 — 이번 호출에 노출할 것만 (None = 전체)
             tools = None
@@ -628,7 +643,8 @@ class AnthropicLLMClient(LLMClient):
                     tool_groups: Optional[Sequence[str]] = None,
                     tool_exclude: Optional[Sequence[str]] = None,
                     on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
-                    background: bool = False) -> Optional[str]:
+                    background: bool = False,
+                    reserve_tokens: int = 0) -> Optional[str]:
         """스트리밍 모드로 Anthropic과 대화. history 주어지면 그 세션 history 사용(멀티세션).
         인자 의미는 OpenAI 쪽 chat_stream 과 동일하다."""
         hist = history if history is not None else self.conversation_history
@@ -640,7 +656,7 @@ class AnthropicLLMClient(LLMClient):
 
             # 메시지 포맷 변환 (고정 few-shot 을 실제 대화 앞에 둔다)
             messages = list(self.few_shot)
-            for msg in _recent_within_budget(hist):  # 이 세션 토큰 예산 내 최근 대화
+            for msg in _recent_within_budget(hist, _history_budget(reserve_tokens)):  # 이 세션 토큰 예산 내 최근 대화
                 messages.append({
                     "role": msg["role"],
                     "content": msg["content"]

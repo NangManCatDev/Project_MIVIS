@@ -54,7 +54,8 @@
     //   좌표와 화살표가 따라온다. (ORC-702 의 프런트 쪽 절반. 백엔드가 목록을 실어
     //   보내는 나머지 절반은 Phase 7.)
     var MAIN = ['receive', 'belief_load', 'intention_load', 'llm_call', 'first_token',
-                'stream', 'tools', 'state_update_ai', 'proactive_eval'];
+                'stream', 'tools', 'intention_advance', 'state_update_ai',
+                'proactive_eval'];
     var BRANCH = { state_update_ai: ['belief_extract', 'belief_persist', 'reconsider'] };
     var DIAMOND = { proactive_eval: true };                                   // 분기 판단
     var LABELS = {
@@ -65,6 +66,7 @@
         first_token: '첫 토큰',
         stream: '응답 스트리밍',
         tools: '도구 실행',
+        intention_advance: '작업 진행',
         state_update_ai: '상태 기록',
         belief_extract: '신념 추출',
         belief_persist: '신념 저장',

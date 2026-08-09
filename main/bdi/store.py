@@ -30,7 +30,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from .model import (CLOSED_STATUSES, OPEN_STATUSES, SOURCES, STATUSES,
                     Intention, is_valid_transition)
@@ -43,6 +43,9 @@ SCHEMA_VERSION = 1
 
 # 백필된 행이 "최근 것" 인지 표시하는 기준. **상태를 가르지는 않는다** — 아래 참조.
 LEGACY_FRESH_WITHIN_DAYS = 2
+
+# 의도 하나가 가질 수 있는 기억 행 수 (§11.6 — findings 무한 누적 방지).
+MEMORY_CAP = 40
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS bdi_seq (
@@ -484,6 +487,13 @@ class IntentionStore:
                     "UPDATE intentions SET status = ?, status_reason = ?, updated_at = ?,"
                     " closed_at = COALESCE(?, closed_at) WHERE id = ?",
                     (to, (reason or "")[:300], _now(), closed, intention_id))
+                if to == "dropped":
+                    # §11.3 — 사용자가 그만두게 한 작업의 산출물은 **함께 사라진다.**
+                    # 프라이버시이자 쓰레기 수거다. 같은 트랜잭션이라 "의도는 dropped 인데
+                    # 읽은 내용은 남아 있는" 중간 상태가 존재하지 않는다.
+                    # `completed` 는 지우지 않는다 — 그건 결과물이다.
+                    conn.execute("DELETE FROM intention_memory WHERE intention_id = ?",
+                                 (intention_id,))
                 self._event(conn, intention_id, cid, frm, to, trigger, reason)
                 self._refresh_mirror(conn, cid)        # 같은 트랜잭션 — ORC-904
             return True
@@ -582,16 +592,45 @@ class IntentionStore:
                     " kind, key, text, source_tool, created_at) VALUES(?,?,?,?,?,?,?,?)",
                     (intention_id, conversation_id, int(seq), kind or "finding",
                      key, text[:1000], source_tool, _now()))
+                self._evict_memory(conn, intention_id)
             return True
         except Exception as e:
             logger.error("add_memory 실패(%s): %s", intention_id, e)
             return False
 
-    def memory(self, intention_id: str, limit: int = 6) -> List[Dict[str, Any]]:
-        rows = self._q(
-            "SELECT * FROM intention_memory WHERE intention_id = ?"
-            " ORDER BY seq DESC LIMIT ?", (intention_id, int(limit)))
-        return [dict(r) for r in reversed(rows)]
+    def _evict_memory(self, conn: sqlite3.Connection, intention_id: str) -> int:
+        """의도당 기억 상한 (§11.6). 축출 순서가 규칙이다.
+
+        1. `source_tool IS NULL` 인 finding — **순수 모델 주장**이다. 근거가 없으므로
+           재주입되며 스스로 강화되는(환각이 사실이 되는) 경로다. 가장 먼저 버린다.
+        2. 나머지 finding·breadcrumb 중 오래된 것.
+        3. `kind='decision'` 은 **축출하지 않는다** — 모델이 "이건 남길 가치가 있다" 고
+           고른 것이고, 그것까지 버리면 남는 게 도구 로그뿐이다.
+        """
+        n = conn.execute("SELECT COUNT(*) FROM intention_memory WHERE intention_id = ?",
+                         (intention_id,)).fetchone()[0]
+        if n <= MEMORY_CAP:
+            return 0
+        over = n - MEMORY_CAP
+        rows = conn.execute(
+            "SELECT id FROM intention_memory WHERE intention_id = ? AND kind != 'decision'"
+            " ORDER BY (source_tool IS NULL AND kind = 'finding') DESC, seq ASC LIMIT ?",
+            (intention_id, over)).fetchall()
+        for r in rows:
+            conn.execute("DELETE FROM intention_memory WHERE id = ?", (r["id"],))
+        return len(rows)
+
+    def memory(self, intention_id: str, limit: int = 6,
+               kinds: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+        """최근 것부터 `limit` 개를 골라 **시간순으로** 돌려준다."""
+        sql = "SELECT * FROM intention_memory WHERE intention_id = ?"
+        params: List[Any] = [intention_id]
+        if kinds:
+            sql += " AND kind IN (%s)" % ",".join("?" * len(kinds))
+            params += list(kinds)
+        sql += " ORDER BY seq DESC LIMIT ?"
+        params.append(int(limit))
+        return [dict(r) for r in reversed(self._q(sql, params))]
 
     # ── KV 미러 (ORC-901/902/903) ────────────────────────────────────────────
     def mirror_write(self, conversation_id: str, payload: Dict[str, Any]) -> None:
