@@ -205,6 +205,9 @@ class MivisApp:
         # Intention 저장소(설계서 §16). 실제 생성은 _init_intention_store 에서 —
         # state_tracker 가 먼저 있어야 붙일 수 있다. 없어도 앱은 옛 KV 경로로 돈다.
         self.intention_store = None
+        # Agent 계층(설계서 §12·§13). 없어도 앱은 돈다 — 그때는 의도가 대화로만 진행된다.
+        self.agent_registry = None
+        self.intention_runner = None
         self._state_db = None      # state_db_path() 캐시
         # 항상 절대 경로로 변환 (CWD 변경에 영향받지 않도록)
         p = Path(config_path)
@@ -502,6 +505,8 @@ class MivisApp:
             self.gui.register_callback("bdi_get_last_trace", self.get_last_turn_trace)
             # HTML BDI 탭에서 메모리(belief) 카드를 편집/추가/삭제해 저장(요청-응답).
             self.gui.register_callback("bdi_save_beliefs", self.bdi_save_beliefs)
+            # 진행 중 백그라운드 작업 중단 (§13.2 — 음성 중단과는 다른 사건이다).
+            self.gui.register_callback("bdi_cancel_run", self.cancel_intention_run)
             self.gui.register_callback("send_chat_message", self._on_chat_message)
             # 멀티세션: 대화 생성/활성전환/보관 + 목록
             self.gui.register_callback("create_conversation", self._create_conversation)
@@ -3317,7 +3322,15 @@ class MivisApp:
         경로다(ORC-209). 문장 생성은 LLM 호출이므로 데몬 스레드로 던진다.
         """
         try:
-            if intention is None or intention.status not in self._SPEAK_ON:
+            if intention is None:
+                return
+            # ORC-512 (b) — 의도가 닫히면 그 run 도 멈춘다. 도구·규칙·sweeper 어느
+            # 경로로 닫혔든 여기 하나로 덮인다. 안 돌고 있으면 그냥 False 다(멱등).
+            if intention.status in ("dropped", "failed", "completed"):
+                runner = getattr(self, "intention_runner", None)
+                if runner:
+                    runner.cancel(intention.id, "intention_" + intention.status)
+            if intention.status not in self._SPEAK_ON:
                 return
             if not (intention.proactive and self.utterance_engine):
                 return
@@ -4016,11 +4029,179 @@ class MivisApp:
             self.state_tracker.attach_intention_store(store)
             self.intention_store = store
             self.logger.info("Intention 저장소: %s", store.stats())
+            self._init_agent_layer()
+            self._reset_orphan_runs()
             # 기동 순서상 LLM 이 먼저 초기화되므로 그때는 저장소가 없었다. 지금 등록한다.
             self._register_intention_tools()
         except Exception as e:
             self.logger.warning("Intention 저장소 초기화 실패(옛 KV 경로로 계속): %s",
                                 e, exc_info=True)
+
+    def _init_agent_layer(self):
+        """Agent Registry + Runner (설계서 §12·§13).
+
+        ORC-503 — Agent 등록은 `MivisApp` **외부**에서 이뤄져야 한다. 그래서 여기서는
+        레지스트리를 만들고 폴백만 꽂는다. 전문 Agent 는 `bdi/agents/` 가 스스로
+        등록한다(Phase 6b~).
+        """
+        self.agent_registry = None
+        self.intention_runner = None
+        try:
+            from .bdi.agent import ConversationalAgent
+            from .bdi.registry import AgentRegistry
+            from .bdi.runner import IntentionRunner
+
+            reg = AgentRegistry()
+            reg.set_fallback(ConversationalAgent())     # ORC-505
+            cfg = (self.config.get("proactive", {}) or {}).get("bdi", {}) or {}
+            runner = IntentionRunner(
+                max_concurrent_runs=int(cfg.get("max_concurrent_runs", 1)),
+                on_result=self._on_run_result,
+                emit=self._emit_run_event)
+            self.agent_registry, self.intention_runner = reg, runner
+            self.logger.info("Agent 계층: agent %d개, capability %s, 동시실행 %d",
+                             len(reg), reg.capabilities() or "없음",
+                             runner.max_concurrent_runs)
+        except Exception as e:
+            self.logger.warning("Agent 계층 초기화 실패(백그라운드 실행 없이 계속): %s",
+                                e, exc_info=True)
+
+    def _reset_orphan_runs(self):
+        """§13.7 — 재시작을 넘는 in-flight run 은 **만들지 않는다.**
+
+        기동 시 `active` 인데 도는 run 이 없으면 그것은 지난 실행이 남긴 유령이다.
+        저널도 크래시 복구도 두지 않는 대신, 눈에 보이게 `suspended(app_restart)` 로
+        내려놓는다 — 사용자가 재개를 원하면 §9.4 경로가 그대로 되살린다.
+
+        **capability 없는 의도는 건드리지 않는다.** 그것들은 백그라운드 run 이 아니라
+        대화로 이어가는 것이라 재시작과 무관하다.
+        """
+        store = getattr(self, "intention_store", None)
+        if not store:
+            return
+        try:
+            n = 0
+            for it in store.all_active():
+                if not it.capability:
+                    continue
+                if store.transition(it.id, "suspended", "app_restart", "system"):
+                    n += 1
+            if n:
+                self.logger.info("재시작 고아 의도 %d건을 suspended(app_restart) 로 정리", n)
+        except Exception as e:
+            self.logger.debug("고아 run 정리 실패(무시): %s", e)
+
+    def _emit_run_event(self, kind: str, payload: dict) -> None:
+        """Runner/Agent → 상태바 푸시. Py→JS 단방향이라 allowlist 가 필요 없다(ORC-513)."""
+        if not self.gui:
+            return
+        try:
+            if kind == "run" and hasattr(self.gui, "bdi_run"):
+                self.gui.bdi_run(payload.get("phase", "start"), payload.get("run_id", ""),
+                                 payload.get("intention_id", ""), payload.get("goal", ""),
+                                 payload.get("summary", ""), payload.get("elapsed_ms", 0))
+            elif kind == "act" and hasattr(self.gui, "bdi_act"):
+                self.gui.bdi_act(payload.get("name", ""), payload.get("state", "go"),
+                                 payload.get("elapsed_ms", 0), run_id=payload.get("run_id"))
+            elif kind == "replan" and hasattr(self.gui, "bdi_replan"):
+                self.gui.bdi_replan(payload.get("reason", ""), payload.get("run_id"))
+        except Exception:
+            pass
+
+    def _on_run_result(self, handle, result) -> None:
+        """run 이 끝났다 — 상태를 전이시킨다. **여기서 발화하지 않는다**(ORC-515).
+
+        발화는 전이가 `_on_intention_transition` 을 깨우고, 그것이 발화 게이트를
+        지나며 일어난다. 그 경로 하나만 두어야 침묵·쿨다운·모드가 우회되지 않는다.
+        """
+        store = getattr(self, "intention_store", None)
+        if not store:
+            return
+        try:
+            status = getattr(result, "status", None)
+            if handle.status == "cancelled":
+                store.transition(handle.intention_id, "suspended",
+                                 "사용자 중단: " + (handle.reason or ""), "user")
+            elif status == "completed":
+                for f in (getattr(result, "findings", None) or [])[:5]:
+                    t = (f or {}).get("text") if isinstance(f, dict) else str(f)
+                    if t:
+                        store.add_memory(handle.intention_id, handle.conversation_id,
+                                         "finding", t, source_tool=handle.run_id)
+                store.transition(handle.intention_id, "completed",
+                                 (getattr(result, "summary", "") or "")[:200], "agent")
+            elif status == "needs_user":
+                # §13.6 — 판단이 필요하면 실패가 아니라 보류다. 대화로 되묻는다.
+                store.transition(handle.intention_id, "suspended",
+                                 "사용자 판단 필요: " + (getattr(result, "summary", "") or ""),
+                                 "agent")
+            else:
+                # ORC-516 — 왜 실패했는지가 행에 남아야 한다.
+                store.transition(handle.intention_id, "failed",
+                                 (getattr(result, "error", None) or handle.reason
+                                  or "알 수 없는 실패")[:200], "agent")
+        except Exception as e:
+            self.logger.error("run 결과 반영 실패: %s", e, exc_info=True)
+        finally:
+            self.intention_runner and self.intention_runner.forget(handle.intention_id)
+            self._push_bdi_update(handle.conversation_id)
+
+    def start_intention_run(self, intention) -> bool:
+        """capability 있는 의도를 백그라운드로 띄운다. **join 하지 않는다**(ORC-209-a).
+
+        `start_intention` 툴이 이것을 부르고, 그 툴은 사용자가 첫 글자를 기다리는
+        `chat_stream` 루프 안에 있다. 여기서 기다리면 **논문을 다 읽을 때까지 아무
+        글자도 안 나온다.**
+        """
+        reg, runner, store = (getattr(self, "agent_registry", None),
+                              getattr(self, "intention_runner", None),
+                              getattr(self, "intention_store", None))
+        if not (reg and runner and store and intention):
+            return False
+        try:
+            agent, unresolved = reg.resolve(intention.capability)   # ORC-506
+            if agent is None:
+                return False
+            if unresolved:
+                # ORC-506-b — 폴백이 **조용히 감추면 안 된다.** 원문을 그대로 남긴다:
+                # 'reserch'(오타)와 'image_generation'(없는 기능)은 다른 신호다.
+                store.update(intention.id, trigger="system",
+                             detail="capability_unresolved:%s" % unresolved,
+                             reason=intention.reason)
+                self._emit_run_event("replan", {"reason": "미지원 능력: %s" % unresolved})
+
+            from .bdi.agent import AgentContext, RunBudget
+            cfg = (self.config.get("proactive", {}) or {}).get("bdi", {}) or {}
+
+            def ctx_factory(handle):
+                return AgentContext(
+                    intention_id=intention.id,
+                    conversation_id=intention.conversation_id,
+                    store=store, llm=self.llm_client,
+                    emit=lambda k, p: self._emit_run_event(
+                        k, dict(p, run_id=handle.run_id)),
+                    # ORC-511 — Agent 는 이것을 도구 호출 사이·LLM 라운드 사이에서 본다.
+                    should_stop=lambda: handle.cancel.is_set(),
+                    budget=RunBudget(
+                        max_tool_calls=int(cfg.get("max_tool_calls", 12)),
+                        max_seconds=float(cfg.get("max_seconds", 180)),
+                        max_llm_rounds=int(cfg.get("max_llm_rounds", 6))),
+                    tool_groups=getattr(agent, "tool_groups", None))
+
+            return runner.start(intention, agent, ctx_factory) is not None
+        except Exception as e:
+            self.logger.warning("run 시작 실패(대화로 계속): %s", e, exc_info=True)
+            return False
+
+    def cancel_intention_run(self, intention_id: str = "") -> dict:
+        """UI 중단 버튼 / "그만" 경로. 신호만 보내고 즉시 반환한다."""
+        runner = getattr(self, "intention_runner", None)
+        if not runner:
+            return {"ok": False, "error": "runner 없음"}
+        if intention_id:
+            return {"ok": runner.cancel(intention_id, "user"), "id": intention_id}
+        n = runner.cancel_all("user")
+        return {"ok": n > 0, "cancelled": n}
 
     def _register_intention_tools(self):
         """의도 도구 6개를 LLM 클라이언트에 등록한다 (설계서 §7).
@@ -4039,7 +4220,11 @@ class MivisApp:
                 self.llm_client, self.intention_store,
                 get_cid=lambda: self._active_cid,
                 on_change=self._push_bdi_update,
-                get_turn_tools=lambda: (self._session(self._active_cid) or {}).get("turn_tools"))
+                get_turn_tools=lambda: (self._session(self._active_cid) or {}).get("turn_tools"),
+                capabilities=(self.agent_registry.capabilities()
+                              if getattr(self, "agent_registry", None) else None),
+                start_run=self.start_intention_run,
+                cancel_run=lambda iid: self.cancel_intention_run(iid))
         except Exception as e:
             self.logger.warning("의도 도구 등록 실패(BDI 도구 없이 계속): %s", e, exc_info=True)
 
@@ -4377,6 +4562,15 @@ class MivisApp:
             self.event_trigger.stop_monitoring()
         if self.utterance_engine:
             self.utterance_engine.stop()
+        # ORC-512 (d) — 앱 종료도 run 취소 사유다. 신호만 보내고 기다리지 않는다
+        # (daemon 스레드라 프로세스와 함께 사라진다).
+        if self.intention_runner:
+            try:
+                n = self.intention_runner.cancel_all("shutdown")
+                if n:
+                    self.logger.info("종료: 진행 중 run %d건 취소 신호", n)
+            except Exception:
+                pass
         if self.state_tracker:
             self.state_tracker.close()
         # store 를 **마지막에** 닫는다. 종료 중에도 사후 BDI 데몬이 살아 있을 수 있고

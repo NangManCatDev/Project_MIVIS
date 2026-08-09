@@ -69,6 +69,7 @@ _WS_RETURN = {
     "char_create_save", "char_activate",
     "char_load_examples", "char_save_examples",
     "bdi_get_state", "bdi_get_last_trace", "bdi_save_beliefs",
+    "bdi_cancel_run",        # 진행 중 백그라운드 작업 중단 (§13.2)
     "create_conversation", "list_conversations",
     "reopen_conversation", "delete_conversation", "rename_conversation",
     # 기록 오버레이 전문 미리보기 — 읽기 전용(보관 해제 부작용 없음).
@@ -332,6 +333,22 @@ class MivisWsGUI:
         """
         self._send("bdiAct", {"run_id": run_id, "name": name,
                               "state": state, "elapsed_ms": int(elapsed_ms or 0)})
+
+    def bdi_run(self, phase: str, run_id: str, intention_id: str = "",
+                goal: str = "", summary: str = "", elapsed_ms: int = 0):
+        """백그라운드 run 수명주기 → 상태바 (설계서 §13.3).
+
+        phase: start | end | cancelled | failed.
+        ⚠ `start` 와 `end` 는 프런트에서 **다른 함수**다 — `runStart` 는 시작 전용이라
+        큐를 비운다. end 를 runStart 로 보내면 실행이 리셋된다(ORC-513-a).
+        """
+        self._send("bdiRun", {"phase": phase, "run_id": run_id,
+                              "intention_id": intention_id, "goal": goal,
+                              "summary": summary, "elapsed_ms": int(elapsed_ms or 0)})
+
+    def bdi_replan(self, reason: str, run_id: Optional[str] = None):
+        """재계획은 1급 이벤트다(FR-BDI-04) — 큐에 사유와 함께 남는다."""
+        self._send("bdiReplan", {"run_id": run_id, "reason": reason})
 
     def boot_done(self, elapsed_ms: Optional[int] = None):
         self._send("bootDone", {"elapsedMs": int(elapsed_ms) if elapsed_ms is not None else None})

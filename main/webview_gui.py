@@ -289,6 +289,23 @@ class JsApi:
             logger.error("bdi_get_last_trace 오류: %s", e)
             return {"ok": False, "error": str(e), "trace": {}}
 
+    def bdi_cancel_run(self, intention_id: str = "") -> dict:
+        """진행 중인 백그라운드 작업 중단 (설계서 §13.2, ORC-512 (a)).
+
+        id 를 비우면 전부. **신호만 보내고 즉시 반환한다** — 실제 정지는 Agent 가
+        `should_stop()` 을 보는 다음 지점에서 일어난다(ORC-511).
+
+        ⚠ 새 반환-메서드는 세 곳에 함께 넣어야 한다 —
+        여기(JsApi) + `ws_gui._WS_RETURN` + `electron_poc/preload.js` 의
+        `WS_RETURN_METHODS`. 하나라도 빠지면 렌더러에서 조용히 'not allowed' 가 된다.
+        """
+        try:
+            cb = self._gui.callbacks.get("bdi_cancel_run")
+            return cb(intention_id) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("bdi_cancel_run 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> dict:
         """BDI 탭에서 메모리(belief) 카드를 편집/추가/삭제한 결과를 저장(요청-응답).
         facts = [{text, category, source}] 전체 목록."""

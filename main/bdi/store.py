@@ -565,6 +565,13 @@ class IntentionStore:
             (conversation_id, OPEN_STATUSES[0], OPEN_STATUSES[1], int(limit)))
         return [Intention.from_row(r) for r in rows]
 
+    def all_active(self, limit: int = 200) -> List[Intention]:
+        """전 대화의 `active` 의도. 기동 시 고아 정리(§13.7)가 쓴다 —
+        그때는 어느 cid 에 남아 있는지 모르므로 cid 스코프로는 찾을 수 없다."""
+        return [Intention.from_row(r) for r in self._q(
+            "SELECT * FROM intentions WHERE status = 'active'"
+            " ORDER BY updated_at DESC LIMIT ?", (int(limit),))]
+
     def stale_active(self, min_miss_streak: int = 3,
                      older_than_hours: Optional[float] = None) -> List[Intention]:
         """Sweeper(Phase 7) 입력 — 살아 있다고 주장하지만 아무도 안 만지는 의도.

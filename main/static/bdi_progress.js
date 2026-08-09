@@ -54,8 +54,18 @@
         render();
     }
 
-    function runEnd(text) {
+    // 지금 돌고 있는 백그라운드 run 들. {run_id: goal}
+    // **왜 필요한가.** 액션 큐는 전역 하나뿐이고 이미 채팅 턴에 결박돼 있다
+    // (setThinking→runStart, finishStreaming→runEnd). 백그라운드 run 이 도는 중에
+    // 사용자가 아무 말이나 한 번 하면, 그 턴이 끝나며 runEnd 가 큐를 비워
+    // **돌고 있는 작업의 진행이 화면에서 사라진다.** 그래서 채팅 턴발 runEnd 는
+    // 백그라운드가 남아 있으면 정리하지 않는다 (ORC-513-c).
+    var BG = {};
+    function bgCount() { var n = 0; for (var k in BG) if (BG.hasOwnProperty(k)) n++; return n; }
+
+    function runEnd(text, force) {
         if (!running) return;
+        if (!force && bgCount() > 0) return;   // 백그라운드가 아직 돈다 — 큐를 비우지 않는다
         running = false;
         if (tick) { clearInterval(tick); tick = 0; }
         // 남은 큐를 완료로 닫는다 — 실패는 그대로 둔다(FR-BDI-06: 경고색으로 잔존).
@@ -251,15 +261,47 @@
         ].forEach(function (p) { wrap(p[0], function () { actGo(p[1]); }); });
     }
 
+    // ── 백엔드 bdiRun / bdiReplan 어댑터 ────────────────────────────────────
+    // ⚠ start 와 end 는 **다른 함수**다. runStart 는 시작 전용이라 ACT=[]·curA=-1 로
+    //   큐를 비운다 — end 를 runStart 로 보내면 방금 끝난 실행이 리셋된다(ORC-513-a).
+    //   그리고 runStart/runEnd 는 payload 객체가 아니라 **화면에 그대로 찍히는
+    //   문자열 1개**를 받는다. 객체를 넘기면 [object Object] 가 표시된다.
+    function onBdiRun(rec) {
+        if (!rec || !rec.run_id) return;
+        var phase = rec.phase || 'start';
+        if (phase === 'start') {
+            BG[rec.run_id] = rec.goal || '작업';
+            if (!running) runStart(rec.goal || '작업');
+            else setIntent(rec.goal || '작업');
+            return;
+        }
+        delete BG[rec.run_id];
+        var label = (phase === 'cancelled') ? '중단됨'
+                  : (phase === 'failed') ? ('실패 · ' + (rec.summary || ''))
+                  : (rec.summary || '완료');
+        if (phase === 'failed' && curA >= 0) actFail(curA, rec.summary || '실패');
+        // 백그라운드가 다 끝났을 때만 큐를 정리한다.
+        if (bgCount() === 0) runEnd(label, true);
+        else setIntent(label);
+    }
+
+    function onBdiReplan(rec) {
+        if (!rec) return;
+        actReplan(typeof rec === 'string' ? rec : (rec.reason || ''));
+    }
+
     // 백엔드 푸시 진입점. preload 가 window[fn] 을 그대로 부르므로 allowlist 불필요.
     window.bdiAct = onBdiAct;
+    window.bdiRun = onBdiRun;
+    window.bdiReplan = onBdiReplan;
 
     window.MivisBDI = {
         runStart: runStart, runEnd: runEnd,
         actAdd: actAdd, actGo: actGo, actFail: actFail,
         actLoop: actLoop, actReplan: actReplan,
         actIndexOf: actIndexOf,          // 이름->인덱스 (ORC-513-b)
-        isRunning: function () { return running; }
+        isRunning: function () { return running; },
+        bgRuns: function () { return bgCount(); }
     };
 
     document.addEventListener('DOMContentLoaded', function () {

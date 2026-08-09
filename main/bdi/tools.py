@@ -45,7 +45,10 @@ def _s(v, limit=500) -> str:
 
 def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[str]],
                              on_change: Optional[Callable[[str], None]] = None,
-                             get_turn_tools: Optional[Callable[[], List[str]]] = None) -> None:
+                             get_turn_tools: Optional[Callable[[], List[str]]] = None,
+                             capabilities: Optional[List[str]] = None,
+                             start_run: Optional[Callable[[Any], bool]] = None,
+                             cancel_run: Optional[Callable[[str], Any]] = None) -> None:
     """의도 도구 6개를 등록한다.
 
     get_cid  — 지금 턴의 conversation_id 를 돌려주는 콜러블. 인자로 받지 않는 이유는
@@ -53,6 +56,11 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
     on_change — 상태가 바뀐 뒤 불린다(BDI 탭 라이브 갱신용). 실패해도 무시한다.
     get_turn_tools — **이번 턴에 지금까지 실행된 도구 이름들.** findings 의 근거
                표시에 쓴다(§11.6). 아래 `_evidence` 참조.
+    capabilities — 레지스트리가 아는 능력 목록. `capability` 인자를 **enum 으로**
+               제한해 오답을 애초에 못 내게 한다(ORC-506-a). 비면 자유 문자열.
+    start_run  — capability 가 붙은 의도를 백그라운드로 띄운다. **블로킹하면 안 된다**
+               (ORC-209-a) — 이 함수는 첫 토큰 경로 안에서 불린다.
+    cancel_run — 중단 신호. `fail_intention`·`update_intention` 이 쓴다.
     """
 
     def _evidence() -> Optional[str]:
@@ -119,7 +127,20 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         if it is None:
             return "작업을 시작하지 못했습니다. 이번에는 그냥 답변으로 진행하세요."
         _notify(cid)
-        # ORC-209-b — 시작이지 완료가 아니다.
+        # capability 가 붙었으면 백그라운드 Agent 를 띄운다. **기다리지 않는다**
+        # (ORC-209-a) — 여기서 join 하면 사용자는 작업이 끝날 때까지 첫 글자도 못 본다.
+        bg = False
+        if start_run is not None:
+            try:
+                bg = bool(start_run(it))
+            except Exception as e:
+                logger.warning("run 시작 실패(대화로 계속): %s", e)
+        # ORC-209-b — 시작이지 완료가 아니다. 모델이 이 문자열을 읽고 사용자에게
+        # "다 했어요" 라고 말하는 것을 막는다.
+        if bg:
+            return ("작업 %s 을(를) **백그라운드에서 시작**했습니다: %s. "
+                    "아직 끝나지 않았으니 결과를 말하지 마세요. 이번 답변은 "
+                    "'알아보고 있다'는 정도로만 하고 평소 대화를 이어가세요." % (it.id, it.goal))
         return ("작업 %s 을(를) 시작했습니다: %s. "
                 "이번 답변은 평소대로 하시고, 진행이 있을 때 advance_intention 을, "
                 "다 끝나면 finish_intention 을 호출하세요." % (it.id, it.goal))
@@ -195,6 +216,13 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         reason = _s(reason, 300)
         if not reason:                                  # ORC-203
             return "작업을 실패로 닫으려면 reason 이 필요합니다. 왜 못 했는지 적어 주세요."
+        # ORC-512 (b) — 의도가 닫히면 그 run 도 멈춘다. 안 그러면 dropped/failed 인
+        # 의도의 Agent 가 계속 돌며 토큰을 쓰고, 끝나서 상태를 되돌리려 든다.
+        if cancel_run is not None:
+            try:
+                cancel_run(it.id)
+            except Exception:
+                pass
         if not store.transition(it.id, "failed", reason, "tool"):
             return "작업 %s 은(는) 이미 닫혀 있습니다." % it.id
         _notify(cid)
@@ -226,6 +254,15 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
     _obj = lambda props, req: {"type": "object", "properties": props, "required": req}
     _str = lambda d: {"type": "string", "description": d}
 
+    # ORC-506-a — capability 를 **레지스트리에서 런타임 생성한 enum** 으로 제한한다.
+    # 스키마가 오답을 애초에 못 내게 막는 것이 1차 방어이고, resolve() 의 폴백이
+    # 2차 방어다. 둘 다 필요하다 — 스키마를 안 지키는 모델이 있다.
+    # ⚠ enum 이 바뀌면 tools= 해시가 바뀐다. Agent 등록·해제는 payload_baseline
+    #   재채취를 요구한다(ORC-R1-b 연동).
+    _cap_schema = _str("담당 전문 능력. 확실하지 않으면 생략하라.")
+    if capabilities:
+        _cap_schema = dict(_cap_schema, enum=sorted(capabilities))
+
     llm_client.register_function(
         "start_intention",
         # 설명이 적대적이다 — 단발 질의에서 호출되면 ORC-R1 기준선이 흔들리고,
@@ -235,7 +272,7 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         "절대 호출하지 마라. 지금 답변만으로 끝나는 일이면 호출하지 않는다.",
         _obj({
             "goal": _str("이루려는 것 한 문장. 필수."),
-            "capability": _str("필요한 전문 능력(research, calendar 등). 모르면 생략."),
+            "capability": _cap_schema,
             "done_when": _str("무엇이 되면 끝인지."),
             "proactive": {"type": "boolean", "description": "끝나면 먼저 알려야 하는가."},
             "reason": _str("왜 이 작업이 필요한지 짧게."),

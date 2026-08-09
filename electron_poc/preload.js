@@ -22,6 +22,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'char_create_save', 'char_activate',
   'char_load_examples', 'char_save_examples',
   'bdi_get_state', 'bdi_get_last_trace', 'bdi_save_beliefs',
+  'bdi_cancel_run',   // 진행 중 백그라운드 작업 중단(§13.2)
   'user_avatar',
   'create_conversation', 'list_conversations',
   'reopen_conversation', 'delete_conversation', 'rename_conversation',
