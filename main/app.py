@@ -105,6 +105,36 @@ INTENTION_EXTRACT_PROMPT = (
     "AI: {ai_response}"
 )
 
+# B→D→I 를 **한 번의 호출**로 (설계서 §19.3).
+#
+# 왜 합치는가 — 실측이 강제했다. 사후 데몬은 턴당 complete() 3회를 쓰는데, 웹 본문이
+# 프롬프트에 실리는 턴에서 본 호출과 합쳐 TPM 한도(gpt-4o 기본 30k)를 넘겨
+# **429 로 belief 갱신이 통째로 죽었다**(실측 4건). 3콜 → 1콜이면 데몬 비용이 1/3 이
+# 되고, 그 예산으로 sweeper 를 감당한다.
+#
+# 대가: 명시적 연쇄(facts → desires → intention 로 앞 단계 결과를 뒤에 주입)를 잃는다.
+# 대신 한 프롬프트 안에서 순서대로 쓰게 해 연쇄의 의도를 문장으로 남긴다.
+BDI_ONESHOT_PROMPT = (
+    "너는 대화 1턴을 보고 BDI 세 층을 한 번에 추출하는 분석기다.\n"
+    "**아래 순서대로** 채워라 — 뒤 항목은 앞 항목 위에서 나온다.\n\n"
+    "1) facts  : 사용자(선생님)에 대한 **지속적 사실**. 다음 대화에도 유효한 것만, 최대 4개.\n"
+    "            각 사실에 category 를 정확히 하나: \n"
+    "            long(잘 안 변하는 장기 사실) / short(지금 맥락의 단기 사실) /\n"
+    "            relation(대상 사이의 관계) / goal(이루려는 목표).\n"
+    "2) desires: 그 사실 위에서 본 **사용자가 지금 향하는 방향**. 핵심 1~2개.\n"
+    "            사실의 나열이 아니라 '이루고 싶은 상태'.\n"
+    "3) intention: 그 목표를 돕기 위해 **AI 가 다음 답변에서 취할 행동 하나**.\n"
+    "            reason 은 고른 근거, proactive 는 '묻지 않아도 먼저 꺼내야 하는 것'이면 true.\n\n"
+    "규칙: 캐릭터 말투 금지(건조한 문장). 아래 JSON 만 출력하고 다른 텍스트는 쓰지 마라.\n"
+    '{{"facts":[{{"text":"...","category":"long"}}],'
+    '"desires":["..."],'
+    '"intention":{{"action":"...","reason":"...","proactive":false}}}}\n\n'
+    "기존 사실: {prev_facts}\n"
+    "기존 목표: {prev_desires}\n"
+    "사용자: {user_message}\n"
+    "AI: {ai_response}"
+)
+
 # 캘린더 서비스 모듈
 try:
     from .calendar_service import CalendarService
@@ -3166,19 +3196,41 @@ class MivisApp:
             # 기존 ai 사실은 {text,category} 로 줘서 LLM 이 분류 맥락을 이어가게 한다.
             prev_ai = [{"text": f["text"], "category": f["category"]}
                        for f in prev_all if f["source"] == "ai"]
-            self._trace_into(tr, "belief_extract", "사실 추출 호출")
-            prompt = BELIEF_EXTRACT_PROMPT.format(
-                prev_facts=json.dumps(prev_ai, ensure_ascii=False),
-                user_message=(user_message or "")[:1000],
-                ai_response=(ai_response or "")[:1000],
-            )
-            raw = self.llm_client.complete(
-                system_prompt=prompt,
-                user_content="갱신된 사실 목록을 JSON 으로만 출력하세요.",
-                max_tokens=220,    # category 가 늘어 토큰 여유를 준다.
-                temperature=0.2,
-            )
-            facts = self._parse_belief_facts(raw)
+            # 재숙고 신호 5 는 desire 의 **변화**를 본다 — 추출이 덮어쓰기 전에 읽어 둔다.
+            prev_desire = {(d or {}).get("text", "") for d in
+                           (self.state_tracker.get_desires(conversation_id) or {}).get("items", [])}
+
+            # §19.3 — 기본은 **1콜**. 3콜은 TPM 한도를 넘겨 429 로 belief 갱신을
+            # 통째로 죽였다(실측). 합치기가 실패하면 옛 3콜 경로로 폴백한다.
+            single = ((self.config.get("proactive", {}) or {}).get("bdi", {}) or {}) \
+                .get("single_call", True)
+            facts = None
+            if single:
+                self._trace_into(tr, "belief_extract", "B→D→I 1콜 추출")
+                try:
+                    facts = self._extract_bdi_oneshot(
+                        conversation_id, prev_ai, sorted(prev_desire),
+                        user_message, ai_response)
+                except Exception as e:
+                    self.logger.debug("1콜 추출 실패, 3콜로 폴백: %s", e)
+                if facts is None:
+                    self.logger.info("B→D→I 1콜 실패 — 3콜 경로로 폴백")
+
+            if facts is None:
+                self._trace_into(tr, "belief_extract", "사실 추출 호출(3콜)")
+                prompt = BELIEF_EXTRACT_PROMPT.format(
+                    prev_facts=json.dumps(prev_ai, ensure_ascii=False),
+                    user_message=(user_message or "")[:1000],
+                    ai_response=(ai_response or "")[:1000],
+                )
+                raw = self.llm_client.complete(
+                    system_prompt=prompt,
+                    user_content="갱신된 사실 목록을 JSON 으로만 출력하세요.",
+                    max_tokens=220,    # category 가 늘어 토큰 여유를 준다.
+                    temperature=0.2,
+                )
+                facts = self._parse_belief_facts(raw)
+                single = False        # 아래에서 D·I 를 이어서 뽑아야 한다
             if facts is None:
                 return   # 파싱 실패 → 기존 belief 유지(덮어쓰지 않음)
             # 새 ai 항목(최대 4개, LLM 이 분류한 category 그대로) + 보존 항목(manual/route/tool).
@@ -3188,16 +3240,14 @@ class MivisApp:
             beliefs = {"facts": merged, "updated_at": datetime.now().isoformat(), "turn": turn}
             self.state_tracker.set_beliefs(conversation_id, beliefs)
             self._trace_into(tr, "belief_persist", "belief %d개 저장" % len(beliefs["facts"]))
-            # B→D→I 사슬: Belief 위에서 Desire(목표), 그 위에서 Intention(다음 행동)을
-            # 같은 데몬 스레드에서 이어 추론한다.
-            # 재숙고 신호 5 는 desire 의 **변화**를 본다 — 추출이 덮어쓰기 전에 읽어 둔다.
-            # (데몬 스레드라 지연 예산이 없다. SELECT 한 번.)
-            prev_desire = {(d or {}).get("text", "") for d in
-                           (self.state_tracker.get_desires(conversation_id) or {}).get("items", [])}
-            desire_items = self._extract_and_persist_desires(
-                conversation_id, merged, user_message, ai_response)
-            self._extract_and_persist_intention(
-                conversation_id, merged, desire_items, user_message, ai_response)
+            # 1콜 경로는 D·I 를 이미 저장했다. 3콜 경로일 때만 이어서 뽑는다.
+            if single:
+                desire_items = (self.state_tracker.get_desires(conversation_id) or {}).get("items")
+            else:
+                desire_items = self._extract_and_persist_desires(
+                    conversation_id, merged, user_message, ai_response)
+                self._extract_and_persist_intention(
+                    conversation_id, merged, desire_items, user_message, ai_response)
             # 재숙고 — 활성 의도를 계속 붙들 것인가 (§9). **LLM 을 부르지 않는다.**
             # belief/desire 갱신 뒤에 두는 이유: 신호 4·5 가 그 변화를 재료로 쓴다.
             self._reconsider_intentions(
@@ -3329,6 +3379,80 @@ class MivisApp:
         return sum(1 for m in store.memory(intention_id, limit=100)
                    if m.get("kind") == "decision")
 
+    def _persist_desires(self, conversation_id: str, items: list):
+        """Desire 저장 — 1콜 경로와 3콜 경로가 **같은 코드**를 쓴다.
+        두 경로가 각자 저장하면 turn 계산이나 상한(2개)이 언젠가 갈라진다."""
+        prev = self.state_tracker.get_desires(conversation_id) or {}
+        desires = {"items": items[:2], "updated_at": datetime.now().isoformat(),
+                   "turn": int(prev.get("turn") or 0) + 1}
+        self.state_tracker.set_desires(conversation_id, desires)
+        return desires["items"]
+
+    def _persist_intention(self, conversation_id: str, parsed: dict):
+        """Intention(사후 추출) 저장. **표가 아니라 KV** 에 쓴다(ORC-107-a) —
+        set_intention 이 Store 로 위임되고, 활성 의도가 있으면 그쪽이 정본이다(ORC-902-a)."""
+        turn = int((self.state_tracker.get_intention(conversation_id) or {}).get("turn") or 0) + 1
+        parsed["updated_at"] = datetime.now().isoformat()
+        parsed["turn"] = turn
+        self.state_tracker.set_intention(conversation_id, parsed)
+
+    def _extract_bdi_oneshot(self, conversation_id: str, prev_ai: list, prev_desires: list,
+                             user_message: str, ai_response: str):
+        """B→D→I 를 **한 번의 호출**로 (§19.3). 반환: facts 리스트 또는 None(실패).
+
+        None 이면 호출자가 3콜 경로로 폴백한다 — 합치기가 실패했다고 BDI 전체가
+        멈추면 안 된다. 되돌릴 수 있어야 켤 수 있다.
+        """
+        prompt = BDI_ONESHOT_PROMPT.format(
+            prev_facts=json.dumps(prev_ai, ensure_ascii=False),
+            prev_desires=json.dumps(prev_desires, ensure_ascii=False),
+            user_message=(user_message or "")[:1000],
+            ai_response=(ai_response or "")[:1000],
+        )
+        raw = self.llm_client.complete(
+            system_prompt=prompt,
+            user_content="세 층을 JSON 하나로만 출력하세요.",
+            max_tokens=520,          # 세 층을 한 번에 담아야 한다(3콜 합 560 보다 약간 적게)
+            temperature=0.2,
+        )
+        obj = self._parse_json_object(raw)
+        if not obj:
+            return None
+        facts = self._parse_belief_facts(json.dumps({"facts": obj.get("facts") or []},
+                                                    ensure_ascii=False))
+        if facts is None:
+            return None
+        # desire·intention 은 **있으면** 저장한다. 하나가 비어도 facts 는 살린다 —
+        # 세 층을 한 호출에 묶은 대가로 부분 실패가 생기는데, 그때 전부 버리면
+        # 합치기 전보다 나빠진다.
+        items = obj.get("desires")
+        if isinstance(items, list) and items:
+            self._persist_desires(conversation_id,
+                                  [{"text": str(x)[:200]} for x in items if str(x).strip()])
+        intent = obj.get("intention")
+        if isinstance(intent, dict) and str(intent.get("action") or "").strip():
+            self._persist_intention(conversation_id, {
+                "action": str(intent.get("action"))[:300],
+                "reason": str(intent.get("reason") or "")[:300],
+                "proactive": bool(intent.get("proactive")),
+            })
+        return facts
+
+    @staticmethod
+    def _parse_json_object(raw):
+        """모델 출력에서 JSON 객체 하나를 꺼낸다. 못 읽으면 None."""
+        if not raw:
+            return None
+        s = str(raw).strip()
+        m = re.search(r"\{.*\}", s, re.S)
+        if not m:
+            return None
+        try:
+            v = json.loads(m.group(0))
+            return v if isinstance(v, dict) else None
+        except Exception:
+            return None
+
     def _extract_and_persist_desires(self, conversation_id: str, facts: list,
                                      user_message: str, ai_response: str):
         """Belief(사실) 위에서 Desire(사용자가 이루려는 것)를 추론해 해당 세션에 영속.
@@ -3353,10 +3477,7 @@ class MivisApp:
             items = self._parse_desire_items(raw)
             if items is None:
                 return None   # 파싱 실패 → 기존 유지(intention 단계는 기존 desire 로 진행)
-            turn = int(prev.get("turn") or 0) + 1
-            desires = {"items": items[:2], "updated_at": datetime.now().isoformat(), "turn": turn}
-            self.state_tracker.set_desires(conversation_id, desires)
-            return desires["items"]
+            return self._persist_desires(conversation_id, items)
         except Exception as e:
             self.logger.debug("desire 추출 실패(무시): %s", e)
             return None
@@ -3387,10 +3508,7 @@ class MivisApp:
             parsed = self._parse_intention(raw)
             if parsed is None:
                 return   # 파싱 실패 → 기존 유지
-            turn = int((self.state_tracker.get_intention(conversation_id) or {}).get("turn") or 0) + 1
-            parsed["updated_at"] = datetime.now().isoformat()
-            parsed["turn"] = turn
-            self.state_tracker.set_intention(conversation_id, parsed)
+            self._persist_intention(conversation_id, parsed)
             # ORC-603 — 여기서 능동발화를 요청하지 **않는다.** 예전에는 사후 추출이
             # proactive 를 낼 때마다, 즉 **매 턴** 요청했다. 그러면 같은 일을 두고
             # 턴마다 말을 걸겠다고 신청하는 꼴이라 게이트가 없으면 스팸이 되고,
