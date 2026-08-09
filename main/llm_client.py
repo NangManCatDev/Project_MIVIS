@@ -9,6 +9,20 @@ import json
 
 logger = logging.getLogger(__name__)
 
+
+class ToolFailure(Exception):
+    """도구가 **자기 실패를 스스로 알리는** 수단.
+
+    지금까지 도구는 실패를 알릴 방법이 없었다. 반환값은 문자열 하나뿐이라
+    차단 페이지 안내문 482자와 정상 본문이 **똑같이 보였고**, 모델은 매번
+    눈치로 판단해야 했다(실측: Google Scholar 차단문을 읽고 조용히 포기).
+    타임라인도 그런 턴을 '성공'으로 칠했다.
+
+    이걸 던지면 `_execute_function` 이 `status["ok"]=False` 로 기록하되
+    **메시지는 그대로 모델에게 전달한다** — 일반 오류 문구로 덮으면 모델이
+    "왜 실패했고 다음에 뭘 해야 하는지" 를 잃는다.
+    """
+
 # 대화 기록(conversation_history) 보관 상한. 리스트 자체는 이 개수까지만 적재(메모리 누수 방지).
 # 오래된 것부터 버린다. 실제 API 전송 범위는 아래 토큰 예산(_recent_within_budget)이 정한다.
 _MAX_HISTORY_MESSAGES = 40
@@ -302,6 +316,10 @@ class LLMClient:
                 return result
             else:
                 return json.dumps(result, ensure_ascii=False)
+        except ToolFailure as e:
+            # 도구가 스스로 실패라고 말한 경우 — 메시지는 **그대로** 넘긴다.
+            logger.info("도구 실패 신고 (%s): %s", function_name, e)
+            return _fail("tool_failure", str(e))
         except Exception as e:
             logger.error(f"함수 실행 오류 ({function_name}): {e}")
             return _fail("exception", f"함수 실행 중 오류가 발생했습니다: {str(e)}")

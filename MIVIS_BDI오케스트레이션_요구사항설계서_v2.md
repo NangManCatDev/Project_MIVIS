@@ -1242,7 +1242,7 @@ class AgentResult:
 | `calendar`  | `get_today_events` 외 4 — **전부 조회**                                                           | `False`             |
 | `transport` | `get_route_info`                                                                                         | `False`             |
 | `files`     | `list_directory`, `read_file`, `highlight_file_evidence` — **읽기 전용**                      | `False`             |
-| `web`       | `open_web_page`, `navigate_web_page`, `read_web_page`, `highlight_evidence` — **보기 전용** | `False`             |
+| `web`       | `web_search`, `open_web_page`, `navigate_web_page`, `read_web_page`, `highlight_evidence` — **보기 전용** | `False`             |
 | `media`     | `play_youtube`                                                                                           | `False`             |
 | `intention` | 의도 도구 6종                                                                                              | `False`             |
 

@@ -24,8 +24,12 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+import urllib.parse
 from pathlib import Path
 from typing import List, Optional
+
+from .llm_client import ToolFailure
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +209,41 @@ def _list_roots(roots: List[Path]) -> str:
         lines.append(f"- {root.name or str(root)}  →  {root} {mark}".rstrip())
     lines.append("\n특정 폴더 안을 보려면 list_directory(path='<폴더명 또는 절대경로>') 로 호출하세요.")
     return "\n".join(lines)
+
+
+# 차단·오류 페이지가 남기는 흔적. 이런 페이지도 **정상 본문과 똑같이 문자열로**
+# 돌아오기 때문에, 이 검사가 없으면 모델이 482자짜리 안내문을 읽고 "자료가 없구나"
+# 하고 조용히 포기한다(실측: Google Scholar).
+_BLOCK_MARKS = (
+    "시스템이 작동되지 않습니다", "비정상적인 트래픽", "자동화된 요청",
+    "unusual traffic", "automated queries", "captcha", "recaptcha",
+    "are you a robot", "access denied", "forbidden", "403 forbidden",
+    "too many requests", "rate limit", "enable javascript",
+    "javascript is disabled", "browser is not supported",
+)
+# 이보다 짧으면 본문이라기보다 껍데기다(내비게이션·언어 목록만 남은 상태).
+_MIN_REAL_PAGE_CHARS = 400
+
+
+def _blocked_guard(text: str, url: str = "") -> None:
+    """읽어 온 것이 진짜 본문인지 본다. 아니면 **실패로 신고**한다.
+
+    왜 그냥 돌려주면 안 되는가 — 차단 안내문도 문자열이라 정상 본문과 구분이 안 된다.
+    모델은 그걸 읽고 매번 사람처럼 눈치로 판단해야 했고, 실제로 한 번 틀려서
+    "논문을 찾을 수 없다" 로 끝났다. 실패는 실패라고 말해야 다음 수를 둔다.
+    """
+    low = (text or "").lower()
+    hit = next((m for m in _BLOCK_MARKS if m in low), None)
+    if hit:
+        raise ToolFailure(
+            "이 페이지는 자동 접근을 막았습니다(감지: '%s'). %s\n"
+            "→ **다른 출처로 바꾸세요.** 예: arxiv.org, semanticscholar.org, "
+            "en.wikipedia.org, 또는 web_search 로 다시 검색." % (hit, url or ""))
+    if len(text.strip()) < _MIN_REAL_PAGE_CHARS:
+        raise ToolFailure(
+            "본문이라기엔 너무 짧습니다(%d자) — 아직 로딩 중이거나 접근이 막혔을 수 "
+            "있습니다. %s\n→ 잠시 뒤 다시 읽거나 다른 출처를 여세요."
+            % (len(text.strip()), url or ""))
 
 
 def _push(gui, fn: str, payload) -> None:
@@ -392,6 +431,44 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         gui._send("openAgentWebPage", str(url))
         return f"격리 프로필 브라우저 탭에서 열었습니다: {url}  (read_web_page 로 내용을 읽을 수 있음)"
 
+    def web_search(query: str, site: str = "") -> str:
+        """웹 검색 — 격리 브라우저로 검색 결과 페이지를 열고 읽는다.
+
+        **왜 필요한가.** 지금까지 에이전트에게는 검색 수단이 아예 없었다. URL 을
+        추측해 여는 것만 가능해서, 사용자가 "논문 3개 찾아줘" 라고 하면
+        scholar.google.com 을 찍어 보고 막히면 그걸로 끝이었다(실측).
+
+        **왜 DuckDuckGo html 엔드포인트인가.** JS 없이 순수 HTML 로 결과를 주므로
+        webview 에서 안정적으로 읽힌다. Google/Scholar 는 자동 접근을 차단해
+        안내문만 돌려준다 — 그게 정확히 이 기능이 필요해진 이유다.
+        """
+        q = str(query or "").strip()
+        if not q:
+            raise ToolFailure("검색어가 비었습니다. query 에 찾을 내용을 넣어 주세요.")
+        if site:
+            q = "site:%s %s" % (str(site).strip(), q)
+        gui = _gui()
+        if gui is None or not hasattr(gui, "_send"):
+            raise ToolFailure("브라우저 제어를 사용할 수 없습니다(렌더러 미연결).")
+        url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(q)
+        _state["url"] = url
+        gui._send("navigateAgentWebPage", url)
+        # 결과 페이지가 그려질 시간. 렌더러의 read 요청 자체도 로딩을 기다리지만,
+        # 방금 navigate 를 던졌으므로 최소한의 여유를 준다.
+        time.sleep(1.2)
+        if not hasattr(gui, "request"):
+            return "검색 페이지를 열었습니다: %s (read_web_page 로 결과를 읽으세요)" % url
+        text = gui.request("readAgentWebPage", timeout=20.0)
+        if not text:
+            raise ToolFailure("검색 결과를 읽지 못했습니다. read_web_page 로 다시 시도해 보세요.")
+        text = str(text)
+        _blocked_guard(text, url)
+        if len(text) > _MAX_READ_WEB_CHARS:
+            text = text[:_MAX_READ_WEB_CHARS] + "\n\n…(이하 생략)"
+        return ("검색어: %s\n\n%s\n\n"
+                "위 결과에서 볼 만한 링크를 골라 open_web_page(url) 로 열고 "
+                "read_web_page(query=...) 로 내용을 확인하세요." % (q, text))
+
     def navigate_web_page(url: str) -> str:
         gui = _gui()
         if gui is None or not hasattr(gui, "_send"):
@@ -406,8 +483,11 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             return "페이지 읽기를 사용할 수 없습니다(렌더러 미연결)."
         text = gui.request("readAgentWebPage", timeout=15.0)
         if not text:
-            return "페이지 텍스트를 읽지 못했습니다(아직 안 열렸거나 로딩 중일 수 있음)."
+            raise ToolFailure(
+                "페이지 텍스트를 읽지 못했습니다(아직 안 열렸거나 로딩 중). "
+                "잠시 뒤 다시 읽거나 다른 URL 을 여세요.")
         text = str(text)
+        _blocked_guard(text, _state.get("url", ""))
         q = (query or "").strip()
         # LLM 이 query 를 빼먹은 경우의 폴백: 사용자 질문을 그대로 임베딩 질의로 쓴다.
         # ('나무위키/요약' 같은 흔한 보조어는 임베딩에서 주제어보다 가중치가 낮아 굳이 키워드
@@ -512,6 +592,26 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
                     "properties": {"url": {"type": "string", "description": "열 페이지 URL"}},
                     "required": ["url"]},
         func=open_web_page,
+        group="web",
+    )
+    llm_client.register_function(
+        name="web_search",
+        description=(
+            "웹에서 검색한다. **자료를 찾아야 하면 URL 을 추측하지 말고 이것부터 쓴다.** "
+            "논문·기술 자료·뉴스 등 무엇이든 검색어를 넣으면 결과 목록을 돌려준다. "
+            "특정 사이트 안에서만 찾으려면 site 를 준다(예: site='arxiv.org'). "
+            "결과에서 링크를 고른 뒤 open_web_page 로 열어 read_web_page 로 읽는다."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "검색어"},
+                "site": {"type": "string",
+                         "description": "이 도메인 안에서만 검색(선택). 예: arxiv.org"},
+            },
+            "required": ["query"],
+        },
+        func=web_search,
         group="web",
     )
     llm_client.register_function(
@@ -627,7 +727,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
     )
 
     registered = ["list_directory", "read_file", "highlight_file_evidence",
-                  "open_web_page", "navigate_web_page", "read_web_page",
+                  "web_search", "open_web_page", "navigate_web_page", "read_web_page",
                   "highlight_evidence", "play_youtube"]
     logger.info("에이전트 도구 등록(읽기전용 화이트리스트 루트=%s + 격리 브라우저): %s",
                 [str(r) for r in _allowed_roots(app)], registered)

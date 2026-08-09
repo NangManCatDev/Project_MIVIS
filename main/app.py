@@ -50,6 +50,7 @@ _TOOL_LABELS = {
     "list_directory":        ("file", "폴더 열기"),
     "read_file":             ("file", "파일 읽기"),
     "highlight_file_evidence": ("file", "근거 표시"),
+    "web_search":            ("web", "웹 검색"),
     "open_web_page":         ("web", "웹 페이지 열기"),
     "navigate_web_page":     ("web", "페이지 이동"),
     "read_web_page":         ("web", "본문 읽기"),
