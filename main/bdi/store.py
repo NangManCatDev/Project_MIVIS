@@ -514,6 +514,45 @@ class IntentionStore:
                 logger.debug("전이 콜백 실패(무시): %s", e)
         return True
 
+    def reopen(self, intention_id: str, reason: str) -> bool:
+        """ORC-305 복구 창 — sweeper 가 잘못 닫은 의도를 **한 번만** 되살린다.
+
+        `transition()` 이 아니라 별도 메서드인 이유: `completed → active` 는
+        `VALID_TRANSITIONS` 가 금지하는 전이다(§6.3). 그 규칙을 느슨하게 만드는 대신
+        **예외를 눈에 보이는 함수 하나로** 격리한다 — 규칙을 넓히면 다른 모든 경로에서도
+        닫힌 의도가 되살아나고, 그러면 sweeper 와 재숙고가 같은 행을 무한히 다시 만진다.
+
+        두 가지로 좁힌다:
+          · sweeper 가 닫은 것만 (`trigger='sweeper'` 이벤트가 있어야 한다)
+          · **창은 한 번만** 열린다 (`sweeper_reopen` 이벤트가 이미 있으면 거부)
+        """
+        try:
+            with self._tx() as conn:
+                row = conn.execute(
+                    "SELECT conversation_id, status FROM intentions WHERE id = ?",
+                    (intention_id,)).fetchone()
+                if row is None or row["status"] != "completed":
+                    return False
+                evs = conn.execute(
+                    "SELECT trigger, to_status FROM intention_events WHERE intention_id = ?",
+                    (intention_id,)).fetchall()
+                closed_by_sweeper = any(e["trigger"] == "sweeper" and e["to_status"] == "completed"
+                                        for e in evs)
+                already = any(e["trigger"] == "sweeper_reopen" for e in evs)
+                if not closed_by_sweeper or already:
+                    return False
+                conn.execute(
+                    "UPDATE intentions SET status = 'active', status_reason = ?,"
+                    " closed_at = NULL, updated_at = ?, miss_streak = 0 WHERE id = ?",
+                    ((reason or "복구 창")[:300], _now(), intention_id))
+                self._event(conn, intention_id, row["conversation_id"],
+                            "completed", "active", "sweeper_reopen", reason)
+                self._refresh_mirror(conn, row["conversation_id"])
+            return True
+        except Exception as e:
+            logger.error("reopen 실패(%s): %s", intention_id, e, exc_info=True)
+            return False
+
     def touch(self, intention_id: str, *, advanced: bool = False,
               miss_streak: Optional[int] = None,
               suspicious: bool = False, replanned: bool = False) -> bool:
@@ -781,7 +820,103 @@ class IntentionStore:
             logger.error("intention 삭제 실패(%s): %s", conversation_id, e, exc_info=True)
         return out
 
+    def purge_old_dropped(self, older_than_days: int = 90) -> int:
+        """오래 전에 **사용자가 그만두게 한** 의도를 지운다.
+
+        ⚠ ORC-104 는 "행을 삭제하지 않는다 — 종료는 상태 전이로만" 이라고 못박는다.
+        여기는 그 규칙의 좁은 예외이고, 넷을 지켜 예외로 남긴다:
+
+          1. `dropped` **만**. `completed`/`failed` 는 시스템이 실제로 한 일의 기록이라
+             남긴다 — 그것까지 지우면 §15.3 판정 주체 분포가 시간이 지나며 거짓말을 한다.
+          2. 열린 것(`active`/`suspended`)은 절대 건드리지 않는다.
+          3. 기본 90일. 진행 중 작업의 수명보다 훨씬 길다.
+          4. 자식(기억·이벤트)을 **자식 → 부모 순서로** 함께 지운다(ORC-909).
+
+        `dropped` 의 기억은 전이 시점에 이미 지워졌다(§11.3). 여기서 지우는 것은
+        남은 껍데기와 감사 로그다.
+        """
+        cutoff = (datetime.now() - timedelta(days=int(older_than_days))).isoformat()
+        try:
+            with self._tx() as conn:
+                ids = [r["id"] for r in conn.execute(
+                    "SELECT id FROM intentions WHERE status = 'dropped'"
+                    " AND COALESCE(closed_at, updated_at) < ?", (cutoff,))]
+                if not ids:
+                    return 0
+                marks = ",".join("?" * len(ids))
+                conn.execute("DELETE FROM intention_memory WHERE intention_id IN (%s)" % marks, ids)
+                conn.execute("DELETE FROM intention_events WHERE intention_id IN (%s)" % marks, ids)
+                conn.execute("DELETE FROM intentions WHERE id IN (%s)" % marks, ids)
+            logger.info("오래된 dropped 의도 %d건 정리(%d일 경과)", len(ids), older_than_days)
+            return len(ids)
+        except Exception as e:
+            logger.error("dropped 정리 실패: %s", e)
+            return 0
+
     # ── 진단 ─────────────────────────────────────────────────────────────────
+    def metrics(self) -> Dict[str, Any]:
+        """§15.3 지표. **감추지 않는다**(ORC-704) — 믿기 전에 잰다.
+
+        전부 `intentions` + `intention_events` 에서 나온다. 별도 계측 저장소를 두지
+        않는 이유: 두 곳이 되면 반드시 어긋나고, 어긋난 지표는 없느니만 못하다.
+        """
+        try:
+            by_status = {r["status"]: r["n"] for r in self._q(
+                "SELECT status, COUNT(*) AS n FROM intentions GROUP BY status")}
+            total = sum(by_status.values())
+            closed = sum(by_status.get(s, 0) for s in CLOSED_STATUSES)
+
+            # **완료 판정 주체 분포** — 어느 경로가 실제로 일하는가.
+            # sweeper 비중이 절반을 넘으면 §7.4 의 백스톱 가정이 틀린 것이다.
+            closers = {r["trigger"] or "?": r["n"] for r in self._q(
+                "SELECT trigger, COUNT(*) AS n FROM intention_events"
+                " WHERE to_status = 'completed' GROUP BY trigger")}
+            n_close = sum(closers.values())
+
+            drop_reasons = {r["status_reason"] or "?": r["n"] for r in self._q(
+                "SELECT status_reason, COUNT(*) AS n FROM intentions"
+                " WHERE status = 'dropped' GROUP BY status_reason LIMIT 20")}
+
+            unresolved = {}
+            for r in self._q("SELECT detail, COUNT(*) AS n FROM intention_events"
+                             " WHERE detail LIKE 'capability_unresolved:%' GROUP BY detail"):
+                unresolved[r["detail"].split(":", 1)[1]] = r["n"]
+
+            agg = self._q("SELECT COALESCE(SUM(replan_count),0) AS rp,"
+                          " COALESCE(SUM(suspicious_advance),0) AS sa,"
+                          " COALESCE(MAX(replan_count),0) AS rp_max FROM intentions")[0]
+            n_created = self._q("SELECT COUNT(*) AS n FROM intention_events"
+                                " WHERE from_status IS NULL")[0]["n"]
+            n_resume = self._q("SELECT COUNT(*) AS n FROM intention_events"
+                               " WHERE to_status = 'active' AND from_status = 'suspended'")[0]["n"]
+            n_reopen = self._q("SELECT COUNT(*) AS n FROM intention_events"
+                               " WHERE trigger = 'sweeper_reopen'")[0]["n"]
+
+            return {
+                "total": total,
+                "by_status": by_status,
+                "completion_rate": (round(by_status.get("completed", 0) / closed, 3)
+                                    if closed else None),
+                "failure_rate": (round(by_status.get("failed", 0) / closed, 3)
+                                 if closed else None),
+                # 어느 경로가 닫았나 — tool / agent / rule(done_signals) / sweeper
+                "closed_by": closers,
+                "sweeper_share": (round(closers.get("sweeper", 0) / n_close, 3)
+                                  if n_close else None),
+                "drop_reasons": drop_reasons,
+                "capability_unresolved": unresolved,
+                "created": n_created,
+                "resumed": n_resume,
+                "sweeper_reopened": n_reopen,          # 복구 창이 실제로 쓰였나 = 오판 신호
+                "replan_total": agg["rp"], "replan_max": agg["rp_max"],
+                "suspicious_advance_total": agg["sa"],
+                "ghost_active": len(self.stale_active(min_miss_streak=0,
+                                                      older_than_hours=24)),
+            }
+        except Exception as e:
+            logger.debug("metrics 실패: %s", e)
+            return {}
+
     def stats(self) -> Dict[str, Any]:
         """탭·로그용 요약. 실패해도 빈 dict — 진단이 앱을 죽이면 안 된다."""
         try:

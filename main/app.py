@@ -3191,6 +3191,19 @@ class MivisApp:
             )
 
             acted = []
+            # ORC-305 복구 창 — sweeper 가 잘못 닫은 것을 되살리는 일은 **재숙고보다
+            # 먼저** 봐야 한다. 나중에 보면 그 턴의 재숙고가 이미 다른 의도를 밀어낸
+            # 뒤라 사용자 눈에는 "되살아났다가 바로 사라진" 것으로 보인다.
+            sw = getattr(self, "sweeper", None)
+            if sw:
+                try:
+                    rid = sw.try_recover(conversation_id, user_message or "",
+                                         policy.topic_overlap)
+                    if rid:
+                        acted.append("%s→복구" % rid)
+                except Exception as e:
+                    self.logger.debug("복구 창 실패(무시): %s", e)
+
             for it in store.active(conversation_id, limit=self.ACTIVE_INJECT_FULL + 2):
                 # ORC-306 — done_signals 평가는 **재숙고 직전**에. 참이면 LLM 없이 닫는다.
                 if policy.evaluate_done_signals(
@@ -3228,6 +3241,20 @@ class MivisApp:
                 store.touch(target.id, miss_streak=0)            # ORC-311-a
                 if store.transition(target.id, "active", "주제 복귀", "rule"):
                     acted.append("%s→재개" % target.id)
+
+            # Sweeper — 규칙이 못 잡은 잔해를 치운다(§8.3). 재숙고 **뒤**에 둔다:
+            # 이번 턴에 진행이 있었다면 그것이 먼저 반영돼야 sweeper 가 방금 만진
+            # 의도를 잔해로 오인하지 않는다.
+            # 평상시에는 레이트 리밋·후보 없음에 걸려 **LLM 콜이 0**이다.
+            if sw:
+                try:
+                    runner = getattr(self, "intention_runner", None)
+                    busy = [h.intention_id for h in runner.active(conversation_id)] if runner else []
+                    r = sw.sweep(conversation_id, skip_ids=busy)
+                    if r.get("closed"):
+                        acted.append("sweeper→완료 %s" % ",".join(r["closed"]))
+                except Exception as e:
+                    self.logger.debug("sweep 실패(무시): %s", e)
 
             self._trace_into(tr, "reconsider",
                              ", ".join(acted) if acted else "변화 없음")
@@ -3523,6 +3550,19 @@ class MivisApp:
                 proactive_stats = self.utterance_engine.decision_stats()
         except Exception:
             pass
+        # §15.3 지표 전부 — 완료 판정 주체 분포, 미해소 capability, 재계획 쓰래싱,
+        # 유령 의도 수, sweeper 마지막 동작(데몬 동결 감지).
+        bdi_metrics = {}
+        try:
+            if getattr(self, "intention_store", None):
+                bdi_metrics = self.intention_store.metrics()
+            sw = getattr(self, "sweeper", None)
+            if sw:
+                bdi_metrics["last_sweep_at"] = sw.last_sweep_at(cid)
+                bdi_metrics["sweeper_calls"] = sw.calls
+                bdi_metrics["sweeper_sweeps"] = sw.sweeps
+        except Exception:
+            pass
         return {
             "conversation_id": cid,   # 어느 세션의 BDI 인지(라이브 푸시 시 탭이 맞는지 검사용)
             "beliefs": beliefs or {},
@@ -3532,6 +3572,7 @@ class MivisApp:
             "last_decision": last_decision,
             "effective_prompt": effective,
             "proactive_stats": proactive_stats,   # {counts, allowed, denied, deferred, recent}
+            "bdi_metrics": bdi_metrics,           # §15.3
         }
 
     def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> Dict[str, Any]:
@@ -4037,6 +4078,7 @@ class MivisApp:
             self.logger.info("Intention 저장소: %s", store.stats())
             self._init_agent_layer()
             self._reset_orphan_runs()
+            self._init_sweeper()
             # 기동 순서상 LLM 이 먼저 초기화되므로 그때는 저장소가 없었다. 지금 등록한다.
             self._register_intention_tools()
         except Exception as e:
@@ -4078,6 +4120,31 @@ class MivisApp:
         except Exception as e:
             self.logger.warning("Agent 계층 초기화 실패(백그라운드 실행 없이 계속): %s",
                                 e, exc_info=True)
+
+    def _init_sweeper(self):
+        """Sweeper (설계서 §8.3) + 오래된 `dropped` 정리.
+
+        정리는 **기동 시 한 번**만 한다 — 90일 지난 행이 매 턴 생기지는 않으므로
+        턴 경로에 둘 이유가 없다.
+        """
+        self.sweeper = None
+        try:
+            from .bdi.sweeper import Sweeper
+            cfg = (self.config.get("proactive", {}) or {}).get("bdi", {}) or {}
+            if not cfg.get("sweeper_enabled", True):
+                self.logger.info("Sweeper 비활성(설정)")
+                return
+            self.sweeper = Sweeper(
+                self.intention_store, self.llm_client,
+                min_idle_hours=float(cfg.get("sweep_idle_hours", 6)),
+                min_interval_minutes=float(cfg.get("min_sweep_interval_minutes", 10)),
+                max_batch=int(cfg.get("sweep_max_batch", 8)))
+            n = self.intention_store.purge_old_dropped(
+                int(cfg.get("dropped_retention_days", 90)))
+            if n:
+                self.logger.info("오래된 dropped 의도 %d건 정리", n)
+        except Exception as e:
+            self.logger.warning("Sweeper 초기화 실패(없이 계속): %s", e, exc_info=True)
 
     def _reset_orphan_runs(self):
         """§13.7 — 재시작을 넘는 in-flight run 은 **만들지 않는다.**

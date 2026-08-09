@@ -230,9 +230,63 @@
                     dec.appendChild(_mk('div', 'bdi-intent-reason', '거부 사유: ' + why.join(', ')));
                 }
             }
+            renderMetrics(dec, state.bdi_metrics);
         }
         // 실효 프롬프트
         if ($('bdi-effective-prompt')) $('bdi-effective-prompt').value = state.effective_prompt || '';
+    }
+
+    /** §15.3 지표. **감추지 않는다**(ORC-704) — 임계를 넘으면 색으로 구분한다.
+     *  숫자를 띄우는 것 자체가 목적이 아니라, **가정이 틀렸을 때 눈에 띄게** 하는 것이 목적이다. */
+    function renderMetrics(host, m) {
+        if (!host || !m || !m.total) return;
+        var box = _mk('div', 'bdi-intent-decision');
+        var bits = ['의도 ' + m.total + '건'];
+        if (m.completion_rate != null) bits.push('완료율 ' + Math.round(m.completion_rate * 100) + '%');
+        if (m.failure_rate != null) bits.push('실패율 ' + Math.round(m.failure_rate * 100) + '%');
+        if (m.resumed) bits.push('재개 ' + m.resumed);
+        box.textContent = '작업 지표: ' + bits.join(' · ');
+        host.appendChild(box);
+
+        // 완료를 **누가** 닫았나. sweeper 가 절반을 넘으면 §7.4 의 백스톱 가정이 틀린 것 —
+        // 모델이 finish 를 안 부르고 있다는 뜻이라 도구 설명을 다시 써야 한다.
+        var by = m.closed_by || {}, parts = [];
+        for (var k in by) if (by.hasOwnProperty(k)) parts.push(k + ' ' + by[k]);
+        if (parts.length) {
+            var el = _mk('div', 'bdi-intent-reason', '완료 판정: ' + parts.join(', '));
+            if (m.sweeper_share != null && m.sweeper_share > 0.5) {
+                el.className += ' is-warn';
+                el.textContent += '  ← sweeper 비중 과다(모델이 finish 를 안 부른다)';
+            }
+            host.appendChild(el);
+        }
+        // 유령 의도 — Phase 7 종료조건 1 이 0 이어야 한다고 못박은 값.
+        if (m.ghost_active) {
+            var g = _mk('div', 'bdi-intent-reason is-warn',
+                        '24시간 넘게 방치된 활성 의도 ' + m.ghost_active + '건');
+            host.appendChild(g);
+        }
+        // 해소 못 한 capability — 오타인지 '없는 기능 요청'인지가 여기서 갈린다.
+        var un = m.capability_unresolved || {}, uns = [];
+        for (var c in un) if (un.hasOwnProperty(c)) uns.push(c + ' ×' + un[c]);
+        if (uns.length) {
+            host.appendChild(_mk('div', 'bdi-intent-reason',
+                                 '미지원 능력 요청: ' + uns.join(', ')));
+        }
+        if (m.replan_max > 3 || m.suspicious_advance_total > 0) {
+            var w = [];
+            if (m.replan_max > 3) w.push('재계획 최대 ' + m.replan_max + '회(쓰래싱?)');
+            if (m.suspicious_advance_total) w.push('근거 없는 진행 ' + m.suspicious_advance_total);
+            host.appendChild(_mk('div', 'bdi-intent-reason is-warn', w.join(' · ')));
+        }
+        if (m.sweeper_reopened) {
+            host.appendChild(_mk('div', 'bdi-intent-reason is-warn',
+                                 'sweeper 오판 복구 ' + m.sweeper_reopened + '건'));
+        }
+        if (m.last_sweep_at) {
+            host.appendChild(_mk('div', 'bdi-intent-reason',
+                                 '마지막 정리: ' + m.last_sweep_at));
+        }
     }
 
     // ── 메모리(belief) 카드 렌더 + 편집/추가/삭제/저장 ──────────────────────────
