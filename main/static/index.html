@@ -1039,6 +1039,9 @@
     <!-- shell.js 뒤: __onPaneChange 래핑 체인의 마지막 고리이고, #session-list 를 관측한다 -->
     <script src="chat_views.js"></script>
     <script src="focus_mode.js"></script>
+    <!-- 작업 과정 타임라인. chat.js 전역(finishStreaming/addUserMessage)을 감싸고
+         agent_browser/agent_files 가 MivisFlow.mirror 를 부르므로 셋 뒤에 로드한다. -->
+    <script src="agent_flow.js"></script>
     <!-- chat.js 전역을 감싸므로 그 뒤에 로드 -->
     <script src="bdi_progress.js"></script>
     <script src="notify.js"></script>

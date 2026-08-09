@@ -2650,6 +2650,49 @@ button:active { transform: scale(.92); }
 .bdi-intent-decision.is-warn,
 .bdi-intent-reason.is-warn { color: var(--warn); }
 
+/* ── AI 작업 과정 타임라인 (agent_flow.js) ─────────────────────────────────
+   채팅 버블 **바깥** 형제로 붙는다 — 버블 안(.page-body)은 스트리밍 중 두 번
+   통째로 덮여서 넣으면 지워진다. 레일(.rc-step*)은 경로 카드 것을 그대로 쓴다. */
+.flow {
+    margin: 0.3rem 0 0.55rem 0;
+    padding: 0.4rem 0.55rem;
+    border: 1px solid var(--glass-bdr);
+    border-radius: 0.75rem;
+    background: rgba(255, 255, 255, .02);
+    align-self: flex-start;
+    max-width: 88%;
+}
+.flow-head {
+    display: flex; align-items: baseline; gap: 0.45rem;
+    width: 100%; padding: 0.1rem 0.1rem 0.25rem;
+    background: none; border: 0; cursor: pointer; text-align: left;
+    font-family: inherit;
+}
+.flow-title { font-size: 0.78rem; font-weight: 600; color: var(--text-body); }
+.flow-sum { font-size: 0.72rem; color: var(--text-dim); }
+.flow-head::after {
+    content: '▾'; margin-left: auto; color: var(--text-dim); font-size: 0.7rem;
+}
+.flow.folded .flow-head::after { content: '▸'; }
+/* 접힘: flex 자식이라 flex:0 0 auto 를 빠뜨리면 접어도 자리를 계속 먹는다. */
+.flow.folded .flow-list { display: none; }
+.flow.has-fail .flow-title { color: var(--warn); }
+
+.flow-list { padding-left: 0.1rem; }
+/* 진행 중 한 줄만 살짝 뛴다 — 어디서 멈춰 있는지가 한눈에 보여야 한다. */
+.flow-step.is-run .rc-step-ic { animation: flow-pulse 1.1s ease-in-out infinite; }
+.flow-step.is-run .rc-step-act { color: var(--mint); }
+.flow-step.is-fail .rc-step-ic { color: var(--warn); border-color: rgba(var(--warn-rgb), .45); }
+.flow-step.is-fail .rc-step-act { color: var(--warn); }
+.flow-err { color: var(--warn) !important; }
+@keyframes flow-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+
+/* 갈래별 색 — 무엇을 하는 중인지 아이콘만 봐도 갈리게. */
+.fl-ic-llm  { color: var(--lav, var(--mint)); }
+.fl-ic-web  { color: var(--mint); }
+.fl-ic-file { color: var(--butter, var(--mint)); }
+.fl-ic-bdi  { color: var(--pink, var(--mint)); }
+
 /* ── 메모리(belief) 카드 UI — 카테고리 칩 + 편집 카드 + 추가/저장 ── */
 .bdi-memory { display: flex; flex-direction: column; gap: 0.6rem; }
 .mem-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }

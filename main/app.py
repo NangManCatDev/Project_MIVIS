@@ -43,6 +43,48 @@ PACK_NAMES = ("MivisTTS", "JavisTTS")
 _UNSET = object()
 
 
+# 도구 이름 → 타임라인에 찍을 한국어 라벨과 갈래.
+# 갈래(kind)가 아이콘과 색을 정한다. 모르는 도구는 이름 그대로 'tool' 로 나간다 —
+# 새 도구가 추가돼도 타임라인에서 **사라지지는 않는다**(빠뜨려도 안 보이는 것보다 낫다).
+_TOOL_LABELS = {
+    "list_directory":        ("file", "폴더 열기"),
+    "read_file":             ("file", "파일 읽기"),
+    "highlight_file_evidence": ("file", "근거 표시"),
+    "open_web_page":         ("web", "웹 페이지 열기"),
+    "navigate_web_page":     ("web", "페이지 이동"),
+    "read_web_page":         ("web", "본문 읽기"),
+    "highlight_evidence":    ("web", "근거 표시"),
+    "play_youtube":          ("web", "영상 재생"),
+    "get_today_events":      ("cal", "오늘 일정"),
+    "get_week_events":       ("cal", "이번 주 일정"),
+    "get_month_events":      ("cal", "이번 달 일정"),
+    "get_events_by_range":   ("cal", "기간 일정"),
+    "get_upcoming_events":   ("cal", "다음 일정"),
+    "get_route_info":        ("map", "길찾기"),
+    "start_intention":       ("bdi", "작업 시작"),
+    "resume_intention":      ("bdi", "작업 재개"),
+    "advance_intention":     ("bdi", "진행 기록"),
+    "finish_intention":      ("bdi", "작업 완료"),
+    "fail_intention":        ("bdi", "작업 실패"),
+    "update_intention":      ("bdi", "계획 수정"),
+    # 도구가 아니라 LLM 왕복. 도구를 쓰는 턴은 이 구간이 제일 길다(실측 45~81초 중 대부분).
+    "__llm__":               ("llm", "생각하는 중"),
+}
+
+
+def _step_detail(name: str, args: dict) -> str:
+    """타임라인 한 줄의 부연. **인자 값 중 사람이 알아볼 것 하나만** 고른다.
+    전부 찍으면 줄이 길어져 훑을 수 없고, 아무것도 안 찍으면 '파일 읽기'만 반복돼
+    무엇을 읽었는지 모른다 — 지금 화면이 정확히 그 상태다."""
+    a = args or {}
+    for k in ("url", "path", "query", "goal", "destination", "id"):
+        v = a.get(k)
+        if v:
+            s = str(v)
+            return s[:70] + ("…" if len(s) > 70 else "")
+    return ""
+
+
 def _size_hint(n: int) -> str:
     """결과 크기를 한 조각으로. **내용은 담지 않는다**(ORC-403)."""
     if n <= 0:
@@ -1834,16 +1876,28 @@ class MivisApp:
                 # 근거로 붙고, 재숙고의 "advance 를 불렀는가" 도 지난 턴 값을 본다.
                 self._session(cid)["turn_tools"] = []
 
-            def on_tool_call(name: str, args: dict, result: str, elapsed_ms: int):
+            step_no = [0]
+
+            def on_tool_start(name: str, args: dict):
+                """도구 실행 **직전**. 45~81초 턴에서 사용자가 볼 수 있는 유일한 신호다 —
+                끝난 뒤에만 알리면 그 시간이 통째로 빈 화면이 된다."""
+                step_no[0] += 1
+                self._push_step(cid, step_no[0], "start", name, args)
+
+            def on_tool_call(name: str, args: dict, result: str, elapsed_ms: int,
+                             ok: bool = True):
                 turn_tools.append({"name": name, "ms": elapsed_ms})
                 if cid:
                     # 턴이 끝난 뒤가 아니라 **즉시** 반영한다 — 같은 툴 루프 안에서
                     # advance_intention 이 이 목록을 근거로 읽기 때문이다.
                     self._session(cid)["turn_tools"] = [t["name"] for t in turn_tools]
+                self._push_step(cid, step_no[0], "ok" if ok else "fail",
+                                name, args, elapsed_ms, result)
                 # 상태바 액션 큐(FR-BDI). run 개념은 Phase 6a 에서 생기므로 지금은 run_id=None.
+                # ⚠ state 를 "go" 로 하드코딩하면 **실패한 도구도 성공으로 칠해진다**.
                 if self.gui is not None and hasattr(self.gui, "bdi_act"):
                     try:
-                        self.gui.bdi_act(name, "go", elapsed_ms, run_id=None)
+                        self.gui.bdi_act(name, "go" if ok else "fail", elapsed_ms, run_id=None)
                     except Exception:
                         pass
                 if name in self._NO_CRUMB:
@@ -1855,11 +1909,16 @@ class MivisApp:
                 self._breadcrumb(cid, name, args, result)
 
             _llm_t0[0] = time.monotonic()
+            # 첫 LLM 왕복도 타임라인에 올린다. 도구를 안 쓰는 턴에도 몇 초가 비고,
+            # 도구를 쓰는 턴에서는 **이 줄이 제일 먼저 뜬다** — 그래야 사용자가
+            # "멈춘 게 아니라 생각 중" 임을 안다.
+            self._push_step(cid, 0, "start", "__llm__", {})
             response = self.llm_client.chat_stream(message, on_chunk=on_chunk,
                                                    system_suffix=bdi_suffix,
                                                    history=sess_history,
                                                    tool_exclude=turn_tool_exclude,
                                                    on_tool_call=on_tool_call,
+                                                   on_tool_start=on_tool_start,
                                                    reserve_tokens=work_tokens)
             if cid and turn_tools:
                 self._trace(cid, "tools", "도구 %d회: %s" % (
@@ -3060,6 +3119,37 @@ class MivisApp:
     # "advance 했다" 가 기억으로 쌓여 다음 턴 프롬프트를 자기 참조로 채운다.
     _NO_CRUMB = ("start_intention", "resume_intention", "advance_intention",
                  "finish_intention", "fail_intention", "update_intention")
+
+    def _push_step(self, conversation_id: str, seq: int, phase: str, name: str,
+                   args: dict = None, ms: int = 0, result=None) -> None:
+        """작업 과정 타임라인 1행 (agent_flow.js).
+
+        **왜 새 경로인가.** 활동 표시가 셋으로 흩어져 있다 — 웹은 agent_browser 탭,
+        파일은 agent_files 탭, 상태바는 bdiAct. 한 작업의 흐름을 한 곳에서 볼 수 없고,
+        정작 사용자가 보고 있는 채팅 탭은 도구를 쓰는 동안 빈 화면이다(실측 45~81초).
+        이 푸시 하나가 **모든 도구의 시작과 끝**을 같은 형식으로 나른다.
+
+        `push_js` 를 쓴다 — `_send` 는 ws 전용이라 pywebview 경로에서 통째로 죽는다.
+        실패는 전부 삼킨다: 시각화가 대화를 멈추면 안 된다.
+        """
+        if not self.gui:
+            return
+        kind, label = _TOOL_LABELS.get(name, ("tool", name))
+        payload = {
+            "cid": conversation_id, "id": seq, "phase": phase,
+            "kind": kind, "name": name, "label": label,
+            "detail": _step_detail(name, args or {}),
+        }
+        if phase != "start":
+            payload["ms"] = int(ms or 0)
+            payload["size"] = len(result) if isinstance(result, str) else 0
+        try:
+            if hasattr(self.gui, "push_js"):
+                self.gui.push_js("agentStep", payload)
+            elif hasattr(self.gui, "_send"):
+                self.gui._send("agentStep", payload)
+        except Exception:
+            pass
 
     def _breadcrumb(self, conversation_id: str, name: str, args: dict, result) -> None:
         """도구 호출 한 줄을 활성 의도의 기억에 적는다 (ORC-403).

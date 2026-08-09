@@ -72,6 +72,11 @@ function chatAreaOf(cid) {
     return activeChatArea();
 }
 
+// 작업 과정 타임라인(agent_flow.js)이 cid→pane 해석에 쓴다.
+// **id 로 찾으면 안 되기 때문에** 노출한다 — chat_tab.js 가 복제 pane 의 id 를 제거하고
+// 동명 class 로 바꾸므로, getElementById 는 복제 탭에서 조용히 실패한다.
+window.chatAreaOf = chatAreaOf;
+
 // chat_tab.js 가 쓰는 브리지 헬퍼(IIFE 내부 _sessions/_activePaneId 접근용).
 window._registerChatPane = function (cid, pane) { sess(cid).pane = pane; };
 window._dropChatSession = function (cid) { delete _sessions[cid]; };

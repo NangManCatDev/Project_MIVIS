@@ -106,7 +106,8 @@ class LLMClient:
                     history: Optional[list] = None,
                     tool_groups: Optional[Sequence[str]] = None,
                     tool_exclude: Optional[Sequence[str]] = None,
-                    on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
+                    on_tool_call: Optional[Callable[..., None]] = None,
+                    on_tool_start: Optional[Callable[[str, dict], None]] = None,
                     background: bool = False,
                     reserve_tokens: int = 0) -> Optional[str]:
         """스트리밍 모드로 LLM과 대화
@@ -118,7 +119,9 @@ class LLMClient:
         tool_groups: 이번 호출에 노출·실행을 허용할 도구 그룹. None 이면 전체.
         tool_exclude: 그 뒤에 빼는 그룹. 화이트리스트로는 'A 빼고 전부'를 쓸 수 없다.
         reserve_tokens: system_suffix 가 이미 먹은 토큰. history 예산에서 뺀다(ORC-405).
-        on_tool_call: 도구 실행마다 (name, args, result, elapsed_ms) 로 불린다.
+        on_tool_call: 도구 실행 **후** (name, args, result, elapsed_ms, ok) 로 불린다.
+        on_tool_start: 도구 실행 **직전** (name, args) 로 불린다. 45~81초짜리 턴에서
+            사용자가 볼 수 있는 유일한 '지금 무엇을 하는 중' 신호다.
         background: True 면 requires_approval 도구를 실행하지 않는다.
 
         ⚠ 아래 셋은 전부 기본값이 있어 기존 호출부를 수정 없이 동작시킨다.
@@ -255,7 +258,8 @@ class LLMClient:
 
     def _execute_function(self, function_name: str, arguments: Dict[str, Any],
                           *, allowed: Optional[Set[str]] = None,
-                          background: bool = False) -> str:
+                          background: bool = False,
+                          status: Optional[Dict[str, Any]] = None) -> str:
         """함수 실행.
 
         allowed 가 주어지면 그 목록 밖의 도구는 **실행하지 않는다**. tools= 를 좁히는 것은
@@ -264,16 +268,33 @@ class LLMClient:
 
         ⚠ allowed/background 는 절대 self 에 보관하지 않는다 — 동시 턴·동시 run 이
           같은 클라이언트 인스턴스를 공유하므로 경합한다.
+
+        `status` 는 호출자가 준 **빈 dict** 다. 여기에 {"ok":bool,"reason":str} 을 채운다.
+        왜 반환값이 아니라 out 파라미터인가 — 이 함수는 실패도 **정상 문자열**로 돌려주고
+        (모델이 읽고 스스로 교정하게), 호출부 4곳이 그 계약에 기대고 있다. 반환 타입을
+        바꾸면 넷을 다 고쳐야 한다. 그리고 **문자열을 파싱해 성패를 재구성하면 안 된다** —
+        문구를 다듬는 순간 조용히 깨진다(ORC-507-a 와 같은 이유).
+        self 에 담지 않는 것도 같은 이유다: 동시 턴이 서로의 상태를 덮어쓴다.
         """
+        def _fail(reason: str, msg: str) -> str:
+            if status is not None:
+                status["ok"], status["reason"] = False, reason
+            return msg
+
+        if status is not None:
+            status["ok"], status["reason"] = True, ""
+
         if function_name not in self.functions:
-            return f"함수 '{function_name}'를 찾을 수 없습니다."
+            return _fail("unknown", f"함수 '{function_name}'를 찾을 수 없습니다.")
         if allowed is not None and function_name not in allowed:
             logger.warning("허용되지 않은 도구 호출 차단: %s", function_name)
-            return f"'{function_name}' 은(는) 이번 작업에서 사용할 수 없는 도구입니다."
+            return _fail("not_allowed",
+                         f"'{function_name}' 은(는) 이번 작업에서 사용할 수 없는 도구입니다.")
         if background and self.function_meta.get(function_name, {}).get("requires_approval"):
             logger.info("승인 필요 도구는 백그라운드에서 실행하지 않음: %s", function_name)
-            return (f"'{function_name}' 은(는) 사용자 확인이 필요한 동작이라 "
-                    f"백그라운드에서 실행하지 않았습니다. 사용자에게 물어보세요.")
+            return _fail("needs_approval",
+                         f"'{function_name}' 은(는) 사용자 확인이 필요한 동작이라 "
+                         f"백그라운드에서 실행하지 않았습니다. 사용자에게 물어보세요.")
 
         try:
             result = self.functions[function_name](**arguments)
@@ -283,7 +304,7 @@ class LLMClient:
                 return json.dumps(result, ensure_ascii=False)
         except Exception as e:
             logger.error(f"함수 실행 오류 ({function_name}): {e}")
-            return f"함수 실행 중 오류가 발생했습니다: {str(e)}"
+            return _fail("exception", f"함수 실행 중 오류가 발생했습니다: {str(e)}")
 
 
 class OpenAILLMClient(LLMClient):
@@ -419,7 +440,8 @@ class OpenAILLMClient(LLMClient):
                     history: Optional[list] = None,
                     tool_groups: Optional[Sequence[str]] = None,
                     tool_exclude: Optional[Sequence[str]] = None,
-                    on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
+                    on_tool_call: Optional[Callable[..., None]] = None,
+                    on_tool_start: Optional[Callable[[str, dict], None]] = None,
                     background: bool = False,
                     reserve_tokens: int = 0) -> Optional[str]:
         """스트리밍 모드로 OpenAI와 대화.
@@ -509,15 +531,22 @@ class OpenAILLMClient(LLMClient):
                         function_args = json.loads(tc["function"]["arguments"] or "{}")
                     except Exception:
                         function_args = {}
-                    _t0 = time.monotonic()
-                    function_result = self._execute_function(
-                        function_name, function_args,
-                        allowed=allowed, background=background)
-                    _elapsed_ms = int((time.monotonic() - _t0) * 1000)
-                    if on_tool_call:
+                    if on_tool_start:
                         # 훅 실패가 대화를 죽이면 안 된다(ORC-R5).
                         try:
-                            on_tool_call(function_name, function_args, function_result, _elapsed_ms)
+                            on_tool_start(function_name, function_args)
+                        except Exception as _e:
+                            logger.debug("on_tool_start 훅 오류(무시): %s", _e)
+                    _t0 = time.monotonic()
+                    _st = {}
+                    function_result = self._execute_function(
+                        function_name, function_args,
+                        allowed=allowed, background=background, status=_st)
+                    _elapsed_ms = int((time.monotonic() - _t0) * 1000)
+                    if on_tool_call:
+                        try:
+                            on_tool_call(function_name, function_args, function_result,
+                                         _elapsed_ms, _st.get("ok", True))
                         except Exception as _e:
                             logger.debug("on_tool_call 훅 오류(무시): %s", _e)
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
@@ -656,7 +685,8 @@ class AnthropicLLMClient(LLMClient):
                     history: Optional[list] = None,
                     tool_groups: Optional[Sequence[str]] = None,
                     tool_exclude: Optional[Sequence[str]] = None,
-                    on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
+                    on_tool_call: Optional[Callable[..., None]] = None,
+                    on_tool_start: Optional[Callable[[str, dict], None]] = None,
                     background: bool = False,
                     reserve_tokens: int = 0) -> Optional[str]:
         """스트리밍 모드로 Anthropic과 대화. history 주어지면 그 세션 history 사용(멀티세션).
@@ -751,15 +781,22 @@ class AnthropicLLMClient(LLMClient):
                     for tool_use in tool_uses:
                         function_name = tool_use["name"]
                         function_args = tool_use.get("input", {})
+                        if on_tool_start:
+                            try:
+                                on_tool_start(function_name, function_args)
+                            except Exception as _e:
+                                logger.debug("on_tool_start 훅 오류(무시): %s", _e)
                         _t0 = time.monotonic()
+                        _st = {}
                         function_result = self._execute_function(
                             function_name, function_args,
-                            allowed=allowed, background=background)
+                            allowed=allowed, background=background, status=_st)
                         _elapsed_ms = int((time.monotonic() - _t0) * 1000)
                         if on_tool_call:
                             try:
                                 on_tool_call(function_name, function_args,
-                                             function_result, _elapsed_ms)
+                                             function_result, _elapsed_ms,
+                                             _st.get("ok", True))
                             except Exception as _e:
                                 logger.debug("on_tool_call 훅 오류(무시): %s", _e)
                         result_blocks.append({

@@ -110,9 +110,10 @@ class AgentContext:
         """
         self.budget.llm_rounds += 1
 
-        def _tool(name, args, result, elapsed_ms):
+        def _tool(name, args, result, elapsed_ms, ok=True):
             self.budget.tool_calls += 1
-            self.emit("act", {"name": name, "elapsed_ms": elapsed_ms})
+            self.emit("act", {"name": name, "elapsed_ms": elapsed_ms,
+                              "state": "go" if ok else "fail"})
             # ORC-508 — 승인 필요 도구는 background=True 라 **실행되지 않았다.**
             # 거부 문구를 파싱하지 않고 메타를 직접 본다(문구를 다듬으면 깨진다).
             try:
