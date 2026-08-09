@@ -23,7 +23,15 @@ class ConversationStateTracker:
         """
         self.db_path = Path(db_path)
         self.conn: Optional[sqlite3.Connection] = None
+        # ORC-903: 'intention:<cid>' 키의 유일한 writer 는 IntentionStore 다.
+        # 붙어 있으면 그쪽으로 위임하고, 없으면(초기화 실패·단독 테스트) 예전처럼
+        # 여기서 직접 쓴다 — 저장소가 없다고 BDI 가 통째로 멈추면 안 된다.
+        self._intention_store = None
         self._initialize_database()
+
+    def attach_intention_store(self, store) -> None:
+        """IntentionStore 를 연결한다. 이 시점부터 intention KV 쓰기·삭제가 그쪽으로 간다."""
+        self._intention_store = store
     
     def _initialize_database(self):
         """데이터베이스 초기화"""
@@ -308,13 +316,21 @@ class ConversationStateTracker:
             logger.error(f"대화 이벤트 삭제 실패: {e}")
 
     def clear_beliefs(self, conversation_id: str):
-        """해당 세션의 BDI 상태(belief/desire/intention) 삭제. 대화 초기화 시 함께 비운다."""
+        """해당 세션의 BDI 상태(belief/desire/intention) 삭제. 대화 초기화 시 함께 비운다.
+
+        intention 쪽은 Store 에 위임한다(ORC-903) — 표와 KV 가 함께 비워져야
+        지웠는데 다음 턴에 미러가 되살아나는 일이 없다.
+        """
         try:
+            if self._intention_store is not None:
+                self._intention_store.delete_conversation(conversation_id)
+                keys = [f"beliefs:{conversation_id}", f"desires:{conversation_id}"]
+            else:
+                keys = [f"beliefs:{conversation_id}", f"desires:{conversation_id}",
+                        f"intention:{conversation_id}"]
             self.conn.execute(
-                "DELETE FROM session_state WHERE key IN (?, ?, ?)",
-                (f"beliefs:{conversation_id}",
-                 f"desires:{conversation_id}",
-                 f"intention:{conversation_id}"))
+                "DELETE FROM session_state WHERE key IN (%s)" % ",".join("?" * len(keys)),
+                keys)
             self.conn.commit()
         except Exception as e:
             logger.error(f"belief 삭제 실패: {e}")
@@ -535,6 +551,14 @@ class ConversationStateTracker:
         return self._get_json_state(f"intention:{conversation_id}")
 
     def set_intention(self, conversation_id: str, intention: Dict[str, Any]):
+        """ORC-903 — Store 가 붙어 있으면 그쪽 연결·트랜잭션으로 쓴다.
+
+        두 연결이 같은 키를 쓰면 본 테이블 INSERT 는 store 에서 성공하고 미러는 여기서
+        실패하는 일이 생긴다. 그러면 신 UI 와 구 UI 가 다른 말을 한다(ORC-902 플래핑).
+        """
+        if self._intention_store is not None:
+            self._intention_store.mirror_write(conversation_id, intention)
+            return
         self._set_json_state(f"intention:{conversation_id}", intention)
 
     def summarize_conversation(self, conversation_id: str,
@@ -662,13 +686,39 @@ class ConversationStateTracker:
             logger.debug(f"touch_conversation 실패(무시): {e}")
 
     def delete_conversation(self, conversation_id: str):
-        """대화 완전 삭제 — conversations 행 + 그 세션의 이벤트 + belief/세션시작 키까지."""
+        """대화 완전 삭제 (ORC-909). **자식 → 부모 순서**로 지운다.
+
+        P0-3 수정: 예전에는 `beliefs:` 와 `session_start_time:` 만 지워서
+        `desires:` / `intention:` KV 와 경로 좌표가 **영구히 남았다.** 같은 자리에서
+        `clear_beliefs` 는 셋 다 지우고 있어 두 경로가 서로 다른 말을 하고 있었다.
+
+        의도 표·이벤트·기억과 `intention:` KV 는 IntentionStore 가 소유하므로(ORC-903)
+        **가장 먼저** 그쪽에 위임한다 — 부모를 먼저 지우면 자식이 고아가 된다.
+        """
         try:
-            self.conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+            # 1~4a. 의도 기억 → 이벤트 → 의도 → intention KV (Store 소유)
+            if self._intention_store is not None:
+                self._intention_store.delete_conversation(conversation_id)
+
+            # 4b. 나머지 세션 상태 키. LIKE 가 아니라 정확한 키 4개다 —
+            #     'beliefs:abc' 로 'beliefs:abc-2' 를 지우는 사고를 막는다.
+            keys = [f"beliefs:{conversation_id}",
+                    f"desires:{conversation_id}",
+                    f"session_start_time:{conversation_id}"]
+            if self._intention_store is None:
+                keys.append(f"intention:{conversation_id}")
+            self.conn.execute(
+                "DELETE FROM session_state WHERE key IN (%s)" % ",".join("?" * len(keys)),
+                keys)
+
+            # 5. 경로 좌표 — 본문이 사라지면 [[ROUTE:id]] 열쇠도 사라져 고아가 된다
+            self.conn.execute("DELETE FROM route_geometries WHERE conversation_id = ?",
+                              (conversation_id,))
+
+            # 6. 대화 이벤트 → 대화 행 (부모가 마지막)
             self.conn.execute("DELETE FROM conversation_events WHERE conversation_id = ?",
                               (conversation_id,))
-            self.conn.execute("DELETE FROM session_state WHERE key = ? OR key = ?",
-                              (f"beliefs:{conversation_id}", f"session_start_time:{conversation_id}"))
+            self.conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
             self.conn.commit()
         except Exception as e:
             logger.error(f"대화 삭제 실패: {e}")

@@ -189,6 +189,9 @@ class MivisApp:
         # 실제 생성은 config 로드 뒤(_init_usage_tracker) — **__init__ 안에서** 만든다.
         # 서비스 초기화(수 초~수십 초)까지 미루면 그 사이 렌더러가 보낸 관측이 통째로 버려진다.
         self.usage = None
+        # Intention 저장소(설계서 §16). 실제 생성은 _init_intention_store 에서 —
+        # state_tracker 가 먼저 있어야 붙일 수 있다. 없어도 앱은 옛 KV 경로로 돈다.
+        self.intention_store = None
         self._state_db = None      # state_db_path() 캐시
         # 항상 절대 경로로 변환 (CWD 변경에 영향받지 않도록)
         p = Path(config_path)
@@ -3628,6 +3631,25 @@ class MivisApp:
         if self.gui:
             self.gui.run()   # webview.start() — 메인 스레드 블로킹, 로딩 화면 즉시 표시
     
+    def _init_intention_store(self):
+        """Intention 저장소를 열고 스키마를 올린다 (설계서 §16, Phase 1).
+
+        **여기서 나는 어떤 예외도 앱을 세우지 못한다.** Phase 1 의 저장소는 아직
+        읽는 곳이 없는 순수 추가분이고, 실패하면 `intention:` KV 를 tracker 가
+        예전처럼 직접 쓰는 옛 경로로 자동으로 되돌아간다(ORC-903 폴백).
+        """
+        self.intention_store = None
+        try:
+            from .bdi.store import IntentionStore
+            store = IntentionStore(self.state_db_path())
+            store.migrate()
+            self.state_tracker.attach_intention_store(store)
+            self.intention_store = store
+            self.logger.info("Intention 저장소: %s", store.stats())
+        except Exception as e:
+            self.logger.warning("Intention 저장소 초기화 실패(옛 KV 경로로 계속): %s",
+                                e, exc_info=True)
+
     def _initialize_proactive_conversation(self):
         """능동적 대화 컴포넌트 초기화"""
         proactive_config = self.config.get("proactive", {})
@@ -3638,6 +3660,11 @@ class MivisApp:
         try:
             # 1. 대화 상태 추적기 초기화
             self.state_tracker = ConversationStateTracker(self.state_db_path())
+
+            # 1a. Intention 저장소 (설계서 §16) — 스키마 마이그레이션 + 레거시 백필.
+            # 실패해도 앱은 그대로 산다. Phase 1 에서 이 저장소를 **읽는 곳이 아직 없고**,
+            # 사후 추출기는 store 가 없으면 예전처럼 tracker 가 KV 에 직접 쓴다.
+            self._init_intention_store()
 
             # 1b. 활성 대화(세션) 확정 — 가장 최근 활성 대화를 잇거나, 없으면 새로 만든다.
             convs = self.state_tracker.list_conversations(include_archived=False)
@@ -3956,6 +3983,11 @@ class MivisApp:
             self.utterance_engine.stop()
         if self.state_tracker:
             self.state_tracker.close()
+        # store 를 **마지막에** 닫는다. 종료 중에도 사후 BDI 데몬이 살아 있을 수 있고
+        # tracker.set_intention 은 store 로 위임하므로, store 가 더 오래 열려 있어야
+        # 마지막 한 턴의 의도가 닫힌 연결을 만나지 않는다.
+        if self.intention_store:
+            self.intention_store.close()
         if self.usage:
             self.usage.close()
         if self.user_mode_manager:

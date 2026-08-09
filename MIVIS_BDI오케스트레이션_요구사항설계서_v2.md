@@ -1,7 +1,7 @@
 
 # MIVIS BDI 오케스트레이션 요구사항 설계서
 
-**문서 버전:** v2.3
+**문서 버전:** v2.4
 **작성일:** 2026-08-09
 **대상 시스템:** MIVIS
 **상태:** 설계 완료 — 구현 착수 가능
@@ -13,6 +13,7 @@
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | v2.0           | 최초 작성 — Intention 오케스트레이션 8단계 경로. v1이 비워 둔 전이 트리거·실행 모델·마이그레이션·폐기 조건을 채움                                                                                                                                                                                                                                                                                                                  |
 | v2.1           | Belief 지식 층 설계 추가. 도구 스코핑 오용 금지. Neo4j 검토 결론(부록 G)                                                                                                                                                                                                                                                                                                                                                               |
+| **v2.4** | **Phase 1 구현이 문서와 어긋난 곳 3건 수정.** ① **레거시 백필은 전부 `suspended`** — 부록 C 절차는 "최근 N일 이내면 `active`" 였으나 옛 `intention:` KV 는 전부 사후 추출기의 산물이고 §6.5 는 사후 의도를 `suspended` 로만 만들기로 정했다. `active` 로 되살리면 업그레이드 첫 기동에 **최근 대화마다 아무도 닫지 못하는 유령 의도**가 하나씩 생겨 Phase 7 종료조건(유령 0)을 마이그레이션이 직접 위반한다(**ORC-907-a**). ② **DDL 을 `executescript()` 로 돌리면 안 된다** — 그 메서드는 대기 중인 트랜잭션을 암묵 COMMIT 해 ORC-906(DDL 과 `user_version` 이 같은 트랜잭션)을 무효화한다. ORC-910-b 와 같은 계열의 함정(**ORC-906-a**). ③ `stale_active(min_turns)` → `stale_active(min_miss_streak)` — 행에 턴 수 컬럼이 없고 `miss_streak` 이 그 역할이다 |
 | **v2.3** | **코드 정밀 대조 감사 반영** — 설계서의 코드 관련 주장 311건을 실제 저장소와 대조해 확증된 불일치를 수정했다. **P0-5 는 '빈 인자'가 아니라 턴 전체 실패**(`tool_use` 블록 누락 → 400), **P0-7 은 3개소가 아니라 4개소**(`turn: None` 이 B→D→I 데몬을 영구 정지), **프롬프트 해시는 BDI 기여분만**(history·환경 블록·캘린더가 섞여 계산 불가였다), **§13.3 푸시 표는 `bdi_progress.js` 실물과 3행 모두 달랐다**(`runStart` 는 문자열, `actFail` 은 인덱스), **`group`/`requires_approval` 은 사이드맵에 둔다**(정의 dict 에 넣으면 OpenAI 와이어로 샌다), Phase 0 종료조건 4 의 vacuous 통과 차단, **trace `dur_ms` + 30턴 링버퍼를 Phase 0 으로** 끌어옴 |
 | **v2.2** | **외부 리뷰 3건 + 자체 다각 검증 반영(부록 H).** §9.4 재개 보완이 ORC-R1을 다시 깨던 것을 해소 — `suspended` 한 줄 알림을 폐기하고 재개 정보를 **도구 반환값**으로 옮김(**ORC-312-a·c**). 사후 추출을 `intentions` 테이블이 아니라 **KV에만** 두어 행 무한 누적 차단(**ORC-107-a**). `next_id` 트랜잭션(**ORC-910-b**), `done_signals` 수명 누적치 주입(**ORC-306-a-1**), 재개 시 `miss_streak` 리셋(**ORC-311-a**), HI/LO 홀드아웃 분리, Phase 3에 3중 계측 재검증 추가. 이하 v2.2 초기 반영분: |
 | | **외부 리뷰 2건 반영.** ORC-R1이 자기 위반을 못 보던 구조 수정(§4 3중 계측), Phase 6 종료조건이 vacuous하던 문제 수정(6a/6b 분리), 스키마 결함 3건(cid 캐스케이드·ID 시퀀스·`suspicious_advance`), 미정의 4건(`done_signals` 평가기·HI/LO 수치·`session_state` 단일 writer·`on_tool_call` ms) 해소. **P0-7을 Phase 0으로 앞당김.** Belief identity를 범위 밖으로 이동(부록 I). 정본 계층 선언(§1.4) |
@@ -1403,6 +1404,21 @@ DDL과 `user_version` 갱신은 **같은 트랜잭션** 안에서 수행한다(�
 **ORC-907** 백필은 멱등이어야 한다. 레거시 KV(`intention:{cid}`)는 **삭제하지 않는다** —
 이것이 *"옛 빌드로 되돌려도 정상 동작"* 을 보장하는 안전 속성이다.
 
+**ORC-907-a** 백필된 행은 **예외 없이 `suspended`** 다. 옛 `intention:{cid}` KV 는 전부
+사후 추출기의 산물이고, §6.5 는 사후 의도를 `suspended` 로만 만들어 프롬프트에 주입하지
+않기로 정했다 — 마이그레이션만 그 규칙에서 빠질 이유가 없다.
+
+> `active` 로 되살리면 업그레이드 첫 기동에 최근 대화마다 의도가 하나씩 살아난다.
+> 그것들은 `done_when` 도 `capability` 도 없어 **어떤 규칙도 그것을 닫지 못한다.**
+> Phase 7 종료조건이 0 이어야 한다고 못박은 유령 의도를 마이그레이션이 직접 만드는 꼴이다.
+> 최근/오래됨은 `status_reason` 에만 남기고, 되살리기는 §9.4 재개 규칙에 맡긴다.
+
+**ORC-906-a** DDL 은 `executescript()` 로 실행하지 않는다. 그 메서드는 **대기 중인
+트랜잭션을 암묵 COMMIT** 한 뒤 스크립트를 돌리므로, `BEGIN IMMEDIATE` 로 연 마이그레이션
+트랜잭션이 DDL 직전에 끊긴다. 그러면 ORC-906(DDL 과 `user_version` 이 같은 트랜잭션)이
+무효가 되고, 중간에 죽으면 **표는 생겼는데 버전은 0** 인 상태로 남는다.
+문장을 하나씩 `execute()` 한다. ORC-910-b 와 같은 계열의 함정이다.
+
 DDL 전문과 절차는 부록 C.
 
 ## 16.5 삭제와 캐스케이드
@@ -1735,7 +1751,8 @@ active intention이 생기면 *"지금 무슨 작업 중인가"* 라는 축이 �
 **종료 조건**
 
 1. 기존 DB로 기동 성공, BDI 탭 표시가 **전과 동일**
-2. `intentions`에 legacy 행이 **정확히 cid 수만큼**, ID가 `I-nnnn` **단일 형식**
+2. `intentions`에 legacy 행이 **정확히 cid 수만큼**, ID가 `I-nnnn` **단일 형식**,
+   그리고 **마이그레이션 직후 `status='active'` 인 행이 0** (ORC-907-a — 유령 의도 미생성)
 3. **옛 빌드로 다운그레이드해도 정상 동작**
 4. 마이그레이션을 재실행해도 중복 행이 생기지 않는다
 5. 대화 삭제 후 `session_state`·자식 테이블에 해당 cid의 고아 행이 **0**
@@ -2133,7 +2150,8 @@ class IntentionStore:
     def add_memory(self, intention_id: str, cid: str, kind: str, text: str,
                    key: str | None = None, source_tool: str | None = None) -> None: ...
     def memory(self, intention_id: str, limit: int = 6) -> list[dict]: ...
-    def stale_active(self, min_turns: int) -> list[Intention]: ...   # sweeper 입력
+    def stale_active(self, min_miss_streak: int = 3,                  # sweeper 입력
+                     older_than_hours: float | None = None) -> list[Intention]: ...
     def delete_conversation(self, cid: str) -> None: ...             # ORC-909 순서 소유
 
 
@@ -2270,8 +2288,8 @@ CREATE INDEX IF NOT EXISTS idx_intev_conv   ON intention_events(conversation_id)
         (해당 cid 에 source='legacy' 행이 이미 있으면 skip — 멱등, ORC-907)
         id     = next_id('I', 'intention')      ← 레거시도 같은 시퀀스 (ORC-910-a)
         goal   = json(value).action
-        status = 'active'    if updated_at 이 최근 N일 이내
-                 'suspended' otherwise
+        status = 'suspended'                    ← 예외 없이 (ORC-907-a, 아래)
+        status_reason = 'legacy_backfill_fresh' | 'legacy_backfill_stale'
         source = 'legacy'
 5) PRAGMA user_version = 1
 6) COMMIT

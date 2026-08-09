@@ -1,0 +1,647 @@
+"""main/bdi/store.py — Intention 영속 저장소 (설계서 §16, 부록 C).
+
+**이 모듈이 지켜야 하는 것 네 가지.** 전부 "나중에 조용히 깨지는" 종류라 앞에 적는다.
+
+1. **ORC-901 — 옛 UI 계약은 영원하다.** 저장소에 `bdi_tab.js` 사본이 `dist/`,
+   `dist_electron/win-unpacked/`, `dist_tts/` 에 3벌 더 있고 패키징된 앱은 그중 아무
+   것이나 돌 수 있다. 그것들은 `state.intention.action` 단수 하나만 읽는다.
+   그래서 새 테이블을 만들더라도 **`session_state` 의 `intention:{cid}` KV 를 계속
+   써 준다**(미러). 신 UI 는 표를 읽고 구 UI 는 KV 를 읽어 **버전 협상 없이 둘 다 산다.**
+
+2. **ORC-903/904 — `intention:` 키의 writer 는 여기 하나뿐이고, 본 테이블과 미러는
+   같은 트랜잭션에서 쓴다.** 둘이 갈라지면 신 UI 와 구 UI 가 다른 말을 하고, 그건
+   버그로 보이는 게 아니라 **버그다.**
+
+3. **ORC-907 — 레거시 KV 를 지우지 않는다.** 그것이 "옛 빌드로 되돌려도 그대로 돈다"
+   를 보장하는 유일한 안전 속성이다. 마이그레이션은 **읽기만** 한다.
+
+4. **ORC-910-b — 채번은 자기 트랜잭션을 열지 않는다.** `sqlite3.Connection` 을
+   컨텍스트 매니저로 쓰면 정상 종료 시 `commit()` 이 호출되고, 그것이 바깥
+   트랜잭션까지 끊는다. 그러면 (a) 마이그레이션에서 백필 첫 행이 DDL 트랜잭션을
+   끊고, (b) 런타임에서 미러 쓰기 **전에** COMMIT 이 나가 2번이 깨진다.
+   그래서 이 파일은 `with conn:` 을 **한 번도 쓰지 않고** `_tx()` 만 쓴다.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .model import (CLOSED_STATUSES, OPEN_STATUSES, SOURCES, STATUSES,
+                    Intention, is_valid_transition)
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["IntentionStore", "SCHEMA_VERSION"]
+
+SCHEMA_VERSION = 1
+
+# 백필된 행이 "최근 것" 인지 표시하는 기준. **상태를 가르지는 않는다** — 아래 참조.
+LEGACY_FRESH_WITHIN_DAYS = 2
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS bdi_seq (
+    name   TEXT PRIMARY KEY,
+    value  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS intentions (
+    id                  TEXT PRIMARY KEY,
+    conversation_id     TEXT NOT NULL,
+    goal                TEXT NOT NULL,
+    capability          TEXT,
+    args                TEXT,
+    reason              TEXT,
+    done_when           TEXT,
+    done_signals        TEXT,
+    status              TEXT NOT NULL,
+    status_reason       TEXT,
+    proactive           INTEGER NOT NULL DEFAULT 0,
+    source              TEXT NOT NULL DEFAULT 'tool',
+    priority            INTEGER NOT NULL DEFAULT 0,
+    miss_streak         INTEGER NOT NULL DEFAULT 0,
+    replan_count        INTEGER NOT NULL DEFAULT 0,
+    suspicious_advance  INTEGER NOT NULL DEFAULT 0,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    last_advanced_at    TEXT,
+    closed_at           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_intent_conv_status
+    ON intentions(conversation_id, status, updated_at);
+
+CREATE TABLE IF NOT EXISTS intention_memory (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    intention_id     TEXT NOT NULL,
+    conversation_id  TEXT NOT NULL,
+    seq              INTEGER NOT NULL,
+    kind             TEXT NOT NULL,
+    key              TEXT,
+    text             TEXT NOT NULL,
+    source_tool      TEXT,
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_intmem_intent ON intention_memory(intention_id, seq);
+CREATE INDEX IF NOT EXISTS idx_intmem_conv   ON intention_memory(conversation_id);
+
+CREATE TABLE IF NOT EXISTS intention_events (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    intention_id     TEXT NOT NULL,
+    conversation_id  TEXT NOT NULL,
+    at               TEXT NOT NULL,
+    from_status      TEXT,
+    to_status        TEXT,
+    trigger          TEXT,
+    detail           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_intev_intent ON intention_events(intention_id, at);
+CREATE INDEX IF NOT EXISTS idx_intev_conv   ON intention_events(conversation_id);
+"""
+
+# `executescript()` 로 돌리면 안 된다 — 그 메서드는 **대기 중인 트랜잭션을 암묵
+# COMMIT** 한 뒤 스크립트를 실행한다. 그러면 `BEGIN IMMEDIATE` 로 연 마이그레이션
+# 트랜잭션이 DDL 직전에 끊겨 "DDL 과 user_version 은 같은 트랜잭션"(ORC-906)이
+# 무효가 되고, 중간에 죽으면 표는 생겼는데 버전은 0 인 상태로 남는다.
+_DDL_STATEMENTS = [s.strip() for s in _DDL.split(";") if s.strip()]
+
+
+def _now() -> str:
+    return datetime.now().isoformat()
+
+
+class IntentionStore:
+    """의도 표 + `intention:` KV 미러의 유일한 소유자.
+
+    자기 연결을 쓴다(ORC-905). `ConversationStateTracker` 의 연결을 빌리지 않는 이유는
+    그쪽이 **하나의 연결을 세 스레드가 공유**하는 형태라, 여기서 `BEGIN IMMEDIATE` 를
+    걸면 남의 스레드가 쓰던 트랜잭션에 얹혀 버리기 때문이다.
+    """
+
+    def __init__(self, db_path: str, *, wal: bool = True, timeout: float = 10.0):
+        self.db_path = Path(db_path)
+        # 도구 호출 스레드·사후 데몬·sweeper 가 함께 쓴다.
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False,
+                                     timeout=timeout, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        # 재진입 가능해야 한다 — create() 안에서 next_id() 가 다시 _tx() 를 부른다.
+        self._lock = threading.RLock()
+        self.wal_enabled = False
+        self._conn.execute("PRAGMA busy_timeout = %d" % int(timeout * 1000))
+        if wal:
+            self._enable_wal()
+
+    # ── 연결·트랜잭션 ────────────────────────────────────────────────────────
+    def _enable_wal(self) -> None:
+        """WAL 은 **DB 파일에 눌러붙는 설정**이라 다른 소비자(usage_tracker, user_mode,
+        location_service, memory_graph)에게도 적용된다. 못 켜면 그냥 포기한다 —
+        Phase 1 폐기 조건이 정확히 그것을 지시한다(busy_timeout 만으로 간다)."""
+        try:
+            mode = self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            self.wal_enabled = str(mode).lower() == "wal"
+            if not self.wal_enabled:
+                logger.warning("WAL 전환 실패(journal_mode=%s) — busy_timeout 만으로 진행", mode)
+        except Exception as e:
+            logger.warning("WAL 전환 예외(무시): %s", e)
+
+    @contextmanager
+    def _tx(self):
+        """`BEGIN IMMEDIATE` ~ `COMMIT`. 중첩되면 **바깥 트랜잭션에 합류**한다.
+
+        `with self._conn:` 을 쓰지 않는 이유는 파일 머리말 4번. 여기서 IMMEDIATE 를
+        쓰는 것은 지연 승격(deferred → write) 때 나는 `SQLITE_BUSY` 를 없애기 위해서다.
+        """
+        with self._lock:                      # RLock — 같은 스레드 재진입 허용
+            nested = self._conn.in_transaction
+            if not nested:
+                self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                if not nested:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                raise
+            else:
+                if not nested:
+                    self._conn.execute("COMMIT")
+
+    def _q(self, sql: str, params=()) -> List[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    # ── 마이그레이션 ─────────────────────────────────────────────────────────
+    def migrate(self) -> bool:
+        """`user_version` 게이트(ORC-906). 이미 올라가 있으면 아무 것도 하지 않는다.
+
+        반환: 이번 호출이 실제로 스키마를 올렸는가.
+        """
+        cur = self._user_version()
+        if cur >= SCHEMA_VERSION:
+            return False
+
+        self._backup(cur)                     # 실패해도 진행을 막지는 않는다(아래 참조)
+
+        # DDL 과 백필과 user_version 갱신이 **하나의 트랜잭션**이다(ORC-906).
+        # 도중에 죽으면 통째로 없던 일이 되어, 다음 기동이 v=0 에서 다시 시작한다.
+        with self._tx() as conn:
+            for stmt in _DDL_STATEMENTS:
+                conn.execute(stmt)
+            n = self._backfill_legacy(conn)
+            conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
+        logger.info("BDI 스키마 마이그레이션 %d → %d (레거시 백필 %d건, WAL=%s)",
+                    cur, SCHEMA_VERSION, n, self.wal_enabled)
+        return True
+
+    def _user_version(self) -> int:
+        try:
+            return int(self._q("PRAGMA user_version")[0][0])
+        except Exception:
+            return 0
+
+    def _backup(self, from_version: int) -> Optional[Path]:
+        """마이그레이션 전 DB 사본. `user_version` 이 오르면 다시는 안 하므로 1회뿐이다.
+
+        파일 복사가 아니라 `Connection.backup()` 을 쓴다 — 다른 스레드가 쓰는 중인
+        DB 를 `shutil.copy2` 로 뜨면 **찢어진 사본**이 나온다. 그게 되돌릴 곳이면
+        백업을 안 한 것만 못하다.
+        """
+        try:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            d = self.db_path.parent / ("_db_backup_%s" % stamp)
+            d.mkdir(parents=True, exist_ok=True)
+            dst = d / self.db_path.name
+            tgt = sqlite3.connect(str(dst))
+            try:
+                # `with sqlite3.connect(...)` 는 커밋만 하고 **닫지 않는다**.
+                # 백업 대상 파일 핸들이 열린 채 남으면 Windows 에서 그 폴더를 못 지운다.
+                self._conn.backup(tgt)
+            finally:
+                tgt.close()
+            logger.info("마이그레이션 전 DB 백업: %s (v%d)", dst, from_version)
+            return dst
+        except Exception as e:
+            # 백업 실패로 기동을 막지는 않는다. 이 마이그레이션은 **추가만** 하고
+            # 기존 테이블·키를 하나도 건드리지 않으므로 손실 위험이 사실상 없다.
+            logger.warning("마이그레이션 전 백업 실패(계속 진행): %s", e)
+            return None
+
+    def _backfill_legacy(self, conn: sqlite3.Connection) -> int:
+        """옛 `intention:{cid}` KV → `source='legacy'` 행.
+
+        멱등이다(ORC-907) — cid 마다 legacy 행이 이미 있으면 건너뛴다. ID 는 레거시도
+        **같은 시퀀스**에서 받는다(ORC-910-a). `I-legacy-<cid>` 같은 별도 형식을 두면
+        어느 파서든 언젠가 깨진다.
+
+        **전부 `suspended` 로 들어온다.** 설계서 부록 C 의 절차는 "최근 N일 이내면
+        active" 라고 적혀 있으나 그건 §6.5 와 어긋난다 — 옛 `intention:{cid}` KV 는
+        전부 **사후 추출기의 산물**이고, §6.5 는 사후 의도를 `suspended` 로만 만들어
+        프롬프트에 주입하지 않기로 정했다.
+
+        `active` 로 되살리면 업그레이드 첫 기동에 최근 대화마다 의도가 하나씩 살아나는데,
+        그것들은 `done_when` 도 `capability` 도 없고 **아무 규칙도 그것을 닫지 못한다.**
+        Phase 7 종료조건이 0 이어야 한다고 못박은 유령 의도를 마이그레이션이 직접
+        만들어 내는 꼴이다. 최근/오래됨은 `status_reason` 에만 남긴다.
+
+        **KV 는 읽기만 한다.** 지우지도 고치지도 않는다.
+        """
+        try:
+            rows = conn.execute(
+                "SELECT key, value, updated_at FROM session_state "
+                "WHERE key LIKE 'intention:%'").fetchall()
+        except sqlite3.OperationalError:
+            return 0                          # session_state 가 아직 없는 새 DB
+
+        done = {r["conversation_id"] for r in conn.execute(
+            "SELECT DISTINCT conversation_id FROM intentions WHERE source = 'legacy'")}
+        fresh_after = datetime.now() - timedelta(days=LEGACY_FRESH_WITHIN_DAYS)
+        n = 0
+        for r in rows:
+            cid = (r["key"].split(":", 1) + [""])[1]
+            if not cid or cid in done:
+                continue
+            try:
+                payload = json.loads(r["value"] or "{}") or {}
+            except Exception:
+                payload = {}
+            goal = (payload.get("action") or "").strip()
+            if not goal:
+                continue                      # 빈 의도는 되살릴 것이 없다
+            ts = payload.get("updated_at") or r["updated_at"] or ""
+            fresh = _parse_ts(ts, fresh_after)
+            new_id = self.next_id("I", "intention")
+            self._insert(conn, Intention(
+                id=new_id,
+                conversation_id=cid,
+                goal=goal[:500],
+                status="suspended",
+                reason=(payload.get("reason") or "")[:500],
+                proactive=bool(payload.get("proactive")),
+                source="legacy",
+                status_reason="legacy_backfill_%s" % ("fresh" if fresh else "stale"),
+                created_at=ts or _now(),
+                updated_at=ts or _now(),
+            ))
+            self._event(conn, new_id, cid, None, "suspended", "system",
+                        "intention:%s KV 에서 백필(%s)" % (cid, "최근" if fresh else "오래됨"))
+            done.add(cid)
+            n += 1
+        return n
+
+    # ── 채번 ─────────────────────────────────────────────────────────────────
+    def next_id(self, prefix: str, name: str = "intention") -> str:
+        """ORC-910. **자기 트랜잭션을 열지 않는다**(ORC-910-b) — 호출자가 이미 연
+        트랜잭션 안에서 두 문만 실행하고, 그래서 채번은 언제나 호출자와 함께
+        커밋되거나 함께 사라진다."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO bdi_seq(name, value) VALUES(?, 1) "
+                "ON CONFLICT(name) DO UPDATE SET value = value + 1", (name,))
+            v = self._conn.execute(
+                "SELECT value FROM bdi_seq WHERE name = ?", (name,)).fetchone()[0]
+        return "%s-%04d" % (prefix, v)
+
+    # ── 쓰기 ─────────────────────────────────────────────────────────────────
+    def create(self, conversation_id: str, goal: str, *, mirror: bool = True,
+               **fields) -> Optional[Intention]:
+        """의도 하나를 만든다. 표 INSERT · 이벤트 · KV 미러가 **한 트랜잭션**이다(ORC-904).
+
+        `mirror=False` 는 마이그레이션 백필 전용이다 — 백필은 KV 를 **읽기만** 해야
+        하는데(ORC-907), 미러를 켜면 방금 읽은 값을 다시 쓰면서 `reason`·`turn` 같은
+        필드를 떨어뜨려 **BDI 탭 표시가 전과 달라진다**(Phase 1 종료조건 1 위반).
+        """
+        goal = (goal or "").strip()
+        if not conversation_id or not goal:
+            logger.warning("create: cid/goal 이 비어 무시 (cid=%r)", conversation_id)
+            return None
+        status = fields.pop("status", "active")
+        if status not in STATUSES:
+            status = "active"
+        source = fields.pop("source", "tool")
+        if source not in SOURCES:
+            source = "tool"
+        now = _now()
+        try:
+            with self._tx() as conn:
+                it = Intention(
+                    id=self.next_id("I", "intention"),
+                    conversation_id=conversation_id,
+                    goal=goal[:500],
+                    status=status,
+                    source=source,
+                    created_at=now,
+                    updated_at=now,
+                    **{k: v for k, v in fields.items() if k in Intention.__dataclass_fields__},
+                )
+                self._insert(conn, it)
+                self._event(conn, it.id, conversation_id, None, status,
+                            fields.get("trigger", "tool"), goal[:200])
+                if mirror:
+                    self._refresh_mirror(conn, conversation_id)
+            return it
+        except Exception as e:
+            logger.error("intention 생성 실패(cid=%s): %s", conversation_id, e, exc_info=True)
+            return None
+
+    def _insert(self, conn: sqlite3.Connection, it: Intention) -> None:
+        conn.execute(
+            "INSERT INTO intentions(id, conversation_id, goal, capability, args, reason,"
+            " done_when, done_signals, status, status_reason, proactive, source, priority,"
+            " miss_streak, replan_count, suspicious_advance, created_at, updated_at,"
+            " last_advanced_at, closed_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (it.id, it.conversation_id, it.goal, it.capability,
+             json.dumps(it.args, ensure_ascii=False) if it.args else None,
+             it.reason, it.done_when,
+             json.dumps(it.done_signals, ensure_ascii=False) if it.done_signals else None,
+             it.status, it.status_reason, int(bool(it.proactive)), it.source,
+             int(it.priority), int(it.miss_streak), int(it.replan_count),
+             int(it.suspicious_advance), it.created_at, it.updated_at,
+             it.last_advanced_at, it.closed_at))
+
+    def _event(self, conn: sqlite3.Connection, intention_id: str, cid: str,
+               frm: Optional[str], to: Optional[str], trigger: str, detail: str = "") -> None:
+        conn.execute(
+            "INSERT INTO intention_events(intention_id, conversation_id, at,"
+            " from_status, to_status, trigger, detail) VALUES(?,?,?,?,?,?,?)",
+            (intention_id, cid, _now(), frm, to, trigger, (detail or "")[:500]))
+
+    def transition(self, intention_id: str, to: str, reason: str,
+                   trigger: str = "rule") -> bool:
+        """상태 전이. **멱등**이고, 닫힌 의도는 되살리지 않는다(model.VALID_TRANSITIONS).
+
+        반환: 실제로 행이 바뀌었는가. 같은 상태로의 재요청은 `False` 다 — 호출자가
+        이것을 보고 "이번엔 아무 일도 없었다" 를 알 수 있어야 이벤트 로그가 안 부푼다.
+        """
+        if to not in STATUSES:
+            logger.warning("transition: 알 수 없는 상태 %r", to)
+            return False
+        try:
+            with self._tx() as conn:
+                row = conn.execute(
+                    "SELECT conversation_id, status FROM intentions WHERE id = ?",
+                    (intention_id,)).fetchone()
+                if row is None:
+                    return False
+                frm, cid = row["status"], row["conversation_id"]
+                if frm == to:
+                    return False                       # 멱등 — 이벤트도 남기지 않는다
+                if not is_valid_transition(frm, to):
+                    logger.info("transition 거부: %s %s → %s", intention_id, frm, to)
+                    return False
+                closed = _now() if to in CLOSED_STATUSES else None
+                conn.execute(
+                    "UPDATE intentions SET status = ?, status_reason = ?, updated_at = ?,"
+                    " closed_at = COALESCE(?, closed_at) WHERE id = ?",
+                    (to, (reason or "")[:300], _now(), closed, intention_id))
+                self._event(conn, intention_id, cid, frm, to, trigger, reason)
+                self._refresh_mirror(conn, cid)        # 같은 트랜잭션 — ORC-904
+            return True
+        except Exception as e:
+            logger.error("transition 실패(%s → %s): %s", intention_id, to, e, exc_info=True)
+            return False
+
+    def touch(self, intention_id: str, *, advanced: bool = False,
+              miss_streak: Optional[int] = None,
+              suspicious: bool = False, replanned: bool = False) -> bool:
+        """규칙·도구가 부르는 가벼운 갱신. 상태를 바꾸지 않으므로 미러도 건드리지 않는다."""
+        sets = ["updated_at = ?"]
+        params: List[Any] = [_now()]
+        if advanced:
+            sets.append("last_advanced_at = ?")
+            params.append(_now())
+        if miss_streak is not None:
+            sets.append("miss_streak = ?")
+            params.append(int(miss_streak))
+        if suspicious:
+            sets.append("suspicious_advance = suspicious_advance + 1")
+        if replanned:
+            sets.append("replan_count = replan_count + 1")
+        params.append(intention_id)
+        try:
+            with self._tx() as conn:
+                cur = conn.execute(
+                    "UPDATE intentions SET %s WHERE id = ?" % ", ".join(sets), params)
+                return cur.rowcount > 0
+        except Exception as e:
+            logger.error("touch 실패(%s): %s", intention_id, e)
+            return False
+
+    # ── 읽기 ─────────────────────────────────────────────────────────────────
+    def get(self, intention_id: str) -> Optional[Intention]:
+        rows = self._q("SELECT * FROM intentions WHERE id = ?", (intention_id,))
+        return Intention.from_row(rows[0]) if rows else None
+
+    def active(self, conversation_id: str, limit: int = 3) -> List[Intention]:
+        """프롬프트에 주입할 후보. 우선순위 → 최신 순. `suspended` 는 **빠진다**(§6.4)."""
+        return self.by_status(conversation_id, "active", limit=limit)
+
+    def by_status(self, conversation_id: str, status: str,
+                  limit: int = 20) -> List[Intention]:
+        rows = self._q(
+            "SELECT * FROM intentions WHERE conversation_id = ? AND status = ?"
+            " ORDER BY priority DESC, updated_at DESC LIMIT ?",
+            (conversation_id, status, int(limit)))
+        return [Intention.from_row(r) for r in rows]
+
+    def open_intentions(self, conversation_id: str, limit: int = 20) -> List[Intention]:
+        """active + suspended. BDI 탭이 목록으로 보여 줄 것."""
+        rows = self._q(
+            "SELECT * FROM intentions WHERE conversation_id = ? AND status IN (?, ?)"
+            " ORDER BY (status = 'active') DESC, priority DESC, updated_at DESC LIMIT ?",
+            (conversation_id, OPEN_STATUSES[0], OPEN_STATUSES[1], int(limit)))
+        return [Intention.from_row(r) for r in rows]
+
+    def stale_active(self, min_miss_streak: int = 3,
+                     older_than_hours: Optional[float] = None) -> List[Intention]:
+        """Sweeper(Phase 7) 입력 — 살아 있다고 주장하지만 아무도 안 만지는 의도.
+
+        설계서 부록 B 는 `stale_active(min_turns)` 로 적혀 있으나, 행에 턴 수 컬럼이
+        없고 대신 `miss_streak` 이 그 역할을 한다. 이름을 사실에 맞춘다.
+        """
+        sql = ("SELECT * FROM intentions WHERE status = 'active' AND miss_streak >= ?")
+        params: List[Any] = [int(min_miss_streak)]
+        if older_than_hours is not None:
+            cutoff = (datetime.now() - timedelta(hours=float(older_than_hours))).isoformat()
+            sql += " AND COALESCE(last_advanced_at, updated_at) < ?"
+            params.append(cutoff)
+        return [Intention.from_row(r) for r in
+                self._q(sql + " ORDER BY updated_at ASC LIMIT 100", params)]
+
+    def events(self, intention_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self._q(
+            "SELECT * FROM intention_events WHERE intention_id = ?"
+            " ORDER BY at DESC, id DESC LIMIT ?", (intention_id, int(limit)))]
+
+    # ── Working memory (표만 Phase 1, 쓰는 쪽은 Phase 4) ─────────────────────
+    def add_memory(self, intention_id: str, conversation_id: str, kind: str,
+                   text: str, key: Optional[str] = None,
+                   source_tool: Optional[str] = None) -> bool:
+        """`conversation_id` 를 **반드시 받는다**(ORC-909-a). intention_id 만으로 매달면
+        부모를 먼저 지웠을 때 조인 대상이 사라져 영구 고아가 된다."""
+        text = (text or "").strip()
+        if not (intention_id and conversation_id and text):
+            return False
+        try:
+            with self._tx() as conn:
+                seq = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM intention_memory"
+                    " WHERE intention_id = ?", (intention_id,)).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO intention_memory(intention_id, conversation_id, seq,"
+                    " kind, key, text, source_tool, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (intention_id, conversation_id, int(seq), kind or "finding",
+                     key, text[:1000], source_tool, _now()))
+            return True
+        except Exception as e:
+            logger.error("add_memory 실패(%s): %s", intention_id, e)
+            return False
+
+    def memory(self, intention_id: str, limit: int = 6) -> List[Dict[str, Any]]:
+        rows = self._q(
+            "SELECT * FROM intention_memory WHERE intention_id = ?"
+            " ORDER BY seq DESC LIMIT ?", (intention_id, int(limit)))
+        return [dict(r) for r in reversed(rows)]
+
+    # ── KV 미러 (ORC-901/902/903) ────────────────────────────────────────────
+    def mirror_write(self, conversation_id: str, payload: Dict[str, Any]) -> None:
+        """레거시 형식 그대로 KV 에 쓴다. `ConversationStateTracker.set_intention` 이
+        여기로 위임한다(ORC-903) — 그래야 `intention:` 키의 writer 가 하나로 남는다.
+
+        Phase 1 에서는 사후 추출기가 여전히 이 경로로 쓴다. Phase 2 에서 도구가 의도를
+        만들기 시작하면 `_refresh_mirror` 가 표에서 값을 계산해 덮는다.
+        """
+        try:
+            with self._tx() as conn:
+                self._kv_set(conn, conversation_id, payload)
+        except Exception as e:
+            logger.error("intention 미러 쓰기 실패(%s): %s", conversation_id, e)
+
+    def mirror_read(self, conversation_id: str) -> Dict[str, Any]:
+        rows = self._q("SELECT value FROM session_state WHERE key = ?",
+                       ("intention:%s" % conversation_id,))
+        if not rows or not rows[0]["value"]:
+            return {}
+        try:
+            return json.loads(rows[0]["value"]) or {}
+        except Exception:
+            return {}
+
+    def _kv_set(self, conn: sqlite3.Connection, cid: str, payload: Dict[str, Any]) -> None:
+        conn.execute(
+            "INSERT OR REPLACE INTO session_state(key, value, updated_at) VALUES(?,?,?)",
+            ("intention:%s" % cid, json.dumps(payload, ensure_ascii=False), _now()))
+
+    def _refresh_mirror(self, conn: sqlite3.Connection, cid: str) -> None:
+        """ORC-902. 최우선 `active` → 없으면 최근 `completed`(접두사) → **없으면 그대로 둔다.**
+
+        마지막 항이 규칙의 핵심이다. 의도가 전부 닫혔다고 KV 를 비우면 탭이
+        값↔빈칸 사이를 오가고, 그건 사용자 눈에 버그다(플래핑 금지).
+        """
+        row = conn.execute(
+            "SELECT * FROM intentions WHERE conversation_id = ? AND status = 'active'"
+            " ORDER BY priority DESC, updated_at DESC LIMIT 1", (cid,)).fetchone()
+        prefix = ""
+        if row is None:
+            row = conn.execute(
+                "SELECT * FROM intentions WHERE conversation_id = ? AND status = 'completed'"
+                " ORDER BY closed_at DESC, updated_at DESC LIMIT 1", (cid,)).fetchone()
+            prefix = "(완료) "
+        if row is None:
+            return                                   # 이전 값 유지 — 플래핑 금지
+
+        it = Intention.from_row(row)
+        prev = {}
+        try:
+            r = conn.execute("SELECT value FROM session_state WHERE key = ?",
+                             ("intention:%s" % cid,)).fetchone()
+            if r and r["value"]:
+                prev = json.loads(r["value"]) or {}
+        except Exception:
+            prev = {}
+
+        # `turn` 은 사후 추출기가 증가시키며 읽는 카운터다. 미러가 떨어뜨리면
+        # 다음 턴에 0 부터 다시 세기 시작한다 — 값을 이어받는다.
+        payload = {
+            "action": prefix + it.goal,              # ORC-901: 이 키 이름은 영원하다
+            "reason": it.reason or prev.get("reason", ""),
+            "proactive": bool(it.proactive),
+            "updated_at": it.updated_at or _now(),
+            "turn": int(prev.get("turn") or 0),
+            # 아래는 **추가**분 — 옛 UI 는 모르는 키라 무시하고 지나간다.
+            "intention_id": it.id,
+            "status": it.status,
+            "source": it.source,
+        }
+        self._kv_set(conn, cid, payload)
+
+    # ── 삭제 (ORC-909) ───────────────────────────────────────────────────────
+    def delete_conversation(self, conversation_id: str) -> Dict[str, int]:
+        """이 저장소가 소유한 것 전부를 **자식 → 부모 순서로** 지운다.
+
+        순서가 중요하다. 부모(`intentions`)를 먼저 지우면 자식 행의 `intention_id` 가
+        가리킬 곳이 없어져 영구 고아가 된다 — 그래서 자식에 `conversation_id` 를 둔
+        것이고(ORC-909-a), 그래도 순서는 지킨다.
+
+        `intention:` KV 도 여기서 지운다 — 그 키의 writer 는 이 클래스뿐이다(ORC-903).
+        """
+        out = {"memory": 0, "events": 0, "intentions": 0, "kv": 0}
+        if not conversation_id:
+            return out
+        try:
+            with self._tx() as conn:
+                out["memory"] = conn.execute(
+                    "DELETE FROM intention_memory WHERE conversation_id = ?",
+                    (conversation_id,)).rowcount
+                out["events"] = conn.execute(
+                    "DELETE FROM intention_events WHERE conversation_id = ?",
+                    (conversation_id,)).rowcount
+                out["intentions"] = conn.execute(
+                    "DELETE FROM intentions WHERE conversation_id = ?",
+                    (conversation_id,)).rowcount
+                out["kv"] = conn.execute(
+                    "DELETE FROM session_state WHERE key = ?",
+                    ("intention:%s" % conversation_id,)).rowcount
+        except Exception as e:
+            logger.error("intention 삭제 실패(%s): %s", conversation_id, e, exc_info=True)
+        return out
+
+    # ── 진단 ─────────────────────────────────────────────────────────────────
+    def stats(self) -> Dict[str, Any]:
+        """탭·로그용 요약. 실패해도 빈 dict — 진단이 앱을 죽이면 안 된다."""
+        try:
+            by_status = {r["status"]: r["n"] for r in self._q(
+                "SELECT status, COUNT(*) AS n FROM intentions GROUP BY status")}
+            return {
+                "schema_version": self._user_version(),
+                "wal": self.wal_enabled,
+                "by_status": by_status,
+                "total": sum(by_status.values()),
+                "memory_rows": self._q("SELECT COUNT(*) AS n FROM intention_memory")[0]["n"],
+                "event_rows": self._q("SELECT COUNT(*) AS n FROM intention_events")[0]["n"],
+            }
+        except Exception:
+            return {}
+
+
+def _parse_ts(ts: str, after: datetime) -> bool:
+    """`ts` 가 `after` 보다 최근인가. 못 읽는 값은 **오래된 것으로 본다** —
+    판단이 안 서면 의도를 되살리지 않는 쪽이 안전하다(유령 의도 방지)."""
+    if not ts:
+        return False
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "")) >= after
+    except Exception:
+        return False
