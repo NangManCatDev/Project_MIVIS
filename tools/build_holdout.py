@@ -74,6 +74,32 @@ def main(argv):
         print("앱에서 지속 작업을 몇 개 만든 뒤 다시 돌리세요.")
         return 1
 
+    legacy = False
+    if not ints:
+        # 표 의도가 아직 없으면 **레거시 KV** 로 폴백한다. 그것도 실제 대화에서 나온
+        # 목표이고, 무엇보다 짝지어질 **발화가 진짜**다 — 임계값이 맞춰져야 하는 것은
+        # 목표 문장이 아니라 사용자가 실제로 쓰는 말투다.
+        #
+        # ⚠ 한계: 사후 추출 KV 는 매 턴 덮어써지므로 **대화당 마지막 값 하나**뿐이다.
+        #   그 대화의 초반 발화는 다른 얘기일 수 있다 — 그래서 라벨이 필요한 것이고,
+        #   'unrelated' 가 섞이는 것은 오류가 아니라 정상이다.
+        rows_kv = conn.execute(
+            "SELECT key, value FROM session_state WHERE key LIKE 'intention:%'").fetchall()
+        ints = []
+        for r in rows_kv:
+            try:
+                goal = (json.loads(r["value"] or "{}") or {}).get("action") or ""
+            except Exception:
+                goal = ""
+            if goal.strip():
+                ints.append({"id": "legacy", "conversation_id": r["key"].split(":", 1)[1],
+                             "goal": goal.strip(), "created_at": "", "closed_at": None,
+                             "status": "legacy"})
+        legacy = bool(ints)
+        if legacy:
+            print("표 의도가 없어 **레거시 KV %d건**으로 폴백합니다." % len(ints))
+            print("  (발화는 실제, 목표는 사후 추출값 — 대화당 마지막 하나뿐입니다)")
+
     if not ints:
         print("의도가 하나도 없습니다.")
         print("앱에서 '논문 세 편 비교해줘' 같은 여러 턴짜리 작업을 몇 개 시켜 보세요 —")
@@ -84,13 +110,19 @@ def main(argv):
     for it in ints:
         # 이 의도가 살아 있던 구간의 사용자 발화들. 그 구간의 발화가 곧
         # "이 목표에 대해 사용자가 실제로 뭐라고 했는가" 다.
-        end = it["closed_at"] or "9999"
+        end = it["closed_at"] or "9999-12-31"
+        start = it["created_at"] or ""      # 레거시는 구간을 모르므로 대화 전체
+        # ⚠ CAST(... AS TEXT) 가 필수다. `timestamp` 는 DATETIME 선언이라 **NUMERIC
+        #   친화도**를 갖고, 그러면 비교 상대인 '9999' 같은 문자열이 숫자로 강제
+        #   변환된다. SQLite 에서 INTEGER 는 언제나 TEXT 보다 작으므로 조건이
+        #   전부 거짓이 되어 **한 줄도 안 나온다** — 그런데 오류는 없어서
+        #   "대화가 없나 보다" 로 오해하게 된다. 실제로 그렇게 0줄이 나왔다.
         msgs = conn.execute(
             "SELECT content, timestamp FROM conversation_events"
             " WHERE conversation_id = ? AND event_type = 'user_message'"
-            "   AND timestamp >= ? AND timestamp <= ?"
+            "   AND CAST(timestamp AS TEXT) >= ? AND CAST(timestamp AS TEXT) <= ?"
             " ORDER BY timestamp LIMIT 30",
-            (it["conversation_id"], it["created_at"], end)).fetchall()
+            (it["conversation_id"], start, end)).fetchall()
         for m in msgs:
             text = (m["content"] or "").strip()
             if len(text) < 2:
