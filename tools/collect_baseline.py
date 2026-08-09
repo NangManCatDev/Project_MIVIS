@@ -39,7 +39,13 @@ MIN_SAMPLES = 30            # ORC-R2-b
 LOG_CANDIDATES = ["mivis.log", "../mivis.log"]
 
 TIMING = re.compile(r"\[turn_timing\] cid=(?P<cid>\S+) total=(?P<total>[\d.]+)ms (?P<parts>.*)")
+# 신형: orch=… orch_len=… tools=… n_tools=… bdi=… bdi_len=… calls=… active=…
 PROBE = re.compile(
+    r"\[payload_probe\] orch=(?P<orch>\w+) orch_len=(?P<orch_len>\d+)"
+    r" tools=(?P<tools>\w+) n_tools=(?P<n>\d+)"
+    r" bdi=(?P<bdi>\w+) bdi_len=(?P<len>\d+) calls=(?P<calls>\S+) active=(?P<active>\S+)")
+# 구형(orch 축 도입 전). 판정 축이 없으므로 참고만 한다.
+PROBE_OLD = re.compile(
     r"\[payload_probe\] bdi=(?P<bdi>\w+) tools=(?P<tools>\w+) n_tools=(?P<n>\d+)"
     r" bdi_len=(?P<len>\d+) calls=(?P<calls>\S+)(?: active=(?P<active>\S+))?")
 
@@ -85,55 +91,76 @@ def main(argv):
                     except ValueError:
                         pass
             continue
-        m = PROBE.search(line)
+        m = PROBE.search(line) or PROBE_OLD.search(line)
         if m:
             probes.append(m.groupdict())
 
     n_turns = len(totals)
     print("턴 표본: %d" % n_turns)
-    if n_turns < MIN_SAMPLES:
-        print("\n*** 표본이 %d턴뿐입니다. %d턴 이상이어야 p95 가 의미를 갖습니다(ORC-R2-b)."
+
+    # 표본 게이트는 **p95 에만** 적용된다. payload 판정(해시 일치)은 백분위가 아니라
+    # 표본 수와 무관하므로, 게이트가 그것까지 막으면 안 된다 — 실제로 그렇게
+    # 막혀서 8턴 로그의 판정이 통째로 사라졌다.
+    enough = n_turns >= MIN_SAMPLES
+    latency = {}
+    if not enough:
+        print("*** %d턴뿐이라 p95 는 내지 않습니다(ORC-R2-b: 최소 %d턴)."
               % (n_turns, MIN_SAMPLES))
-        print("    앱에서 일반 대화를 %d턴 더 하고 다시 돌리세요." % (MIN_SAMPLES - n_turns))
-        return 1
-
-    latency = {name: {"n": len(v), "p50": percentile(v, 50), "p95": percentile(v, 95)}
-               for name, v in sorted(stages.items())}
-    latency["_total"] = {"n": n_turns, "p50": percentile(totals, 50),
-                         "p95": percentile(totals, 95)}
-
-    print("\n=== latency_baseline (ms) ===")
-    for name, s in latency.items():
-        print("  %-18s n=%-4d p50=%-8s p95=%s" % (name, s["n"], s["p50"], s["p95"]))
+        print("    일반 대화를 %d턴 더 하면 지연 기준선이 나옵니다." % (MIN_SAMPLES - n_turns))
+    else:
+        latency = {name: {"n": len(v), "p50": percentile(v, 50), "p95": percentile(v, 95)}
+                   for name, v in sorted(stages.items())}
+        latency["_total"] = {"n": n_turns, "p50": percentile(totals, 50),
+                             "p95": percentile(totals, 95)}
+        print("\n=== latency_baseline (ms) ===")
+        for name, s in latency.items():
+            print("  %-18s n=%-4d p50=%-8s p95=%s" % (name, s["n"], s["p50"], s["p95"]))
 
     # payload_baseline — **활성 의도가 없는 턴**만 골라야 한다. 활성 턴을 섞으면
     # 기준선이 '평균' 이 되어 ORC-R1 이 영원히 통과도 실패도 하지 않는다.
     idle = [p for p in probes if (p.get("active") or "False") == "False"]
     payload = {}
-    if idle:
+    if not idle:
+        print("\n[payload_probe] 줄이 없습니다 — 이 로그는 Phase 0 이전 것일 수 있습니다.")
+    elif "orch" not in (idle[-1] or {}) or idle[-1].get("orch") is None:
+        print("\n=== payload_baseline ===")
+        print("  이 로그는 **구형 형식**입니다(판정 축 orch 가 없음). 참고값만 냅니다:")
+        print("    도구 수 %s / tools 해시 %d종" % (idle[-1]["n"], len({p["tools"] for p in idle})))
+        print("  앱을 한 번 더 쓰면 신형 줄이 쌓이고 그때 판정할 수 있습니다.")
+    else:
         last = idle[-1]
-        bdi_hashes = {p["bdi"] for p in idle}
+        orch_hashes = {p["orch"] for p in idle}
         tool_hashes = {p["tools"] for p in idle}
+        orch_lens = {int(p["orch_len"]) for p in idle}
+        # **판정은 orch 축으로만.** belief/desire 는 이 작업 이전부터 매 턴 재추출되는
+        # 값이라 정당하게 바뀐다 — 같이 해시하면 ORC-R1 이 영원히 통과할 수 없다.
+        ok_orch = len(orch_hashes) == 1 and orch_lens == {0}
+        ok_tools = len(tool_hashes) == 1
         payload = {
-            "prompt_bdi_sha256_prefix": last["bdi"],
+            "prompt_orch_sha256_prefix": last["orch"],
+            "prompt_orch_len": int(last["orch_len"]),
             "tools_sha256_prefix": last["tools"],
             "tool_count": int(last["n"]),
-            "prompt_bdi_len": int(last["len"]),
             "idle_samples": len(idle),
-            "bdi_hash_stable": len(bdi_hashes) == 1,
-            "tools_hash_stable": len(tool_hashes) == 1,
+            "orch_stable": ok_orch,
+            "tools_hash_stable": ok_tools,
+            "prompt_bdi_len_range": [min(int(p["len"]) for p in idle),
+                                     max(int(p["len"]) for p in idle)],
         }
         print("\n=== payload_baseline (비활성 턴 %d개) ===" % len(idle))
-        print("  프롬프트 BDI 해시 : %s  (%s)" % (
-            last["bdi"], "안정" if len(bdi_hashes) == 1 else "*** %d종 — 불안정" % len(bdi_hashes)))
-        print("  tools= 해시       : %s  (%s)" % (
-            last["tools"], "안정" if len(tool_hashes) == 1 else "*** %d종 — 불안정" % len(tool_hashes)))
-        print("  도구 수           : %s" % last["n"])
-        if len(bdi_hashes) > 1 or len(tool_hashes) > 1:
-            print("\n  *** 비활성 턴인데 해시가 흔들립니다. ORC-R1 이 이미 깨져 있다는 뜻입니다.")
-            print("      해시 종류: bdi=%s tools=%s" % (sorted(bdi_hashes), sorted(tool_hashes)))
-    else:
-        print("\n[payload_probe] 줄이 없습니다 — 이 로그는 Phase 0 이전 것일 수 있습니다.")
+        print("  의도 블록(판정 축) : %s  len=%s  (%s)" % (
+            last["orch"], sorted(orch_lens),
+            "통과 — 비활성 턴에 의도 기여분 0" if ok_orch else "*** 위반"))
+        print("  tools= 해시        : %s  (%s)" % (
+            last["tools"], "안정" if ok_tools else "*** %d종 — 불안정" % len(tool_hashes)))
+        print("  도구 수            : %s" % last["n"])
+        print("  belief+desire 길이 : %d~%d  (참고값 — 매 턴 변하는 게 정상)"
+              % (payload["prompt_bdi_len_range"][0], payload["prompt_bdi_len_range"][1]))
+        if not ok_orch:
+            print("\n  *** 비활성 턴인데 의도 블록이 실려 나갔습니다. ORC-R1 위반입니다.")
+            print("      해시 %s / 길이 %s" % (sorted(orch_hashes), sorted(orch_lens)))
+        if not ok_tools:
+            print("\n  *** 비활성 턴인데 도구 목록이 흔들립니다. 해시: %s" % sorted(tool_hashes))
 
     out = {"latency_baseline": latency, "payload_baseline": payload,
            "source_log": os.path.abspath(log), "turns": n_turns}

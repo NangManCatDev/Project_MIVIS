@@ -1844,10 +1844,12 @@ class MivisApp:
                 _probe = self.payload_probe(cid, tool_exclude=turn_tool_exclude,
                                             blocks=_blocks)
                 self.logger.info(
-                    "[payload_probe] bdi=%s tools=%s n_tools=%d bdi_len=%d calls=%s active=%s",
-                    _probe["prompt_bdi_sha256"][:12], _probe["tools_sha256"][:12],
-                    _probe["tool_count"], _probe["prompt_bdi_len"], _probe["api_calls"],
-                    _probe["has_active_intention"])
+                    "[payload_probe] orch=%s orch_len=%d tools=%s n_tools=%d"
+                    " bdi=%s bdi_len=%d calls=%s active=%s",
+                    _probe["prompt_orch_sha256"][:12], _probe["prompt_orch_len"],
+                    _probe["tools_sha256"][:12], _probe["tool_count"],
+                    _probe["prompt_bdi_sha256"][:12], _probe["prompt_bdi_len"],
+                    _probe["api_calls"], _probe["has_active_intention"])
             except Exception as _e:
                 self.logger.debug("payload_probe 실패(무시): %s", _e)
             if cid:
@@ -2856,6 +2858,18 @@ class MivisApp:
     # 나머지 넷은 환경 블록이라 BDI 와 무관하게 매 턴 변한다(ORC-R1-d-1).
     SUFFIX_BDI_KEYS = ("belief", "desire", "intention")
 
+    # ORC-R1 의 **판정 축**. belief/desire 를 빼는 것이 핵심이다.
+    #
+    # 설계서 ORC-R1-d 는 "BDI 기여분(belief+desire+intention)" 을 해시하라고 했지만,
+    # 실제 앱 로그를 보고서야 그게 성립할 수 없다는 걸 알았다 — belief·desire 는
+    # **이 작업 이전부터** 사후 체인이 매 턴 다시 뽑는 값이라 턴마다 정당하게 바뀐다.
+    # 셋을 묶어 해시하면 비활성 턴의 해시도 매 턴 달라져 ORC-R1 이 **영원히 통과할 수
+    # 없다.** (합성 테스트는 Stub 이 belief/desire 를 "" 로 줘서 이걸 못 잡았다.)
+    #
+    # ORC-R1 이 실제로 묻는 것은 *"이번 오케스트레이션 작업이 부하를 늘렸는가"* 이고,
+    # 그것이 더한 것은 **의도 블록 하나**다. 그래서 판정은 이 축으로 한다.
+    SUFFIX_ORCH_KEYS = ("intention",)
+
     # ORC-317 — 활성 의도가 여러 개일 때 전체 블록으로 주입할 개수. 나머지는 한 줄.
     ACTIVE_INJECT_FULL = 2
     # ORC-404 — 의도당 주입할 기억 수와 블록 전체의 하드 캡(토큰).
@@ -2898,6 +2912,7 @@ class MivisApp:
         if blocks is None:
             blocks = self._suffix_blocks(cid) if cid else {}
         prompt_bdi = "".join(blocks.get(k, "") for k in self.SUFFIX_BDI_KEYS)
+        prompt_orch = "".join(blocks.get(k, "") for k in self.SUFFIX_ORCH_KEYS)
         from .bdi.tools import GROUP_ACTIVE
         explicit_exclude = tool_exclude is not _UNSET
         if not explicit_exclude:
@@ -2912,6 +2927,10 @@ class MivisApp:
 
         return {
             "conversation_id": cid,
+            # ORC-R1 판정 축 — 이번 작업이 더한 것(의도 블록)만.
+            "prompt_orch_sha256": hashlib.sha256(prompt_orch.encode("utf-8")).hexdigest(),
+            "prompt_orch_len": len(prompt_orch),
+            # 참고값 — belief/desire 포함. 매 턴 정당하게 바뀌므로 **판정에 쓰지 않는다**.
             "prompt_bdi_sha256": hashlib.sha256(prompt_bdi.encode("utf-8")).hexdigest(),
             "prompt_bdi_len": len(prompt_bdi),
             "tools_sha256": hashlib.sha256(tools_blob.encode("utf-8")).hexdigest(),
