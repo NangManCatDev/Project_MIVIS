@@ -38,7 +38,8 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'tasks_list', 'tasks_set_done', 'tasks_add'];                          // FR-PNL-08/09 사용 기록
 const IPC_METHODS = ['list_displays', 'fs_list', 'fs_read', 'fs_save',
   'term_init', 'term_run', 'term_complete', 'open_app', 'open_url_external', 'sys_stats',
-  'os_notify'];   // FR-NTF-06 창 비활성 시 OS 알림
+  'os_notify',        // FR-NTF-06 창 비활성 시 OS 알림
+  'boot_log_dir'];    // 부팅 로그 저장 폴더(%APPDATA%/MIVIS/logs) — 만들고 경로를 돌려준다
 
 // ── Python WebSocket ──
 var ws = null, wsReady = false, sendQueue = [];
@@ -274,6 +275,15 @@ window.pywebview = { api: api };
 // 부르므로 여기서 다룰 필요가 없다. (MIVIS_로딩화면_요구사항설계서_v2.md §4)
 ipcRenderer.on('boot:step', function (e, step) {
   try { if (window.bootStep) window.bootStep(step); } catch (e2) { /* noop */ }
+});
+ipcRenderer.on('boot:log', function (e, rec) {
+  try { if (window.bootLog) window.bootLog(rec); } catch (e2) { /* noop */ }
+});
+
+// 메인 인트로가 끝나는 순간 세컨드에게 알린다 — 두 화면의 인트로가 같이 끝나야 한다.
+// (세컨드는 연결만 하므로 2.6초면 준비되는데, 메인은 7~18초다.)
+document.addEventListener('mivis:boot-entering', function () {
+  try { ipcRenderer.send('second:main-ready'); } catch (e) { /* noop */ }
 });
 
 window.addEventListener('DOMContentLoaded', function () {

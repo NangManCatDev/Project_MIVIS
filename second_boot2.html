@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MIVIS — 세컨드 스크린 연결</title>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" rel="stylesheet">
+<style>
+:root{
+  --bg:#15111F; --s0:#1D1830; --s1:#251F3C; --s2:#2F2749; --s3:#3A3159;
+  --line:#2B2444; --line2:#3B3260;
+  --tx:#F4F1FB; --tx2:#C3BBD8; --tx3:#9A91B8;
+  --tl:#7FE7D0; --cy:#9BD9F7; --lav:#B9A9FA; --pk:#FFA9C9; --am:#FFD68B; --gr:#8FE3AE; --rd:#FF9B9B;
+  /* 기존 이름 유지 → 신규 팔레트로 매핑 */
+  --amber:var(--lav); --gold:var(--am); --pink:var(--pk);
+  --blue:var(--cy); --green:var(--gr); --red:var(--rd);
+  --r:16px;
+  --mono:"JetBrains Mono",monospace; --sans:"Pretendard",system-ui,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:
+  radial-gradient(circle at 50% 30%,rgba(185,169,250,.10),transparent 52%),
+  radial-gradient(circle at 12% 90%,rgba(127,231,208,.05),transparent 44%),var(--bg);
+  color:var(--tx);font-family:var(--sans);font-size:16px;line-height:1.55;
+  -webkit-font-smoothing:antialiased;overflow:hidden;letter-spacing:-.005em}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.28;z-index:0;
+  background-image:radial-gradient(rgba(255,255,255,.05) 1px,transparent 1px);background-size:24px 24px}
+.app,.gate{position:relative;z-index:1}
+button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;
+  transition:transform .18s cubic-bezier(.34,1.7,.5,1),background .16s,color .16s,border-color .16s}
+button:active{transform:scale(.96)}
+:focus-visible{outline:2px solid var(--amber);outline-offset:2px;border-radius:6px}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.sp{flex:1}
+
+.app{display:grid;grid-template-rows:52px minmax(0,1fr) 108px;height:100vh;gap:8px;padding:8px;
+  transition:opacity .4s}
+
+/* ── 상단 ── */
+.bar{display:flex;align-items:center;gap:12px;padding:0 16px;background:linear-gradient(180deg,var(--s0),#1A1529);
+  border:1.5px solid var(--line);border-radius:var(--r);box-shadow:0 3px 0 rgba(0,0,0,.22)}
+.lg{font-family:var(--mono);font-size:16px;letter-spacing:.22em;color:var(--tx)}
+.sub{font-size:12.5px;color:var(--tx3)}
+.link{display:inline-flex;align-items:center;gap:7px;font-size:13px;padding:5px 12px;border-radius:99px;
+  background:var(--s1);color:var(--tx3)}
+.link i{width:7px;height:7px;border-radius:50%;background:var(--tx3);flex:none}
+.link.wait i{background:var(--amber);animation:pp 1s infinite}
+.link.ok{color:var(--green)}
+.link.ok i{background:var(--green)}
+.link.err{color:var(--red)}
+.link.err i{background:var(--red)}
+@keyframes pp{50%{opacity:.25}}
+.mbtn{display:inline-flex;align-items:center;gap:7px;padding:7px 15px;border-radius:99px;
+  background:var(--s1);font-size:14px;color:var(--tx2)}
+.mbtn:hover{background:var(--s2)}
+.mbtn.x:hover{background:rgba(255,155,155,.14);color:var(--red)}
+
+.main{display:grid;grid-template-columns:340px minmax(0,1fr) 340px;gap:8px;min-height:0}
+.pnl{background:linear-gradient(180deg,var(--s0),#1A1529);border:1.5px solid var(--line);border-radius:var(--r);box-shadow:0 3px 0 rgba(0,0,0,.22);
+  display:flex;flex-direction:column;min-height:0;overflow:hidden;position:relative}
+.ph{display:flex;align-items:center;gap:9px;padding:11px 14px;font-size:14px;color:var(--tx2);flex:none}
+.ph::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--line2);flex:none;
+  transition:background .5s,box-shadow .5s}
+.pnl.live .ph::before{background:var(--acc,var(--amber));
+  box-shadow:0 0 0 4px color-mix(in srgb,var(--acc,var(--amber)) 18%,transparent)}
+.ph em{font-style:normal;margin-left:auto;font-family:var(--mono);font-size:11.5px;color:var(--tx3);
+  background:var(--s1);padding:3px 10px;border-radius:99px;transition:color .4s}
+.pnl.live .ph em{color:var(--tx2)}
+.bd{padding:10px 14px 14px;overflow-y:auto;flex:1;min-height:0;scrollbar-width:thin}
+
+/* ── 스켈레톤 ── */
+.sk{border-radius:8px;background:linear-gradient(90deg,var(--s1) 25%,var(--s2) 50%,var(--s1) 75%);
+  background-size:280% 100%;animation:shim 1.5s linear infinite}
+@keyframes shim{to{background-position:-280% 0}}
+.skrow{display:flex;align-items:center;gap:11px;padding:9px 0}
+.skc{width:38px;height:38px;border-radius:11px;flex:none}
+.skl{flex:1;display:flex;flex-direction:column;gap:6px}
+.skl i{display:block;height:11px;border-radius:99px}
+.skl i:first-child{width:56%}
+.skl i:last-child{width:34%;height:9px}
+.skg{width:76px;height:76px;border-radius:50%;flex:none}
+.skline{height:12px;border-radius:99px;margin:9px 0}
+
+.real{opacity:0;transform:translateY(6px);transition:opacity .5s ease,transform .5s cubic-bezier(.22,.95,.3,1)}
+.pnl.live .real{opacity:1;transform:none}
+.pnl.live .sk,.pnl.live .skwrap{display:none}
+.pnl:not(.live) .real{display:none}
+
+/* 지표 */
+.mrow{display:flex;align-items:center;gap:14px;padding:10px 4px}
+.gauge{width:76px;height:76px;flex:none;position:relative}
+.gauge svg{width:100%;height:100%;transform:rotate(-90deg)}
+.gauge .tr{fill:none;stroke:var(--s2);stroke-width:7}
+.gauge .vl{fill:none;stroke-width:7;stroke-linecap:round;transition:stroke-dashoffset 1.1s cubic-bezier(.22,.95,.3,1)}
+.gauge b{position:absolute;inset:0;display:grid;place-items:center;font-family:var(--mono);font-size:17px}
+.minfo{flex:1;min-width:0}
+.minfo .k{font-size:14px;color:var(--tx2)}
+.minfo .s{font-family:var(--mono);font-size:12px;color:var(--tx3);margin-top:2px}
+.mtag{font-size:11.5px;padding:2px 9px;border-radius:99px;flex:none}
+.mtag.ok{background:rgba(143,227,174,.13);color:var(--green)}
+.mtag.w{background:rgba(255,214,139,.13);color:var(--gold)}
+.mtag.e{background:rgba(255,155,155,.13);color:var(--red)}
+
+/* 기기 */
+.dev{display:flex;align-items:center;gap:12px;width:100%;text-align:left;padding:10px 11px;border-radius:9px}
+.dev .ic{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none;
+  background:var(--tint,var(--s2));color:var(--tone,var(--amber))}
+.dev .nm{font-size:15px}
+.dev .st2{font-size:12px;color:var(--tx3);margin-top:1px}
+.dev.off{opacity:.6}
+.dev.off .st2{color:var(--red)}
+
+/* 로그 */
+.lg2{display:grid;grid-template-columns:72px 58px 1fr;gap:9px;padding:4px 6px;border-radius:7px;
+  font-family:var(--mono);font-size:12.5px;align-items:baseline}
+.lg2 .t{color:var(--tx3);font-size:11.5px}
+.lg2 .v{font-size:10.5px;padding:1px 8px;border-radius:99px;text-align:center;background:var(--s2);color:var(--tx3)}
+.lg2.ok .v{background:rgba(143,227,174,.13);color:var(--green)}
+.lg2.i .v{background:rgba(155,217,247,.13);color:var(--blue)}
+.lg2.w .v{background:rgba(255,214,139,.13);color:var(--gold)}
+.lg2 .m{font-family:var(--sans);font-size:13.5px;color:var(--tx2)}
+
+/* ── 하단 캐릭터 바 ── */
+.dockbar{background:linear-gradient(180deg,var(--s0),#1A1529);border:1.5px solid var(--line);border-radius:var(--r);box-shadow:0 3px 0 rgba(0,0,0,.22);
+  display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:18px;padding:0 18px}
+.face{width:64px;height:64px;border-radius:18px;flex:none;position:relative;overflow:hidden;
+  background:radial-gradient(circle at 50% 32%,#1E1A24,#101219);border:1px solid var(--line2);
+  display:grid;place-items:center}
+.face svg{transition:opacity .8s ease,filter .8s ease}
+.face.wait svg{opacity:.24;filter:grayscale(1)}
+.face::after{content:"";position:absolute;inset:-1px;border-radius:18px;
+  box-shadow:inset 0 0 0 1.5px rgba(185,169,250,.4);opacity:0;transition:opacity .6s}
+.face.live::after{opacity:1;animation:brr 2.6s ease-in-out infinite}
+@keyframes brr{0%,100%{opacity:.3}50%{opacity:.9}}
+.who .nm2{font-size:17px}
+.who .rl{font-size:12.5px;color:var(--tx3)}
+.speech .lab{font-size:12px;color:var(--tx3);margin-bottom:2px}
+.speech p{font-size:18px;color:var(--tx2)}
+.stats{display:flex;gap:22px;flex:none}
+.stats div{text-align:right}
+.stats .k3{font-size:11.5px;color:var(--tx3)}
+.stats .v3{font-family:var(--mono);font-size:17px;color:var(--tx)}
+.stats .v3.dim{color:var(--tx3)}
+
+/* ── 연결 대기 오버레이 ── */
+.gate{position:fixed;inset:0;z-index:60;display:grid;place-items:center;
+  background:rgba(21,17,31,.92);backdrop-filter:blur(7px);
+  opacity:0;pointer-events:none;transition:opacity .4s}
+body[data-gate="1"] .gate{opacity:1;pointer-events:auto}
+body[data-gate="1"] .app{filter:blur(1.5px)}
+.gbox{width:min(520px,86vw);text-align:center}
+.gorb{width:120px;height:120px;margin:0 auto 18px;position:relative}
+.gorb svg{position:absolute;inset:0;width:100%;height:100%}
+.gr1{animation:spin 12s linear infinite;transform-origin:60px 60px}
+.gr2{animation:spin 7s linear reverse infinite;transform-origin:60px 60px}
+@keyframes spin{to{transform:rotate(360deg)}}
+.gpulse{animation:gp 2s ease-in-out infinite}
+@keyframes gp{50%{opacity:.35}}
+.gt{font-size:23px;letter-spacing:.06em}
+.gs{font-size:15px;color:var(--tx2);margin-top:6px;min-height:24px}
+.gs b{color:var(--amber);font-weight:400}
+.gsteps{display:flex;flex-direction:column;gap:5px;margin:20px auto 0;max-width:360px;text-align:left}
+.gst{display:flex;align-items:center;gap:11px;padding:10px 14px;border-radius:13px;
+  background:var(--s0);border:1.5px solid var(--line);font-size:14.5px;color:var(--tx3)}
+.gst .mk{width:22px;height:22px;border-radius:50%;flex:none;display:grid;place-items:center;
+  border:1.5px solid var(--line2);color:var(--tx3)}
+.gst .ms{margin-left:auto;font-family:var(--mono);font-size:12.5px;color:var(--tx3)}
+.gst.run{border-color:var(--amber);color:var(--tx2)}
+.gst.run .mk{border-color:var(--amber);color:var(--amber)}
+.gst.run .mk svg{animation:spin 1.1s linear infinite}
+.gst.ok{color:var(--tx2)}
+.gst.ok .mk{border-color:var(--green);color:var(--green)}
+.gst.err{border-color:rgba(255,155,155,.45);color:var(--tx2)}
+.gst.err .mk{border-color:var(--red);color:var(--red)}
+.gacts{display:flex;gap:8px;justify-content:center;margin-top:20px;flex-wrap:wrap;
+  opacity:0;pointer-events:none;transition:opacity .3s}
+.gacts.on{opacity:1;pointer-events:auto}
+.gacts button{padding:11px 22px;border-radius:99px;background:var(--s1);color:var(--tx2);font-size:15px}
+.gacts button:hover{transform:translateY(-2px)}
+.gacts button:hover{background:var(--s2);color:var(--tx)}
+.gacts .go{background:linear-gradient(140deg,var(--lav),var(--pk));color:#1A1027;box-shadow:0 4px 0 rgba(185,169,250,.24)}
+.ghint{margin-top:14px;font-size:13px;color:var(--tx3)}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body data-gate="1">
+
+<div class="app">
+<header class="bar">
+  <span class="lg">J.A.R.V.I.S</span>
+  <span class="sub">세컨드 스크린</span>
+  <span class="link wait" id="linkChip"><i></i><span id="linkTx">메인 창 연결 중</span></span>
+  <div class="sp"></div>
+  <button class="mbtn">피벗</button>
+  <button class="mbtn">설정</button>
+  <button class="mbtn x">종료</button>
+</header>
+
+<div class="main">
+  <!-- 기기 -->
+  <section class="pnl" id="pDev" style="--acc:var(--lav)">
+    <div class="ph">연결 기기<em id="devCnt">대기</em></div>
+    <div class="bd">
+      <div class="skwrap">
+        <div class="skrow"><span class="sk skc"></span><span class="skl"><i class="sk"></i><i class="sk"></i></span></div>
+        <div class="skrow"><span class="sk skc"></span><span class="skl"><i class="sk"></i><i class="sk"></i></span></div>
+        <div class="skrow"><span class="sk skc"></span><span class="skl"><i class="sk"></i><i class="sk"></i></span></div>
+        <div class="skrow"><span class="sk skc"></span><span class="skl"><i class="sk"></i><i class="sk"></i></span></div>
+      </div>
+      <div class="real">
+        <button class="dev" style="--tint:rgba(155,217,247,.13);--tone:var(--blue)">
+          <span class="ic"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M12 2a10 10 0 0 1 7 3M22 12a10 10 0 0 1-3 7M12 22a10 10 0 0 1-7-3M2 12a10 10 0 0 1 3-7"/></svg></span>
+          <span><span class="nm">거실 조명</span><span class="st2">밝기 72% · 주광색</span></span></button>
+        <button class="dev" style="--tint:rgba(185,169,250,.13);--tone:var(--amber)">
+          <span class="ic"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v18M3 12h18" transform="rotate(45 12 12)"/><circle cx="12" cy="12" r="2.6"/></svg></span>
+          <span><span class="nm">서큘레이터</span><span class="st2">2단 · 회전 켜짐</span></span></button>
+        <button class="dev off" style="--tint:rgba(255,169,201,.13);--tone:var(--pink)">
+          <span class="ic"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="6" width="18" height="13" rx="2"/><circle cx="12" cy="12.5" r="3.2"/></svg></span>
+          <span><span class="nm">현관 카메라</span><span class="st2">응답 없음 · 12분 전</span></span></button>
+        <button class="dev off" style="--tint:rgba(185,169,250,.13);--tone:var(--lav)">
+          <span class="ic"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 12h4l3-7 3 14 3-7h3"/></svg></span>
+          <span><span class="nm">온습도 센서</span><span class="st2">배터리 부족</span></span></button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 로그 -->
+  <section class="pnl" id="pLog" style="--acc:var(--blue)">
+    <div class="ph">시스템 로그<em id="logCnt">대기</em></div>
+    <div class="bd">
+      <div class="skwrap">
+        <div class="sk skline" style="width:88%"></div><div class="sk skline" style="width:72%"></div>
+        <div class="sk skline" style="width:94%"></div><div class="sk skline" style="width:64%"></div>
+        <div class="sk skline" style="width:80%"></div><div class="sk skline" style="width:56%"></div>
+      </div>
+      <div class="real" id="logReal"></div>
+    </div>
+  </section>
+
+  <!-- 지표 -->
+  <section class="pnl" id="pMet" style="--acc:var(--amber)">
+    <div class="ph">시스템 지표<em id="metCnt">대기</em></div>
+    <div class="bd">
+      <div class="skwrap">
+        <div class="skrow"><span class="sk skg"></span><span class="skl"><i class="sk"></i><i class="sk"></i></span></div>
+        <div class="skrow"><span class="sk skg"></span><span class="skl"><i class="sk"></i><i class="sk"></i></span></div>
+        <div class="skrow"><span class="sk skg"></span><span class="skl"><i class="sk"></i><i class="sk"></i></span></div>
+      </div>
+      <div class="real">
+        <div class="mrow">
+          <span class="gauge"><svg viewBox="0 0 76 76"><circle class="tr" cx="38" cy="38" r="31"/><circle class="vl" id="g0" cx="38" cy="38" r="31" stroke="var(--green)"/></svg><b class="mono" id="t0">0%</b></span>
+          <span class="minfo"><span class="k">CPU</span><span class="s">8코어 · 3.8 GHz · 54℃</span></span>
+          <span class="mtag ok">정상</span></div>
+        <div class="mrow">
+          <span class="gauge"><svg viewBox="0 0 76 76"><circle class="tr" cx="38" cy="38" r="31"/><circle class="vl" id="g1" cx="38" cy="38" r="31" stroke="var(--red)"/></svg><b class="mono" id="t1">0%</b></span>
+          <span class="minfo"><span class="k">메모리</span><span class="s">29.1 / 31.9 GiB</span></span>
+          <span class="mtag e">위험</span></div>
+        <div class="mrow">
+          <span class="gauge"><svg viewBox="0 0 76 76"><circle class="tr" cx="38" cy="38" r="31"/><circle class="vl" id="g2" cx="38" cy="38" r="31" stroke="var(--amber)"/></svg><b class="mono" id="t2">0%</b></span>
+          <span class="minfo"><span class="k">디스크</span><span class="s">880 / 1024 GiB · C:</span></span>
+          <span class="mtag w">주의</span></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- 캐릭터 바 -->
+<div class="dockbar">
+  <div style="display:flex;align-items:center;gap:12px">
+    <div class="face wait" id="face">
+      <svg width="46" height="46" viewBox="0 0 46 46">
+        <ellipse cx="23" cy="20" rx="13" ry="14" fill="#241E38" stroke="#3A3158" stroke-width="1"/>
+        <path d="M10 17 Q23 1 36 17 Q29 9 23 10 Q17 9 10 17Z" fill="#332B54" stroke="#3A3158" stroke-width=".9"/>
+        <ellipse cx="18" cy="21" rx="3" ry="3.5" fill="#0B0716"/><circle cx="18" cy="21.4" r="1.8" fill="#7FE7D0"/>
+        <ellipse cx="28" cy="21" rx="3" ry="3.5" fill="#0B0716"/><circle cx="28" cy="21.4" r="1.8" fill="#7FE7D0"/>
+        <path d="M20 27 Q23 28.6 26 27" fill="none" stroke="#0B0716" stroke-width="1.3" stroke-linecap="round"/>
+        <path d="M12 36 Q23 31 34 36 L36 46 L10 46Z" fill="#241E38" stroke="#3A3158" stroke-width="1"/>
+      </svg>
+    </div>
+    <div><div class="nm2">JARVIS</div><div class="rl" id="vrmSt">VRM 로드 대기</div></div>
+  </div>
+  <div class="speech">
+    <div class="lab">상태 · <span id="stt">연결 대기</span></div>
+    <p id="line">메인 창과 연결되면 시작합니다.</p>
+  </div>
+  <div class="stats">
+    <div><div class="k3">응답 지연</div><div class="v3 dim" id="dly">—</div></div>
+    <div><div class="k3">활성 세션</div><div class="v3 dim" id="ses">—</div></div>
+    <div><div class="k3">가동</div><div class="v3 dim" id="upt">—</div></div>
+  </div>
+</div>
+</div>
+
+<!-- ── 연결 대기 게이트 ── -->
+<div class="gate" role="status" aria-live="polite">
+  <div class="gbox">
+    <div class="gorb">
+      <svg viewBox="0 0 120 120" aria-hidden="true">
+        <circle class="gr1" cx="60" cy="60" r="54" fill="none" stroke="rgba(185,169,250,.28)" stroke-width="1" stroke-dasharray="4 10"/>
+        <circle class="gr2" cx="60" cy="60" r="44" fill="none" stroke="rgba(185,169,250,.22)" stroke-width="1" stroke-dasharray="24 60"/>
+        <circle class="gpulse" cx="60" cy="60" r="18" fill="none" stroke="var(--amber)" stroke-width="1.6"/>
+        <circle class="gpulse" cx="60" cy="60" r="7" fill="var(--amber)" opacity=".8"/>
+      </svg>
+    </div>
+    <div class="gt" id="gt">메인 창을 기다리는 중</div>
+    <div class="gs" id="gs">MIVIS 메인 프로세스에 연결하고 있습니다.</div>
+
+    <div class="gsteps" id="gsteps"></div>
+
+    <div class="gacts" id="gacts">
+      <button class="go" id="btnLaunch">메인 창 실행</button>
+      <button id="btnStandalone">단독 모드로 계속</button>
+      <button id="btnRetryC">다시 연결</button>
+    </div>
+    <div class="ghint" id="ghint"></div>
+  </div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id),B=document.body;
+const MK={
+ wait:'<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="4"/></svg>',
+ run:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><path d="M21 12a9 9 0 1 1-3-6.7"/></svg>',
+ ok:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+ err:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><path d="M12 7v6M12 17h.01"/></svg>'};
+
+/* 세컨드는 "초기화"가 아니라 "연결" 절차만 밟음 */
+const GS=[
+ {k:'ipc',  n:'메인 프로세스 탐색', ms:700,  ok:'34ms'},
+ {k:'hand', n:'핸드셰이크',         ms:500,  ok:'12ms'},
+ {k:'sub',  n:'데이터 구독',         ms:600,  ok:'4채널'},
+ {k:'vrm',  n:'VRM 렌더러',         ms:900,  ok:'18 mesh'},
+];
+let gi=0,failMode=false;
+function gRender(){
+ $('gsteps').innerHTML=GS.map(s=>{
+  const st=s.state||'wait';
+  return `<div class="gst ${st}"><span class="mk">${MK[st==='ok'?'ok':st==='err'?'err':st==='run'?'run':'wait']}</span>
+   <span>${s.n}</span><span class="ms">${st==='ok'?s.ok:st==='err'?'실패':''}</span></div>`}).join('')}
+
+/* 패널 점등 순서 = 데이터 도착 순서 */
+const PANELS=[
+ {el:'pDev', cnt:'devCnt', txt:'4대 중 2대', at:0},
+ {el:'pLog', cnt:'logCnt', txt:'128건',      at:1},
+ {el:'pMet', cnt:'metCnt', txt:'1초 간격',   at:2},
+];
+const LOGS=[
+ ['15:12:44','INFO','i','메인 창과 세션 동기화 · 3건'],
+ ['15:12:47','WARN','w','메모리 사용률 90% 초과'],
+ ['15:12:49','INFO','i','거실 조명 밝기 72%로 변경'],
+ ['15:12:52','INFO','ok','서큘레이터 2단 · 회전 ON'],
+ ['15:12:55','WARN','w','온습도 센서 배터리 15% 미만'],
+ ['15:12:56','INFO','ok','TTS 엔진 준비 완료'],
+];
+function fillLog(){
+ $('logReal').innerHTML=LOGS.map(l=>
+  `<div class="lg2 ${l[2]}"><span class="t">${l[0]}</span><span class="v">${l[1]}</span><span class="m">${l[3]}</span></div>`).join('')}
+const C=2*Math.PI*31;
+function gauge(id,tid,v){const e=$(id);e.setAttribute('stroke-dasharray',C);
+ e.setAttribute('stroke-dashoffset',C);
+ requestAnimationFrame(()=>{e.setAttribute('stroke-dashoffset',C*(1-v/100));
+  let cur=0;const iv=setInterval(()=>{cur=Math.min(v,cur+Math.max(1,v/28));
+   $(tid).textContent=Math.round(cur)+'%';if(cur>=v)clearInterval(iv)},38)})}
+
+function lightPanel(i){
+ const p=PANELS[i];if(!p)return;
+ const el=$(p.el);el.classList.add('live');
+ $(p.cnt).textContent=p.txt;
+ if(p.el==='pLog')fillLog();
+ if(p.el==='pMet'){gauge('g0','t0',40);gauge('g1','t1',91);gauge('g2','t2',86)}}
+
+function gNext(){
+ if(gi>=GS.length)return gDone();
+ const s=GS[gi];s.state='run';gRender();
+ $('gs').innerHTML=`<b>${s.n}</b> 진행 중…`;
+ setTimeout(()=>{
+  if(failMode&&s.k==='ipc'){s.state='err';gRender();gFail();return}
+  s.state='ok';gRender();
+  // 데이터 구독이 끝나면 패널이 순차 점등
+  if(s.k==='sub')PANELS.forEach((p,i)=>setTimeout(()=>lightPanel(i),i*280));
+  if(s.k==='vrm'){$('face').classList.remove('wait');$('face').classList.add('live');
+   $('vrmSt').textContent='VRM 모드 · 세컨드 스크린'}
+  gi++;gNext()},s.ms)}
+
+function gDone(){
+ $('gt').textContent='연결 완료';
+ $('gs').innerHTML='<b>메인 창과 동기화되었습니다.</b>';
+ $('linkChip').className='link ok';$('linkTx').textContent='메인 창 연결됨';
+ $('stt').textContent='대기 중';
+ $('line').textContent='부르면 대답함. 메모리가 91%까지 올라왔는데, 정리할까?';
+ $('dly').textContent='142 ms';$('ses').textContent='3';$('upt').textContent='64일';
+ document.querySelectorAll('.v3').forEach(e=>e.classList.remove('dim'));
+ setTimeout(()=>{B.dataset.gate='0'},700)}
+
+function gFail(){
+ $('gt').textContent='메인 창을 찾을 수 없습니다';
+ $('gs').innerHTML='<b style="color:var(--red)">MIVIS가 실행되지 않았습니다.</b>';
+ $('ghint').textContent='단독 모드에서는 기기 제어와 로그만 사용할 수 있습니다.';
+ $('gacts').classList.add('on');
+ $('linkChip').className='link err';$('linkTx').textContent='연결 실패';}
+
+$('btnLaunch').onclick=()=>{failMode=false;GS.forEach(s=>delete s.state);gi=0;
+ $('gt').textContent='메인 창을 실행하는 중';$('gacts').classList.remove('on');
+ $('linkChip').className='link wait';$('linkTx').textContent='메인 창 연결 중';
+ $('ghint').textContent='';gRender();setTimeout(gNext,600)};
+$('btnRetryC').onclick=$('btnLaunch').onclick;
+$('btnStandalone').onclick=()=>{
+ GS.forEach(s=>{if(!s.state)s.state='ok'});gRender();
+ PANELS.forEach((p,i)=>setTimeout(()=>lightPanel(i),i*280));
+ $('linkChip').className='link';$('linkTx').textContent='단독 모드';
+ $('stt').textContent='단독 모드';$('line').textContent='메인 창 없이 기기 제어만 가능합니다.';
+ setTimeout(()=>{B.dataset.gate='0'},600)};
+
+/* 데모: 3번에 1번은 메인 미기동 시나리오 */
+failMode=Math.random()<0.34;
+gRender();setTimeout(gNext,500);
+</script>
+</body>
+</html>

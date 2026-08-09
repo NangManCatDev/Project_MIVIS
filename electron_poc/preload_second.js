@@ -22,6 +22,10 @@ contextBridge.exposeInMainWorld('mivisSecond', {
     onStats: sub('second:stats'),
     onChar: sub('second:char'),
     onDeviceUpdate: sub('second:device'),
+    // 메인 인트로가 끝났다 — 두 화면의 인트로를 같이 끝내기 위해 세컨드가 이걸 기다린다.
+    onMainReady: sub('second:main-ready'),
+    // 메인 창이 살아 있는가(Python 을 거치지 않는 순수 Electron 질의).
+    mainAlive: function () { return ipcRenderer.invoke('second:main-alive'); },
 
     // ── 기기 어댑터 seam (§3.1~3.3) — 백엔드에 어댑터가 없으면 {ok:false} ──
     deviceList: function () {

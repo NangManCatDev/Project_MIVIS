@@ -173,10 +173,20 @@
         });
     }
 
+    /** 로딩 화면(boot_screen.js)에 이 단계 상태를 알린다. 없으면 조용히 넘어간다. */
+    function boot2screen(st, detail) {
+        try {
+            if (window.bootStep) window.bootStep({ key: 'l2d', state: st, detail: detail });
+        } catch (e) { /* noop */ }
+    }
+
     function giveUp(why) {
         state.reason = why;
         log(why + ' → 캐릭터 이미지로 표시합니다(정상 동작)');
         document.body.setAttribute('data-live2d', 'off');
+        // 실패가 아니라 '꺼짐'이다 — Core/모델이 없는 건 정상 구성이고, 캐릭터 이미지가
+        // 그대로 남는다. 로딩 화면에서 로즈(실패)로 보이면 안 된다(설계서 §3.3).
+        boot2screen('off', '캐릭터 이미지 사용');
     }
 
     /** 무대에 "왜 Live2D 가 안 켜졌는지"를 보여준다.
@@ -209,6 +219,8 @@
 
     // ── 부팅 ────────────────────────────────────────────────────────────────
     function start() {
+        // 진입 게이트 밖 단계다 — 로딩 화면은 이걸 기다리지 않는다(설계서 §3.2).
+        boot2screen('run');
         if (!window.Live2DCubismCore) {
             giveUp('Cubism Core 없음 — main/static/vendor/live2d/live2dcubismcore.min.js 를 넣으면 활성화됩니다');
             hintIfModelReady();           // 모델까지 넣어 둔 사용자에게만 사유를 보여준다
@@ -228,7 +240,7 @@
 
     function boot() {
         var stage = activeStage();
-        if (!stage) { state.reason = '무대 요소 없음'; return; }
+        if (!stage) { state.reason = '무대 요소 없음'; boot2screen('off', '무대 요소 없음'); return; }
 
         // 래퍼가 위치를 잡고(=#vn-char 와 같은 자리), 캔버스는 그 안을 채운다.
         // PIXI 는 autoDensity 로 canvas 의 style.width/height 를 직접 쓰기 때문에
@@ -270,6 +282,7 @@
             log(state.reason);
             box.remove();
             document.body.setAttribute('data-live2d', 'off');
+            boot2screen('err', 'PIXI 초기화 실패');
             return;
         }
 
@@ -285,6 +298,9 @@
             document.body.setAttribute('data-live2d', 'on');
             state.ready = true;
             log('모델 로드 완료: ' + name);
+            var drawables = 0;
+            try { drawables = model.internalModel.coreModel.getDrawableCount() || 0; } catch (e3) { /* 버전차 */ }
+            boot2screen('ok', name + (drawables ? ' · ' + drawables + ' drawables' : ''));
 
             // FR-STG-02 마우스 시선 추적 — 무대 위에서만
             document.addEventListener('mousemove', onMouseMove, { passive: true });
@@ -297,6 +313,7 @@
             log(state.reason);
             try { box.remove(); } catch (e2) {}
             document.body.setAttribute('data-live2d', 'off');
+            boot2screen('err', '모델 로드 실패');
         });
     }
 

@@ -318,6 +318,10 @@ class MivisWsGUI:
             payload["ms"] = int(ms)
         self._send("bootStep", payload)
 
+    def boot_log(self, level: str, tag: str, msg: str):
+        """부팅 로그 한 줄 → 부팅 화면 우측 콘솔(FR-LOG). level: DEBUG/INFO/OK/WARN/ERROR."""
+        self._send("bootLog", {"level": level, "tag": tag, "msg": msg})
+
     def boot_done(self, elapsed_ms: Optional[int] = None):
         self._send("bootDone", {"elapsedMs": int(elapsed_ms) if elapsed_ms is not None else None})
 

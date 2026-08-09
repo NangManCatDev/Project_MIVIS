@@ -15,9 +15,10 @@
 <!-- data-* 셸 상태 — second.js 가 관리하고 CSS 가 읽는다.
      state : idle|listening|thinking|speaking   (IPC-02, FR-CHR-02)
      pivot : 0|1  세로 회전 배치                 (FR-TOP-01)
-     link  : on|off  메인 창 연동                (FR-TOP-06)
-     view  : log|dev  중앙 패널                  (FR-DTL-05) -->
-<body data-state="idle" data-pivot="0" data-link="off" data-view="log">
+     link  : on|off|err|solo  메인 창 연동       (FR-TOP-06 / 부팅설계서 FR-SEC-06)
+     view  : log|dev  중앙 패널                  (FR-DTL-05)
+     gate  : 1|0  연결 대기 오버레이             (부팅설계서 §8) -->
+<body data-state="idle" data-pivot="0" data-link="wait" data-view="log" data-gate="1">
 
 <div class="app">
 
@@ -45,11 +46,6 @@
         <button class="mbtn" id="btn-pivot" type="button" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
             피벗
-        </button>
-        <!-- FR-TOP-02 VRM -->
-        <button class="mbtn" id="btn-vrm" type="button" aria-pressed="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>
-            VRM
         </button>
         <!-- FR-TOP-03 설정 -->
         <button class="mbtn" id="btn-settings" type="button">
@@ -193,16 +189,18 @@
     <!-- ═══════════════ 캐릭터 상태바 (§3.6 FR-CHR) ═══════════════ -->
     <div class="dockbar">
         <div class="who">
-            <!-- FR-CHR-01 VRM 슬롯 -->
+            <!-- FR-CHR-01 캐릭터 슬롯 -->
             <!-- 썸네일은 활성 캐릭터의 감정별 초상(characters/<이름>/<감정>.png).
-                 이미지가 없거나 VRM 모드를 끄면 아래 라벨로 폴백한다. -->
-            <div class="face" id="vrm-slot">
-                <img id="vrm-img" alt="" hidden>
-                <span class="ph mono" id="vrm-ph">VRM<br>SLOT</span>
+                 이미지가 없으면 아래 라벨로 폴백한다.
+                 ⚠ 예전 이름은 'VRM 슬롯' 이었지만 3D VRM 렌더러는 없다 — 초상 이미지다.
+                    이름이 내용과 달라 상단바에 쓸모없는 'VRM' 토글까지 딸려 있었다. -->
+            <div class="face" id="char-slot">
+                <img id="char-img" alt="" hidden>
+                <span class="ph mono" id="char-ph">CHARACTER</span>
             </div>
             <div>
                 <div class="nm2" id="char-name">MIVIS</div>
-                <div class="rl" id="char-role">VRM 모드 · 세컨드 스크린</div>
+                <div class="rl" id="char-role">세컨드 스크린</div>
             </div>
         </div>
 
@@ -222,9 +220,37 @@
     </div>
 </div>
 
+<!-- ═══════════════ 연결 대기 게이트 (MIVIS_부팅화면_요구사항설계서_v2.md §8) ═══════════════
+     세컨드는 **초기화하지 않는다. 연결만 한다.** 그래서 메인처럼 3초짜리 연출을 넣지 않는다 —
+     정상 경로에서는 이 오버레이가 1초 안에 사라지고, 메인 창이 없을 때만 남아서 분기를 준다. -->
+<div class="sgate" id="sgate" role="status" aria-live="polite">
+    <div class="sgbox">
+        <div class="sgorb" aria-hidden="true">
+            <svg viewBox="0 0 120 120">
+                <circle class="sgr1" cx="60" cy="60" r="54" fill="none" stroke="rgba(var(--lav-rgb),.28)" stroke-width="1" stroke-dasharray="4 10"/>
+                <circle class="sgr2" cx="60" cy="60" r="44" fill="none" stroke="rgba(var(--lav-rgb),.22)" stroke-width="1" stroke-dasharray="24 60"/>
+                <circle class="sgp" cx="60" cy="60" r="18" fill="none" stroke="var(--butter)" stroke-width="1.6"/>
+                <circle class="sgp" cx="60" cy="60" r="7" fill="var(--butter)" opacity=".8"/>
+            </svg>
+        </div>
+        <div class="sgt" id="sg-title">메인 창을 기다리는 중</div>
+        <div class="sgs" id="sg-sub">MIVIS 메인 프로세스에 연결하고 있습니다.</div>
+
+        <div class="sgsteps" id="sg-steps"></div>
+
+        <div class="sgacts" id="sg-acts" hidden>
+            <button type="button" class="go" id="sg-launch">메인 창 실행</button>
+            <button type="button" id="sg-solo">단독 모드로 계속</button>
+            <button type="button" id="sg-retry">다시 연결</button>
+        </div>
+        <div class="sghint" id="sg-hint"></div>
+    </div>
+</div>
+
 <script src="second_log.js"></script>
 <script src="second_metrics.js"></script>
 <script src="second_devices.js"></script>
+<script src="second_boot.js"></script>
 <script src="second.js"></script>
 </body>
 </html>

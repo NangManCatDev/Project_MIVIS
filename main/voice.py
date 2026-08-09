@@ -274,6 +274,9 @@ class VoiceSynthesis:
         # 무음 알림(고품질 음성을 못 쓸 때). 세션당 한 번만 띄운다.
         self._silent_cb = None
         self._silent_notified = False
+        # 엔진 서버가 실제로 응답했는가. None = 아직 모름 / 서버 모드가 아님.
+        # 부팅 화면의 '음성 엔진' 단계가 이 값을 완료/실패 판정에 쓴다.
+        self.api_ready = None
 
     def initialize(self) -> bool:
         """음성 합성 초기화.
@@ -289,7 +292,11 @@ class VoiceSynthesis:
                 result = self._silent("TTS 서버 주소(tts.api_url)가 설정되지 않았습니다")
             else:
                 logger.info("TTS를 엔진 서버에 위임합니다: %s", self._api_url)
-                self._wait_api_server()
+                # ⚠ 반환값을 버리지 말 것. 서버가 끝내 응답하지 않아도 여기는 True 를
+                #   유지한다(늦게 뜬 서버로도 다음 발화부터 정상 동작해야 하므로).
+                #   하지만 **응답을 받았는지 아닌지는 별개의 사실**이고, 부팅 화면이
+                #   그걸 알아야 한다 — 안 그러면 서버가 없는데 '음성 엔진 완료'로 보고된다.
+                self.api_ready = self._wait_api_server()
                 result = True
             self._ready_result = result
             return result

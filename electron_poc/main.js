@@ -192,10 +192,10 @@ let secondWin = null;
 
 // ── 세컨드 창 상태 영속 (IPC-05) ────────────────────────────────────────────
 // electron-store 를 새로 넣지 않고 userData 아래 JSON 한 장으로 처리한다
-// (의존성 추가 없이 같은 목적 달성 — 창 bounds·피벗·VRM 토글).
+// (의존성 추가 없이 같은 목적 달성 — 창 bounds·피벗).
 // display 기본값은 **null** 이어야 한다. 숫자로 두면 아래 '저장값 우선' 판정이 늘 참이 되어
 // second-window.json 이 설정값을 영구히 이긴다(실측: 그 파일의 display:1 이 계속 이겼다).
-const SECOND_STATE_DEFAULT = { pivot: false, vrm: true, bounds: null, display: null };
+const SECOND_STATE_DEFAULT = { pivot: false, bounds: null, display: null };
 let secondState = Object.assign({}, SECOND_STATE_DEFAULT);
 function secondStatePath() {
   try { return path.join(app.getPath('userData'), 'second-window.json'); } catch (e) { return null; }
@@ -306,15 +306,22 @@ function createWindow() {
   // 그 구간의 결과는 여기서 **직접 관측**하면 똑같다 — 새 채널(boot.json 등)을 만들지 않는다.
   // BDI_edu(:8000)는 일부러 보지 않는다: 외부 프로젝트이고 배포판에서 격리된다(§3.2.2).
   win.webContents.once('did-finish-load', () => {
-    let detail;
+    const send = (ch, p) => { try { win.webContents.send(ch, p); } catch (e) { /* noop */ } };
+    send('boot:log', { level: 'DEBUG', tag: 'boot',
+      msg: `electron=${process.versions.electron} · node=${process.versions.node} · ${process.platform}` });
+    let detail = '';
     try {
-      const monitors = screen.getAllDisplays().length;
-      detail = monitors + '개 모니터';
-    } catch (e) {
-      detail = '';
-    }
-    try { win.webContents.send('boot:step', { key: 'boot', state: 'ok', detail }); }
-    catch (e) { /* noop */ }
+      const all = screen.getAllDisplays();
+      const main = all[MAIN_DISPLAY] || all[0];
+      detail = all.length + '개 모니터';
+      if (main) {
+        send('boot:log', { level: 'DEBUG', tag: 'boot',
+          msg: `main=#${MAIN_DISPLAY} ${main.size.width}x${main.size.height} · second=#${SECOND_DISPLAY}` });
+      }
+    } catch (e) { /* noop */ }
+    send('boot:log', { level: 'INFO', tag: 'boot',
+      msg: '백엔드 기동 · ' + (PACKAGED ? '동봉 exe' : 'python backend.py') + ' → ws:' + WS_PORT });
+    send('boot:step', { key: 'boot', state: 'ok', detail });
   });
 
   // 메인 창을 닫으면 세컨드도 같이 내린다 — 세컨드만 남아 앱이 살아 있는 상태 방지.
@@ -499,6 +506,8 @@ function createSecondWindow() {
   // 최신 지표 스냅샷을 바로 한 장 밀어 첫 화면이 '—' 로 남지 않게 한다.
   secondWin.webContents.once('did-finish-load', () => {
     if (statsCache) sendSecond('second:stats', statsCache);
+    // 메인이 이미 진입해 버린 뒤에 세컨드가 떴다면, 그 사실을 지금 알려 준다.
+    if (mainIntroDone) sendSecond('second:main-ready', true);
   });
 }
 
@@ -689,6 +698,13 @@ const PY_TIMEOUT_MS = 6000;
 let pyReqSeq = 0;
 const pyPending = new Map();
 
+// 메인 창이 살아 있는가 — **Python 을 거치지 않는다.**
+// 예전엔 세컨드가 deviceList() 왕복으로 이걸 판정했는데, 그 경로는 메인 렌더러의 WS 를
+// 타고 Python 까지 간다. 즉 '메인 창이 있나'를 묻고서 '백엔드가 떴나'를 재고 있었고,
+// 백엔드 WS 가 수 초 걸리는 탓에 멀쩡한 실행에서 6초 타임아웃 → '메인 창을 찾을 수 없습니다'
+// 라는 거짓 실패가 났다(실측). 물어야 할 것을 직접 묻는다 — 1ms 안에 답이 나온다.
+ipcMain.handle('second:main-alive', () => !!(mainWin && !mainWin.isDestroyed()));
+
 ipcMain.handle('second:py', (e, method, args) => {
   if (!mainWin || mainWin.isDestroyed()) {
     return Promise.resolve({ ok: false, reason: 'no_main' });   // D-5 단독 실행
@@ -716,6 +732,17 @@ ipcMain.on('second:py-response', (e, msg) => {
 // ── IPC-02/04 메인 → 세컨드 (캐릭터 상태·세션·지연) ──────────────────────────
 ipcMain.on('second:char', (e, payload) => sendSecond('second:char', payload));
 
+// ── 두 화면의 인트로를 같이 끝낸다 ─────────────────────────────────────────────
+// 세컨드는 '연결만' 하므로 2.6초면 준비가 끝나지만 메인은 7~18초 걸린다. 그대로 두면
+// 듀얼 모니터에서 한쪽만 먼저 살아난다. 메인이 진입하는 순간을 세컨드에 알린다.
+// ⚠ 세컨드 창이 이 신호보다 **늦게** 뜰 수도 있다(메인이 빨리 부팅한 경우).
+//   그래서 사실을 기억해 두었다가 창이 로드되면 다시 보낸다 — 안 그러면 영영 못 받는다.
+let mainIntroDone = false;
+ipcMain.on('second:main-ready', () => {
+  mainIntroDone = true;
+  sendSecond('second:main-ready', true);
+});
+
 // ── IPC-03 세컨드 → 메인 대화 컨텍스트 ──────────────────────────────────────
 ipcMain.on('second:event', (e, payload) => {
   sendMain('second:device-event', payload);   // 메인 preload 가 WS 로 Python 에 전달
@@ -726,7 +753,6 @@ ipcMain.on('second:pivot', (e, on) => saveSecondState({ pivot: !!on }));
 ipcMain.on('second:save-state', (e, patch) => saveSecondState(patch));
 ipcMain.handle('second:get-state', () => ({
   pivot: !!secondState.pivot,
-  vrm: secondState.vrm !== false,
   single: SINGLE_MODE,          // 싱글모니터면 세컨드 상단바에 '채팅으로'가 뜬다
 }));
 ipcMain.handle('second:config', () => {
@@ -846,6 +872,16 @@ ipcMain.handle('api:fs_read', (e, p) => {
 ipcMain.handle('api:fs_save', (e, p, content) => {
   try { fs.writeFileSync(p, content, 'utf8'); return { ok: true, path: p, size: Buffer.byteLength(content) }; }
   catch (err) { return { ok: false, error: String(err) }; }
+});
+
+// 부팅 로그 저장 폴더 (%APPDATA%/MIVIS/logs). 렌더러는 경로를 모르고 mkdir 도 못 한다 —
+// 여기서 만들어 두고 경로만 돌려준다. 그 다음 쓰기는 위 fs_save 가 한다.
+ipcMain.handle('api:boot_log_dir', () => {
+  try {
+    const dir = path.join(APP_STATE_DIR, 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch (err) { return null; }
 });
 
 // 시스템 모니터 — PANEL(CPU/메모리/프로세스/네트워크) 실시간 값.

@@ -275,6 +275,10 @@ class MivisApp:
         # 무거운 서비스 초기화 완료 신호 — 로딩 코디네이터가 이걸 기다린 뒤 로딩을 종료.
         self._services_ready = threading.Event()
 
+        # 부팅 화면(§7 로그 콘솔) — 지금 어느 단계가 도는지. 로그 줄에 이 태그가 붙는다.
+        self._boot_stage: Optional[str] = None
+        self._boot_log_handler: Optional[logging.Handler] = None
+
         self.logger.info("MIVIS 애플리케이션 초기화 완료")
 
     def set_startup_coordinator(self, coordinator: Callable) -> None:
@@ -539,12 +543,61 @@ class MivisApp:
     # **부팅 보고 때문에 부팅이 죽으면 안 된다.**
 
     def _boot(self, key: str, state: str, detail: str = "", ms: Optional[int] = None) -> None:
+        if state == "run":
+            self._boot_stage = key      # 이후 로그 줄이 어느 단계에서 났는지 태그로 쓴다
         try:
             fn = getattr(self.gui, "boot_step", None)
             if fn:
                 fn(key, state, detail, ms)
         except Exception as e:
             self.logger.debug("boot_step(%s,%s) 실패: %s", key, state, e)
+
+    # ── 부팅 로그 스트리밍 (설계서 §7 FR-LOG) ────────────────────────────────
+    # 부팅 화면 우측 콘솔은 **실제 백엔드 로그**를 보여준다. 지어낸 문구를 흘리면
+    # 디버깅에 쓸 수 없다. 기동 동안만 root 로거에 핸들러를 달고, 진입 후 뗀다.
+
+    def _attach_boot_logging(self) -> None:
+        app = self
+
+        class _BootHandler(logging.Handler):
+            # ⚠ 재진입 방지: 전송 실패 시 _send_payload 가 logger.debug 를 부르는데,
+            #   그게 다시 이 핸들러로 들어오면 무한 재귀가 된다.
+            _busy = threading.local()
+
+            def emit(self, record: logging.LogRecord) -> None:
+                if getattr(self._busy, "on", False):
+                    return
+                self._busy.on = True
+                try:
+                    lv = record.levelname
+                    lv = {"WARNING": "WARN", "CRITICAL": "ERROR"}.get(lv, lv)
+                    # 로거 이름(main.calendar_client)보다 '어느 단계에서 났는지'가 유용하다.
+                    tag = app._boot_stage or (record.name.rsplit(".", 1)[-1][:12])
+                    fn = getattr(app.gui, "boot_log", None)
+                    if fn:
+                        fn(lv, tag, record.getMessage()[:400])
+                except Exception:
+                    pass        # 로그 전송이 실패해도 부팅은 계속돼야 한다
+                finally:
+                    self._busy.on = False
+
+        try:
+            h = _BootHandler()
+            h.setLevel(logging.DEBUG)
+            logging.getLogger().addHandler(h)
+            self._boot_log_handler = h
+        except Exception as e:
+            self.logger.debug("부팅 로그 핸들러 부착 실패: %s", e)
+
+    def _detach_boot_logging(self) -> None:
+        h = getattr(self, "_boot_log_handler", None)
+        if h is None:
+            return
+        try:
+            logging.getLogger().removeHandler(h)
+        except Exception:
+            pass
+        self._boot_log_handler = None
 
     def _boot_done(self, elapsed_ms: Optional[int] = None) -> None:
         try:
@@ -583,6 +636,8 @@ class MivisApp:
         MIVIS_로딩화면_요구사항설계서_v2.md §3.1 단계표와 1:1 로 맞춰져 있다.
         """
         t_start = time.time()
+        # 이 시점부터 백엔드 로그가 부팅 화면 콘솔로 흐른다(진입 시 뗀다).
+        self._attach_boot_logging()
         try:
             # ── cfg: 설정 · 캐릭터 ──
             # MivisApp.__init__ 에서 이미 끝난 일이다(config 로드 + CharacterManager).
@@ -641,8 +696,16 @@ class MivisApp:
                     try:
                         if self.voice_synthesis.initialize():
                             self.logger.info("음성 합성 초기화 완료 (백그라운드, %s)", api_url)
-                            self._boot("tts", "ok", "엔진 서버",
-                                       int((time.time() - _tts_t0) * 1000))
+                            # ⚠ initialize() 의 True 는 "기다림이 끝났다"이지 "서버가 응답했다"가
+                            #   아니다 — voice.py 는 늦게 뜨는 서버를 위해 True 를 유지한다.
+                            #   그 둘을 구분하지 않으면 서버가 없는데도 부팅 화면이
+                            #   '음성 엔진 완료' 라고 거짓말한다(진입이 이 단계를 기다리므로 더 나쁘다).
+                            if getattr(self.voice_synthesis, "api_ready", None) is False:
+                                self.logger.warning("TTS 엔진 서버가 끝내 응답하지 않음")
+                                self._boot("tts", "err", "엔진 서버 응답 없음")
+                            else:
+                                self._boot("tts", "ok", "엔진 서버",
+                                           int((time.time() - _tts_t0) * 1000))
                         else:
                             self.logger.warning("음성 합성 초기화 실패")
                             self._boot("tts", "err", "엔진 응답 없음")
@@ -721,9 +784,13 @@ class MivisApp:
             self.logger.error(f"서비스 초기화 실패: {e}", exc_info=True)
         finally:
             self._services_ready.set()
-            # 게이트 단계가 전부 확정됐다 → 로딩 화면 진입.
+            self._boot_stage = None
+            # 게이트 단계가 전부 확정됐다 → 부팅 화면 진입.
             # tts 는 아직 돌고 있을 수 있고, 그건 기다리지 않는다(설계서 L-5).
             self._boot_done(int((time.time() - t_start) * 1000))
+            # 로그 스트리밍은 여기서 끊는다. 이후 tts 완료/실패는 boot_step 으로만 가고,
+            # 오버레이가 없으면 알림으로 넘어간다.
+            self._detach_boot_logging()
 
     def wait_services_ready(self, timeout: Optional[float] = None) -> bool:
         """무거운 서비스 초기화 완료 대기. 완료(또는 실패)되면 True."""

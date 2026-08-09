@@ -19,34 +19,99 @@
          ⚠ 타이머로 닫지 않는다. window.bootDone() 이 와야 닫힌다 — 예전에는 1800ms
             고정으로 닫아서, 준비되지 않은 화면을 8.6초 동안 보여 주고 있었다.
          진행률 바가 없는 것은 누락이 아니라 설계다(§L-2): 총량을 아는 단계가 없다. -->
-    <div id="loading-screen" data-done="0" data-exit="0">
-        <div class="bs-wrap">
-            <div class="bs-stage">
-                <span class="bs-halo" aria-hidden="true"></span>
-                <span class="bs-mark" aria-hidden="true">
-                    <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3v18M5 8l7-5 7 5v8l-7 5-7-5z"/></svg>
-                </span>
+    <div id="loading-screen" data-done="0" data-exit="0" data-verbose="0">
+      <div class="bs-app">
+
+        <header class="bs-top">
+            <span class="bs-mark" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v18M5 8l7-5 7 5v8l-7 5-7-5z"/></svg>
+            </span>
+            <span><span class="bs-name">MIVIS</span><br><span class="bs-namesub">AI WORKSPACE</span></span>
+            <span class="bs-ver" id="bs-ver">v1.0.0</span>
+            <span class="bs-phase" id="bs-phasewrap" data-tip="phase"><i></i><span id="bs-phase">SYSTEM INITIALIZATION</span></span>
+        </header>
+
+        <div class="bs-body">
+
+            <!-- 좌: 단계 목록 (게이트 7 + 진입 후 계속 2) -->
+            <div class="bs-col">
+                <div class="bs-steps" id="bs-steps"></div>
+                <div class="bs-latehd" id="bs-latehd" hidden>진입 후에도 계속 준비</div>
+                <div class="bs-steps" id="bs-late"></div>
+                <div class="bs-errbox" id="bs-errbox" hidden></div>
             </div>
-            <h1 class="bs-title">M.I.V.I.S</h1>
-            <div class="bs-sub" id="bs-sub" aria-live="polite">시스템을 깨우는 중…</div>
 
-            <div class="bs-steps" id="bs-steps" role="list" aria-label="시작 단계"></div>
+            <!-- 중앙: 원형 HUD. 세그먼트는 **게이트 단계만** — 링은 '내가 기다리는 것'이다 -->
+            <div class="bs-hudwrap">
+                <div class="bs-hud">
+                    <svg viewBox="0 0 640 640" aria-hidden="true">
+                        <circle class="bs-rot1" cx="320" cy="320" r="312" fill="none" stroke="rgba(var(--lav-rgb),.18)" stroke-width="1" stroke-dasharray="3 13"/>
+                        <circle class="bs-rot2" cx="320" cy="320" r="300" fill="none" stroke="rgba(var(--sky-rgb),.16)" stroke-width="1" stroke-dasharray="40 120"/>
+                        <circle class="bs-rot3" cx="320" cy="320" r="196" fill="none" stroke="rgba(var(--mint-rgb),.14)" stroke-width="1" stroke-dasharray="2 10"/>
+                        <!-- 안쪽 링 — **장식이다. 진행률이 아니다.**
+                             프로토타입에서 이 자리는 모델 로드 백분율 아크였지만, 이 앱의 LLM 은
+                             OpenAI API 라 로드할 바이트가 없다(§3 FR-HUD-03 폐기). 그래서 값에
+                             따라 변하지 않는 **완전한 원**으로 둔다 — 변하지 않으면 진행으로 읽히지 않는다. -->
+                        <circle class="bs-inner" cx="320" cy="320" r="200" fill="none"/>
+                        <g id="bs-ticks"></g>
+                        <g id="bs-segring" transform="rotate(-90 320 320)"></g>
+                        <path class="bs-brk" d="M320 34 l-26 0 M320 34 l26 0"/>
+                        <g id="bs-brks"></g>
+                        <g id="bs-slbls"></g>
+                    </svg>
+                </div>
 
-            <!-- 부정형 스윕. 총 소요를 모르므로 % 를 쓰지 않는다(FR-PRG-01) -->
-            <div class="bs-ind" role="progressbar" aria-label="전체 진행" aria-valuetext="진행 중"><i></i></div>
-            <div class="bs-foot">
-                <span class="bs-el" id="bs-elapsed">0.0s</span>
-                <span id="bs-foot">준비 중</span>
+                <!-- 코어 오브 (FR-CORE-01).
+                     링과 같은 사건을 공유한다 — 물이 한 칸 찰 때마다 파문이 퍼지고(FR-CORE-04),
+                     상태가 나빠지면 색이 물들며(FR-CORE-05), 준비되면 한 번 크게 숨 쉰다.
+                     진입할 때는 좌상단 로고 자리로 날아가 부팅과 메인을 잇는다(FR-ENT-04). -->
+                <div class="bs-core">
+                    <div>
+                        <div class="bs-orb" id="bs-orb">
+                            <i class="bs-ripple" aria-hidden="true"></i>
+                            <i class="bs-ripple" aria-hidden="true"></i>
+                        </div>
+                        <div class="bs-ctitle">M.I.V.I.S</div>
+                    </div>
+                </div>
+
+                <!-- 상태·카운트·경과는 여기 한 곳에만 (L-7 중복 금지) -->
+                <div class="bs-hudinfo">
+                    <div class="bs-cstat" id="bs-cstat">BOOTING…</div>
+                    <div class="bs-ccnt"><b id="bs-pdone">0</b> / <span id="bs-pall">7</span> 단계 ·
+                        <span class="bs-el" id="bs-elapsed">0.0s</span></div>
+                </div>
             </div>
 
-            <div class="bs-tip" id="bs-tip"></div>
+            <!-- 우: 부팅 로그 + 액션 -->
+            <div class="bs-col">
+                <div class="bs-logc">
+                    <div class="bs-logh">
+                        <span class="bs-loghd">부팅 로그</span>
+                        <span class="bs-chip" id="bs-lcount">0줄</span>
+                        <span class="bs-sp"></span>
+                        <button type="button" class="bs-chip" id="bs-fall" aria-pressed="true">전체</button>
+                        <button type="button" class="bs-chip" id="bs-fwarn" aria-pressed="false">경고+</button>
+                        <button type="button" class="bs-chip" id="bs-fverb" aria-pressed="false" data-tip="text">verbose</button>
+                        <button type="button" class="bs-lbtn" id="bs-copy" title="복사" aria-label="로그 복사" data-tip="text"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button>
+                        <button type="button" class="bs-lbtn" id="bs-save" title="저장" aria-label="로그 파일 저장" data-tip="text"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12M7 11l5 5 5-5M5 21h14"/></svg></button>
+                    </div>
+                    <div class="bs-logb" id="bs-logb" role="log"></div>
+                    <div class="bs-logf"><span id="bs-lfilter">필터 없음</span><span class="bs-sp"></span>
+                        <span class="bs-el" id="bs-logpath">%APPDATA%\MIVIS\logs</span></div>
+                </div>
 
-            <div class="bs-acts" id="bs-acts">
-                <button type="button" id="bs-skip" aria-label="준비를 기다리지 않고 시작">건너뛰고 시작</button>
-                <button type="button" id="bs-retry" aria-label="실패한 단계 다시 시도">다시 시도</button>
-                <button type="button" id="bs-go" class="go" aria-label="시작하기">시작하기</button>
+                <!-- 평소엔 감춘다. 필수 실패 / 45초 초과일 때만 boot_screen.js 가 연다 -->
+                <div class="bs-acts" id="bs-acts" hidden>
+                    <button type="button" id="bs-skip" data-tip="text" aria-label="준비를 기다리지 않고 시작">건너뛰고 시작</button>
+                    <button type="button" id="bs-retry" data-tip="text" aria-label="실패한 단계 다시 시도">다시 시도</button>
+                    <button type="button" id="bs-go" class="go" data-tip="text" aria-label="시작하기">시작하기</button>
+                </div>
+                <div class="bs-tip" id="bs-tip"></div>
             </div>
         </div>
+      </div>
+      <div class="bs-tt" id="bs-tt" role="tooltip"></div>
     </div>
 
     <!-- ════════════════════════════════════════════════════════════════════════

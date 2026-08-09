@@ -2,8 +2,8 @@
  * MIVIS 세컨드 스크린 — 셸 (§3.6 캐릭터 상태바 · §3.7 상단바 · §5 메인 창 연동)
  *
  * 요구사항 대응
- *   FR-TOP-01~06  피벗 / VRM / 설정 / 종료(hover 시에만 경고색) / 시계 / 연동 상태
- *   FR-CHR-01~05  VRM 슬롯 · 상태+자막 · 발화 파형 · 능동 알림 · 지연/세션/가동
+ *   FR-TOP-01~06  피벗 / 설정 / 종료(hover 시에만 경고색) / 시계 / 연동 상태
+ *   FR-CHR-01~05  캐릭터 슬롯 · 상태+자막 · 발화 파형 · 능동 알림 · 지연/세션/가동
  *   FR-DTL-05     로그 ↔ 기기 상세 뷰 전환
  *   IPC-01~06     지표 단일 수집 수신 · 캐릭터 상태 수신 · 기기 이벤트 송신 ·
  *                 세션/지연 수신 · 창 상태 영속 · 단독 실행
@@ -14,7 +14,7 @@
  *   D-1 가로 FHD 기준, 피벗(세로)은 토글로 지원
  *   D-5 메인 창이 없어도 단독 실행 — 지표·로그·기기는 그대로, 연동 값만 '—'
  *   D-6 캐릭터 능동 알림 = 임계 초과·기기 장애일 때만 + 쿨다운
- *   D-7 세컨드가 보이지 않으면 VRM 렌더 루프 정지
+ *   D-7 세컨드가 보이지 않으면 애니메이션 루프 정지
  */
 'use strict';
 
@@ -34,7 +34,6 @@ window.JS2 = window.JS2 || {};
     var waveRaf = 0;
     var lastAlertAt = {};
     var linkTimer = 0;
-    var vrmOn = true;
 
     function bridge() { return window.mivisSecond || null; }
     function $(id) { return document.getElementById(id); }
@@ -66,29 +65,19 @@ window.JS2 = window.JS2 || {};
         JS2.log.add('INFO', '피벗 모드 ' + (on ? 'ON' : 'OFF'), null, null);
     }
 
-    function setVrm(on) {
-        vrmOn = !!on;
-        $('btn-vrm').setAttribute('aria-pressed', String(vrmOn));
-        $('char-role').textContent = (vrmOn ? 'VRM 모드' : '표시 전용') + ' · 세컨드 스크린';
-        paintPortrait();
-        var b = bridge();
-        if (b && b.saveState) b.saveState({ vrm: vrmOn });
-        JS2.log.add('INFO', 'VRM 모드 ' + (vrmOn ? 'ON' : 'OFF'), null, null);
-    }
-
-    // ── FR-CHR-01 VRM 슬롯 썸네일 ────────────────────────────────────────────
-    // 3D VRM 렌더러 대신 활성 캐릭터의 감정별 초상(characters/<이름>/<감정>.png)을 쓴다.
-    // 설계서 §1.3 이 'VRM 모델 자체의 디자인·리깅'을 비목표로 뒀고, FR-CHR-01 이 요구하는 것도
-    // 64px '썸네일'이다. 실제 3D 렌더러가 들어오면 이 슬롯을 캔버스로 바꾸면 된다
-    // (미표시 시 루프 정지 계약 = 아래 visibilitychange 는 이미 준비돼 있다).
+    // ── FR-CHR-01 캐릭터 슬롯 썸네일 ─────────────────────────────────────────
+    // 활성 캐릭터의 감정별 초상(characters/<이름>/<감정>.png)을 64px 썸네일로 띄운다.
+    // ⚠ 예전엔 이 자리를 'VRM 슬롯' 이라 부르고 상단바에 VRM 토글을 뒀는데, 3D VRM
+    //   렌더러는 애초에 없다(설계서 §1.3 이 비목표로 뒀다). 이름이 내용과 어긋난 탓에
+    //   '끄면 캐릭터 얼굴이 사라지는' 쓸모없는 스위치가 됐고, 그래서 토글을 걷어냈다.
     var portrait = { base: null, emotions: null, emotion: 'neutral' };
 
     function paintPortrait() {
-        var img = $('vrm-img'), ph = $('vrm-ph');
-        if (!portrait.base || !vrmOn) {
+        var img = $('char-img'), ph = $('char-ph');
+        if (!portrait.base) {
             img.hidden = true;
             ph.hidden = false;
-            ph.textContent = vrmOn ? 'VRM\nSLOT' : 'VRM\nOFF';
+            ph.textContent = 'CHARACTER';
             return;
         }
         var e = portrait.emotion;
@@ -277,7 +266,6 @@ window.JS2 = window.JS2 || {};
         $('btn-pivot').addEventListener('click', function () {
             setPivot(document.body.getAttribute('data-pivot') !== '1');
         });
-        $('btn-vrm').addEventListener('click', function () { setVrm(!vrmOn); });
         $('btn-settings').addEventListener('click', function () {
             var b = bridge();
             if (b && b.openSettings) b.openSettings();
@@ -306,7 +294,6 @@ window.JS2 = window.JS2 || {};
             if (e.key === 'l' || e.key === 'ㅣ') setView('log');
             else if (e.key === 'd' || e.key === 'ㅇ') setView('dev');
             else if (e.key === 'p') setPivot(document.body.getAttribute('data-pivot') !== '1');
-            else if (e.key === 'v') setVrm(!vrmOn);
             else if (e.key === '/') { e.preventDefault(); setView('log'); $('log-search').focus(); }
         });
     }
@@ -335,12 +322,10 @@ window.JS2 = window.JS2 || {};
                 document.body.setAttribute('data-pivot', '1');
                 $('btn-pivot').setAttribute('aria-pressed', 'true');
             }
-            if (st.vrm === false) setVrm(false);
             // 싱글모니터: 메인 창으로 돌아갈 길을 열어 둔다(듀얼에선 불필요해 숨김)
             if (st.single) {
                 $('btn-back').hidden = false;
-                $('char-role').textContent = ($('btn-vrm').getAttribute('aria-pressed') === 'true'
-                    ? 'VRM 모드' : '표시 전용') + ' · 단일 모니터 전환';
+                $('char-role').textContent = '단일 모니터 전환';
             }
         }).catch(function () { /* noop */ });
     }
