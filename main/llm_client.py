@@ -3,7 +3,8 @@ LLM 클라이언트 모듈
 다양한 LLM API와 통신
 """
 import logging
-from typing import Optional, Dict, Any, List, Callable
+import time
+from typing import Optional, Dict, Any, List, Callable, Sequence, Set
 import json
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,12 @@ class LLMClient:
 한국어로 대화하세요."""
         self.functions: Dict[str, Callable] = {}
         self.function_definitions: List[Dict[str, Any]] = []
+        # 도구 메타(그룹·승인필요)는 **정의 dict 와 분리해 여기 둔다**.
+        # function_definitions 의 dict 는 OpenAI 경로에서 가공 없이 그대로 와이어에 실린다
+        # (FunctionDefinition 은 TypedDict 라 런타임 검증이 없어 여분 키가 그냥 전송된다).
+        # 메타를 정의에 인라인하면 ① provider 별 payload 가 비대칭이 되고
+        # ② 그룹 배정을 바꾸기만 해도 tools= 해시가 흔들린다.
+        self.function_meta: Dict[str, Dict[str, Any]] = {}
     
     def initialize(self) -> bool:
         """LLM 클라이언트 초기화"""
@@ -76,13 +83,21 @@ class LLMClient:
     
     def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
                     system_suffix: Optional[str] = None,
-                    history: Optional[list] = None) -> Optional[str]:
+                    history: Optional[list] = None,
+                    tool_groups: Optional[Sequence[str]] = None,
+                    on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
+                    background: bool = False) -> Optional[str]:
         """스트리밍 모드로 LLM과 대화
 
         system_suffix: 이번 호출에 한해 시스템 프롬프트 뒤에 덧붙일 지시문
             (예: '일본어 발음' 모드의 한국어/일본어 동시 출력 형식). 저장된
             self.system_prompt 는 바꾸지 않는다.
         history: 이 세션의 대화 기록 리스트(멀티세션). None 이면 전역 history 사용.
+        tool_groups: 이번 호출에 노출·실행을 허용할 도구 그룹. None 이면 전체.
+        on_tool_call: 도구 실행마다 (name, args, result, elapsed_ms) 로 불린다.
+        background: True 면 requires_approval 도구를 실행하지 않는다.
+
+        ⚠ 아래 셋은 전부 기본값이 있어 기존 호출부를 수정 없이 동작시킨다.
         """
         raise NotImplementedError("하위 클래스에서 구현해야 합니다.")
 
@@ -132,30 +147,88 @@ class LLMClient:
         """시스템 메시지 추가"""
         self.system_prompt = message
     
-    def register_function(self, name: str, description: str, parameters: Dict[str, Any], 
-                         func: Callable):
+    def register_function(self, name: str, description: str, parameters: Dict[str, Any],
+                         func: Callable, *, group: str = "core",
+                         requires_approval: bool = False):
         """
         함수 등록 (Function Calling)
-        
+
         Args:
             name: 함수 이름
             description: 함수 설명
             parameters: 함수 파라미터 스키마 (JSON Schema 형식)
             func: 실제 함수
+            group: 도구 그룹. Agent 에게 노출 범위를 좁힐 때 쓴다(_defs_for).
+            requires_approval: 쓰기·전송·삭제 등 사람 확인이 필요한 동작인가.
+                               백그라운드 실행에서 이런 도구는 실행하지 않는다.
+
+        ⚠ **같은 이름을 다시 등록하면 덮어쓴다(append 하지 않는다).**
+           예전에는 functions(dict)만 덮어쓰고 function_definitions(list)에는 append 해서,
+           설정 저장 한 번에 캘린더 5 + 교통 1 이 2벌이 되어 tools= 배열에 중복 이름이
+           실렸다. 정의가 중복되면 tools= 해시가 흔들려 계측이 성립하지 않는다.
         """
         self.functions[name] = func
-        self.function_definitions.append({
-            "name": name,
-            "description": description,
-            "parameters": parameters
-        })
-        logger.info(f"함수 등록: {name}")
-    
-    def _execute_function(self, function_name: str, arguments: Dict[str, Any]) -> str:
-        """함수 실행"""
+        self.function_meta[name] = {"group": group, "requires_approval": requires_approval}
+        entry = {"name": name, "description": description, "parameters": parameters}
+        for i, d in enumerate(self.function_definitions):
+            if d.get("name") == name:
+                self.function_definitions[i] = entry
+                logger.debug("함수 재등록(덮어씀): %s", name)
+                break
+        else:
+            self.function_definitions.append(entry)
+            logger.info(f"함수 등록: {name}")
+
+    def _defs_for(self, allowed_groups: Optional[Sequence[str]] = None) -> Optional[List[Dict[str, Any]]]:
+        """이번 호출에 노출할 도구 정의 목록.
+
+        allowed_groups 가 None 이면 전체(현행 동작). 아니면 그 그룹의 도구만 남긴다.
+        반환은 **{name, description, parameters} 3키 dict** 뿐이다 — 메타는 싣지 않는다.
+        노출할 것이 없으면 [] 가 아니라 **None** 을 돌려준다(빈 tools= 배열은 API 가 거부).
+        """
+        if not self.function_definitions:
+            return None
+        if allowed_groups is None:
+            defs = list(self.function_definitions)
+        else:
+            allow = set(allowed_groups)
+            defs = [d for d in self.function_definitions
+                    if self.function_meta.get(d["name"], {}).get("group", "core") in allow]
+        return defs or None
+
+    def _allowed_names(self, allowed_groups: Optional[Sequence[str]] = None) -> Optional[Set[str]]:
+        """이번 호출에 '실행까지' 허용되는 도구 이름. None = 제한 없음."""
+        if allowed_groups is None:
+            return None
+        defs = self._defs_for(allowed_groups) or []
+        return {d["name"] for d in defs}
+
+    def tools_in_group(self, group: str) -> Set[str]:
+        """그룹에 속한 도구 이름 (function_meta 의 역색인). 예측 정확도 계산에 쓴다."""
+        return {n for n, m in self.function_meta.items() if m.get("group", "core") == group}
+
+    def _execute_function(self, function_name: str, arguments: Dict[str, Any],
+                          *, allowed: Optional[Set[str]] = None,
+                          background: bool = False) -> str:
+        """함수 실행.
+
+        allowed 가 주어지면 그 목록 밖의 도구는 **실행하지 않는다**. tools= 를 좁히는 것은
+        '노출'만 좁힐 뿐이라, 이 검사가 없으면 계층 경계가 그림에만 존재한다.
+        background=True 면 requires_approval 도구를 실행하지 않는다(사람 확인 필요).
+
+        ⚠ allowed/background 는 절대 self 에 보관하지 않는다 — 동시 턴·동시 run 이
+          같은 클라이언트 인스턴스를 공유하므로 경합한다.
+        """
         if function_name not in self.functions:
             return f"함수 '{function_name}'를 찾을 수 없습니다."
-        
+        if allowed is not None and function_name not in allowed:
+            logger.warning("허용되지 않은 도구 호출 차단: %s", function_name)
+            return f"'{function_name}' 은(는) 이번 작업에서 사용할 수 없는 도구입니다."
+        if background and self.function_meta.get(function_name, {}).get("requires_approval"):
+            logger.info("승인 필요 도구는 백그라운드에서 실행하지 않음: %s", function_name)
+            return (f"'{function_name}' 은(는) 사용자 확인이 필요한 동작이라 "
+                    f"백그라운드에서 실행하지 않았습니다. 사용자에게 물어보세요.")
+
         try:
             result = self.functions[function_name](**arguments)
             if isinstance(result, str):
@@ -242,10 +315,10 @@ class OpenAILLMClient(LLMClient):
 
             # Function Calling 지원
             tools = None
-            if self.function_definitions:
-                tools = [{"type": "function", "function": func_def}
-                        for func_def in self.function_definitions]
-            
+            _defs = self._defs_for(None)
+            if _defs:
+                tools = [{"type": "function", "function": func_def} for func_def in _defs]
+
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=messages,
@@ -293,11 +366,24 @@ class OpenAILLMClient(LLMClient):
     
     def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
                     system_suffix: Optional[str] = None,
-                    history: Optional[list] = None) -> Optional[str]:
+                    history: Optional[list] = None,
+                    tool_groups: Optional[Sequence[str]] = None,
+                    on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
+                    background: bool = False) -> Optional[str]:
         """스트리밍 모드로 OpenAI와 대화.
         history 가 주어지면 그 세션 history 리스트에 기록·참조(멀티세션 격리, 동시성 안전).
-        없으면 전역 self.conversation_history 사용(하위호환)."""
+        없으면 전역 self.conversation_history 사용(하위호환).
+
+        tool_groups: 이번 호출에 노출·실행을 허용할 도구 그룹. None 이면 전체(현행).
+        on_tool_call: 도구가 실행될 때마다 (name, args, result, elapsed_ms) 로 호출.
+            elapsed_ms 는 그 도구 **한 번의** 실행 시간이다(턴 누적이 아니다).
+        background: True 면 requires_approval 도구를 실행하지 않는다.
+
+        ⚠ tool_groups/background 는 self 에 저장하지 않는다 — 같은 인스턴스를
+          동시 턴·동시 run 이 공유하므로 경합한다. 호출마다 지역 변수로 흐른다.
+        """
         hist = history if history is not None else self.conversation_history
+        allowed = self._allowed_names(tool_groups)
         try:
             # 대화 기록에 사용자 메시지 추가(해당 세션)
             self._remember_into(hist, "user", message)
@@ -307,11 +393,11 @@ class OpenAILLMClient(LLMClient):
             messages.extend(self.few_shot)                     # 고정 few-shot(말투 샘플)
             messages.extend(_recent_within_budget(hist))       # 이 세션 토큰 예산 내 최근 대화
 
-            # Function Calling 지원
+            # Function Calling 지원 — 이번 호출에 노출할 것만 (None = 전체)
             tools = None
-            if self.function_definitions:
-                tools = [{"type": "function", "function": func_def}
-                         for func_def in self.function_definitions]
+            _defs = self._defs_for(tool_groups)
+            if _defs:
+                tools = [{"type": "function", "function": func_def} for func_def in _defs]
 
             # ── 멀티스텝 도구 호출 루프 ──
             # 도구를 호출하면 결과를 넣어 LLM 을 다시 부르고, 더 부를 도구가 없을 때(최종 텍스트)
@@ -368,7 +454,17 @@ class OpenAILLMClient(LLMClient):
                         function_args = json.loads(tc["function"]["arguments"] or "{}")
                     except Exception:
                         function_args = {}
-                    function_result = self._execute_function(function_name, function_args)
+                    _t0 = time.monotonic()
+                    function_result = self._execute_function(
+                        function_name, function_args,
+                        allowed=allowed, background=background)
+                    _elapsed_ms = int((time.monotonic() - _t0) * 1000)
+                    if on_tool_call:
+                        # 훅 실패가 대화를 죽이면 안 된다(ORC-R5).
+                        try:
+                            on_tool_call(function_name, function_args, function_result, _elapsed_ms)
+                        except Exception as _e:
+                            logger.debug("on_tool_call 훅 오류(무시): %s", _e)
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
                                      "name": function_name, "content": function_result})
             else:
@@ -440,16 +536,12 @@ class AnthropicLLMClient(LLMClient):
                     "content": msg["content"]
                 })
 
-            # Function Calling 지원 (tools)
+            # Function Calling 지원 (tools) — 이번 호출에 노출할 것만
             tools = None
-            if self.function_definitions:
-                tools = []
-                for func_def in self.function_definitions:
-                    tools.append({
-                        "name": func_def["name"],
-                        "description": func_def["description"],
-                        "input_schema": func_def["parameters"]
-                    })
+            _defs = self._defs_for(None)
+            if _defs:
+                tools = [{"name": d["name"], "description": d["description"],
+                          "input_schema": d["parameters"]} for d in _defs]
 
             response = self.client.messages.create(
                 model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
@@ -503,9 +595,14 @@ class AnthropicLLMClient(LLMClient):
     
     def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
                     system_suffix: Optional[str] = None,
-                    history: Optional[list] = None) -> Optional[str]:
-        """스트리밍 모드로 Anthropic과 대화. history 주어지면 그 세션 history 사용(멀티세션)."""
+                    history: Optional[list] = None,
+                    tool_groups: Optional[Sequence[str]] = None,
+                    on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
+                    background: bool = False) -> Optional[str]:
+        """스트리밍 모드로 Anthropic과 대화. history 주어지면 그 세션 history 사용(멀티세션).
+        인자 의미는 OpenAI 쪽 chat_stream 과 동일하다."""
         hist = history if history is not None else self.conversation_history
+        allowed = self._allowed_names(tool_groups)
         try:
             effective_system = self._effective_system_prompt(system_suffix)
             # 대화 기록에 사용자 메시지 추가(해당 세션)
@@ -519,16 +616,12 @@ class AnthropicLLMClient(LLMClient):
                     "content": msg["content"]
                 })
 
-            # Function Calling 지원 (tools)
+            # Function Calling 지원 (tools) — 이번 호출에 노출할 것만
             tools = None
-            if self.function_definitions:
-                tools = []
-                for func_def in self.function_definitions:
-                    tools.append({
-                        "name": func_def["name"],
-                        "description": func_def["description"],
-                        "input_schema": func_def["parameters"]
-                    })
+            _defs = self._defs_for(tool_groups)
+            if _defs:
+                tools = [{"name": d["name"], "description": d["description"],
+                          "input_schema": d["parameters"]} for d in _defs]
 
             # Anthropic은 스트리밍 지원
             with self.client.messages.stream(
@@ -543,45 +636,77 @@ class AnthropicLLMClient(LLMClient):
                 current_tool_use = None
                 
                 for event in stream:
+                    # content_block_delta 를 한 분기에서 모두 처리한다. 예전에는 elif 로
+                    # 같은 타입을 두 번 잡아 **뒤쪽이 영원히 도달 불가**였고, 그 결과
+                    # input_json_delta 가 한 글자도 안 쌓여 도구 인자가 항상 {} 였다.
                     if event.type == "content_block_delta":
-                        if event.delta.type == "text_delta":
+                        dtype = getattr(event.delta, "type", None)
+                        if dtype == "text_delta":
                             text = event.delta.text
                             full_response += text
                             if on_chunk:
                                 on_chunk(text)
+                        elif dtype == "input_json_delta" and current_tool_use is not None:
+                            current_tool_use["_raw"] += getattr(event.delta, "partial_json", "") or ""
                     elif event.type == "content_block_start":
                         if event.content_block.type == "tool_use":
                             current_tool_use = {
                                 "id": event.content_block.id,
                                 "name": event.content_block.name,
-                                "input": {}
+                                "input": {},
+                                "_raw": "",          # input_json_delta 누적 버퍼
                             }
                             tool_uses.append(current_tool_use)
-                    elif event.type == "content_block_delta":
-                        if event.delta.type == "input_json_delta" and current_tool_use:
-                            # JSON 입력 누적 (간단한 구현)
-                            pass
+                    elif event.type == "content_block_stop":
+                        if current_tool_use is not None:
+                            raw = current_tool_use.pop("_raw", "") or ""
+                            try:
+                                current_tool_use["input"] = json.loads(raw) if raw.strip() else {}
+                            except Exception:
+                                logger.warning("tool_use 인자 JSON 파싱 실패(%s): %r",
+                                               current_tool_use.get("name"), raw[:200])
+                                current_tool_use["input"] = {}
+                            current_tool_use = None
                 
                 # Function Calling이 있었으면 처리
                 if tool_uses:
-                    messages.append({
-                        "role": "assistant",
-                        "content": [{"type": "text", "text": full_response}] if full_response else []
-                    })
-                    
+                    # assistant 턴에 **tool_use 블록을 반드시 포함**해야 한다. 텍스트만 넣고
+                    # tool_result 를 보내면 Anthropic 메시지 규약 위반(400)이라 두 번째
+                    # 스트림이 통째로 실패하고, 예외를 삼켜 응답이 None 이 된다
+                    # -> 화면에 "응답 생성에 실패했습니다". 비스트리밍 chat() 은 원래
+                    # response.content 를 그대로 넣어 정상이었다(이 경로만의 결함).
+                    assistant_content = []
+                    if full_response:
+                        assistant_content.append({"type": "text", "text": full_response})
+                    for tu in tool_uses:
+                        assistant_content.append({
+                            "type": "tool_use", "id": tu["id"],
+                            "name": tu["name"], "input": tu.get("input", {}),
+                        })
+                    messages.append({"role": "assistant", "content": assistant_content})
+
+                    # tool_result 는 한 user 턴에 모아 보낸다(호출 개수만큼 턴을 쪼개지 않는다).
+                    result_blocks = []
                     for tool_use in tool_uses:
                         function_name = tool_use["name"]
                         function_args = tool_use.get("input", {})
-                        function_result = self._execute_function(function_name, function_args)
-                        
-                        messages.append({
-                            "role": "user",
-                            "content": [{
-                                "type": "tool_result",
-                                "tool_use_id": tool_use["id"],
-                                "content": function_result
-                            }]
+                        _t0 = time.monotonic()
+                        function_result = self._execute_function(
+                            function_name, function_args,
+                            allowed=allowed, background=background)
+                        _elapsed_ms = int((time.monotonic() - _t0) * 1000)
+                        if on_tool_call:
+                            try:
+                                on_tool_call(function_name, function_args,
+                                             function_result, _elapsed_ms)
+                            except Exception as _e:
+                                logger.debug("on_tool_call 훅 오류(무시): %s", _e)
+                        result_blocks.append({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use["id"],
+                            "content": function_result,
                         })
+                    messages.append({"role": "user", "content": result_blocks})
                     
                     # 함수 실행 결과를 포함하여 다시 호출 (스트리밍)
                     with self.client.messages.stream(
