@@ -128,6 +128,9 @@ def main(argv=None):
     ap.add_argument("--with-daemon", action="store_true",
                     help="사후 BDI 데몬까지 포함 (턴당 3콜 추가)")
     ap.add_argument("--log", default="mivis_baseline.log")
+    # TPM 한도(gpt-4o 기본 30k)에 걸리면 그 턴은 first_token 이 없어 표본에서 빠진다.
+    # 1회차 30턴에서 실제로 2턴을 그렇게 잃었다 — 표본을 지키려면 간격이 필요하다.
+    ap.add_argument("--pace", type=float, default=2.0, help="턴 사이 대기 초")
     ap.add_argument("--db", default=None, help="상태 DB (기본: 임시 DB — 실사용 기록을 안 건드린다)")
     a = ap.parse_args(argv)
 
@@ -154,7 +157,9 @@ def main(argv=None):
         from main.llm_client import create_llm_client
         import json
         cfg = json.load(open("config.json", encoding="utf-8")).get("llm", {}) or {}
-        llm = create_llm_client(cfg)
+        # create_llm_client 는 dict 가 아니라 (provider, api_key, model) 을 받는다.
+        llm = create_llm_client(cfg.get("provider", "openai"),
+                                cfg.get("api_key"), cfg.get("model"))
         if not llm or not llm.initialize():
             print("*** LLM 초기화 실패 — config.json 의 api_key 를 확인하세요.")
             return 2
@@ -177,6 +182,8 @@ def main(argv=None):
         except Exception as e:
             lg.warning("턴 %d 실패: %s", i, e)
         print("  %d/%d" % (i + 1, a.turns), end="\r")
+        if a.pace and not a.dry:
+            time.sleep(a.pace)
     print("\n%d턴 완료, %.1f초, API 콜 %s"
           % (a.turns, time.time() - t_start, getattr(llm, "api_calls", "?")))
     print("\n다음: python tools/collect_baseline.py %s" % a.log)

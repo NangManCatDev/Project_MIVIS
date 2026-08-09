@@ -1841,7 +1841,8 @@ class MivisApp:
             try:
                 # 이번 턴에 **실제로 실려 나간** 목록으로 잰다 — 전체 목록을 재면
                 # 활성/비활성이 같은 해시로 나와 ORC-R1-b 가 vacuous 하게 통과한다.
-                _probe = self.payload_probe(cid, tool_exclude=turn_tool_exclude)
+                _probe = self.payload_probe(cid, tool_exclude=turn_tool_exclude,
+                                            blocks=_blocks)
                 self.logger.info(
                     "[payload_probe] bdi=%s tools=%s n_tools=%d bdi_len=%d calls=%s active=%s",
                     _probe["prompt_bdi_sha256"][:12], _probe["tools_sha256"][:12],
@@ -2877,7 +2878,7 @@ class MivisApp:
         }
 
     def payload_probe(self, conversation_id: str = None,
-                      tool_exclude=_UNSET) -> Dict[str, Any]:
+                      tool_exclude=_UNSET, blocks=None) -> Dict[str, Any]:
         """ORC-R1-d 3중 계측. 비활성 턴에서 이 값이 기준선과 같아야 한다.
 
         프롬프트 축은 **BDI 기여분(belief+desire+intention)만** 해시한다. 환경 블록·
@@ -2889,9 +2890,17 @@ class MivisApp:
         통과한다 — 재는 대상이 실려 나가는 것과 달라지는 순간 계측은 계측이 아니다.
         """
         cid = conversation_id or self._active_cid
-        blocks = self._suffix_blocks(cid) if cid else {}
+        # ⚠ `blocks` 는 **그 턴에 실제로 나간 것**을 받는다. 여기서 다시 조립하면
+        #   턴 도중에 모델이 start_intention 을 부른 경우 *보내지 않은* 의도 블록이
+        #   섞여, 비활성 턴인데 BDI 해시가 흔들리는 것으로 보인다. 실측 30턴에서
+        #   실제로 그 줄이 나왔다 — ORC-R1 위반이 아니라 **잰 시점이 틀린 것**이었다.
+        #   계측은 '지금 상태'가 아니라 '보낸 것'을 재야 한다.
+        if blocks is None:
+            blocks = self._suffix_blocks(cid) if cid else {}
         prompt_bdi = "".join(blocks.get(k, "") for k in self.SUFFIX_BDI_KEYS)
-        if tool_exclude is _UNSET:
+        from .bdi.tools import GROUP_ACTIVE
+        explicit_exclude = tool_exclude is not _UNSET
+        if not explicit_exclude:
             tool_exclude = self._turn_tool_exclude(cid)
 
         defs = []
@@ -2909,7 +2918,13 @@ class MivisApp:
             "tool_count": len(defs),
             "tool_names": tool_names,
             "tool_exclude": list(tool_exclude or ()),
-            "has_active_intention": self.has_active_intention(cid),
+            # ⚠ `tool_exclude` 를 **명시로 받았으면** 그것에서 유도한다. 다시 조회하면
+            #   턴 **시작**에 정해진 노출과 턴 **끝**에 조회한 상태가 어긋난다 —
+            #   모델이 그 턴에 finish_intention 을 부르면 "도구 6개인데 active=False"
+            #   인 줄이 생기고, 기준선 수집기는 그것을 ORC-R1 위반으로 신고한다.
+            #   실제로 30턴 실측에서 그 줄이 나왔다. 위반이 아니라 라벨 오류였다.
+            "has_active_intention": (GROUP_ACTIVE not in (tool_exclude or ())
+                                     if explicit_exclude else self.has_active_intention(cid)),
             # 참고값 — 회귀 판정에 쓰지 않는다(가변으로 알려진 축).
             "payload_tokens": {k: len(v) for k, v in blocks.items()},
             "api_calls": getattr(self.llm_client, "api_calls", None),
