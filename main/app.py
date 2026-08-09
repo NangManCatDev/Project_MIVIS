@@ -1169,7 +1169,8 @@ class MivisApp:
                 "properties": {},
                 "required": []
             },
-            func=get_today_events
+            func=get_today_events,
+            group="calendar",
         )
         
         self.llm_client.register_function(
@@ -1180,7 +1181,8 @@ class MivisApp:
                 "properties": {},
                 "required": []
             },
-            func=get_week_events
+            func=get_week_events,
+            group="calendar",
         )
         
         self.llm_client.register_function(
@@ -1191,7 +1193,8 @@ class MivisApp:
                 "properties": {},
                 "required": []
             },
-            func=get_month_events
+            func=get_month_events,
+            group="calendar",
         )
         
         self.llm_client.register_function(
@@ -1211,7 +1214,8 @@ class MivisApp:
                 },
                 "required": ["start_date", "end_date"]
             },
-            func=get_events_by_range
+            func=get_events_by_range,
+            group="calendar",
         )
 
         # 가장 가까운 예정 일정 조회 함수
@@ -1238,7 +1242,8 @@ class MivisApp:
                 },
                 "required": []
             },
-            func=get_upcoming_events
+            func=get_upcoming_events,
+            group="calendar",
         )
 
         self.logger.info("캘린더 조회 함수 등록 완료")
@@ -1472,7 +1477,8 @@ class MivisApp:
                 },
                 "required": []
             },
-            func=get_route_info
+            func=get_route_info,
+            group="transport",
         )
         
         self.logger.info("교통 정보 조회 함수 등록 완료")
@@ -4054,6 +4060,13 @@ class MivisApp:
             reg = AgentRegistry()
             reg.set_fallback(ConversationalAgent())     # ORC-505
             cfg = (self.config.get("proactive", {}) or {}).get("bdi", {}) or {}
+            # ORC-503 — 전문 Agent 등록은 앱이 아니라 bdi/agents.py 가 한다.
+            # 캘린더 서비스가 없으면 그 Agent 를 켜 봐야 도구가 실패만 한다.
+            enabled = cfg.get("agents")
+            if enabled is None and not getattr(self, "calendar_service", None):
+                enabled = []
+            from .bdi.agents import register_builtin_agents
+            register_builtin_agents(reg, enabled=enabled)
             runner = IntentionRunner(
                 max_concurrent_runs=int(cfg.get("max_concurrent_runs", 1)),
                 on_result=self._on_run_result,
@@ -4132,9 +4145,17 @@ class MivisApp:
                                  (getattr(result, "summary", "") or "")[:200], "agent")
             elif status == "needs_user":
                 # §13.6 — 판단이 필요하면 실패가 아니라 보류다. 대화로 되묻는다.
-                store.transition(handle.intention_id, "suspended",
-                                 "사용자 판단 필요: " + (getattr(result, "summary", "") or ""),
-                                 "agent")
+                # 승인 대기(ORC-508)도 같은 경로를 쓴다 — 별도 상태를 만들지 않는다.
+                summary = (getattr(result, "summary", "") or "")
+                approval = "확인이 필요" in summary
+                store.transition(
+                    handle.intention_id, "suspended",
+                    ("awaiting_approval: " if approval else "사용자 판단 필요: ") + summary,
+                    "agent")
+                # 제안 내용은 이미 obstacle 로 기억에 남아 있다(ORC-508). 사용자에게
+                # 묻는 것은 **발화 엔진을 통해서만** 한다(ORC-515) — runner 도 여기도
+                # 직접 말하지 않는다.
+                self._ask_user_about(handle, summary)
             else:
                 # ORC-516 — 왜 실패했는지가 행에 남아야 한다.
                 store.transition(handle.intention_id, "failed",
@@ -4145,6 +4166,26 @@ class MivisApp:
         finally:
             self.intention_runner and self.intention_runner.forget(handle.intention_id)
             self._push_bdi_update(handle.conversation_id)
+
+    def _ask_user_about(self, handle, question: str) -> None:
+        """`needs_user` 를 사용자에게 묻는다 — **발화 엔진 경유**(ORC-515).
+
+        `trigger_type="followup"` 인 이유: 이것은 AI 가 스스로 꺼내는 제안(intention)이
+        아니라 **사용자의 답을 기다리는 질문**이다. followup 은 QUIET 에서도 기존
+        규칙대로 다뤄지고, 침묵 조건은 그대로 적용된다(§14.3 — 새 규칙을 만들지 않는다).
+        """
+        if not (self.utterance_engine and question):
+            return
+        try:
+            from .utterance_decision_engine import UtteranceRequest
+            self.utterance_engine.request_utterance(UtteranceRequest(
+                trigger_type="followup", priority="normal",
+                dedupe_key="needs_user:%s:%s" % (handle.intention_id, handle.run_id),
+                ttl_seconds=600,
+                context={"message": question[:200],
+                         "conversation_id": handle.conversation_id}))
+        except Exception as e:
+            self.logger.debug("needs_user 질문 요청 실패(무시): %s", e)
 
     def start_intention_run(self, intention) -> bool:
         """capability 있는 의도를 백그라운드로 띄운다. **join 하지 않는다**(ORC-209-a).

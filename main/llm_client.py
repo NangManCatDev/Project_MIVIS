@@ -92,7 +92,13 @@ class LLMClient:
         raise NotImplementedError("하위 클래스에서 구현해야 합니다.")
     
     def chat(self, message: str) -> Optional[str]:
-        """LLM과 대화"""
+        """LLM과 대화 (비스트리밍).
+
+        ⚠ **이 경로에는 스코핑도 승인 게이트도 없다.** 도구 전체가 노출되고 전체가
+        실행 가능하며 `requires_approval` 도 검사하지 않는다. 노출과 실행이 일치하므로
+        누수는 아니지만, **Agent 실행에 쓰면 ORC-207/508 이 통째로 우회된다.**
+        Agent 는 반드시 `chat_stream(tool_groups=…, background=True)` 을 쓴다.
+        """
         raise NotImplementedError("하위 클래스에서 구현해야 합니다.")
     
     def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
@@ -234,6 +240,14 @@ class LLMClient:
             return None
         defs = self._defs_for(allowed_groups, exclude_groups) or []
         return {d["name"] for d in defs}
+
+    def requires_approval(self, name: str) -> bool:
+        """이 도구가 사람 확인을 요구하는가 (ORC-507).
+
+        문자열 매칭 대신 이것을 쓴다 — `_execute_function` 의 거부 문구를 파싱하면
+        문구를 다듬는 순간 승인 경로가 조용히 깨진다.
+        """
+        return bool(self.function_meta.get(name, {}).get("requires_approval"))
 
     def tools_in_group(self, group: str) -> Set[str]:
         """그룹에 속한 도구 이름 (function_meta 의 역색인). 예측 정확도 계산에 쓴다."""

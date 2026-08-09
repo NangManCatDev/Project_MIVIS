@@ -80,6 +80,9 @@ class AgentContext:
     should_stop: Callable[[], bool] = lambda: False
     budget: RunBudget = field(default_factory=RunBudget)
     tool_groups: Optional[Sequence[str]] = None  # None = 전 그룹 (ConversationalAgent)
+    # 이번 run 에서 **승인이 필요해 실행되지 않은** 도구들 (ORC-508).
+    # 비어 있지 않으면 Agent 는 completed 가 아니라 needs_user 로 끝나야 한다.
+    pending_approval: List[str] = field(default_factory=list)
 
     # ── 기억 ─────────────────────────────────────────────────────────────────
     def remember(self, kind: str, text: str, source_tool: Optional[str] = None) -> None:
@@ -110,6 +113,14 @@ class AgentContext:
         def _tool(name, args, result, elapsed_ms):
             self.budget.tool_calls += 1
             self.emit("act", {"name": name, "elapsed_ms": elapsed_ms})
+            # ORC-508 — 승인 필요 도구는 background=True 라 **실행되지 않았다.**
+            # 거부 문구를 파싱하지 않고 메타를 직접 본다(문구를 다듬으면 깨진다).
+            try:
+                if self.llm.requires_approval(name):
+                    self.pending_approval.append(name)
+                    return
+            except Exception:
+                pass
             # breadcrumb 은 Agent 도 남긴다 — 무엇을 읽었는지가 §11 의 목적이다.
             self.remember("breadcrumb", "%s → %dms" % (name, elapsed_ms), source_tool=name)
 
@@ -162,6 +173,12 @@ class ConversationalAgent:
         if not text:
             # 빈 응답은 **실패다.** completed 로 닫으면 아무것도 안 하고 "다 했다" 가 된다.
             return AgentResult("failed", "", error="빈 응답")
+
+        if ctx.pending_approval:                        # ORC-508
+            ctx.remember("obstacle", "승인 대기: " + "; ".join(ctx.pending_approval))
+            return AgentResult("needs_user",
+                               "다음 동작은 확인이 필요합니다: "
+                               + ", ".join(ctx.pending_approval))
 
         ctx.remember("artifact", text[:1000])
         return AgentResult("completed", text[:500],

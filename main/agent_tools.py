@@ -355,6 +355,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             "required": [],
         },
         func=_list_directory,
+        group="files",
     )
     llm_client.register_function(
         name="read_file",
@@ -373,6 +374,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             "required": ["path"],
         },
         func=_read_file,
+        group="files",
     )
 
     # ── 브라우저(격리 프로필) — 열기/이동/읽기만. 클릭·폼·다운로드·로그인·결제 도구는 없음 ──
@@ -510,6 +512,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
                     "properties": {"url": {"type": "string", "description": "열 페이지 URL"}},
                     "required": ["url"]},
         func=open_web_page,
+        group="web",
     )
     llm_client.register_function(
         name="navigate_web_page",
@@ -518,6 +521,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
                     "properties": {"url": {"type": "string", "description": "이동할 URL"}},
                     "required": ["url"]},
         func=navigate_web_page,
+        group="web",
     )
     llm_client.register_function(
         name="read_web_page",
@@ -536,6 +540,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             "required": [],
         },
         func=read_web_page,
+        group="web",
     )
     llm_client.register_function(
         name="highlight_evidence",
@@ -568,6 +573,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             "required": ["items"],
         },
         func=highlight_evidence,
+        group="web",
     )
     llm_client.register_function(
         name="highlight_file_evidence",
@@ -598,6 +604,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             "required": ["items"],
         },
         func=highlight_file_evidence,
+        group="files",
     )
 
     llm_client.register_function(
@@ -616,6 +623,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             "required": ["query"],
         },
         func=play_youtube,
+        group="media",
     )
 
     registered = ["list_directory", "read_file", "highlight_file_evidence",
