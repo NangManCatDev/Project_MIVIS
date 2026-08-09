@@ -2021,6 +2021,18 @@ class MivisApp:
                 buf.append(st.get("dur_ms", 0.0))
                 if len(buf) > self.TRACE_RING_SIZE:
                     del buf[:len(buf) - self.TRACE_RING_SIZE]
+            # 링버퍼는 **메모리에만** 있어 앱을 끄면 사라진다. 기준선은 30턴 표본을
+            # 요구하는데(ORC-R2-b) 그걸 한 세션에 다 채우라고 강요할 이유가 없다.
+            # 한 줄로 로그에 남겨 두면 세션을 넘겨 모을 수 있고 사후 분석도 된다.
+            # 형식: [turn_timing] cid=… total=…ms stage=dur;stage=dur;…
+            try:
+                parts = ";".join("%s=%s" % (st.get("stage"), st.get("dur_ms"))
+                                 for st in (tr.get("steps") or []) if st.get("stage"))
+                self.logger.info("[turn_timing] cid=%s total=%sms %s",
+                                 conversation_id,
+                                 (tr.get("steps") or [{}])[-1].get("ms", 0), parts)
+            except Exception:
+                pass
 
     @staticmethod
     def _percentile(values: list, pct: float) -> Optional[float]:
@@ -2049,10 +2061,20 @@ class MivisApp:
         return {"conversation_id": cid, "ring_size": self.TRACE_RING_SIZE, "stages": out}
 
     def get_last_turn_trace(self, conversation_id: str = None) -> Dict[str, Any]:
-        """해당(없으면 활성) 세션의 최근 턴 흐름. 내부값 t0 는 노출하지 않는다."""
+        """해당(없으면 활성) 세션의 최근 턴 흐름 + 여러 턴 통계.
+
+        통계를 여기 함께 싣는 이유: `get_stage_stats` 를 만들어 두고 **어디에도
+        연결하지 않아** 화면에서도 스크립트에서도 볼 수 없었다. 지표는 만드는 것이
+        아니라 **보이는 것**이 목적이다(ORC-704).
+        """
         cid = conversation_id or self._active_cid
         tr = (self._sessions.get(cid, {}) if cid else {}).get("last_turn_trace") or {}
-        return {"message": tr.get("message", ""), "steps": list(tr.get("steps", []))}
+        out = {"message": tr.get("message", ""), "steps": list(tr.get("steps", []))}
+        try:
+            out["stats"] = self.get_stage_stats(cid)
+        except Exception:
+            out["stats"] = {}
+        return out
 
     # ─── 멀티세션 런타임 ──────────────────────────────────────────────────────
     def _session(self, cid: str) -> Dict[str, Any]:

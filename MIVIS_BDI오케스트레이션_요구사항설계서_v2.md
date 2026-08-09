@@ -841,12 +841,29 @@ def evaluate_done_signals(intention: Intention, turn_ctx: TurnContext,
 
 **ORC-310** 임계값: **`HI = 0.20`, `LO = 0.10`.**
 `main/bdi/hilo_holdout.json` 40턴(튜닝 21 / 검증 19)에서 확정했다 —
-재현은 `python tests/tune_hilo.py`.
+재현은 `python tools/tune_hilo.py`.
 
 > 파일 위치가 설계 초안(`tests/fixtures/`)과 다른 이유: 이 저장소는 `.gitignore` 에서
-> `tests/`·`docs/` 를 통째로 제외한다. 임계값의 근거 데이터가 추적되지 않으면
-> `policy.py` 의 상수가 근거 없는 숫자가 되므로, 코드 옆으로 옮기고 `*.json` 규칙에
-> 개별 예외를 뒀다(기존 `preset.json`·`_manifest.json` 과 같은 방식).
+> `tests/`·`docs/` 를 통째로 제외한다. 임계값의 근거 데이터와 재현 스크립트가
+> 추적되지 않으면 `policy.py` 의 상수가 근거 없는 숫자가 되므로, 데이터는 코드 옆
+> (`main/bdi/`, `*.json` 규칙에 개별 예외 — 기존 `preset.json` 과 같은 방식)에,
+> 스크립트는 `tools/` 에 둔다.
+
+## 미결 항목을 사용자가 닫는 절차
+
+`latency_baseline`(ORC-R1-c)과 HI/LO 재검증은 **앱을 실제로 써야만** 닫힌다.
+그 두 가지를 위한 도구를 `tools/` 에 둔다.
+
+| 도구 | 무엇을 하나 |
+|---|---|
+| `tools/collect_baseline.py` | `mivis.log` 의 `[turn_timing]`·`[payload_probe]` 줄을 모아 `baseline.json` 생성. 표본 30턴 미만이면 **거부**(ORC-R2-b) |
+| `tools/build_holdout.py` | 실제 대화 DB에서 (목표, 발화) 쌍을 뽑아 라벨 초안 생성. `split`을 **번갈아 미리 채운다** — 사람이 나누면 쉬운 것을 튜닝에 몰아넣는다 |
+| `tools/tune_hilo.py` | 튜닝셋에서 임계 확정 → 검증셋 1회 판정 |
+
+**ORC-704-a** 지표는 **볼 수 있는 곳에 연결되어 있어야 한다.** `get_stage_stats` 를
+만들어 두고 어디에도 연결하지 않아 화면에서도 스크립트에서도 볼 수 없었다 —
+만들어진 지표와 보이는 지표는 다르다. 단계 소요는 `bdi_get_last_trace` 응답에 싣고,
+링버퍼가 메모리라 재시작에 사라지므로 **턴마다 한 줄씩 로그에도** 남긴다.
 
 튜닝셋의 최적 평탄구간은 `HI ∈ [0.20, 0.30]`, `LO ∈ [0.05, 0.12]` 였고, 그 안에서
 LO는 **구간 가운데**(경계에 붙이면 문장 하나로 판정이 뒤집힌다), HI는 **아래끝**
