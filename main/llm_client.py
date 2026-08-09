@@ -89,6 +89,7 @@ class LLMClient:
                     system_suffix: Optional[str] = None,
                     history: Optional[list] = None,
                     tool_groups: Optional[Sequence[str]] = None,
+                    tool_exclude: Optional[Sequence[str]] = None,
                     on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
                     background: bool = False) -> Optional[str]:
         """스트리밍 모드로 LLM과 대화
@@ -98,6 +99,7 @@ class LLMClient:
             self.system_prompt 는 바꾸지 않는다.
         history: 이 세션의 대화 기록 리스트(멀티세션). None 이면 전역 history 사용.
         tool_groups: 이번 호출에 노출·실행을 허용할 도구 그룹. None 이면 전체.
+        tool_exclude: 그 뒤에 빼는 그룹. 화이트리스트로는 'A 빼고 전부'를 쓸 수 없다.
         on_tool_call: 도구 실행마다 (name, args, result, elapsed_ms) 로 불린다.
         background: True 면 requires_approval 도구를 실행하지 않는다.
 
@@ -183,12 +185,21 @@ class LLMClient:
             self.function_definitions.append(entry)
             logger.info(f"함수 등록: {name}")
 
-    def _defs_for(self, allowed_groups: Optional[Sequence[str]] = None) -> Optional[List[Dict[str, Any]]]:
+    def _defs_for(self, allowed_groups: Optional[Sequence[str]] = None,
+                  exclude_groups: Optional[Sequence[str]] = None
+                  ) -> Optional[List[Dict[str, Any]]]:
         """이번 호출에 노출할 도구 정의 목록.
 
         allowed_groups 가 None 이면 전체(현행 동작). 아니면 그 그룹의 도구만 남긴다.
+        exclude_groups 는 그 뒤에 적용되는 **빼기**다.
         반환은 **{name, description, parameters} 3키 dict** 뿐이다 — 메타는 싣지 않는다.
         노출할 것이 없으면 [] 가 아니라 **None** 을 돌려준다(빈 tools= 배열은 API 가 거부).
+
+        **왜 빼기가 따로 필요한가.** ORC-202 는 "의도 도구 넷을 active 가 있을 때만
+        노출" 을 요구하는데, 화이트리스트로 그것을 쓰려면 *나머지 전 그룹을 열거*해야
+        한다. 그러면 나중에 누가 새 그룹의 도구를 등록했을 때 **일반 대화 턴에서
+        조용히 사라진다** — ORC-208 이 경고한 바로 그 실패("노출되지 않은 도구는
+        존재하지 않는 것과 같다")를 우리 손으로 만드는 셈이다. 빼기는 그럴 수 없다.
         """
         if not self.function_definitions:
             return None
@@ -198,13 +209,18 @@ class LLMClient:
             allow = set(allowed_groups)
             defs = [d for d in self.function_definitions
                     if self.function_meta.get(d["name"], {}).get("group", "core") in allow]
+        if exclude_groups:
+            deny = set(exclude_groups)
+            defs = [d for d in defs
+                    if self.function_meta.get(d["name"], {}).get("group", "core") not in deny]
         return defs or None
 
-    def _allowed_names(self, allowed_groups: Optional[Sequence[str]] = None) -> Optional[Set[str]]:
+    def _allowed_names(self, allowed_groups: Optional[Sequence[str]] = None,
+                       exclude_groups: Optional[Sequence[str]] = None) -> Optional[Set[str]]:
         """이번 호출에 '실행까지' 허용되는 도구 이름. None = 제한 없음."""
-        if allowed_groups is None:
+        if allowed_groups is None and not exclude_groups:
             return None
-        defs = self._defs_for(allowed_groups) or []
+        defs = self._defs_for(allowed_groups, exclude_groups) or []
         return {d["name"] for d in defs}
 
     def tools_in_group(self, group: str) -> Set[str]:
@@ -376,6 +392,7 @@ class OpenAILLMClient(LLMClient):
                     system_suffix: Optional[str] = None,
                     history: Optional[list] = None,
                     tool_groups: Optional[Sequence[str]] = None,
+                    tool_exclude: Optional[Sequence[str]] = None,
                     on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
                     background: bool = False) -> Optional[str]:
         """스트리밍 모드로 OpenAI와 대화.
@@ -391,7 +408,7 @@ class OpenAILLMClient(LLMClient):
           동시 턴·동시 run 이 공유하므로 경합한다. 호출마다 지역 변수로 흐른다.
         """
         hist = history if history is not None else self.conversation_history
-        allowed = self._allowed_names(tool_groups)
+        allowed = self._allowed_names(tool_groups, tool_exclude)
         try:
             # 대화 기록에 사용자 메시지 추가(해당 세션)
             self._remember_into(hist, "user", message)
@@ -403,7 +420,7 @@ class OpenAILLMClient(LLMClient):
 
             # Function Calling 지원 — 이번 호출에 노출할 것만 (None = 전체)
             tools = None
-            _defs = self._defs_for(tool_groups)
+            _defs = self._defs_for(tool_groups, tool_exclude)
             if _defs:
                 tools = [{"type": "function", "function": func_def} for func_def in _defs]
 
@@ -609,12 +626,13 @@ class AnthropicLLMClient(LLMClient):
                     system_suffix: Optional[str] = None,
                     history: Optional[list] = None,
                     tool_groups: Optional[Sequence[str]] = None,
+                    tool_exclude: Optional[Sequence[str]] = None,
                     on_tool_call: Optional[Callable[[str, dict, str, int], None]] = None,
                     background: bool = False) -> Optional[str]:
         """스트리밍 모드로 Anthropic과 대화. history 주어지면 그 세션 history 사용(멀티세션).
         인자 의미는 OpenAI 쪽 chat_stream 과 동일하다."""
         hist = history if history is not None else self.conversation_history
-        allowed = self._allowed_names(tool_groups)
+        allowed = self._allowed_names(tool_groups, tool_exclude)
         try:
             effective_system = self._effective_system_prompt(system_suffix)
             # 대화 기록에 사용자 메시지 추가(해당 세션)
@@ -630,7 +648,7 @@ class AnthropicLLMClient(LLMClient):
 
             # Function Calling 지원 (tools) — 이번 호출에 노출할 것만
             tools = None
-            _defs = self._defs_for(tool_groups)
+            _defs = self._defs_for(tool_groups, tool_exclude)
             if _defs:
                 tools = [{"name": d["name"], "description": d["description"],
                           "input_schema": d["parameters"]} for d in _defs]

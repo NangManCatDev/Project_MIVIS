@@ -315,12 +315,16 @@ class IntentionStore:
 
     # ── 쓰기 ─────────────────────────────────────────────────────────────────
     def create(self, conversation_id: str, goal: str, *, mirror: bool = True,
-               **fields) -> Optional[Intention]:
+               max_active: Optional[int] = None, **fields) -> Optional[Intention]:
         """의도 하나를 만든다. 표 INSERT · 이벤트 · KV 미러가 **한 트랜잭션**이다(ORC-904).
 
         `mirror=False` 는 마이그레이션 백필 전용이다 — 백필은 KV 를 **읽기만** 해야
         하는데(ORC-907), 미러를 켜면 방금 읽은 값을 다시 쓰면서 `reason`·`turn` 같은
         필드를 떨어뜨려 **BDI 탭 표시가 전과 달라진다**(Phase 1 종료조건 1 위반).
+
+        `max_active` 를 주면 ORC-108 을 적용한다 — 한도를 넘으면 **가장 오래
+        진전이 없던** active 를 `suspended(displaced)` 로 밀어낸다. 밀어내기와
+        생성이 **같은 트랜잭션**이라, 중간에 죽어 한도를 넘긴 채 남는 일이 없다.
         """
         goal = (goal or "").strip()
         if not conversation_id or not goal:
@@ -335,6 +339,8 @@ class IntentionStore:
         now = _now()
         try:
             with self._tx() as conn:
+                if max_active and status == "active":
+                    self._displace(conn, conversation_id, max_active)
                 it = Intention(
                     id=self.next_id("I", "intention"),
                     conversation_id=conversation_id,
@@ -353,6 +359,78 @@ class IntentionStore:
             return it
         except Exception as e:
             logger.error("intention 생성 실패(cid=%s): %s", conversation_id, e, exc_info=True)
+            return None
+
+    def _displace(self, conn: sqlite3.Connection, cid: str, max_active: int) -> int:
+        """ORC-108 — active 한도를 지키려고 오래 방치된 것부터 `suspended` 로 민다.
+
+        새로 하나가 들어올 자리를 만드는 것이므로 한도는 `max_active - 1` 까지 줄인다.
+        고르는 기준은 `last_advanced_at` 이고, 한 번도 진전이 없으면 `created_at` 을 쓴다
+        — `updated_at` 을 쓰면 방금 규칙이 `miss_streak` 만 건드린 의도가 "최근 것" 으로
+        보여, **가장 진전 없는 것이 오히려 살아남는다.**
+        """
+        rows = conn.execute(
+            "SELECT id FROM intentions WHERE conversation_id = ? AND status = 'active'"
+            " ORDER BY priority DESC, COALESCE(last_advanced_at, created_at) DESC",
+            (cid,)).fetchall()
+        victims = rows[max(0, max_active - 1):]
+        for r in victims:
+            conn.execute(
+                "UPDATE intentions SET status = 'suspended', status_reason = 'displaced',"
+                " updated_at = ? WHERE id = ?", (_now(), r["id"]))
+            self._event(conn, r["id"], cid, "active", "suspended", "rule",
+                        "동시 활성 한도(%d) 초과로 밀어냄" % max_active)
+        return len(victims)
+
+    # 갱신을 허용하는 컬럼. **화이트리스트다** — `update_intention` 도구가 모델이 준
+    # dict 를 그대로 흘려보내는 경로라, 여기가 열려 있으면 모델이 `status` 나
+    # `source` 를 직접 바꿔 전이 규칙(§6.3)을 통째로 우회할 수 있다.
+    UPDATABLE = ("goal", "capability", "args", "reason", "done_when",
+                 "done_signals", "priority", "proactive")
+
+    def update(self, intention_id: str, *, trigger: str = "tool",
+               detail: str = "", **fields) -> Optional[Intention]:
+        """계획 변경(= 모델이 수행한 재계획, §9.5). `replan_count` 를 올린다.
+
+        상태는 바꾸지 않는다 — 상태 변화는 `transition()` 한 곳에서만 일어나야
+        `intention_events` 가 실제 전이 이력이 된다(ORC-105).
+        """
+        sets, params = [], []
+        for k, v in fields.items():
+            if k not in self.UPDATABLE or v is None:
+                continue
+            if k in ("args", "done_signals"):
+                v = json.dumps(v, ensure_ascii=False) if v else None
+            elif k == "proactive":
+                v = int(bool(v))
+            elif k == "priority":
+                v = int(v)
+            elif isinstance(v, str):
+                v = v[:500]
+            sets.append("%s = ?" % k)
+            params.append(v)
+        if not sets:
+            return self.get(intention_id)
+        sets += ["replan_count = replan_count + 1", "updated_at = ?"]
+        params.append(_now())
+        params.append(intention_id)
+        try:
+            with self._tx() as conn:
+                row = conn.execute(
+                    "SELECT conversation_id, status FROM intentions WHERE id = ?",
+                    (intention_id,)).fetchone()
+                if row is None:
+                    return None
+                conn.execute("UPDATE intentions SET %s WHERE id = ?" % ", ".join(sets),
+                             params)
+                self._event(conn, intention_id, row["conversation_id"],
+                            row["status"], row["status"], trigger,
+                            detail or ("재계획: " + ", ".join(sorted(fields))))
+                if row["status"] == "active":
+                    self._refresh_mirror(conn, row["conversation_id"])
+            return self.get(intention_id)
+        except Exception as e:
+            logger.error("update 실패(%s): %s", intention_id, e, exc_info=True)
             return None
 
     def _insert(self, conn: sqlite3.Connection, it: Intention) -> None:
@@ -517,15 +595,41 @@ class IntentionStore:
 
     # ── KV 미러 (ORC-901/902/903) ────────────────────────────────────────────
     def mirror_write(self, conversation_id: str, payload: Dict[str, Any]) -> None:
-        """레거시 형식 그대로 KV 에 쓴다. `ConversationStateTracker.set_intention` 이
-        여기로 위임한다(ORC-903) — 그래야 `intention:` 키의 writer 가 하나로 남는다.
+        """사후 추출기가 쓰는 경로. `ConversationStateTracker.set_intention` 이 여기로
+        위임한다(ORC-903) — 그래야 `intention:` 키의 writer 가 하나로 남는다.
 
-        Phase 1 에서는 사후 추출기가 여전히 이 경로로 쓴다. Phase 2 에서 도구가 의도를
-        만들기 시작하면 `_refresh_mirror` 가 표에서 값을 계산해 덮는다.
+        **활성 의도가 있으면 payload 를 버리고 `turn` 만 올린다.**
+
+        §6.5 는 사후 추출을 KV 에, 도구 의도를 표에 두어 충돌을 없앴다고 했지만
+        그건 절반이다 — ORC-902 가 그 **같은 KV 를 표의 미러로도** 쓰기 때문이다.
+        둘을 그냥 두면 한 턴에 두 번 쓰인다: 도구가 `start_intention` 으로 미러를
+        쓰고, 턴이 끝나며 사후 데몬이 산문으로 덮는다. 그러면 옛 UI 는 **매 턴
+        번갈아 다른 의도를 보여 준다** — ORC-902 가 금지한 플래핑 그 자체다.
+
+        해소 규칙은 하나: **표에 살아 있는 것이 있으면 표가 정본이다.** 사후 추출의
+        관측값은 그때 버려지지만, 그건 이미 도구가 만든 더 정확한 의도가 있다는 뜻이라
+        잃을 것이 없다. `turn` 카운터만 이어 줘 사후 체인의 턴 수가 얼어붙지 않게 한다.
         """
         try:
             with self._tx() as conn:
-                self._kv_set(conn, conversation_id, payload)
+                live = conn.execute(
+                    "SELECT id FROM intentions WHERE conversation_id = ? AND status = 'active'"
+                    " AND source IN ('tool', 'manual') LIMIT 1", (conversation_id,)).fetchone()
+                if live is None:
+                    self._kv_set(conn, conversation_id, payload)
+                    return
+                cur = {}
+                r = conn.execute("SELECT value FROM session_state WHERE key = ?",
+                                 ("intention:%s" % conversation_id,)).fetchone()
+                if r and r["value"]:
+                    try:
+                        cur = json.loads(r["value"]) or {}
+                    except Exception:
+                        cur = {}
+                turn = payload.get("turn")
+                if turn is not None and cur:
+                    cur["turn"] = int(turn or 0)
+                    self._kv_set(conn, conversation_id, cur)
         except Exception as e:
             logger.error("intention 미러 쓰기 실패(%s): %s", conversation_id, e)
 

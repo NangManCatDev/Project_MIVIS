@@ -38,6 +38,10 @@ from .memory_graph import build_graph as _build_memory_graph
 # electron_poc/main.js 의 PACK_NAMES 와 반드시 같은 순서로 유지할 것.
 PACK_NAMES = ("MivisTTS", "JavisTTS")
 
+# "인자를 안 줬다" 와 "None 을 줬다" 를 구분하는 표지. payload_probe 의 tool_exclude 는
+# None 이 **유효한 값**(=아무 것도 빼지 않음)이라 기본값으로 쓸 수 없다.
+_UNSET = object()
+
 # BDI Belief 추출용 프롬프트(별도 cheap 호출). 캐릭터 말투 금지 — 건조한 사실만, JSON 으로.
 BELIEF_EXTRACT_PROMPT = (
     "너는 대화에서 '사용자(선생님)에 대한 지속적 사실'을 뽑아 카테고리로 분류하는 추출기다.\n"
@@ -1581,6 +1585,9 @@ class MivisApp:
                 self._register_transport_functions()
                 # Main Chat 에이전트 행동 권한 도구 등록 (코드로 제한 강제)
                 self._register_agent_tools()
+                # 의도 도구 — 저장소가 아직 없으면 조용히 넘어가고,
+                # _init_intention_store 가 나중에 다시 부른다(기동 순서상 LLM 이 먼저다).
+                self._register_intention_tools()
                 self.logger.info(f"LLM 클라이언트 초기화 완료 (프롬프트: {prompt_name})")
             else:
                 self.logger.warning("LLM 클라이언트 초기화 실패")
@@ -1752,6 +1759,15 @@ class MivisApp:
                 self._trace(cid, "belief_load",
                             "belief %d개 주입" % len(beliefs_now.get("facts", [])) if belief_block else "belief 없음")
 
+            # ORC-202 — 이번 턴에 의도 도구 넷을 노출할지. **활성 의도 유무 하나로만** 갈린다.
+            # ORC-701 — 이 조회가 ORC-R3(5ms 예산) 안에 드는지를 가정이 아니라 측정으로.
+            # 여기 있는 것은 인덱스 SELECT 1회 + 문자열 조립뿐이어야 한다.
+            turn_tool_exclude = self._turn_tool_exclude(cid)
+            if cid:
+                self._trace(cid, "intention_load",
+                            "활성 의도 없음(의도 도구 4개 제외)" if turn_tool_exclude
+                            else "활성 의도 있음(의도 도구 6개 노출)")
+
             # 스트리밍 모드로 LLM 호출 — 이 세션의 history 를 인자로 전달(세션별 격리, 동시성 안전).
             if cid:
                 self._trace(cid, "llm_call", "LLM 스트리밍 호출")
@@ -1774,6 +1790,7 @@ class MivisApp:
             response = self.llm_client.chat_stream(message, on_chunk=on_chunk,
                                                    system_suffix=bdi_suffix,
                                                    history=sess_history,
+                                                   tool_exclude=turn_tool_exclude,
                                                    on_tool_call=on_tool_call)
             if cid and turn_tools:
                 self._trace(cid, "tools", "도구 %d회: %s" % (
@@ -1783,11 +1800,14 @@ class MivisApp:
             # 생기는 Phase 2 종료 시점부터). 활성 의도 유무를 함께 남겨야 나중에
             # '비활성 턴' 표본만 골라낼 수 있다.
             try:
-                _probe = self.payload_probe(cid)
+                # 이번 턴에 **실제로 실려 나간** 목록으로 잰다 — 전체 목록을 재면
+                # 활성/비활성이 같은 해시로 나와 ORC-R1-b 가 vacuous 하게 통과한다.
+                _probe = self.payload_probe(cid, tool_exclude=turn_tool_exclude)
                 self.logger.info(
-                    "[payload_probe] bdi=%s tools=%s n_tools=%d bdi_len=%d calls=%s",
+                    "[payload_probe] bdi=%s tools=%s n_tools=%d bdi_len=%d calls=%s active=%s",
                     _probe["prompt_bdi_sha256"][:12], _probe["tools_sha256"][:12],
-                    _probe["tool_count"], _probe["prompt_bdi_len"], _probe["api_calls"])
+                    _probe["tool_count"], _probe["prompt_bdi_len"], _probe["api_calls"],
+                    _probe["has_active_intention"])
             except Exception as _e:
                 self.logger.debug("payload_probe 실패(무시): %s", _e)
             if cid:
@@ -1895,9 +1915,12 @@ class MivisApp:
     #   실제 단계 집합은 _trace()/_trace_into() 호출부의 문자열 리터럴이 정한다.
     #   ORC-702 가 "백엔드가 단계 목록·라벨을 응답에 실어 보낸다"로 바꿀 때까지는
     #   문서용 참고 목록이다 — 새 단계를 넣으면 여기도 같이 갱신한다.
+    # ⚠ bdi_tab.js 의 MAIN/BRANCH 와 같은 순서·이름을 유지할 것 (ORC-702 가 이 이중화를
+    #   Phase 7 에 없앤다. 그전까지는 여기와 저기 둘 다 고쳐야 화면에 나타난다).
     TRACE_STAGES = [
-        "receive", "belief_load", "llm_call", "first_token", "stream", "tools",
-        "state_update_ai", "belief_extract", "belief_persist", "proactive_eval",
+        "receive", "belief_load", "intention_load", "llm_call", "first_token",
+        "stream", "tools", "state_update_ai", "belief_extract", "belief_persist",
+        "proactive_eval",
     ]
 
     # 단계별 소요(dur_ms) 표본을 몇 턴까지 보관할지. p95 를 뽑으려면 최소 30턴이 필요하다
@@ -2771,6 +2794,9 @@ class MivisApp:
     # 나머지 넷은 환경 블록이라 BDI 와 무관하게 매 턴 변한다(ORC-R1-d-1).
     SUFFIX_BDI_KEYS = ("belief", "desire", "intention")
 
+    # ORC-317 — 활성 의도가 여러 개일 때 전체 블록으로 주입할 개수. 나머지는 한 줄.
+    ACTIVE_INJECT_FULL = 2
+
     def _suffix_blocks(self, conversation_id: str) -> Dict[str, str]:
         """system_suffix 를 이루는 블록을 이름표와 함께 돌려준다(삽입 순서 = 주입 순서)."""
         cid = conversation_id
@@ -2785,20 +2811,27 @@ class MivisApp:
             "call_rule": self._format_call_name_rule(),
         }
 
-    def payload_probe(self, conversation_id: str = None) -> Dict[str, Any]:
+    def payload_probe(self, conversation_id: str = None,
+                      tool_exclude=_UNSET) -> Dict[str, Any]:
         """ORC-R1-d 3중 계측. 비활성 턴에서 이 값이 기준선과 같아야 한다.
 
         프롬프트 축은 **BDI 기여분(belief+desire+intention)만** 해시한다. 환경 블록·
         history·캘린더가 구워진 system_prompt 는 BDI 와 무관하게 매 턴 변해서
         전체를 해시하면 어떤 턴에서도 일치할 수 없다(ORC-R1-d-1).
+
+        `tool_exclude` 를 주지 않으면 **이번 턴에 실제로 노출될 목록**을 스스로 계산한다.
+        전체 목록을 재면 활성/비활성이 같은 해시로 나와 ORC-R1-b 가 vacuous 하게
+        통과한다 — 재는 대상이 실려 나가는 것과 달라지는 순간 계측은 계측이 아니다.
         """
         cid = conversation_id or self._active_cid
         blocks = self._suffix_blocks(cid) if cid else {}
         prompt_bdi = "".join(blocks.get(k, "") for k in self.SUFFIX_BDI_KEYS)
+        if tool_exclude is _UNSET:
+            tool_exclude = self._turn_tool_exclude(cid)
 
         defs = []
         if self.llm_client is not None:
-            defs = self.llm_client._defs_for(None) or []
+            defs = self.llm_client._defs_for(None, tool_exclude) or []
         tool_names = sorted(d["name"] for d in defs)
         tools_blob = json.dumps(
             sorted(defs, key=lambda d: d["name"]), ensure_ascii=False, sort_keys=True)
@@ -2810,6 +2843,8 @@ class MivisApp:
             "tools_sha256": hashlib.sha256(tools_blob.encode("utf-8")).hexdigest(),
             "tool_count": len(defs),
             "tool_names": tool_names,
+            "tool_exclude": list(tool_exclude or ()),
+            "has_active_intention": self.has_active_intention(cid),
             # 참고값 — 회귀 판정에 쓰지 않는다(가변으로 알려진 축).
             "payload_tokens": {k: len(v) for k, v in blocks.items()},
             "api_calls": getattr(self.llm_client, "api_calls", None),
@@ -2843,16 +2878,75 @@ class MivisApp:
                 "\n(답변이 이 목표를 향하도록 돕되, 말투·성격은 당신의 캐릭터를 유지하세요.)")
 
     def _format_intention_block(self, conversation_id: str) -> str:
-        """다음 턴 system_suffix 로 붙일 Intention 블록 — AI 가 이번에 할 행동. 응답이 이
-        행동 방향을 따르게 한다(말투는 캐릭터 유지)."""
-        if not self.state_tracker:
+        """다음 턴 system_suffix 로 붙일 Intention 블록.
+
+        **Phase 2 부터 이 함수는 표만 본다.** 예전에는 `intention:{cid}` KV(사후 추출의
+        산문 한 줄)를 읽어 *"위 행동 방향으로 답하라"* 는 명령형으로 붙였다. 그것이
+        §2.1 이 진단한 시점 역전의 실체다 — 이미 끝난 턴을 보고 만든 추측을 **다음 턴의
+        명령으로** 쓰고 있었다.
+
+        이제는 `active` 의도가 있을 때만, 그것도 서술형으로 붙는다(ORC-316).
+        활성이 없으면 **빈 문자열** — 그래서 대부분의 턴에서 BDI 프롬프트 기여분이
+        정확히 0 이 된다(ORC-R1).
+        """
+        return self._format_active_work_block(conversation_id)
+
+    def _format_active_work_block(self, conversation_id: str) -> str:
+        """활성 의도 블록 — 서술형 (ORC-316, §10.3).
+
+        **명령형으로 쓰면 안 되는 이유.** "위 행동 방향으로 답하라" 는 무관한 질문에도
+        모델을 옛 목표로 끌고 간다. 그런데 "이번 턴이 이 작업의 실행인가" 는 물어서
+        알아낼 수 있는 것이 아니다(§10.1). 그래서 **묻지 않고 관찰한다** — 서술만 하고,
+        관련 여부는 모델이 `advance_intention` 을 불렀는가로 사후에 읽는다.
+        무관한 턴은 도구를 안 부른 것으로 저절로 드러난다.
+        """
+        store = getattr(self, "intention_store", None)
+        if not (store and conversation_id):
             return ""
-        intent = self.state_tracker.get_intention(conversation_id) or {}
-        action = (intent.get("action") or "").strip()
-        if not action:
+        try:
+            live = store.active(conversation_id, limit=self.ACTIVE_INJECT_FULL + 2)
+        except Exception as e:
+            self.logger.debug("활성 의도 조회 실패(무시): %s", e)
             return ""
-        return ("\n\n[이번 답변에서 할 것]\n- " + action +
-                "\n(위 행동 방향으로 답하되, 말투·성격은 당신의 캐릭터를 유지하세요.)")
+        if not live:
+            return ""                      # ORC-R1 — 활성이 없으면 토큰 0
+
+        lines = []
+        for it in live[:self.ACTIVE_INJECT_FULL]:      # ORC-317 상위 N개만 전체
+            tail = (" · 끝나는 조건: " + it.done_when) if it.done_when else ""
+            lines.append("- %s · %s%s" % (it.id, it.goal, tail))
+        for it in live[self.ACTIVE_INJECT_FULL:]:      # 나머지는 한 줄 요약
+            lines.append("- %s · %s" % (it.id, it.goal[:40]))
+        ids = ", ".join(x.id for x in live)
+        return ("\n\n[진행 중인 작업]\n" + "\n".join(lines) +
+                "\n규칙:\n"
+                " · 이번 발화가 이 작업의 진행이면 이어서 하고 advance_intention 을 호출한다.\n"
+                " · 무관한 질문이면 이 작업을 언급하지 말고 평소대로 답한다. "
+                "(그래도 작업은 유지된다)\n"
+                " · 작업이 끝났으면 finish_intention 을 호출한다. (id: %s)" % ids)
+
+    def has_active_intention(self, conversation_id: str) -> bool:
+        """이번 턴에 의도 도구 넷을 노출할지 가르는 **유일한** 조건 (ORC-202).
+
+        `suspended` 의 유무는 여기에 영향을 주지 않는다 — 그것이 `tools=` 해시가
+        BDI 상태와 무관하게 유지되는(ORC-R1-b) 조건이다.
+        """
+        store = getattr(self, "intention_store", None)
+        if not (store and conversation_id):
+            return False
+        try:
+            return bool(store.active(conversation_id, limit=1))
+        except Exception:
+            return False
+
+    def _turn_tool_exclude(self, conversation_id: str):
+        """이번 턴에 **빼는** 도구 그룹. 활성 의도가 없으면 의도 도구 넷을 뺀다.
+
+        화이트리스트가 아니라 빼기인 이유는 `_defs_for` 주석에 있다 — 화이트리스트로
+        쓰면 나중에 등록된 새 그룹이 일반 대화에서 조용히 사라진다.
+        """
+        from .bdi.tools import GROUP_ACTIVE
+        return None if self.has_active_intention(conversation_id) else (GROUP_ACTIVE,)
 
     def _extract_beliefs_async(self, conversation_id: str, user_message: str, ai_response: str):
         """belief 추출을 별도 데몬 스레드에서(턴 비차단). 해당 세션 belief 에만 쓴다(격리)."""
@@ -3646,9 +3740,39 @@ class MivisApp:
             self.state_tracker.attach_intention_store(store)
             self.intention_store = store
             self.logger.info("Intention 저장소: %s", store.stats())
+            # 기동 순서상 LLM 이 먼저 초기화되므로 그때는 저장소가 없었다. 지금 등록한다.
+            self._register_intention_tools()
         except Exception as e:
             self.logger.warning("Intention 저장소 초기화 실패(옛 KV 경로로 계속): %s",
                                 e, exc_info=True)
+
+    def _register_intention_tools(self):
+        """의도 도구 6개를 LLM 클라이언트에 등록한다 (설계서 §7).
+
+        **두 곳에서 불린다** — `_initialize_llm`(도구 등록 자리)과
+        `_init_intention_store`(저장소가 생긴 뒤). 기동 순서상 LLM 이 먼저라 첫
+        호출에서는 저장소가 없어 그냥 넘어가고, 설정 저장으로 클라이언트가 새로
+        만들어질 때는 첫 호출이 실제로 등록한다. `register_function` 은 같은 이름을
+        덮어쓰므로(P0-4) 두 번 불려도 정의는 하나뿐이다.
+        """
+        if not (self.llm_client and getattr(self, "intention_store", None)):
+            return
+        try:
+            from .bdi.tools import register_intention_tools
+            register_intention_tools(
+                self.llm_client, self.intention_store,
+                get_cid=lambda: self._active_cid,
+                on_change=self._push_bdi_state)
+        except Exception as e:
+            self.logger.warning("의도 도구 등록 실패(BDI 도구 없이 계속): %s", e, exc_info=True)
+
+    def _push_bdi_state(self, conversation_id: str) -> None:
+        """의도가 바뀌었을 때 BDI 탭을 라이브로 갱신. 실패는 무시(부가 표시)."""
+        try:
+            if self.gui:
+                self.gui.bdi_update(self.get_bdi_state(conversation_id))
+        except Exception:
+            pass
 
     def _initialize_proactive_conversation(self):
         """능동적 대화 컴포넌트 초기화"""

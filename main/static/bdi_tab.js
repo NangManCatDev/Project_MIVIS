@@ -45,15 +45,26 @@
         return k;
     }
 
-    // 처리 흐름 다이어그램용 — app.py TRACE_STAGES 와 같은 순서/이름.
+    // 처리 흐름 다이어그램 — app.py TRACE_STAGES 와 같은 순서/이름.
     // 노드는 항상 이 순서로 그리고, 이번 턴에 실제 발생한 단계만 활성 표시(나머지는 흐릿).
-    var STAGES = ['receive', 'belief_load', 'llm_call', 'stream',
-                  'state_update_ai', 'belief_extract', 'belief_persist', 'proactive_eval'];
+    //
+    // ⚠ 좌표를 손으로 박지 않는다. 예전에는 LAYOUT 에 cx/cy 를 직접 적어서, 백엔드에
+    //   단계를 추가해도 여기 한 줄을 빠뜨리면 **그 단계가 조용히 안 보였다** — 실제로
+    //   first_token 과 tools 가 그렇게 사라져 있었다. 아래 MAIN/BRANCH 에 이름만 넣으면
+    //   좌표와 화살표가 따라온다. (ORC-702 의 프런트 쪽 절반. 백엔드가 목록을 실어
+    //   보내는 나머지 절반은 Phase 7.)
+    var MAIN = ['receive', 'belief_load', 'intention_load', 'llm_call', 'first_token',
+                'stream', 'tools', 'state_update_ai', 'proactive_eval'];
+    var BRANCH = { state_update_ai: ['belief_extract', 'belief_persist'] };  // 데몬 옆가지
+    var DIAMOND = { proactive_eval: true };                                   // 분기 판단
     var LABELS = {
         receive: '메시지 수신',
         belief_load: '신념 불러오기',
+        intention_load: '의도 확인',
         llm_call: 'LLM 호출',
+        first_token: '첫 토큰',
         stream: '응답 스트리밍',
+        tools: '도구 실행',
         state_update_ai: '상태 기록',
         belief_extract: '신념 추출',
         belief_persist: '신념 저장',
@@ -327,27 +338,32 @@
     var NODE_W = 116, NODE_H = 34, DIA = 42;
     var COL_MAIN = 100, COL_BRANCH = 250, ROW_H = 58, TOP = 18;
     function _row(i) { return TOP + i * ROW_H + NODE_H / 2; }
-    var LAYOUT = [
-        { stage: 'receive',         cx: COL_MAIN,   cy: _row(0), shape: 'box' },
-        { stage: 'belief_load',     cx: COL_MAIN,   cy: _row(1), shape: 'box' },
-        { stage: 'llm_call',        cx: COL_MAIN,   cy: _row(2), shape: 'box' },
-        { stage: 'stream',          cx: COL_MAIN,   cy: _row(3), shape: 'box' },
-        { stage: 'state_update_ai', cx: COL_MAIN,   cy: _row(4), shape: 'box' },
-        { stage: 'belief_extract',  cx: COL_BRANCH, cy: _row(4), shape: 'box' },
-        { stage: 'belief_persist',  cx: COL_BRANCH, cy: _row(5), shape: 'box' },
-        { stage: 'proactive_eval',  cx: COL_MAIN,   cy: _row(5), shape: 'diamond' },
-    ];
-    // 화살표(엣지): from→to stage. branch=true 면 옆가지(점선·곡선).
-    var EDGES = [
-        { from: 'receive', to: 'belief_load' },
-        { from: 'belief_load', to: 'llm_call' },
-        { from: 'llm_call', to: 'stream' },
-        { from: 'stream', to: 'state_update_ai' },
-        { from: 'state_update_ai', to: 'proactive_eval' },
-        { from: 'state_update_ai', to: 'belief_extract', branch: true },
-        { from: 'belief_extract', to: 'belief_persist', branch: true },
-    ];
-    var VIEW_W = 320, VIEW_H = TOP + 6 * ROW_H + 8;
+
+    // MAIN/BRANCH → 좌표·엣지. 여기가 유일한 배치 로직이다.
+    var LAYOUT = [], EDGES = [], _maxRow = 0;
+    (function buildFlow() {
+        var byStage = {};
+        MAIN.forEach(function (st, i) {
+            var n = { stage: st, cx: COL_MAIN, cy: _row(i),
+                      shape: DIAMOND[st] ? 'diamond' : 'box' };
+            LAYOUT.push(n); byStage[st] = i;
+            if (i > 0) EDGES.push({ from: MAIN[i - 1], to: st });
+            if (i > _maxRow) _maxRow = i;
+        });
+        Object.keys(BRANCH).forEach(function (parent) {
+            var base = byStage[parent];
+            if (base == null) return;                    // 본선에 없는 부모는 무시
+            var prev = parent;
+            BRANCH[parent].forEach(function (st, k) {
+                var r = base + k;
+                LAYOUT.push({ stage: st, cx: COL_BRANCH, cy: _row(r), shape: 'box' });
+                EDGES.push({ from: prev, to: st, branch: true });
+                prev = st;
+                if (r > _maxRow) _maxRow = r;
+            });
+        });
+    })();
+    var VIEW_W = 320, VIEW_H = TOP + (_maxRow + 1) * ROW_H + 8;
 
     function _el(name, attrs) {
         var e = document.createElementNS(SVGNS, name);
