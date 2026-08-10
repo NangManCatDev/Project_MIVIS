@@ -1005,6 +1005,9 @@
 
     <!-- JS 라이브러리 -->
     <!-- 반드시 첫 번째: 'jarvis.*' localStorage 키를 'mivis.*' 로 이전한 뒤 나머지가 읽는다 -->
+    <!-- preload ↔ 페이지 통로. **가장 먼저** 로드해야 Py→JS 푸시가 지연 없이 흐른다.
+         (contextIsolation:true 로 가면서 preload 가 window[fn] 을 직접 못 부른다.) -->
+    <script src="bridge.js"></script>
     <script src="ls_rename.js"></script>
     <script src="marked.min.js"></script>
     <script src="dompurify.min.js"></script>

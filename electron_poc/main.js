@@ -356,7 +356,12 @@ function createWindow() {
     fullscreen: !WINDOWED,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: false,   // PoC 단순화: preload 가 page window 에 직접 shim 주입
+      // NFR-SEC-01 — 세컨드 창과 같은 기준. 오래 false 였고 그동안 preload 가
+      // page window 에 window.pywebview 를 직접 심었는데, 그 상태에서는 **창이 다른
+      // 문서로 이동하면 그 문서가 term_run(PowerShell)·fs_save 를 물려받는다.**
+      // 이동은 nav-guard 로 막았지만 거부 목록 하나에 전부를 걸 수는 없다.
+      // 통로는 contextBridge 하나로 좁혔다(preload __mivisBridge ↔ static/bridge.js).
+      contextIsolation: true,
       nodeIntegration: false,
       webviewTag: true,
       // 세컨드 창을 만지는 동안 메인이 백그라운드가 되면 Chromium 이 타이머를 1초로

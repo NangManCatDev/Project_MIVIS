@@ -2,7 +2,39 @@
 //   · 채팅/음성/제어(on_*)  → Python WebSocket (스트리밍 등)
 //   · 파일/콘솔/앱(반환값)   → Electron IPC → Node(main.js)
 // Py→JS 푸시는 WS 메시지 {fn,args} → window[fn](...args). (contextIsolation:false)
-const { ipcRenderer } = require('electron');
+const { ipcRenderer, contextBridge } = require('electron');
+
+// ── 페이지 world 로 가는 유일한 통로 ────────────────────────────────────────
+// contextIsolation:true 라 preload 는 페이지의 window 를 만질 수 없다. Py→JS 푸시는
+// 전부 `{fn, args}` → 전역 함수 형태이므로, 페이지가 디스패처를 하나 등록하고
+// (main/static/bridge.js) 여기서는 그것만 부른다.
+//
+// **등록 전에 도착한 푸시를 버리면 안 된다.** WS 는 창이 뜨자마자 붙고 백엔드는
+// 바로 bootStep 을 쏘는데, 스크립트 로드는 그보다 늦을 수 있다. 큐에 담았다가 흘린다.
+var pageDispatch = null;
+var pendingCalls = [];
+function callPage(fn, args) {
+  if (!pageDispatch) {
+    // ⚠ 여기서 즉시 resolve(undefined) 하면 안 된다. 이 함수는 Py 가 **반환값을
+    //   기다리는** 요청(reqId)에도 쓰인다 — 큐에 담긴 호출에 undefined 를 먼저
+    //   돌려주면 Py 는 빈 결과를 진짜 답으로 받는다(readAgentWebPage 등).
+    return new Promise(function (resolve, reject) {
+      pendingCalls.push({ fn: fn, args: args, resolve: resolve, reject: reject });
+    });
+  }
+  try { return Promise.resolve(pageDispatch(fn, args || [])); }
+  catch (e) { return Promise.reject(e); }
+}
+contextBridge.exposeInMainWorld('__mivisBridge', {
+  register: function (dispatch) {
+    pageDispatch = dispatch;
+    var q = pendingCalls; pendingCalls = [];
+    q.forEach(function (c) {
+      try { Promise.resolve(dispatch(c.fn, c.args || [])).then(c.resolve, c.reject); }
+      catch (e) { c.reject(e); }
+    });
+  },
+});
 
 const WS_PORT = 8137;
 const WS_METHODS = ['on_ready', 'on_send_message', 'on_voice_toggle', 'on_reset',
@@ -95,15 +127,12 @@ function connectWS() {
                 result: (result === undefined ? null : result), error: error || null }));
             } catch (e) { /* noop */ }
           };
-          if (typeof window[d.fn] !== 'function') { reply(null, 'no such fn: ' + d.fn); return; }
-          try {
-            Promise.resolve(window[d.fn].apply(window, d.args || []))
-              .then(function (r) { reply(r); }, function (e) { reply(null, String(e)); });
-          } catch (e) { reply(null, String(e)); }
+          callPage(d.fn, d.args || [])
+            .then(function (r) { reply(r); }, function (e) { reply(null, String(e)); });
           return;
         }
         // 그 외는 렌더러 함수 호출 (addMivisMessage 등)
-        if (typeof window[d.fn] === 'function') window[d.fn].apply(window, d.args || []);
+        callPage(d.fn, d.args || []);
       } catch (e) { /* noop */ }
     };
     ws.onclose = function () { wsReady = false; setTimeout(connectWS, 1000); };  // 백엔드 기동 대기 재시도
@@ -232,9 +261,10 @@ ipcRenderer.on('second:device-event', function (e, payload) {
 
 // 창 활성 여부 — OS 알림 게이트(FR-NTF-06)가 쓴다. document.hasFocus() 는 <webview> 안에
 // 포커스가 있을 때 false 를 돌려주므로 창 자체의 상태를 메인에서 받아 둔다.
-window.__mivisWinFocused = true;
+// 포커스 상태는 페이지가 읽는다(chat.js). 격리 뒤로는 디스패처를 통해 알린다.
+callPage('__mivisSetWinFocused', [true]);
 ipcRenderer.on('win:focus', function (e, focused) {
-  window.__mivisWinFocused = !!focused;
+  callPage('__mivisSetWinFocused', [!!focused]);
 });
 
 // 창 이탈이 차단된 링크 → AI 브라우저 탭에서 연다.
@@ -245,19 +275,16 @@ ipcRenderer.on('mivis-open-external', function (e, url) {
   // 프로세스 경계를 넘어온 문자열이다. 상류(main.js)의 거부 목록에 기대지 않고
   // 여기서도 http(s) 만 통과시킨다 — 로더로 가는 마지막 관문이다.
   if (!/^https?:\/\//i.test(String(url || ''))) return;
-  try {
-    if (typeof window.openAgentWebPage === 'function') {
-      window.openAgentWebPage(url, { user: true });   // 에이전트 작업창을 뺏지 않는다
-    }
-  } catch (e2) { /* noop */ }
+  callPage('openAgentWebPage', [url, { user: true }]);   // 에이전트 작업창을 뺏지 않는다
 });
 
 // 설정 열기 요청(세컨드 상단바) → 메인 UI 의 설정 탭.
 // handleSettings() 가 탭 생성까지 하는 정식 진입점이다(index.html 헤더 버튼과 동일 경로).
 ipcRenderer.on('second:open-settings', function () {
   try {
-    if (typeof window.handleSettings === 'function') window.handleSettings();
-    else if (typeof window.activatePane === 'function') window.activatePane('pane-settings');
+    callPage('handleSettings', []).catch(function () {
+      callPage('activatePane', ['pane-settings']);
+    });
   } catch (e2) { /* noop */ }
 });
 
@@ -284,16 +311,18 @@ WS_RETURN_METHODS.forEach(function (m) {
 IPC_METHODS.forEach(function (m) {
   api[m] = function () { return ipcRenderer.invoke('api:' + m, ...arguments); };
 });
-window.pywebview = { api: api };
+// 격리 world → page world. contextBridge 가 함수를 프록시로 감싸므로 페이지에서
+// typeof api.foo === 'function' 은 그대로 참이다(bdi_tab.js 의 준비 폴링이 이걸 본다).
+contextBridge.exposeInMainWorld('pywebview', { api: api });
 
 // 부팅 단계 — Electron 메인이 자기가 관측한 것(모니터·음성 팩)을 보낸다.
 // 백엔드가 보내는 단계는 WS 로 {fn:'bootStep'} 이 와서 위 onmessage 가 window.bootStep 을
 // 부르므로 여기서 다룰 필요가 없다. (MIVIS_로딩화면_요구사항설계서_v2.md §4)
 ipcRenderer.on('boot:step', function (e, step) {
-  try { if (window.bootStep) window.bootStep(step); } catch (e2) { /* noop */ }
+  callPage('bootStep', [step]);
 });
 ipcRenderer.on('boot:log', function (e, rec) {
-  try { if (window.bootLog) window.bootLog(rec); } catch (e2) { /* noop */ }
+  callPage('bootLog', [rec]);
 });
 
 // 메인 인트로가 끝나는 순간 세컨드에게 알린다 — 두 화면의 인트로가 같이 끝나야 한다.
