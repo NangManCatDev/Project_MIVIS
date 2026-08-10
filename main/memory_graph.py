@@ -41,6 +41,15 @@ logger = logging.getLogger(__name__)
 MAX_NODES = 200          # 설계서 §3.5 한계
 MAX_FACT_LEN = 42        # 개념 라벨은 짧게 — 그래프에서 긴 문장은 못 읽는다
 
+# belief 의 category 는 내부 enum(long/short/…)이라 화면에 그대로 내면 안 된다.
+# 옛 문자열 스키마 항목은 category 가 아예 없어 여기서 '사실' 로 표시돼 왔는데,
+# 스키마를 dict 로 올리면 같은 항목이 갑자기 'long' 으로 보인다 — 마이그레이션이
+# 화면을 바꾸면 안 되므로 enum → 한국어 라벨을 여기서 되돌린다.
+_CAT_LABEL = {
+    "long": "사실", "short": "단기", "relation": "관계",
+    "goal": "목표", "episode": "일화",
+}
+
 # 노드 유형 5종 (FR-KG-01)
 TYPES = ("conv", "doc", "concept", "person", "project")
 
@@ -194,8 +203,8 @@ class SqliteProvider:
                 text = str(text or "").strip()
                 if not text:
                     continue
-                cat = (it.get("category") if isinstance(it, dict) else None) or (
-                    "목표" if kind == "desire" else "사실")
+                cat = (it.get("category") if isinstance(it, dict) else None) or ""
+                cat = _CAT_LABEL.get(cat, cat) or ("목표" if kind == "desire" else "사실")
                 nid = "concept:" + _slug(text)
                 add_node(nid, "concept", _clip(text, MAX_FACT_LEN), cat, text,
                          _epoch(data.get("updated_at")))

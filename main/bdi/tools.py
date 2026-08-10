@@ -21,9 +21,31 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _dup_key(text: str) -> frozenset:
+    """중복 판정용 키. `normalize_ko` 토큰집합 + **버려지는 한 글자 구별자**.
+
+    `normalize_ko` 는 2자 미만 토큰을 잡음으로 보고 버린다. 그 판단은 화제 매칭에는
+    옳지만 중복 판정에는 위험하다 — 한 글자가 **유일한 구별자**인 목표가 흔하다:
+    *"병렬 작업 0"* vs *"병렬 작업 1"*, *"논문 A 요약"* vs *"논문 B 요약"* 은
+    토큰집합만 보면 완전히 같아져 두 번째 작업이 시작되지 않는다(실제로 검사에서 잡혔다).
+
+    그래서 한 글자 영숫자·한글 토큰을 따로 모아 키에 넣는다. 조사는 앞 토큰에 붙어
+    있으므로(*"3개를"* → *"3개"*) 여기 걸리지 않는다 — 어미·조사 관용은 그대로다.
+    """
+    try:
+        from .policy import normalize_ko
+    except Exception:
+        return frozenset()
+    base = normalize_ko(text)
+    short = {t for t in re.split(r"[^0-9A-Za-z가-힣]+", str(text or "").lower())
+             if len(t) == 1}
+    return frozenset(base | short)
 
 __all__ = ["GROUP_ALWAYS", "GROUP_ACTIVE", "MAX_ACTIVE", "register_intention_tools"]
 
@@ -86,6 +108,73 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
             return None
         return names[-1] if names else None
 
+    def _twin_of(new_goal, rows):
+        """`store.create` 의 트랜잭션 안에서 불린다 — 같은 일을 이미 열어 뒀는가.
+
+        **유사도 임계값을 쓰지 않는다.** `policy.topic_overlap` 은 포함 관계를 짝으로
+        세기 때문에(`_soft_pairs`) 한국어 합성어에서 서로 다른 목표가 1.0 이 된다 —
+        실측: *"서울 맛집 3곳 찾기"* ↔ *"서울역 맛집 3곳 찾기"* = 1.0000,
+        *"주가 조사"* ↔ *"주가지수 조사"* = 1.0000. 임계값을 1.0 으로 올려도 안 갈린다.
+
+        그래서 **키 완전일치**(`_dup_key`)를 쓴다. `normalize_ko` 가 조사를 떼므로
+        *"논문 3개 찾기"* 와 *"논문 3개를 찾기"* 는 같은 키가 되고, 위의 부분문자열
+        쌍은 원소가 달라 정확히 갈린다. 새 임계 상수도 홀드아웃도 필요 없다 —
+        판정이 결정적이다.
+
+        **일부러 놓치는 것이 있다.** 어미가 다르면(*"찾기"* vs *"찾는다"*) 갈린다.
+        즉 이 검사는 '다르게 풀어 쓴 같은 일'을 못 잡는다. 그래도 이쪽을 고른 이유는
+        비대칭이다 — 못 잡으면 행이 하나 더 생길 뿐이지만, 잘못 잡으면 사용자가
+        요청한 **다른 일이 아예 시작되지 않는다.** 같은 턴 재호출(진짜 사고 형태)은
+        호출부의 1차 방어가 문자열 비교 없이 막는다.
+        """
+        want = _dup_key(new_goal)
+        if not want:
+            return None
+        for r in rows:
+            # 사후 추출·레거시는 쌍둥이로 보지 않는다 — 재개도 진전도 불가능한
+            # 스냅샷이라, 그것 때문에 진짜 작업을 못 여는 것이 더 나쁘다(ORC-312-c).
+            if (r.get("source") or "") not in ("tool", "manual"):
+                continue
+            if _dup_key(r.get("goal") or "") == want:
+                return r
+        return None
+
+    def _resume_twin(cid: str, twin) -> str:
+        """이미 있는 쌍둥이를 새로 만들지 않고 **쓸 수 있는 상태로** 돌려준다.
+
+        무조건 거절하면 안 된다. 실측 사고의 진짜 피해는 중복 행 자체가 아니라
+        `active` 인데 도는 run 이 없던 **9시간 20분**이었다(I-0007: 03:41 active →
+        13:01 app_restart). 그 상태의 쌍둥이에게 "이미 진행 중" 이라고만 답하면
+        영영 답이 없는 상태를 그대로 재생산한다.
+        """
+        # suspended 였으면 되살린다. 단 ORC-108 은 여기서 직접 지켜야 한다 —
+        # transition() 은 _displace 를 부르지 않으므로, 한도를 넘겨 승격하면
+        # 주입·픽업 범위(limit=ACTIVE_INJECT_FULL+2) 밖으로 밀린 좀비가 생긴다.
+        if twin.status == "suspended":
+            if len(store.active(cid, limit=MAX_ACTIVE)) >= MAX_ACTIVE:
+                return ("같은 작업 %s 이(가) 이미 멈춘 채로 있는데 지금은 진행 중인 작업이 "
+                        "한도까지 차 있습니다: %s. 하나를 끝내고 resume_intention('%s') "
+                        "으로 재개하세요." % (twin.id, twin.goal, twin.id))
+            # 전이가 먼저다 — 실패하면 아무것도 만지지 않은 상태여야 한다(ORC-R5).
+            if not store.transition(twin.id, "active", "duplicate_start", "tool",
+                                    detail="같은 목표로 start_intention 이 다시 불렸다"):
+                return ("작업 %s 을(를) 되살리지 못했습니다: %s. 지금은 그냥 답변으로 "
+                        "진행하세요." % (twin.id, twin.goal))
+            store.touch(twin.id, miss_streak=0)          # ORC-311-a
+            _notify(cid)
+        # active 였다면 run 이 실제로 도는지 확인하고, 없으면 여기서 띄운다.
+        started = False
+        if start_run is not None:
+            try:
+                started = bool(start_run(twin))     # 이미 도는 run 이 있으면 그 핸들만 온다
+            except Exception as e:
+                logger.warning("쌍둥이 run 재개 실패(대화로 계속): %s", e)
+        return ("같은 작업이 이미 있습니다 — %s: %s%s 새로 만들지 마세요. 진행이 있으면 "
+                "advance_intention('%s'), 끝나면 finish_intention('%s') 을 부르세요."
+                % (twin.id, twin.goal,
+                   " (백그라운드에서 계속 진행 중입니다.)" if started else "",
+                   twin.id, twin.id))
+
     def _notify(cid: str) -> None:
         if on_change and cid:
             try:
@@ -120,18 +209,36 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         if not goal:                                    # ORC-203
             return ("작업을 시작하려면 goal 이 필요합니다. "
                     "무엇을 이루려는지 한 문장으로 goal 에 적어 다시 호출하세요.")
+        # ── 1차 방어: 같은 턴에 두 번 부르지 못하게 한다 ──────────────────────
+        # 실측 사고는 유사도 문제가 아니었다. **같은 목표를 2.19초 간격으로 두 번**
+        # 불러 I-0006/I-0007 이 생겼다. 목표 문구가 조금 달라도 한 턴에 두 개를 여는
+        # 것은 어느 경우든 옳지 않으므로, 여기서 문자열 비교 없이 먼저 막는다.
+        if get_turn_tools is not None:
+            try:
+                called = list(get_turn_tools() or [])
+            except Exception:
+                called = []
+            if "start_intention" in called:
+                return ("이번 턴에는 이미 작업을 하나 등록했습니다. 새로 등록하지 말고 "
+                        "그 작업을 이어서 진행하세요.")
         cap = _s(capability, 60)
         if cap.lower() in (NO_CAPABILITY, "null", "없음"):
             cap = ""                        # ORC-506-c — 'none' 은 미지정과 같다
+        # ── 2차 방어: 턴을 넘어온 쌍둥이 ────────────────────────────────────
+        # 검사는 store.create 의 트랜잭션 **안**에서 돈다(check-then-act 경합 차단).
+        outcome: dict = {}
         it = store.create(
             cid, goal, max_active=MAX_ACTIVE, status="active", source="tool",
             capability=cap or None,
             done_when=_s(done_when) or None,
             done_signals=done_signals if isinstance(done_signals, dict) else None,
             proactive=bool(proactive), reason=_s(reason),
+            twin_of=_twin_of, outcome=outcome,
         )
         if it is None:
             return "작업을 시작하지 못했습니다. 이번에는 그냥 답변으로 진행하세요."
+        if outcome.get("duplicate"):
+            return _resume_twin(cid, it)
         _notify(cid)
         # capability 가 붙었으면 백그라운드 Agent 를 띄운다. **기다리지 않는다**
         # (ORC-209-a) — 여기서 join 하면 사용자는 작업이 끝날 때까지 첫 글자도 못 본다.
@@ -147,9 +254,17 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
             return ("작업 %s 을(를) **백그라운드에서 시작**했습니다: %s. "
                     "아직 끝나지 않았으니 결과를 말하지 마세요. 이번 답변은 "
                     "'알아보고 있다'는 정도로만 하고 평소 대화를 이어가세요." % (it.id, it.goal))
-        return ("작업 %s 을(를) 시작했습니다: %s. "
-                "이번 답변은 평소대로 하시고, 진행이 있을 때 advance_intention 을, "
-                "다 끝나면 finish_intention 을 호출하세요." % (it.id, it.goal))
+        # ⚠ 여기서 advance_intention·finish_intention 을 부르라고 시키면 안 된다.
+        #   노출 도구는 **턴 시작에 한 번 얼고**(app.py 가 tool_exclude 를 계산해 넘기면
+        #   llm_client 가 라운드 루프 밖에서 tools= 를 만든다) 6라운드 내내 고정된다.
+        #   첫 의도를 만드는 턴은 정의상 시작 시점에 active 가 없으므로 GROUP_ACTIVE 가
+        #   통째로 빠져 있다 — 시킨 도구가 이번 턴에는 존재하지 않고, 불러도 차단된다.
+        #   그러면 모델은 작업을 이어가려다 **자기가 방금 쓴 start_intention 을 다시
+        #   부른다.** 실측 I-0006/I-0007 이 2.19초 간격으로 생긴 경위가 이것이다.
+        #   다음 턴부터는 도구가 실려 나가므로, 지금은 아무 도구도 시키지 않는다.
+        return ("작업 %s 을(를) 시작했습니다: %s. 이번 답변은 평소대로 하세요. "
+                "이 작업은 다음 턴부터 이어집니다 — 지금 다시 등록하지 마세요."
+                % (it.id, it.goal))
 
     # ── resume_intention — 항상 노출 (ORC-312-a) ─────────────────────────────
     def resume_intention(id: str = "") -> str:
@@ -206,9 +321,17 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         if it is None:
             return err
         summary = _s(summary, 500)
-        if summary:
-            store.add_memory(it.id, cid, "artifact", summary)
-        if not store.transition(it.id, "completed", summary or "모델이 완료 판정", "tool"):
+        if not summary:                                 # ORC-203 — fail_intention 과 대칭
+            # 비면 결과물이 **어디에도** 남지 않는다: artifact 도 안 써지고, 표에는
+            # 기계 사유만 남아 선제 발화가 쓸 재료가 사라진다. 그러면 모델은 goal 만
+            # 보고 문장을 만들고, 그게 45f22f8 이 고친 "논문들 찾았어요" 거짓말이다.
+            return ("작업을 완료로 닫으려면 summary 가 필요합니다. "
+                    "무엇을 알아냈는지 결과를 적어 주세요.")
+        # source_tool 은 근거의 강도다 — 이번 턴에 실제로 돈 도구가 있으면 그 이름,
+        # 없으면 None(=순수 모델 주장 → §11.6 이 가장 먼저 축출). §11.6 의 설계다.
+        store.add_memory(it.id, cid, "artifact", summary, source_tool=_evidence())
+        if not store.transition(it.id, "completed", "model_finish", "tool",
+                                detail=summary):
             return "작업 %s 은(는) 이미 닫혀 있습니다." % it.id
         _notify(cid)
         return "작업 %s 을(를) 완료로 표시했습니다." % it.id
@@ -229,7 +352,7 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
                 cancel_run(it.id)
             except Exception:
                 pass
-        if not store.transition(it.id, "failed", reason, "tool"):
+        if not store.transition(it.id, "failed", reason, "tool", detail=reason):
             return "작업 %s 은(는) 이미 닫혀 있습니다." % it.id
         _notify(cid)
         return "작업 %s 을(를) 실패로 표시했습니다: %s" % (it.id, reason)

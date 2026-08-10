@@ -216,7 +216,13 @@
                 dec.appendChild(box);
             }
             // ② 사후 추출(KV) — 표에 의도가 없을 때만 대체 표시한다.
-            var intent = list.length ? {} : (state.intention || {});
+            // 표에 **살아 있는** 의도가 있을 때만 KV 를 가린다. 사후추출(posthoc)·
+            // 레거시 행은 재개도 진전도 못 하는 스냅샷이라, 그것 때문에 KV 줄까지
+            // 사라지면 화면이 통째로 비어 보인다.
+            var live = list.filter(function (x) {
+                return x.source === 'tool' || x.source === 'manual';
+            });
+            var intent = live.length ? {} : (state.intention || {});
             if (intent.action) {
                 var act = _mk('div', 'bdi-intent-action', '→ ' + intent.action);
                 dec.appendChild(act);

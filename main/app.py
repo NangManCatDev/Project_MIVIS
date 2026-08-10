@@ -2241,6 +2241,62 @@ class MivisApp:
             return {"text": text, "category": cat, "source": src}
         return None
 
+    def _migrate_belief_kv(self) -> int:
+        """belief KV 의 **옛 문자열 스키마**를 dict 로 한 번에 올린다.
+
+        실DB 에 두 세대가 섞여 있었다:
+            옛 : {"facts": ["사용자는 리눅스 커널에 …", …]}
+            신 : {"facts": [{"text":…, "category":…, "source":…}, …]}
+        `_norm_belief_facts` 가 **읽을 때마다** 정규화하지만 저장은 안 해서, 옛 모양이
+        영원히 남는다. 그 경로가 도달하는 조건은 "그 대화에서 턴이 또 일어남" 이라
+        보관해 둔 대화는 절대 안 온다.
+
+        **문자열 항목만 바꾼다.** dict 는 손대지 않는다 — `_norm_belief_fact` 는 dict
+        에 대해서도 모르는 키를 버리고 화이트리스트 밖 category/source 를 뭉갠다.
+        멀쩡한 행을 통째로 통과시키면 `source='route'/'tool'` 같은 보존 대상이 'ai' 로
+        떨어져 다음 추출 때 조용히 사라질 수 있다.
+
+        여기(앱)에 두는 이유: `ConversationStateTracker._initialize_database` 는 실패 시
+        `raise` 하고 그 호출부 전체가 try/except 라, 거기서 던지면 **state_tracker 가
+        통째로 None 이 된다** — 스키마 정리하려다 대화 기록을 잃는다.
+        """
+        tracker = getattr(self, "state_tracker", None)
+        conn = getattr(tracker, "conn", None)
+        if conn is None:
+            return 0
+        changed = 0
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM session_state"
+                " WHERE key = 'beliefs' OR key LIKE 'beliefs:%'").fetchall()
+            for r in rows:
+                key, raw = r["key"], r["value"]
+                try:
+                    data = json.loads(raw or "{}") or {}
+                except Exception:
+                    continue
+                facts = data.get("facts")
+                if not isinstance(facts, list) or not any(isinstance(f, str) for f in facts):
+                    continue                      # 이미 신 스키마 — UPDATE 자체를 안 한다
+                data["facts"] = [self._norm_belief_fact(f) if isinstance(f, str) else f
+                                 for f in facts]
+                data["facts"] = [f for f in data["facts"] if f]
+                conn.execute("UPDATE session_state SET value = ? WHERE key = ?",
+                             (json.dumps(data, ensure_ascii=False), key))
+                changed += 1
+            # cid 없는 전역 'beliefs' 키는 멀티세션 이전의 잔재다. 지금 코드로는 만들
+            # 수 없고(get/set_beliefs 가 항상 'beliefs:{cid}'), 어느 대화에도 속하지
+            # 않아 화면에 뜨지 않는다. 기억 그래프만 이걸 'person:user' 에 붙여
+            # **삭제된 대화의 사실이 영원히 남는** 통로가 된다.
+            gone = conn.execute("DELETE FROM session_state WHERE key = 'beliefs'").rowcount
+            if changed or gone:
+                conn.commit()
+                self.logger.info("belief KV 정리: 옛 스키마 %d개 변환, 전역 키 %d개 삭제",
+                                 changed, gone or 0)
+        except Exception as e:
+            self.logger.warning("belief KV 마이그레이션 실패(무시하고 계속): %s", e)
+        return changed
+
     @classmethod
     def _norm_belief_facts(cls, facts) -> list:
         """facts 리스트 전체를 정규화(빈 항목 제거). 항상 dict 리스트를 반환."""
@@ -3662,6 +3718,45 @@ class MivisApp:
         except Exception as e:
             self.logger.debug("전이 후 선제발화 요청 실패(무시): %s", e)
 
+    def _intention_outcome(self, intention, done: bool) -> str:
+        """선제 발화가 근거로 쓸 **결과 본문**. `status_reason` 이 아니라 여기서 온다.
+
+        `status_reason` 은 이제 80자 기계 사유다(store.STATUS_REASON_MAX). 그것만 보고
+        문장을 만들면 모델은 근거 없이 `goal` 만으로 말하게 되고, 그게 바로 45f22f8 이
+        고친 *"논문들 찾았어요"* 거짓말이다. 그래서 재료를 옮긴다.
+
+        **상태별로 다른 곳을 본다.** 성공했을 때만 결과물을 보고, 실패했을 때는
+        절대 보지 않는다 — 실패한 의도에 직전 라운드의 성공 산문이나 진행 중 낙관 메모가
+        '결과' 로 붙으면, "끝내지 못했다" 프롬프트와 정면으로 모순되는 문장이 나간다.
+
+          completed : artifact(결과물의 정본) → 전이 이벤트 detail → status_reason
+          그 외     : obstacle(막힌 지점) → status_reason(=Agent 의 error)
+                      결과물(artifact/finding)은 **읽지 않는다**
+        """
+        store = getattr(self, "intention_store", None)
+        fallback = (getattr(intention, "status_reason", "") or "").strip()
+        if not store:
+            return fallback
+        iid = getattr(intention, "id", "")
+        try:
+            kinds = ("artifact",) if done else ("obstacle",)
+            rows = store.memory(iid, limit=3, kinds=kinds)
+            for r in reversed(rows):
+                t = (r.get("text") or "").strip()
+                if t:
+                    return t
+            if done:
+                # artifact 가 없는 경로(예: sweeper 판정)를 위해 전이 이벤트의 원문.
+                # events() 는 **이미 최신순(DESC)** 이다 — 뒤집으면 생성 이벤트를 집는다.
+                for e in store.events(iid, limit=5):
+                    if e.get("to_status") == getattr(intention, "status", ""):
+                        d = (e.get("detail") or "").strip()
+                        if d:
+                            return d
+        except Exception as e:
+            self.logger.debug("결과 본문 조회 실패(무시): %s", e)
+        return fallback
+
     def _request_proactive_from_intention(self, conversation_id: str, intention):
         """작업이 끝났음을 **결과와 함께** 알린다.
 
@@ -3678,8 +3773,8 @@ class MivisApp:
         if not self.utterance_engine:
             return
         goal = (getattr(intention, "goal", "") or "").strip()
-        outcome = (getattr(intention, "status_reason", "") or "").strip()
         done = intention.status == "completed"
+        outcome = self._intention_outcome(intention, done)
         if not (goal or outcome):
             return
         # 결과 본문 — 발화는 짧게 가되, 실물은 화면에 남긴다(ORC-515 는 '발화' 경로를
@@ -4470,10 +4565,19 @@ class MivisApp:
                 min_idle_hours=float(cfg.get("sweep_idle_hours", 6)),
                 min_interval_minutes=float(cfg.get("min_sweep_interval_minutes", 10)),
                 max_batch=int(cfg.get("sweep_max_batch", 8)))
-            n = self.intention_store.purge_old_dropped(
+            # 3단 정리 — 순서가 중요하다. 닫아야(1·2) 지울 것이 생긴다(3).
+            #   ① legacy 백필 잔해: 나이 무관, 한 번에. 재개도 진전도 구조적으로 불가능.
+            #   ② 오래 방치된 tool suspended: 설계서 §6.3 의 `drop_after` — 전이표에만
+            #      있고 구현이 없어서, 그동안 suspended 를 닫는 주체가 아무도 없었다.
+            #   ③ 그렇게 dropped 가 된 것들을 90일 뒤 실제로 삭제(기존 동작).
+            n1 = self.intention_store.close_legacy()
+            n2 = self.intention_store.expire_stale_suspended(
+                int(cfg.get("suspended_expire_days", 30)))
+            n3 = self.intention_store.purge_old_dropped(
                 int(cfg.get("dropped_retention_days", 90)))
-            if n:
-                self.logger.info("오래된 dropped 의도 %d건 정리", n)
+            if n1 or n2 or n3:
+                self.logger.info("의도 정리: legacy %d건 닫음 · 방치 %d건 닫음 · 오래된 것 %d건 삭제",
+                                 n1, n2, n3)
         except Exception as e:
             self.logger.warning("Sweeper 초기화 실패(없이 계속): %s", e, exc_info=True)
 
@@ -4533,16 +4637,19 @@ class MivisApp:
         try:
             status = getattr(result, "status", None)
             if handle.status == "cancelled":
-                store.transition(handle.intention_id, "suspended",
-                                 "사용자 중단: " + (handle.reason or ""), "user")
+                store.transition(handle.intention_id, "suspended", "user_cancel", "user",
+                                 detail=(handle.reason or ""))
             elif status == "completed":
                 for f in (getattr(result, "findings", None) or [])[:5]:
                     t = (f or {}).get("text") if isinstance(f, dict) else str(f)
                     if t:
                         store.add_memory(handle.intention_id, handle.conversation_id,
                                          "finding", t, source_tool=handle.run_id)
-                store.transition(handle.intention_id, "completed",
-                                 (getattr(result, "summary", "") or "")[:200], "agent")
+                # 산문(작업 결과 전문)은 detail 로 보낸다. 표의 status_reason 에 넣으면
+                # 캐릭터 대사가 '왜 이 상태가 되었나' 자리를 차지한다(실측 I-0005/6).
+                # 결과물은 이미 intention_memory 의 artifact 로도 남아 있다.
+                store.transition(handle.intention_id, "completed", "agent_done", "agent",
+                                 detail=(getattr(result, "summary", "") or "")[:500])
             elif status == "needs_user":
                 # §13.6 — 판단이 필요하면 실패가 아니라 보류다. 대화로 되묻는다.
                 # 승인 대기(ORC-508)도 같은 경로를 쓴다 — 별도 상태를 만들지 않는다.
@@ -4550,17 +4657,18 @@ class MivisApp:
                 approval = "확인이 필요" in summary
                 store.transition(
                     handle.intention_id, "suspended",
-                    ("awaiting_approval: " if approval else "사용자 판단 필요: ") + summary,
-                    "agent")
+                    "awaiting_approval" if approval else "needs_user",
+                    "agent", detail=summary[:500])
                 # 제안 내용은 이미 obstacle 로 기억에 남아 있다(ORC-508). 사용자에게
                 # 묻는 것은 **발화 엔진을 통해서만** 한다(ORC-515) — runner 도 여기도
                 # 직접 말하지 않는다.
                 self._ask_user_about(handle, summary)
             else:
                 # ORC-516 — 왜 실패했는지가 행에 남아야 한다.
-                store.transition(handle.intention_id, "failed",
-                                 (getattr(result, "error", None) or handle.reason
-                                  or "알 수 없는 실패")[:200], "agent")
+                # ORC-516 — 왜 실패했는지가 남아야 한다. 짧은 사유는 표에, 전문은 이벤트에.
+                _err = (getattr(result, "error", None) or handle.reason or "알 수 없는 실패")
+                store.transition(handle.intention_id, "failed", _err, "agent",
+                                 detail=_err[:500])
         except Exception as e:
             self.logger.error("run 결과 반영 실패: %s", e, exc_info=True)
         finally:
@@ -4706,6 +4814,7 @@ class MivisApp:
         try:
             # 1. 대화 상태 추적기 초기화
             self.state_tracker = ConversationStateTracker(self.state_db_path())
+            self._migrate_belief_kv()
 
             # 1a. Intention 저장소 (설계서 §16) — 스키마 마이그레이션 + 레거시 백필.
             # 실패해도 앱은 그대로 산다. Phase 1 에서 이 저장소를 **읽는 곳이 아직 없고**,

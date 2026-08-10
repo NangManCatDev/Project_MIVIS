@@ -30,7 +30,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Callable, Any, Dict, List, Optional, Sequence
 
 from .model import (CLOSED_STATUSES, OPEN_STATUSES, SOURCES, STATUSES,
                     Intention, is_valid_transition)
@@ -46,6 +46,14 @@ LEGACY_FRESH_WITHIN_DAYS = 2
 
 # 의도 하나가 가질 수 있는 기억 행 수 (§11.6 — findings 무한 누적 방지).
 MEMORY_CAP = 40
+
+# `status_reason` 은 **짧은 기계 사유**다(설계서 §6.2: topic_drift / user_stop /
+# agent_error / stale / app_restart …). 산문 결과물이 아니다.
+# 이 상한이 없던 동안 Agent 의 LLM 출력 전문이 그대로 들어갔고, 같은 문자열이 네 곳
+# (status_reason · artifact · finding · events.detail)에 중복 저장됐다(실측).
+# 80자로 자르는 이유: 사람이 목록에서 한눈에 훑을 수 있는 길이이자, 산문이 들어오면
+# 반드시 잘려서 **눈에 띄게** 하기 위해서다. 산문은 events.detail(500자)에 남는다.
+STATUS_REASON_MAX = 80
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS bdi_seq (
@@ -115,6 +123,16 @@ _DDL_STATEMENTS = [s.strip() for s in _DDL.split(";") if s.strip()]
 
 def _now() -> str:
     return datetime.now().isoformat()
+
+
+def _short_reason(reason: Optional[str]) -> str:
+    """`status_reason` 에 저장할 형태 — 첫 줄만, 공백 압축, `STATUS_REASON_MAX` 절단.
+
+    여러 줄짜리 산문이 들어와도 표에는 한 줄만 남는다. 전문을 잃지는 않는다 —
+    `transition` 이 같은 트랜잭션에서 `intention_events.detail` 에 원문을 넣는다.
+    """
+    s = " ".join(str(reason or "").split())
+    return s[:STATUS_REASON_MAX]
 
 
 class IntentionStore:
@@ -322,7 +340,10 @@ class IntentionStore:
 
     # ── 쓰기 ─────────────────────────────────────────────────────────────────
     def create(self, conversation_id: str, goal: str, *, mirror: bool = True,
-               max_active: Optional[int] = None, **fields) -> Optional[Intention]:
+               max_active: Optional[int] = None,
+               twin_of: Optional[Callable[[str, List[Dict[str, Any]]], Optional[Dict[str, Any]]]] = None,
+               outcome: Optional[Dict[str, Any]] = None,
+               **fields) -> Optional[Intention]:
         """의도 하나를 만든다. 표 INSERT · 이벤트 · KV 미러가 **한 트랜잭션**이다(ORC-904).
 
         `mirror=False` 는 마이그레이션 백필 전용이다 — 백필은 KV 를 **읽기만** 해야
@@ -346,6 +367,20 @@ class IntentionStore:
         now = _now()
         try:
             with self._tx() as conn:
+                # ORC-108-b — 쌍둥이 검사는 **이 트랜잭션 안**이어야 한다.
+                # 밖에서 조회하고 여기서 INSERT 하면 check-then-act 다: `_q` 와 `_tx`
+                # 는 별개 임계구역이라 동시 호출이 둘 다 통과한다. 실측 사고는 같은 턴
+                # 2.19초 간격이었고, 사후 데몬·Runner·채팅 스레드가 같은 store 를 쓴다.
+                if twin_of is not None:
+                    row = twin_of(goal, [dict(r) for r in conn.execute(
+                        "SELECT * FROM intentions WHERE conversation_id = ?"
+                        " AND status IN (?, ?)", (conversation_id, *OPEN_STATUSES))])
+                    if row:
+                        logger.info("create: 쌍둥이 의도 발견 → 새로 만들지 않음 (%s)",
+                                    row.get("id"))
+                        if outcome is not None:
+                            outcome["duplicate"] = True
+                        return Intention.from_row(row)
                 if max_active and status == "active":
                     self._displace(conn, conversation_id, max_active)
                 it = Intention(
@@ -363,6 +398,8 @@ class IntentionStore:
                             fields.get("trigger", "tool"), goal[:200])
                 if mirror:
                     self._refresh_mirror(conn, conversation_id)
+            if outcome is not None:
+                outcome["duplicate"] = False
             return it
         except Exception as e:
             logger.error("intention 생성 실패(cid=%s): %s", conversation_id, e, exc_info=True)
@@ -464,11 +501,25 @@ class IntentionStore:
             (intention_id, cid, _now(), frm, to, trigger, (detail or "")[:500]))
 
     def transition(self, intention_id: str, to: str, reason: str,
-                   trigger: str = "rule") -> bool:
+                   trigger: str = "rule", detail: str = "") -> bool:
         """상태 전이. **멱등**이고, 닫힌 의도는 되살리지 않는다(model.VALID_TRANSITIONS).
 
         반환: 실제로 행이 바뀌었는가. 같은 상태로의 재요청은 `False` 다 — 호출자가
         이것을 보고 "이번엔 아무 일도 없었다" 를 알 수 있어야 이벤트 로그가 안 부푼다.
+
+        **`reason` 은 짧은 기계 사유고 `detail` 이 산문이다** (설계서 §6.2).
+        이 둘을 한 인자로 받던 시절 Agent 의 LLM 출력 전문이 그대로 `status_reason` 에
+        들어갔다. 실측:
+
+            I-0005.status_reason = "아, 일정과는 약간 다른 요청이네요. 'Project Jarvis'와
+                                    관련된 기술을 다룬 학술 논문을 찾고 싶으신가 보죠? 하…"
+
+        이건 '왜 이 상태가 되었나' 가 아니라 캐릭터 대사다. 게다가 같은 문자열이 네 곳
+        (status_reason · artifact · finding · events.detail)에 중복 저장됐다.
+
+        이제 `reason` 은 `STATUS_REASON_MAX` 로 잘리고 개행이 압축된다. 산문은
+        `detail`(없으면 reason 원문)로 `intention_events.detail` 500자에 남는다 —
+        ORC-516 이 요구하는 진단이 거기 온전히 보존돼야 한다.
         """
         if to not in STATUSES:
             logger.warning("transition: 알 수 없는 상태 %r", to)
@@ -490,7 +541,7 @@ class IntentionStore:
                 conn.execute(
                     "UPDATE intentions SET status = ?, status_reason = ?, updated_at = ?,"
                     " closed_at = COALESCE(?, closed_at) WHERE id = ?",
-                    (to, (reason or "")[:300], _now(), closed, intention_id))
+                    (to, _short_reason(reason), _now(), closed, intention_id))
                 if to == "dropped":
                     # §11.3 — 사용자가 그만두게 한 작업의 산출물은 **함께 사라진다.**
                     # 프라이버시이자 쓰레기 수거다. 같은 트랜잭션이라 "의도는 dropped 인데
@@ -498,7 +549,9 @@ class IntentionStore:
                     # `completed` 는 지우지 않는다 — 그건 결과물이다.
                     conn.execute("DELETE FROM intention_memory WHERE intention_id = ?",
                                  (intention_id,))
-                self._event(conn, intention_id, cid, frm, to, trigger, reason)
+                # 이벤트에는 **자르지 않은 원문**을 남긴다. status_reason 은 80자 기계
+                # 사유지만, 왜 실패했는지의 진단(ORC-516)은 여기 500자에 온전히 있어야 한다.
+                self._event(conn, intention_id, cid, frm, to, trigger, detail or reason)
                 self._refresh_mirror(conn, cid)        # 같은 트랜잭션 — ORC-904
         except Exception as e:
             logger.error("transition 실패(%s → %s): %s", intention_id, to, e, exc_info=True)
@@ -819,6 +872,65 @@ class IntentionStore:
         except Exception as e:
             logger.error("intention 삭제 실패(%s): %s", conversation_id, e, exc_info=True)
         return out
+
+    def close_legacy(self) -> int:
+        """백필된 `legacy` 의도를 **한 번에** 닫는다 (§6.5).
+
+        나이로 재지 않는 이유: legacy 행은 정의상 옛 `intention:` KV(사후 추출의 산문
+        한 줄)의 스냅샷이라 **구조적으로 아무 일도 일어날 수 없다.** 프롬프트에 주입되지
+        않고(§6.4 suspended), 재개 목록에도 안 뜨고(ORC-312-c 가 source 로 거른다),
+        진전을 기록할 주체도 없다. 7일을 기다려도 사용자가 할 수 있는 일이 0 이므로,
+        유예는 지연일 뿐이고 기기마다 다른 결과만 만든다.
+
+        실측: I-0001~4 가 7/30~8/9 에 만들어져 그대로 남아 BDI 탭 의도 목록을 채우고
+        있었다. 재백필로 되살아나지 않는다 — `_backfill_legacy` 는 `migrate()` 안에서만
+        돌고 `migrate()` 는 `user_version` 게이트라 이미 소비됐다.
+
+        기억은 지워지지 않는다 — legacy 행은 애초에 기억이 없고, `dropped` 전이의
+        기억 삭제(§11.3)는 그 사실 위에서 무해하다.
+        """
+        rows = self._q("SELECT id FROM intentions WHERE source = 'legacy'"
+                       " AND status IN (?, ?)", OPEN_STATUSES)
+        n = 0
+        for r in rows:
+            if self.transition(r["id"], "dropped", "legacy_cleanup", "system",
+                               detail="마이그레이션 백필 잔해 정리 — 재개·진전이 불가능한 스냅샷"):
+                n += 1
+        if n:
+            logger.info("legacy 백필 의도 %d건을 dropped 로 정리", n)
+        return n
+
+    def expire_stale_suspended(self, older_than_days: int = 30) -> int:
+        """오래 방치된 `tool` 출처 suspended 를 닫는다 — 설계서 §6.3 `suspended → dropped(stale)`.
+
+        **`drop_after` 규칙은 전이표에만 있고 구현이 없었다.** 그래서 `suspended` 를 닫는
+        주체가 아무도 없었고(sweeper 는 `active` 만 훑는다), `purge_old_dropped` 의 입력
+        집합이 사실상 비어 있었다 — 90일 정리가 도는데 지울 것이 안 생기는 구조였다.
+
+        **나이 키는 `updated_at` 이다.** `COALESCE(last_advanced_at, created_at)` 은
+        안 된다: `last_advanced_at` 은 `advance_intention` 에서만 기록돼 실DB 7행 중
+        6행이 NULL 이고, 그러면 나이가 `created_at` 으로 붕괴해 **재개된 의도까지
+        늙은 것으로 친다.** `updated_at` 은 전이·`touch` 마다 갱신되므로 "마지막으로
+        무언가 일어난 시각" 에 가장 가깝다. `_reset_orphan_runs` 가 이걸 매 기동
+        갱신하지 않는지도 확인했다 — 그쪽은 `all_active()`(status='active')만 돈다.
+
+        `manual` 은 제외한다. 사람이 BDI 탭에서 직접 넣은 것을 시스템이 조용히 닫으면
+        §6.4 가 약속한 "사용자에게는 사라지지 않는다" 를 깬다.
+        `legacy`/`posthoc` 은 `close_legacy` 와 §6.5 가 따로 다룬다.
+        """
+        cutoff = (datetime.now() - timedelta(days=int(older_than_days))).isoformat()
+        rows = self._q(
+            "SELECT id FROM intentions WHERE status = 'suspended' AND source = 'tool'"
+            " AND updated_at < ?", (cutoff,))
+        n = 0
+        for r in rows:
+            if self.transition(r["id"], "dropped", "stale", "system",
+                               detail="%d일 넘게 진전이 없어 자동으로 닫음" % older_than_days):
+                n += 1
+        if n:
+            logger.info("%d일 이상 방치된 suspended 의도 %d건을 dropped 로 정리",
+                        older_than_days, n)
+        return n
 
     def purge_old_dropped(self, older_than_days: int = 90) -> int:
         """오래 전에 **사용자가 그만두게 한** 의도를 지운다.

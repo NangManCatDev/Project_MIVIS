@@ -26,6 +26,10 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+# sweeper 가 닫았다는 표시. **`try_recover` 가 이 값으로 자기 소행을 식별한다** —
+# 여기와 저기가 갈라지면 오판 복구가 조용히 죽는다(실제로 문구를 바꿨다가 그랬다).
+SWEEP_REASON = "sweeper_stale"
+
 __all__ = ["Sweeper", "SWEEP_PROMPT"]
 
 SWEEP_PROMPT = (
@@ -112,8 +116,10 @@ class Sweeper:
             if iid not in known:
                 continue                    # 모델이 지어낸 id 는 무시한다
             why = str((item or {}).get("why") or "")[:200]
-            if self.store.transition(iid, "completed",
-                                     "sweeper: " + (why or "장기 미진행"), "sweeper"):
+            # 표에는 기계 사유, 모델이 쓴 판정문은 이벤트에. status_reason 을
+            # 산문으로 채우면 선제 발화가 그걸 '작업 결과' 로 착각한다.
+            if self.store.transition(iid, "completed", SWEEP_REASON, "sweeper",
+                                     detail=(why or "장기 미진행")):
                 out["closed"].append(iid)
         out["reason"] = "swept"
         return out
@@ -177,7 +183,7 @@ class Sweeper:
             return None
         cutoff = (datetime.now() - timedelta(hours=self.min_idle_hours * 4)).isoformat()
         for it in self.store.by_status(conversation_id, "completed", limit=10):
-            if not (it.status_reason or "").startswith("sweeper:"):
+            if (it.status_reason or "") != SWEEP_REASON:
                 continue
             if (it.closed_at or "") < cutoff:
                 continue                     # 창은 닫혔다

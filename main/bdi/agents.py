@@ -91,8 +91,9 @@ class CalendarAgent:
                 "failed", "",
                 error="이 작업은 일정 담당이 처리할 수 있는 종류가 아닙니다(도구 미사용).")
 
+        # 여기는 도구를 실제로 썼음이 위에서 보장된다(tool_calls == 0 이면 이미 failed).
         ctx.remember("artifact", text[:1000], source_tool=self.name)
-        return AgentResult("completed", text[:500], findings=[{"text": text[:500]}])
+        return AgentResult("completed", text[:500])   # findings 중복 저장 금지 — 정본은 artifact
 
 
 def register_builtin_agents(registry, *, enabled=None) -> List[str]:

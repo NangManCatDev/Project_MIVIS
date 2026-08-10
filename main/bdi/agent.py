@@ -217,6 +217,12 @@ class ConversationalAgent:
                                "다음 동작은 확인이 필요합니다: "
                                + ", ".join(ctx.pending_approval))
 
-        ctx.remember("artifact", text[:1000])
-        return AgentResult("completed", text[:500],
-                           findings=[{"text": text[:500]}])
+        # source_tool 은 **근거의 강도**다. 도구를 한 번도 안 썼으면 None 이 맞다 —
+        # §11.6 이 그것을 '순수 모델 주장' 으로 보고 가장 먼저 축출한다(설계된 동작).
+        # 여기에 이름을 무조건 붙이면 근거 0회 출력이 '근거 있음' 으로 세탁된다.
+        ctx.remember("artifact", text[:1000],
+                     source_tool=(self.name if ctx.budget.tool_calls else None))
+        # findings 를 같이 돌려주면 app 이 같은 문자열을 'finding' 으로 **또** 저장한다.
+        # 실측: I-0005 는 같은 185자가 status_reason·artifact·finding·events.detail
+        # 네 곳에 있었다. 결과물의 정본은 artifact 하나다.
+        return AgentResult("completed", text[:500])
