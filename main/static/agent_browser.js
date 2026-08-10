@@ -15,7 +15,13 @@
 
 (function () {
     var seq = 0;
-    var ws = null;   // { pid, wv, addr, lbl, log, ready, taskActive, writeBody }
+    var ws = null;   // 에이전트 슬롯 { pid, wv, addr, lbl, log, ready, taskActive, writeBody }
+    // 사용자가 대화 속 링크를 눌러 여는 **별도 슬롯**. 에이전트와 창을 공유하면 안 된다:
+    // read_web_page 는 navigate → 1.6초 대기 → readAgentWebPage(최대 15초) 순서라,
+    // 그 사이 사용자가 같은 webview 를 다른 곳으로 보내면 **에이전트가 엉뚱한 페이지를
+    // 읽고 그걸 근거로 답한다.** 반대 방향도 대칭으로 나쁘다 — 사용자가 읽던 페이지를
+    // 다음 턴의 에이전트가 예고 없이 갈아치운다.
+    var uws = null;
 
     // 페이지를 위→아래로 빠르게 스크롤하며 훑은 뒤 맨 위로 돌아오는 '빠른 스캔'(Promise).
     // 화면이 에이전트의 읽기에 따라 실제로 움직인다(이후 강조 단계에서 다시 아래로 내려감).
@@ -166,8 +172,14 @@
     function normalize(u) {
         u = String(u || '').trim();
         if (!u) return 'about:blank';
-        if (!/^[a-z]+:\/\//i.test(u)) u = 'https://' + u;
-        return u;
+        // 스킴이 있으면 **http(s) 만** 허용한다. 예전에는 `scheme://…` 이면 무엇이든
+        // 그대로 loadURL 로 흘려보냈다 — 이 함수에 닿는 문자열은 LLM 이 쓴 링크와
+        // 메인 프로세스가 넘긴 URL 이라, 스킴 검사를 여기서 안 하면 상류 어딘가의
+        // 거부 목록 하나에 전부를 걸게 된다(거부 목록은 언젠가 새는 쪽이다).
+        if (/^[a-z][a-z0-9+.\-]*:/i.test(u)) {
+            return /^https?:\/\//i.test(u) ? u : '';
+        }
+        return 'https://' + u;                 // 스킴이 없으면 웹 주소로 본다
     }
     function scrollLog() { if (ws && ws.log) ws.log.scrollTop = ws.log.scrollHeight; }
     function addStep(icon, text) {
@@ -182,10 +194,15 @@
         scrollLog();
     }
 
-    function ensureWorkspace(initialUrl) {
-        if (ws && document.getElementById(ws.pid)) return ws;
+    function slotOf(kind) { return kind === 'user' ? uws : ws; }
+    function setSlot(kind, v) { if (kind === 'user') uws = v; else ws = v; }
+
+    function ensureWorkspace(initialUrl, kind) {
+        kind = kind === 'user' ? 'user' : 'agent';
+        var cur = slotOf(kind);
+        if (cur && document.getElementById(cur.pid)) return cur;
         seq += 1;
-        var pid = 'pane-agent-' + seq;
+        var pid = 'pane-' + kind + '-' + seq;
 
         var pane = document.createElement('div');
         pane.className = 'pane agent-workspace';
@@ -196,7 +213,7 @@
         bar.className = 'browser-bar';
         var badge = document.createElement('span');
         badge.className = 'agent-badge';
-        badge.textContent = 'AGENT';
+        badge.textContent = kind === 'user' ? 'WEB' : 'AGENT';
         var addr = document.createElement('input');
         addr.className = 'browser-addr';
         addr.type = 'text';
@@ -260,7 +277,7 @@
         stab.dataset.pane = pid;
         var lbl = document.createElement('span');
         lbl.className = 'tab-label';
-        lbl.textContent = 'AI Agent';
+        lbl.textContent = kind === 'user' ? '웹' : 'AI Agent';
         var close = document.createElement('span');
         close.className = 'tab-close';
         close.textContent = '×';
@@ -268,8 +285,9 @@
         stab.appendChild(close);
         document.getElementById('shell-tabs').appendChild(stab);
 
-        ws = { pid: pid, wv: wv, addr: addr, lbl: lbl, log: log, lastEl: last,
-               ready: false, taskActive: false, writeBody: null };
+        var w = { pid: pid, wv: wv, addr: addr, lbl: lbl, log: log, lastEl: last,
+                  kind: kind, ready: false, taskActive: false, writeBody: null };
+        setSlot(kind, w);
 
         stab.addEventListener('click', function (ev) {
             if (ev.target === close) return;
@@ -278,28 +296,42 @@
         close.addEventListener('click', function (ev) {
             ev.stopPropagation();
             try { stab.remove(); pane.remove(); } catch (e) {}
-            ws = null;
+            setSlot(kind, null);
             window.activatePane('pane-shell');
         });
-        wv.addEventListener('dom-ready', function () { if (ws) ws.ready = true; ensureHL(); });
+        wv.addEventListener('dom-ready', function () {
+            w.ready = true;
+            if (kind !== 'user') ensureHL();     // 강조 스타일은 에이전트 읽기 전용
+        });
         wv.addEventListener('did-navigate', function (e) { if (e.url) addr.value = e.url; });
         wv.addEventListener('page-title-updated', function (e) { if (e.title) lbl.textContent = e.title; });
-        return ws;
+        return w;
     }
 
     // ── 백엔드가 호출하는 함수들 ──
-    window.openAgentWebPage = function (url) {
+    /* url 을 연다.
+     *   opts.user        — 사용자가 대화 속 링크를 눌렀다. **에이전트와 다른 탭**을 쓴다.
+     *   opts.background  — 탭으로 전환하지 않고 뒤에서 연다(읽던 자리를 지킨다).
+     * 인자 없이 부르던 기존 호출부(백엔드 도구)는 그대로 에이전트 슬롯을 쓴다.
+     */
+    window.openAgentWebPage = function (url, opts) {
+        opts = opts || {};
+        var kind = opts.user ? 'user' : 'agent';
         var u = normalize(url);
-        if (ws && document.getElementById(ws.pid)) {
-            try { ws.wv.loadURL(u); } catch (e) { try { ws.wv.src = u; } catch (e2) {} }
+        if (!u) return false;
+        var w = slotOf(kind);
+        if (w && document.getElementById(w.pid)) {
+            // 이미 그 페이지면 다시 로드하지 않는다 — 읽던 스크롤 위치를 잃는다.
+            if (w.addr.value !== u) {
+                try { w.wv.loadURL(u); } catch (e) { try { w.wv.src = u; } catch (e2) {} }
+            }
         } else {
-            ensureWorkspace(u);
+            w = ensureWorkspace(u, kind);
         }
-        if (ws) {
-            ws.addr.value = u;
-            window.activatePane(ws.pid);
-            addStep('🌐', '페이지 열기: ' + u);
-        }
+        if (!w) return false;
+        w.addr.value = u;
+        if (!opts.background) window.activatePane(w.pid);
+        if (kind !== 'user') addStep('🌐', '페이지 열기: ' + u);
         return true;
     };
     window.navigateAgentWebPage = function (url) { return window.openAgentWebPage(url); };

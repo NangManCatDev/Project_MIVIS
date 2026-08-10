@@ -1042,6 +1042,8 @@
     <!-- 작업 과정 타임라인. chat.js 전역(finishStreaming/addUserMessage)을 감싸고
          agent_browser/agent_files 가 MivisFlow.mirror 를 부르므로 셋 뒤에 로드한다. -->
     <script src="agent_flow.js"></script>
+    <!-- 대화 속 링크 → AI 브라우저 탭. 문서 위임이라 로드 순서에 의존하지 않는다. -->
+    <script src="chat_links.js"></script>
     <!-- chat.js 전역을 감싸므로 그 뒤에 로드 -->
     <script src="bdi_progress.js"></script>
     <script src="notify.js"></script>

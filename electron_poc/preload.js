@@ -237,6 +237,21 @@ ipcRenderer.on('win:focus', function (e, focused) {
   window.__mivisWinFocused = !!focused;
 });
 
+// 창 이탈이 차단된 링크 → AI 브라우저 탭에서 연다.
+// main.js 의 will-navigate 가드는 '막기'까지만 한다. 막기만 하면 사용자에게는
+// **링크를 눌렀는데 아무 일도 안 일어나는** 것으로 보이므로, 갈 곳을 여기서 준다.
+// (대화 버블은 chat_links.js 가 먼저 잡으므로 여기까지 오는 것은 그 밖의 경로다.)
+ipcRenderer.on('mivis-open-external', function (e, url) {
+  // 프로세스 경계를 넘어온 문자열이다. 상류(main.js)의 거부 목록에 기대지 않고
+  // 여기서도 http(s) 만 통과시킨다 — 로더로 가는 마지막 관문이다.
+  if (!/^https?:\/\//i.test(String(url || ''))) return;
+  try {
+    if (typeof window.openAgentWebPage === 'function') {
+      window.openAgentWebPage(url, { user: true });   // 에이전트 작업창을 뺏지 않는다
+    }
+  } catch (e2) { /* noop */ }
+});
+
 // 설정 열기 요청(세컨드 상단바) → 메인 UI 의 설정 탭.
 // handleSettings() 가 탭 생성까지 하는 정식 진입점이다(index.html 헤더 버튼과 동일 경로).
 ipcRenderer.on('second:open-settings', function () {

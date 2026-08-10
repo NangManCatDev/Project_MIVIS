@@ -926,8 +926,43 @@ body[data-view="app"] .tools { display: none; }
     width: 100%; max-width: 1100px;
 }
 
-/* 무대 내 대화 로그 오버레이는 제거됨 — 대화 기록은 5열 '이벤트 로그'(#live-log,
-   FR-PNL-10)와 빠른 도구의 '대화 기록' 오버레이(archive_panel.js)가 담당한다. */
+/* 대화 속 링크 — 누르면 AI 브라우저 탭에서 열린다(chat_links.js).
+   눌러도 되는 것처럼 보여야 한다: 지금까지 답변의 URL 은 본문과 같은 색이라
+   누를 수 있는지조차 알 수 없었다. 긴 URL 이 말풍선을 찢지 않게 줄바꿈도 허용한다.
+
+   ⚠ `a[href]` 로 넓게 잡으면 안 된다. 말풍선 안에는 Leaflet 경로 지도가 들어가고,
+   그 확대/축소 버튼과 팝업 닫기는 `<a href="#">` 이다. 넓은 선택자가 leaflet.css 의
+   `.leaflet-bar a`(특이도 0,1,1)를 이겨서 **흰 버튼 위 하늘색 글자(대비 1.5:1)** 가
+   되고, hover 의 background 가 버튼 판(#fff)까지 지워 타일이 비친다.
+   그래서 http(s) 링크만 고른다 — JS 쪽 규칙(http(s)만 연다)과도 일치한다. */
+#chat-area a[href^="http"], .chat-area a[href^="http"],
+.rc-steps a[href^="http"], .flow a[href^="http"],
+.hist .what a[href^="http"], #live-log a[href^="http"], .evlog a[href^="http"] {
+    color: var(--sky);
+    text-decoration: underline;
+    text-decoration-color: rgba(var(--sky-rgb), 0.45);
+    text-underline-offset: 2px;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+    border-radius: 3px;
+}
+#chat-area a[href^="http"]:hover, .chat-area a[href^="http"]:hover,
+.rc-steps a[href^="http"]:hover, .flow a[href^="http"]:hover,
+.hist .what a[href^="http"]:hover, #live-log a[href^="http"]:hover,
+.evlog a[href^="http"]:hover {
+    text-decoration-color: var(--sky);
+    background: rgba(var(--sky-rgb), 0.10);
+}
+#chat-area a[href^="http"]:focus-visible, .chat-area a[href^="http"]:focus-visible,
+.hist .what a[href^="http"]:focus-visible {
+    outline: 2px solid var(--sky);
+    outline-offset: 2px;
+}
+/* 지도 컨트롤은 예외 — 위 규칙이 http 로 좁혀져 이미 안 걸리지만, 지도가 외부
+   링크(어트리뷰션)를 하나 갖고 있어서 그것만 원래대로 되돌린다. */
+#chat-area .leaflet-container a[href], .chat-area .leaflet-container a[href] {
+    color: revert; text-decoration: revert; background: revert; border-radius: revert;
+}
 
 /* ════════════════════ 말풍선 ════════════════════ */
 

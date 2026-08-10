@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execFile, spawn } = require('child_process');
+const { pathToFileURL } = require('url');   // 창 이탈 가드가 '앱 자신의 문서'를 판정할 때 쓴다
 const si = require('systeminformation');
 
 // ── 앱 신원 · userData 위치 (앱 이름 JARVIS → MIVIS) ──────────────────────
@@ -259,14 +260,79 @@ app.on('child-process-gone', (e, d) => console.error('[child-process-gone]', d))
 // 같은 webview 안에서 이동시킨다(탭 밖으로 튀어나오지 않게). webview 타입에만 적용.
 app.on('web-contents-created', (event, contents) => {
   try {
-    if (contents.getType && contents.getType() === 'webview') {
+    const type = contents.getType && contents.getType();
+    if (type === 'webview') {
       contents.setWindowOpenHandler(({ url }) => {
         if (url && /^https?:\/\//i.test(url)) {
           try { contents.loadURL(url); } catch (e) {}
         }
         return { action: 'deny' };
       });
+      return;
     }
+    // ── MIVIS UI 자체(메인 창·세컨드 창)의 이탈 방지 ──
+    // 가드가 webview 에만 걸려 있어서, 창이 다른 문서로 이동하는 것을 막는 것이
+    // 아무것도 없었다. 뒤로가기도 주소창도 없는 창이라 그러면 앱을 껐다 켜야 한다.
+    //
+    // ⚠ 단순한 불편이 아니다. 메인 창은 contextIsolation:false 로 preload.js 를
+    //   달고 있고(315-317행), 그 preload 는 window.pywebview.api 에 term_run
+    //   (=PowerShell 실행)·fs_save 를 페이지 world 에 직접 주입한다(279-281행).
+    //   **이동한 문서가 그것을 그대로 물려받는다.** 그런데 대화 속 링크 문자열은
+    //   LLM 이 쓴다 — 스킴 없는 마크다운 링크(`//호스트/x.html`)는 DOMPurify 를
+    //   통과해 file://호스트/x.html 로 풀린다(실측). 즉 스킴 접두사로 허용 목록을
+    //   만들면 그 한 줄이 임의 명령 실행까지 이어진다.
+    //
+    // 그래서 허용은 **스킴이 아니라 '이 앱의 문서인가'** 로 판정한다.
+    const OWN_DOCS = new Set([
+      pathToFileURL(path.join(STATIC, 'index.html')).href.toLowerCase(),
+      pathToFileURL(path.join(STATIC, 'second.html')).href.toLowerCase(),
+    ]);
+    const isOwn = (u) => {
+      if (!u) return true;
+      if (/^(about:blank$|devtools:)/i.test(u)) return true;
+      try {
+        const p = new URL(u);
+        if (p.protocol !== 'file:') return false;    // http/localhost 도 여기선 남이다
+        return OWN_DOCS.has((p.origin + p.pathname).toLowerCase())
+            || OWN_DOCS.has((p.protocol + '//' + p.host + p.pathname).toLowerCase());
+      } catch (e) { return false; }
+    };
+    // 막힌 이동을 어디로 보낼지. 세컨드 창에는 AI 브라우저가 없으므로(preload_second
+    // 는 이 채널을 듣지도 않는다) **항상 메인 창**으로 보낸다. 안 그러면 세컨드에서는
+    // 차단만 되고 갈 곳이 없어 '눌러도 아무 일 없음' 이 된다.
+    const handoff = (url) => {
+      if (!url || !/^https?:\/\//i.test(url)) return;    // http(s) 만 넘긴다
+      try {
+        const dest = (mainWin && !mainWin.isDestroyed()) ? mainWin.webContents : contents;
+        dest.send('mivis-open-external', url);
+        if (dest !== contents && mainWin) { mainWin.show(); mainWin.focus(); }
+      } catch (err) {}
+    };
+    const guard = (e, url) => {
+      if (isOwn(url)) return;
+      e.preventDefault();
+      handoff(url);
+      console.warn('[nav-guard] 창 이탈 차단:', url);
+    };
+    contents.on('will-navigate', guard);
+    // will-navigate 는 **메인 프레임 전용**이다. BDI_edu 는 메인 창 안의 iframe
+    // (#edu-frame → http://127.0.0.1:8000)이라 그쪽 이동은 이 이벤트로 안 온다.
+    contents.on('will-frame-navigate', (e) => {
+      if (e.isMainFrame) return;                   // 메인 프레임은 위에서 이미 봤다
+      if (isOwn(e.url) || /^https?:\/\/(127\.0\.0\.1|localhost)([:/]|$)/i.test(e.url || '')) return;
+      e.preventDefault();
+      handoff(e.url);
+      console.warn('[nav-guard] 프레임 이탈 차단:', e.url);
+    });
+    contents.setWindowOpenHandler(({ url }) => {
+      // 앱 자신의 오리진으로 향하는 팝업은 **예전처럼 그대로 연다.** 무조건 deny 하면
+      // BDI_edu 의 target=_blank 미리보기 같은 것이 아무 반응 없는 죽은 클릭이 된다.
+      if (isOwn(url) || /^https?:\/\/(127\.0\.0\.1|localhost)([:/]|$)/i.test(url || '')) {
+        return { action: 'allow' };
+      }
+      handoff(url);
+      return { action: 'deny' };
+    });
   } catch (e) {}
 });
 
