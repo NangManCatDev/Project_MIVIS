@@ -22,6 +22,7 @@ register_agent_tools(llm_client, app) 가 허용된 도구만 등록하고 그 �
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -246,6 +247,65 @@ def _blocked_guard(text: str, url: str = "") -> None:
             % (len(text.strip()), url or ""))
 
 
+_MAX_SEARCH_RESULTS = 8
+# 네비게이션 뒤 렌더러가 새 문서를 그릴 때까지 기다리는 시간. 백그라운드 스레드에서만
+# 도는 코드라 UI 를 막지 않는다(도구 실행은 _llm_chat_thread 안이다).
+_NAV_SETTLE_SEC = 1.6
+
+
+def _ddg_link(href: str) -> str:
+    """DuckDuckGo 는 결과 링크를 `//duckduckgo.com/l/?uddg=<인코딩된 실제 URL>` 로 감싼다.
+    그대로 주면 모델이 리다이렉터를 열게 되므로 **실제 URL 로 풀어서** 준다."""
+    href = (href or "").strip()
+    if href.startswith("//"):
+        href = "https:" + href
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+        real = (qs.get("uddg") or [""])[0]
+        if real:
+            return real
+    except Exception:
+        pass
+    return href
+
+
+# 검색 결과가 아닌 링크(엔진 자체 메뉴·설정·SNS 공유 등)를 걸러낸다.
+_LINK_NOISE = ("duckduckgo.com/settings", "duckduckgo.com/about", "duckduckgo.com/params",
+               "duckduckgo.com/privacy", "spreadprivacy.com", "twitter.com/duckduckgo",
+               "duckduckgo.com/duckduckgo-help", "help.duckduckgo.com", "/y.js")
+
+
+def _links_from_browser(gui):
+    """브라우저에 지금 떠 있는 페이지의 링크를 {title, url} 목록으로.
+
+    검색 결과 페이지에서 부르면 곧 '검색 결과 목록' 이 된다. 엔진 자체 메뉴는 걸러낸다.
+    """
+    try:
+        raw = gui.request("readAgentWebLinks", timeout=20.0)
+    except Exception as e:
+        logger.info("링크 수집 실패: %s", e)
+        return []
+    try:
+        items = json.loads(raw or "[]")
+    except Exception:
+        return []
+    out, seen = [], set()
+    for it in items if isinstance(items, list) else []:
+        url = _ddg_link(str((it or {}).get("url") or ""))
+        title = str((it or {}).get("title") or "").strip()
+        if not (url.startswith("http") and len(title) >= 4):
+            continue
+        if any(n in url for n in _LINK_NOISE):
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append({"title": title[:160], "url": url, "snippet": ""})
+        if len(out) >= _MAX_SEARCH_RESULTS:
+            break
+    return out
+
+
 def _push(gui, fn: str, payload) -> None:
     """파일 에이전트 워크스페이스(agent_files.js)로 시각화 이벤트 단방향 푸시.
     push_js(webview/ws 공용) 우선, 없으면 _send(ws) 폴백. 둘 다 없으면 조용히 무시
@@ -452,22 +512,38 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             raise ToolFailure("브라우저 제어를 사용할 수 없습니다(렌더러 미연결).")
         url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(q)
         _state["url"] = url
-        gui._send("navigateAgentWebPage", url)
-        # 결과 페이지가 그려질 시간. 렌더러의 read 요청 자체도 로딩을 기다리지만,
-        # 방금 navigate 를 던졌으므로 최소한의 여유를 준다.
-        time.sleep(1.2)
+        # 화면에도 띄운다 — 사용자가 '검색하는 중' 을 눈으로 보게(부가, 실패해도 무시).
+        try:
+            gui._send("navigateAgentWebPage", url)
+        except Exception:
+            pass
+
+        # ⚠ 결과는 **브라우저 DOM 의 링크**에서 꺼낸다.
+        #   readAgentWebPage 는 화면의 텍스트만 주고 href 를 버려서, 모델은 결과를
+        #   '읽을' 수는 있어도 **URL 을 몰라 따라갈 수가 없다** — 실측에서 정확히 그
+        #   일이 일어났다(검색은 했는데 개별 논문 페이지로 못 들어가고 제목·링크 없는 답).
+        #   서버측 HTTP 로 긁지 않는 이유는 검색엔진이 브라우저 아닌 클라이언트를
+        #   막기 때문이다(실측 202 챌린지). 브라우저는 멀쩡히 뜬다.
         if not hasattr(gui, "request"):
-            return "검색 페이지를 열었습니다: %s (read_web_page 로 결과를 읽으세요)" % url
-        text = gui.request("readAgentWebPage", timeout=20.0)
-        if not text:
-            raise ToolFailure("검색 결과를 읽지 못했습니다. read_web_page 로 다시 시도해 보세요.")
-        text = str(text)
-        _blocked_guard(text, url)
-        if len(text) > _MAX_READ_WEB_CHARS:
-            text = text[:_MAX_READ_WEB_CHARS] + "\n\n…(이하 생략)"
-        return ("검색어: %s\n\n%s\n\n"
-                "위 결과에서 볼 만한 링크를 골라 open_web_page(url) 로 열고 "
-                "read_web_page(query=...) 로 내용을 확인하세요." % (q, text))
+            raise ToolFailure("검색 결과를 읽을 수 없습니다(렌더러 요청 미지원).")
+        time.sleep(_NAV_SETTLE_SEC)   # 결과가 그려질 시간
+        items = _links_from_browser(gui)
+        if not items:
+            raise ToolFailure(
+                "검색 결과를 얻지 못했습니다(차단되었거나 결과 없음): %s\n"
+                "→ 검색어를 바꾸거나 site 를 지정해 다시 시도하세요." % q)
+
+        lines = []
+        for i, it in enumerate(items[:_MAX_SEARCH_RESULTS], 1):
+            lines.append("%d. %s\n   URL: %s\n   %s"
+                         % (i, it["title"], it["url"], it["snippet"][:180]))
+        return ("검색어: %s — 결과 %d개\n\n%s\n\n"
+                "**다음 단계 — 여기서 끝내지 마라.** 위는 링크 목록일 뿐이고 아직 아무것도 "
+                "읽지 않았다. 유망한 것을 최소 3개 골라 "
+                "read_web_page(url=<위 URL>, query='%s') 로 **하나씩 열어 읽어라** "
+                "(open_web_page 는 따로 부를 필요 없다). 최종 답에는 각 항목마다 "
+                "**실제 제목과 URL, 그리고 읽어서 확인한 내용**을 적어라."
+                % (q, len(items), "\n".join(lines), q))
 
     def navigate_web_page(url: str) -> str:
         gui = _gui()
@@ -477,10 +553,21 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         gui._send("navigateAgentWebPage", str(url))
         return f"에이전트 브라우저를 이동했습니다: {url}"
 
-    def read_web_page(query: str = "") -> str:
+    def read_web_page(query: str = "", url: str = "") -> str:
         gui = _gui()
         if gui is None or not hasattr(gui, "request"):
             return "페이지 읽기를 사용할 수 없습니다(렌더러 미연결)."
+        # url 을 주면 **한 번의 도구 호출로** 이동 + 읽기를 끝낸다.
+        # 왜: 도구 라운드 상한(_MAX_TOOL_ROUNDS)은 자료 조사에서 실제로 부딪히는 벽이다.
+        # open→read 를 2라운드로 쓰면 검색 1 + 논문 2편이면 상한이고, 모델은 정작 답을
+        # 쓸 라운드가 없어 "구체적 논문은 추가 검색이 필요합니다" 같은 빈 답을 낸다(실측).
+        # 1라운드/1페이지로 줄이면 같은 예산에서 읽는 논문 수가 두 배가 된다.
+        if url:
+            if not hasattr(gui, "_send"):
+                return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
+            _state["url"] = str(url)
+            gui._send("navigateAgentWebPage", str(url))
+            time.sleep(_NAV_SETTLE_SEC)          # 렌더러가 문서를 갈아끼울 시간
         text = gui.request("readAgentWebPage", timeout=15.0)
         if not text:
             raise ToolFailure(
@@ -629,13 +716,17 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             "에이전트 브라우저 탭에 현재 열린 페이지의 텍스트를 읽는다. "
             "query(이 페이지에서 알아내려는 핵심 질문/주제)를 주면, 페이지 전문을 임베딩 검색해 "
             "질문과 관련된 부분만 추려 반환한다(긴 문서에 권장 — 토큰 절약·정확도↑). "
-            "query 가 없으면 앞부분만 반환한다. 인용·강조는 반드시 반환된 발췌 원문 그대로 한다."
+            "query 가 없으면 앞부분만 반환한다. 인용·강조는 반드시 반환된 발췌 원문 그대로 한다. "
+            "**url 을 함께 주면 그 주소로 이동해서 읽는다** — 검색 결과의 링크를 하나씩 확인할 때는 "
+            "open_web_page 를 따로 부르지 말고 read_web_page(url=..., query=...) 한 번으로 끝내라."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "query": {"type": "string",
-                          "description": "이 페이지에서 알아내려는 핵심 질문/주제(선택). 주면 관련 부분만 추려 읽는다."}
+                          "description": "이 페이지에서 알아내려는 핵심 질문/주제(선택). 주면 관련 부분만 추려 읽는다."},
+                "url": {"type": "string",
+                        "description": "읽기 전에 이동할 주소(선택). 주면 이동+읽기를 한 번에 한다."},
             },
             "required": [],
         },

@@ -124,7 +124,9 @@ class LLMClient:
                     on_tool_start: Optional[Callable[[str, dict], None]] = None,
                     background: bool = False,
                     system_override: Optional[str] = None,
-                    reserve_tokens: int = 0) -> Optional[str]:
+                    reserve_tokens: int = 0,
+                    max_rounds: Optional[int] = None,
+                    max_output_tokens: Optional[int] = None) -> Optional[str]:
         """스트리밍 모드로 LLM과 대화
 
         system_suffix: 이번 호출에 한해 시스템 프롬프트 뒤에 덧붙일 지시문
@@ -138,6 +140,12 @@ class LLMClient:
         on_tool_start: 도구 실행 **직전** (name, args) 로 불린다. 45~81초짜리 턴에서
             사용자가 볼 수 있는 유일한 '지금 무엇을 하는 중' 신호다.
         background: True 면 requires_approval 도구를 실행하지 않는다.
+        max_rounds / max_output_tokens: 도구 라운드 상한(기본 6)과 출력 토큰 상한(기본 500).
+            **대화 기본값을 백그라운드 조사에 그대로 쓰면 안 된다.** 자료 조사는
+            검색 1 + 페이지 N 회를 쓰므로 6라운드면 논문 2~3편에서 예산이 끝나고,
+            500토큰이면 제목·URL·요약을 나열하다 잘린다. 실측에서 사용자가 받은
+            "구체적인 논문 제목과 링크를 원하시면 추가로 검색하여..." 가 그 증상이었다.
+            대화 경로는 첫 토큰 지연(ORC-R2) 때문에 기본값을 유지한다.
 
         ⚠ 아래 셋은 전부 기본값이 있어 기존 호출부를 수정 없이 동작시킨다.
         """
@@ -473,7 +481,9 @@ class OpenAILLMClient(LLMClient):
                     on_tool_start: Optional[Callable[[str, dict], None]] = None,
                     background: bool = False,
                     system_override: Optional[str] = None,
-                    reserve_tokens: int = 0) -> Optional[str]:
+                    reserve_tokens: int = 0,
+                    max_rounds: Optional[int] = None,
+                    max_output_tokens: Optional[int] = None) -> Optional[str]:
         """스트리밍 모드로 OpenAI와 대화.
         history 가 주어지면 그 세션 history 리스트에 기록·참조(멀티세션 격리, 동시성 안전).
         없으면 전역 self.conversation_history 사용(하위호환).
@@ -510,7 +520,8 @@ class OpenAILLMClient(LLMClient):
             # 도구를 호출하면 결과를 넣어 LLM 을 다시 부르고, 더 부를 도구가 없을 때(최종 텍스트)
             # 까지 반복한다. 매 라운드 tools 를 넘겨야 open_web_page 다음에 read_web_page 후
             # 요약 같은 다단계 행동이 가능하다. (무한루프 방지 — 최대 _MAX_TOOL_ROUNDS 회)
-            _MAX_TOOL_ROUNDS = 6
+            _MAX_TOOL_ROUNDS = int(max_rounds or 6)
+            _OUT_TOKENS = int(max_output_tokens or 500)
             final_text = ""
             for _round in range(_MAX_TOOL_ROUNDS):
                 self.api_calls += 1        # ORC-R1-d 콜 수 계측
@@ -518,7 +529,7 @@ class OpenAILLMClient(LLMClient):
                     model=self.model,
                     messages=messages,
                     temperature=0.7,
-                    max_tokens=500,
+                    max_tokens=_OUT_TOKENS,
                     stream=True,
                     tools=tools,
                     tool_choice="auto" if tools else None,
@@ -593,7 +604,7 @@ class OpenAILLMClient(LLMClient):
                             model=self.model,
                             messages=messages,
                             temperature=0.7,
-                            max_tokens=500,
+                            max_tokens=_OUT_TOKENS,
                             stream=True,
                         )
                         for chunk in stream2:
@@ -720,7 +731,9 @@ class AnthropicLLMClient(LLMClient):
                     on_tool_start: Optional[Callable[[str, dict], None]] = None,
                     background: bool = False,
                     system_override: Optional[str] = None,
-                    reserve_tokens: int = 0) -> Optional[str]:
+                    reserve_tokens: int = 0,
+                    max_rounds: Optional[int] = None,
+                    max_output_tokens: Optional[int] = None) -> Optional[str]:
         """스트리밍 모드로 Anthropic과 대화. history 주어지면 그 세션 history 사용(멀티세션).
         인자 의미는 OpenAI 쪽 chat_stream 과 동일하다."""
         hist = history if history is not None else self.conversation_history

@@ -17,6 +17,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
+# 백그라운드 Agent 의 LLM 예산. 대화 경로(6라운드·500토큰)와 **일부러 다르다.**
+# 라운드: 검색 1 + read_web_page(url=...) 로 페이지 1개당 1라운드 + 답 1 → 12면 논문 10편.
+# 토큰: 제목·URL·요약 3줄짜리 항목이 5개면 500토큰으로는 절반도 못 쓴다.
+AGENT_MAX_ROUNDS = 12
+AGENT_MAX_OUTPUT_TOKENS = 1600
+
 __all__ = ["RunBudget", "AgentContext", "AgentResult", "ConversationalAgent"]
 
 
@@ -129,10 +135,16 @@ class AgentContext:
         #   suffix 로 붙이면 2497자 페르소나가 작업 지시를 압도해서 Agent 가 일을
         #   하는 대신 캐릭터로서 잡담한다. 실측 결과물이 그 증거였다:
         #   "조금만 기다려 주세요.[emotion:calm]" — 감정 태그까지 붙은 대사였다.
+        # 대화 기본값(6라운드·500토큰)은 백그라운드 조사에 맞지 않는다.
+        # 검색 1 + 페이지 N 을 쓰므로 6라운드는 논문 두어 편에서 끝나고, 500토큰은
+        # 제목·URL·요약을 나열하다 잘린다 — 사용자가 받은 "구체적인 논문 제목과 링크를
+        # 원하시면 추가로 검색하여 말씀드리겠습니다" 가 정확히 그 잘림이었다.
+        # 여기는 백그라운드라 첫 토큰 지연 제약(ORC-R2)이 없으므로 늘려도 된다.
         return self.llm.chat_stream(
             message, on_chunk=None, system_override=system_suffix,
             history=[], tool_groups=self.tool_groups,
-            on_tool_call=_tool, background=True)
+            on_tool_call=_tool, background=True,
+            max_rounds=AGENT_MAX_ROUNDS, max_output_tokens=AGENT_MAX_OUTPUT_TOKENS)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -154,16 +166,20 @@ class ConversationalAgent:
         "너는 작업 실행기다. 사용자와 대화하는 중이 아니라 **맡은 일을 직접 수행하는 중**이다.\n"
         "\n"
         "규칙:\n"
-        "1. **도구를 실제로 써라.** 자료가 필요하면 web_search 로 검색하고, 결과에서 링크를\n"
-        "   골라 open_web_page → read_web_page 로 읽는다. 파일이 필요하면 list_directory /\n"
-        "   read_file 을 쓴다. **도구를 쓰지 않고 기억만으로 답하지 마라.**\n"
-        "2. 한 번 실패해도 포기하지 마라. 어떤 사이트가 접근을 막으면 **다른 출처로** 옮겨라\n"
+        "1. **도구를 실제로 써라.** 자료가 필요하면 web_search 로 검색하고, 파일이 필요하면\n"
+        "   list_directory / read_file 을 쓴다. **도구를 쓰지 않고 기억만으로 답하지 마라.**\n"
+        "2. **검색 결과 페이지에서 멈추지 마라.** 검색은 링크 목록일 뿐이다. 반드시 그 중\n"
+        "   최소 3개를 read_web_page(url=<링크>, query=<확인할 것>) 로 **하나씩 열어 읽어라.**\n"
+        "   목록만 보고 요약하는 것은 일을 안 한 것이다.\n"
+        "3. 한 번 실패해도 포기하지 마라. 어떤 사이트가 접근을 막으면 **다른 출처로** 옮겨라\n"
         "   (arxiv.org, semanticscholar.org, wikipedia 등).\n"
-        "3. 출력은 **결과물 자체**다. 알아낸 사실·찾은 자료를 구체적으로 적어라.\n"
-        "   제목·URL·핵심 내용을 남긴다.\n"
-        "4. 인사·감정표현·말투 연기·「기다려 주세요」 같은 진행 예고를 쓰지 마라.\n"
+        "4. 출력은 **결과물 자체**다. 찾은 자료는 **번호 목록**으로, 항목마다\n"
+        "   `제목 / URL / 직접 읽고 확인한 핵심 내용` 세 가지를 반드시 적어라.\n"
+        "   **URL 은 실제로 연 주소를 그대로** 적는다 — 지어내거나 검색 페이지 주소를 적지 마라.\n"
+        "   '자세한 것은 추가 검색이 필요하다' 같은 문장으로 끝내지 마라. 그 검색이 네 일이다.\n"
+        "5. 인사·감정표현·말투 연기·「기다려 주세요」 같은 진행 예고를 쓰지 마라.\n"
         "   이 출력은 대사가 아니라 **작업 기록**이다. 감정 태그도 쓰지 않는다.\n"
-        "5. 정말로 못 했으면 **무엇을 시도했고 왜 실패했는지**를 적어라. 한 것처럼 쓰지 마라.\n"
+        "6. 정말로 못 했으면 **무엇을 시도했고 왜 실패했는지**를 적어라. 한 것처럼 쓰지 마라.\n"
     )
 
     def run(self, goal: str, ctx: AgentContext) -> AgentResult:

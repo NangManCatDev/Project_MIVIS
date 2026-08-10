@@ -361,6 +361,44 @@
         });
     };
 
+    /**
+     * 현재 페이지의 **링크 목록**을 반환(Promise). [{title, url}]
+     *
+     * readAgentWebPage 는 화면의 *텍스트만* 준다 — href 가 통째로 사라진다. 그래서
+     * 에이전트는 검색 결과를 읽고도 **어디로 들어가야 할지 몰랐다**: 실측에서
+     * 검색은 했는데 개별 논문 페이지로 못 들어가고 제목·링크 없는 답만 나왔다.
+     * 링크는 구조 정보이므로 DOM 에서 꺼낸다.
+     *
+     * 서버측 HTTP 로 긁지 않는 이유: 검색엔진이 브라우저 아닌 클라이언트를 막는다
+     * (실측 202 챌린지). **브라우저는 멀쩡히 뜬다** — 그 브라우저에게 물어보는 게 맞다.
+     */
+    window.readAgentWebLinks = function () {
+        return new Promise(function (resolve) {
+            if (!ws || !ws.wv) { resolve('[]'); return; }
+            addStep('🔗', '링크 수집 중…');
+            ws.wv.executeJavaScript(
+                '(function(){' +
+                '  var out=[], seen={};' +
+                '  var as=document.querySelectorAll("a[href]");' +
+                '  for(var i=0;i<as.length;i++){' +
+                '    var a=as[i], h=a.href||"", t=(a.innerText||a.textContent||"").trim();' +
+                '    if(!/^https?:/i.test(h)) continue;' +          // 내부 앵커·js: 제외
+                '    if(t.length<4) continue;' +                     // 아이콘 링크 제외
+                '    if(seen[h]) continue; seen[h]=1;' +
+                '    out.push({title:t.slice(0,160), url:h});' +
+                '    if(out.length>=60) break;' +
+                '  }' +
+                '  return JSON.stringify(out);' +
+                '})()', false
+            ).then(function (js) {
+                var n = 0;
+                try { n = JSON.parse(js || '[]').length; } catch (e) { n = 0; }
+                addStep('🔗', '링크 ' + n + '개 수집');
+                resolve(String(js || '[]'));
+            }).catch(function () { resolve('[]'); });
+        });
+    };
+
     // 현재 페이지 텍스트 반환(Promise). 읽기 전에 화면을 위→아래로 빠르게 훑어(스캔)
     // 에이전트가 '읽는 동작'을 탭 안에서 실제로 보이게 한 뒤 텍스트를 추출한다.
     window.readAgentWebPage = function () {
