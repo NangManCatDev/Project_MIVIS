@@ -31,6 +31,37 @@
     var prefs = { width: 'm', fontSize: FS_DEF };
 
     function $(id) { return document.getElementById(id); }
+
+    // ── 집중 모드는 **대화 화면 전용**이다 (FR-FOC) ──────────────────────────
+    // `body.focus` 는 앱 그리드를 1열로 접고 좌우 컬럼·독을 없앤다. 그런데 웹뷰·설정·
+    // 터미널 pane 도 같은 `#panes` 안에 있어서, 대화가 아닌 탭에서 켜면 **그 pane 이
+    // 창을 통째로 덮는다** — 사용자에게는 그냥 '전체화면이 됐다'로 보인다(실측 신고).
+    // 폭·글자 크기·말풍선 여백 같은 나머지 규칙도 전부 대화 본문 기준이라 웹뷰에는
+    // 의미가 없다.
+    //
+    // 판정은 **활성 pane 을 직접 읽어서** 한다. body.pane-no-input 이 같은 뜻이지만
+    // 그건 chat_tab.js 의 __onPaneChange 가 붙이고, 이 파일은 그 체인의 어느 위치에
+    // 있는지 보장할 수 없다 — 순서에 기대면 한 틱 늦은 값을 본다.
+    function activePaneId() {
+        var el = document.querySelector('#panes > .pane.active');
+        return (el && el.id) || 'pane-shell';
+    }
+    function isChatPane() {
+        var pid = activePaneId();
+        if (!(pid === 'pane-shell' || pid.indexOf('pane-chat-') === 0)) return false;
+        // EDU 는 pane-shell 안의 iframe 이라 pane id 로는 안 갈린다. 거기서 켜면
+        // iframe 이 창 전체로 늘어난다 — 같은 증상이다.
+        return !document.body.classList.contains('mode-edu');
+    }
+    // 실제로 클래스를 붙이는 **유일한 지점**. on(사용자 의사)과 화면 적용을 분리해,
+    // 대화가 아닌 탭에서는 켜 둔 상태여도 레이아웃을 건드리지 않는다. 대화로 돌아오면
+    // 저절로 다시 걸린다.
+    function applyFocusClass() {
+        document.body.classList.toggle('focus', on && isChatPane());
+        var btn = $('btn-focus'), ctl = $('focus-ctl');
+        if (btn) btn.setAttribute('aria-pressed', String(on && isChatPane()));
+        if (ctl) ctl.hidden = !(on && isChatPane());
+    }
     function reduced() {
         return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     }
@@ -109,16 +140,17 @@
 
     function setOn(next) {
         if (fxBusy || next === on) return;
+        // 대화가 아닌 탭에서는 켜지지 않는다. 여기서 막지 않으면 아무 변화도 없는
+        // 토글이 되어 사용자가 '고장났다'고 느낀다.
+        if (next && !isChatPane()) return;
         on = next;
 
         var t = fxTargets();
         var all = [t.left].concat(t.right, [t.dock]).filter(Boolean);
         var btn = $('btn-focus'), ctl = $('focus-ctl');
-        if (btn) btn.setAttribute('aria-pressed', String(on));
-        if (ctl) ctl.hidden = !on;
 
         function swap() {
-            document.body.classList.toggle('focus', on);
+            applyFocusClass();
             clearAnim(all);
             apply();
             syncChip();
@@ -214,6 +246,14 @@
                 if (e.target.id === 'fz-up') setFont(prefs.fontSize + FS_STEP);
             });
         }
+
+        // 탭이 바뀌면 적용 여부를 다시 판정한다. **체인 위치에 의존하지 않도록**
+        // 이전 훅을 먼저 부르고, 판정은 pane 을 직접 읽어서 한다.
+        var _prevPaneHook = window.__onPaneChange;
+        window.__onPaneChange = function (pid) {
+            if (_prevPaneHook) { try { _prevPaneHook(pid); } catch (e2) { /* noop */ } }
+            try { applyFocusClass(); remeasure(); } catch (e2) { /* noop */ }
+        };
 
         document.addEventListener('keydown', function (e) {
             // 입력 중에는 단축키를 먹지 않는다. 한글 조합 중(229)에도 가로채지 않는다.

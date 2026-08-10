@@ -397,6 +397,12 @@ body[data-rw="l"] { --readw: min(1456px, 92vw); }
 .fseg button:disabled { opacity: .35; cursor: default; }
 .fzv { min-width: 22px; text-align: center; font-size: var(--fs-2); color: var(--tx2); }
 
+/* 집중 모드는 대화 화면 전용이다 — 웹뷰·설정·터미널 탭에서 켜면 그 pane 이 창을
+   통째로 덮는다(그리드가 1열로 접히므로). focus_mode.js 가 클래스를 안 붙이도록
+   막지만, **누를 수 없는 버튼을 보여 주는 것도 고장으로 보인다.** 같이 숨긴다. */
+body.pane-no-input #btn-focus, body.pane-no-input #focus-ctl,
+body.mode-edu #btn-focus, body.mode-edu #focus-ctl { display: none; }
+
 /* ── 숨김 대상 (FR-FOC-02) — display:none. opacity 로는 자리가 안 비워진다 ── */
 body.focus .lcol,
 body.focus .col-tm,
