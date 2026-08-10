@@ -140,11 +140,16 @@ class AgentContext:
         # 제목·URL·요약을 나열하다 잘린다 — 사용자가 받은 "구체적인 논문 제목과 링크를
         # 원하시면 추가로 검색하여 말씀드리겠습니다" 가 정확히 그 잘림이었다.
         # 여기는 백그라운드라 첫 토큰 지연 제약(ORC-R2)이 없으므로 늘려도 된다.
+        # 모델도 내부 처리용(싼) 것을 쓴다. 이 경로에는 캐릭터 페르소나가 아예 없고
+        # (system_override 로 대체했다), 하는 일은 검색·읽기·정리다. 대신 라운드가 많아
+        # **전체 비용에서 제일 큰 항목**이다 — 한 번의 조사가 12라운드씩 재전송된다.
+        # 사용자가 듣는 말(메인 대화·선제 발화·음성)은 그대로 본 모델을 쓴다.
         return self.llm.chat_stream(
             message, on_chunk=None, system_override=system_suffix,
             history=[], tool_groups=self.tool_groups,
             on_tool_call=_tool, background=True,
-            max_rounds=AGENT_MAX_ROUNDS, max_output_tokens=AGENT_MAX_OUTPUT_TOKENS)
+            max_rounds=AGENT_MAX_ROUNDS, max_output_tokens=AGENT_MAX_OUTPUT_TOKENS,
+            model=getattr(self.llm, "aux_model", None))
 
 
 # ─────────────────────────────────────────────────────────────────────────────

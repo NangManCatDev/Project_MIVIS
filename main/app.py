@@ -1623,6 +1623,9 @@ class MivisApp:
         
         provider = llm_config.get("provider", "openai")
         model = llm_config.get("model", "gpt-4o")
+        # 내부 처리용(싼) 모델. 비워 두면 provider 기본표에서 고른다(gpt-4o → gpt-4o-mini).
+        # llm.aux_model 을 model 과 같게 두면 분리를 끄는 효과(옛 동작 그대로).
+        aux_model = llm_config.get("aux_model") or None
         prompt_name = llm_config.get("system_prompt", "default")
         prompt_text = llm_config.get("system_prompt_text")   # 캐릭터 인라인 본문(있으면 우선)
 
@@ -1649,7 +1652,8 @@ class MivisApp:
         self.logger.info(f"시스템 프롬프트 로드 완료 (프롬프트: {prompt_name}, BDI 적용: {bdi_applied}, 길이: {len(system_prompt)}자)")
         
         try:
-            self.llm_client = create_llm_client(provider, api_key, model)
+            self.llm_client = create_llm_client(provider, api_key, model,
+                                                aux_model=aux_model)
             
             # 일정 컨텍스트 추가
             if self.calendar_service:
@@ -3332,6 +3336,7 @@ class MivisApp:
                 raw = self.llm_client.complete(
                     system_prompt=prompt,
                     user_content="갱신된 사실 목록을 JSON 으로만 출력하세요.",
+                model=getattr(self.llm_client, "aux_model", None),
                     max_tokens=220,    # category 가 늘어 토큰 여유를 준다.
                     temperature=0.2,
                 )
@@ -3518,6 +3523,7 @@ class MivisApp:
         raw = self.llm_client.complete(
             system_prompt=prompt,
             user_content="세 층을 JSON 하나로만 출력하세요.",
+            model=getattr(self.llm_client, "aux_model", None),
             max_tokens=520,          # 세 층을 한 번에 담아야 한다(3콜 합 560 보다 약간 적게)
             temperature=0.2,
         )
@@ -3577,6 +3583,7 @@ class MivisApp:
             raw = self.llm_client.complete(
                 system_prompt=prompt,
                 user_content="갱신된 목표 목록을 JSON 으로만 출력하세요.",
+                model=getattr(self.llm_client, "aux_model", None),
                 max_tokens=160,
                 temperature=0.2,
             )
@@ -3608,6 +3615,7 @@ class MivisApp:
             raw = self.llm_client.complete(
                 system_prompt=prompt,
                 user_content="다음에 할 행동을 JSON 으로만 출력하세요.",
+                model=getattr(self.llm_client, "aux_model", None),
                 max_tokens=180,
                 temperature=0.2,
             )

@@ -144,7 +144,9 @@ class Sweeper:
         raw = self.llm.complete(
             system_prompt=SWEEP_PROMPT,
             user_content=json.dumps(rows, ensure_ascii=False),
-            max_tokens=300, temperature=0.1)
+            max_tokens=300, temperature=0.1,
+            # 유령 의도 판정은 JSON 판정일 뿐 캐릭터 말투가 아니다 → 싼 모델.
+            model=getattr(self.llm, "aux_model", None))
         return self._parse(raw)
 
     @staticmethod

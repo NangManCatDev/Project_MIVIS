@@ -132,12 +132,30 @@ def _recent_within_budget(hist: list, budget: int = _RECENT_TOKEN_BUDGET) -> lis
     return picked
 
 
+# provider 별 '내부 처리용' 기본 모델. config 의 llm.aux_model 로 덮어쓸 수 있다.
+# 왜 두 모델인가: 이 앱의 LLM 호출은 성격이 둘로 갈린다.
+#   (a) 사용자가 그대로 듣는 말 — 캐릭터 말투가 곧 품질이다. 비싼 모델을 쓴다.
+#   (b) JSON 추출·판정·배경 작업 — 결과만 맞으면 되고 말투가 없다. 여기가 토큰을
+#       제일 많이 먹는다(BDI 추출은 매 턴, 배경 Agent 는 한 번에 12라운드).
+# (b)를 싼 모델로 내리면 비용과 TPM 압박이 같이 내려간다. gpt-4o-mini 입력 단가는
+# gpt-4o 의 약 1/17 이다.
+DEFAULT_AUX_MODEL = {
+    "gpt-4o": "gpt-4o-mini",
+    "gpt-4.1": "gpt-4.1-mini",
+    "gpt-4-turbo": "gpt-4o-mini",
+}
+
+
 class LLMClient:
     """LLM 클라이언트 기본 클래스"""
-    
-    def __init__(self, api_key: Optional[str] = None, model: str = "gpt-3.5-turbo"):
+
+    def __init__(self, api_key: Optional[str] = None, model: str = "gpt-3.5-turbo",
+                 aux_model: Optional[str] = None):
         self.api_key = api_key
         self.model = model
+        # 내부 처리용 모델. 지정이 없으면 표에서 찾고, 표에도 없으면 본 모델 그대로
+        # (모르는 모델에 임의의 'mini' 이름을 지어내면 400 이 난다).
+        self.aux_model = aux_model or DEFAULT_AUX_MODEL.get(model, model)
         self.conversation_history: List[Dict[str, str]] = []
         # 고정 few-shot 예시. 캐릭터의 examples.json 에서 로드한 user/assistant 쌍을
         # system 다음·실제 대화 history 앞에 항상 끼워넣어 첫 응답부터 말투를 고정한다.
@@ -187,7 +205,8 @@ class LLMClient:
                     system_override: Optional[str] = None,
                     reserve_tokens: int = 0,
                     max_rounds: Optional[int] = None,
-                    max_output_tokens: Optional[int] = None) -> Optional[str]:
+                    max_output_tokens: Optional[int] = None,
+                    model: Optional[str] = None) -> Optional[str]:
         """스트리밍 모드로 LLM과 대화
 
         system_suffix: 이번 호출에 한해 시스템 프롬프트 뒤에 덧붙일 지시문
@@ -229,17 +248,19 @@ class LLMClient:
         return self.system_prompt
     
     def complete(self, system_prompt: str, user_content: str,
-                 max_tokens: int = 300, temperature: float = 0.8) -> str:
+                 max_tokens: int = 300, temperature: float = 0.8,
+                 model: Optional[str] = None) -> str:
         """대화 기록·도구 없이 1회성 보조 생성(예: 음성 에이전트).
         기본 구현은 미지원('') — 제공자별 클라이언트에서 오버라이드한다."""
         return ""
 
     def complete_stream(self, system_prompt: str, user_content: str,
-                        on_chunk=None, max_tokens: int = 300, temperature: float = 0.8) -> str:
+                        on_chunk=None, max_tokens: int = 300, temperature: float = 0.8,
+                        model: Optional[str] = None) -> str:
         """1회성 스트리밍 보조 생성. on_chunk(델타) 를 호출하며 전체 텍스트를 반환.
         기본 구현은 비스트리밍 complete() 로 폴백(델타 한 번)."""
         text = self.complete(system_prompt, user_content,
-                             max_tokens=max_tokens, temperature=temperature)
+                             max_tokens=max_tokens, temperature=temperature, model=model)
         if text and on_chunk:
             try:
                 on_chunk(text)
@@ -428,12 +449,13 @@ class OpenAILLMClient(LLMClient):
             return False
     
     def complete(self, system_prompt: str, user_content: str,
-                 max_tokens: int = 300, temperature: float = 0.8) -> str:
+                 max_tokens: int = 300, temperature: float = 0.8,
+                 model: Optional[str] = None) -> str:
         """대화 기록·도구 없이 1회성 호출(음성 에이전트 등 보조 생성용)."""
         try:
             self.api_calls += 1        # ORC-R1-d 콜 수 계측
             resp = self.client.chat.completions.create(
-                model=self.model,
+                model=model or self.model,
                 messages=[{"role": "system", "content": system_prompt},
                           {"role": "user", "content": user_content}],
                 temperature=temperature,
@@ -445,12 +467,13 @@ class OpenAILLMClient(LLMClient):
             return ""
 
     def complete_stream(self, system_prompt: str, user_content: str,
-                        on_chunk=None, max_tokens: int = 300, temperature: float = 0.8) -> str:
+                        on_chunk=None, max_tokens: int = 300, temperature: float = 0.8,
+                        model: Optional[str] = None) -> str:
         """1회성 스트리밍 호출 — 델타를 on_chunk 로 흘리며 전체 텍스트 반환(음성 에이전트 조기 발화용)."""
         try:
             self.api_calls += 1        # ORC-R1-d 콜 수 계측
             stream = self.client.chat.completions.create(
-                model=self.model,
+                model=model or self.model,
                 messages=[{"role": "system", "content": system_prompt},
                           {"role": "user", "content": user_content}],
                 temperature=temperature,
@@ -544,7 +567,8 @@ class OpenAILLMClient(LLMClient):
                     system_override: Optional[str] = None,
                     reserve_tokens: int = 0,
                     max_rounds: Optional[int] = None,
-                    max_output_tokens: Optional[int] = None) -> Optional[str]:
+                    max_output_tokens: Optional[int] = None,
+                    model: Optional[str] = None) -> Optional[str]:
         """스트리밍 모드로 OpenAI와 대화.
         history 가 주어지면 그 세션 history 리스트에 기록·참조(멀티세션 격리, 동시성 안전).
         없으면 전역 self.conversation_history 사용(하위호환).
@@ -589,7 +613,7 @@ class OpenAILLMClient(LLMClient):
                 compact_tool_messages(messages)
                 self.api_calls += 1        # ORC-R1-d 콜 수 계측
                 stream = self.client.chat.completions.create(
-                    model=self.model,
+                    model=model or self.model,
                     messages=messages,
                     temperature=0.7,
                     max_tokens=_OUT_TOKENS,
@@ -665,7 +689,7 @@ class OpenAILLMClient(LLMClient):
                         compact_tool_messages(messages)
                         self.api_calls += 1        # ORC-R1-d 콜 수 계측
                         stream2 = self.client.chat.completions.create(
-                            model=self.model,
+                            model=model or self.model,
                             messages=messages,
                             temperature=0.7,
                             max_tokens=_OUT_TOKENS,
@@ -802,7 +826,8 @@ class AnthropicLLMClient(LLMClient):
                     system_override: Optional[str] = None,
                     reserve_tokens: int = 0,
                     max_rounds: Optional[int] = None,
-                    max_output_tokens: Optional[int] = None) -> Optional[str]:
+                    max_output_tokens: Optional[int] = None,
+                    model: Optional[str] = None) -> Optional[str]:
         """스트리밍 모드로 Anthropic과 대화. history 주어지면 그 세션 history 사용(멀티세션).
         인자 의미는 OpenAI 쪽 chat_stream 과 동일하다."""
         hist = history if history is not None else self.conversation_history
@@ -946,13 +971,17 @@ class AnthropicLLMClient(LLMClient):
             return None
 
 
-def create_llm_client(provider: str = "openai", api_key: Optional[str] = None, 
-                      model: Optional[str] = None) -> LLMClient:
-    """LLM 클라이언트 생성 팩토리 함수"""
+def create_llm_client(provider: str = "openai", api_key: Optional[str] = None,
+                      model: Optional[str] = None,
+                      aux_model: Optional[str] = None) -> LLMClient:
+    """LLM 클라이언트 생성 팩토리 함수. aux_model 은 내부 처리용(JSON 추출·배경 작업)."""
     if provider.lower() == "openai":
-        client = OpenAILLMClient(api_key=api_key, model=model or "gpt-3.5-turbo")
+        client = OpenAILLMClient(api_key=api_key, model=model or "gpt-3.5-turbo",
+                                 aux_model=aux_model)
     elif provider.lower() == "anthropic" or provider.lower() == "claude":
-        client = AnthropicLLMClient(api_key=api_key, model=model or "claude-3-sonnet-20240229")
+        client = AnthropicLLMClient(api_key=api_key,
+                                    model=model or "claude-3-sonnet-20240229",
+                                    aux_model=aux_model)
     else:
         raise ValueError(f"지원하지 않는 LLM 제공자: {provider}")
     
