@@ -2618,6 +2618,21 @@ button:active { transform: scale(.92); }
     color: var(--text-dim);
     margin-top: 0.4rem;
 }
+/* 표(intentions)의 실제 의도 한 건 — 여러 건이 동시에 살아 있을 수 있으므로 카드로 나눈다.
+   KV 의 단수 intention 과 달리 이건 프롬프트에 실제로 실리는 것이다. */
+.bdi-intent-item {
+    border-left: 2px solid var(--line);
+    padding: 0.35rem 0 0.35rem 0.55rem;
+    margin-bottom: 0.5rem;
+}
+.bdi-intent-mem {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--text-dim);
+    opacity: 0.75;
+    margin-top: 0.15rem;
+    overflow-wrap: anywhere;
+}
 /* Intention — AI 가 다음에 할 행동(action) + 근거 + 능동발화 보조 표기 */
 .bdi-intent-action {
     font-family: var(--font-mono);

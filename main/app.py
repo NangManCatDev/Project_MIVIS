@@ -3868,11 +3868,37 @@ class MivisApp:
                 bdi_metrics["sweeper_sweeps"] = sw.sweeps
         except Exception:
             pass
+        # 표(intentions)의 실제 의도 목록. **KV 의 intention 과 다른 것을 가리킬 수 있다.**
+        # 실측으로 드러난 문제: 탭은 `intention.action`(사후 추출이 매 턴 덮어쓰는 산문
+        # 한 줄)만 보여 주는데, 프롬프트에 실제로 실리는 것은 표의 active 의도다. 그래서
+        # 화면에는 "프로젝트의 다른 문서나 코드 파일을 확인해보도록 안내한다" 가 떠 있고,
+        # 진짜 추적 중이던 "논문 3개 찾기"(I-0007, suspended)는 **어디에도 안 보였다.**
+        # KV 는 옛 빌드 호환으로 그대로 두고(§D7), 표의 목록을 나란히 내보낸다.
+        intentions = []
+        try:
+            store = getattr(self, "intention_store", None)
+            if store and cid:
+                for it in store.open_intentions(cid, limit=12):
+                    intentions.append({
+                        "id": it.id, "goal": it.goal, "status": it.status,
+                        "source": it.source, "capability": it.capability or "",
+                        "done_when": it.done_when or "",
+                        "status_reason": (it.status_reason or "")[:200],
+                        "miss_streak": it.miss_streak, "replan_count": it.replan_count,
+                        "updated_at": it.updated_at, "last_advanced_at": it.last_advanced_at,
+                        # 무엇을 하고 있었는지 — breadcrumb 이 곧 '작업 기록'이다.
+                        "memory": [{"kind": m.get("kind"), "text": (m.get("text") or "")[:120],
+                                    "tool": m.get("source_tool") or ""}
+                                   for m in store.memory(it.id, limit=5)],
+                    })
+        except Exception as e:
+            self.logger.debug("의도 목록 조회 실패(무시): %s", e)
         return {
             "conversation_id": cid,   # 어느 세션의 BDI 인지(라이브 푸시 시 탭이 맞는지 검사용)
             "beliefs": beliefs or {},
             "desires": desires,       # {items:[{text}], updated_at, turn}
-            "intention": intention,   # {action, reason, proactive, updated_at, turn}
+            "intention": intention,   # {action, reason, proactive, ...} — 옛 UI 호환(KV)
+            "intentions": intentions,  # 표의 실제 의도들(active+suspended). 신 UI 가 읽는다.
             "mode": mode,
             "last_decision": last_decision,
             "effective_prompt": effective,

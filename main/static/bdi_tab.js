@@ -187,7 +187,36 @@
         var dec = $('bdi-decision');
         if (dec) {
             dec.innerHTML = '';
-            var intent = state.intention || {};
+            // ① 표의 실제 의도들 — **이것이 프롬프트에 실제로 실리는 것**이다.
+            //    아래 intent.action(KV)은 사후 추출이 매 턴 덮어쓰는 산문 한 줄이라
+            //    진짜 추적 중인 작업과 다를 수 있다(실측으로 실제로 달랐다).
+            var list = state.intentions || [];
+            for (var li = 0; li < list.length; li++) {
+                var it = list[li];
+                var box = _mk('div', 'bdi-intent-item');
+                var head = _mk('div', 'bdi-intent-action',
+                    (it.status === 'active' ? '▶ ' : '⏸ ') + it.goal);
+                box.appendChild(head);
+                var meta = [it.id, it.status];
+                if (it.source) meta.push('출처 ' + it.source);
+                if (it.capability) meta.push('담당 ' + it.capability);
+                if (it.miss_streak) meta.push('빗나감 ' + it.miss_streak);
+                if (it.replan_count) meta.push('재계획 ' + it.replan_count);
+                box.appendChild(_mk('div', 'bdi-intent-reason', meta.join(' · ')));
+                if (it.done_when)
+                    box.appendChild(_mk('div', 'bdi-intent-reason', '완료조건: ' + it.done_when));
+                if (it.status_reason)
+                    box.appendChild(_mk('div', 'bdi-intent-reason', '사유: ' + it.status_reason));
+                // 무엇을 했는지 — breadcrumb 이 곧 작업 기록이다.
+                for (var mi = 0; mi < (it.memory || []).length; mi++) {
+                    var m = it.memory[mi];
+                    box.appendChild(_mk('div', 'bdi-intent-mem',
+                        '· ' + (m.tool ? '[' + m.tool + '] ' : '') + m.text));
+                }
+                dec.appendChild(box);
+            }
+            // ② 사후 추출(KV) — 표에 의도가 없을 때만 대체 표시한다.
+            var intent = list.length ? {} : (state.intention || {});
             if (intent.action) {
                 var act = _mk('div', 'bdi-intent-action', '→ ' + intent.action);
                 dec.appendChild(act);
