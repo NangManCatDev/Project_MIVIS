@@ -10,6 +10,64 @@ import json
 logger = logging.getLogger(__name__)
 
 
+# 도구 결과가 messages 에서 차지할 총 글자 상한, 그리고 눌러 담을 때 남길 앞부분 길이.
+_TOOL_CTX_CHARS = 20000
+_TOOL_STUB_CHARS = 700
+
+
+def _is_rate_limit(e: Exception) -> bool:
+    """사용량 한도(429/TPM) 인가. SDK 예외 타입에 기대지 않고 문자열도 본다 —
+    provider·버전마다 타입이 다르고, 여기서 틀리면 '고장'과 '한도'가 뭉개진다."""
+    if getattr(e, "status_code", None) == 429 or e.__class__.__name__ == "RateLimitError":
+        return True
+    t = str(e).lower()
+    return "429" in t or "rate limit" in t or "rate_limit" in t
+
+
+def compact_tool_messages(messages, budget: int = _TOOL_CTX_CHARS) -> int:
+    """도구 결과 총량을 상한 아래로 눌러 담는다. **오래된 것부터** 앞부분만 남긴다.
+
+    **왜 필요한가 — 실측 사고.** 도구 루프는 매 라운드 `messages` 를 통째로 다시 보낸다.
+    20.7KB 짜리 README 를 한 번 읽으면 그 20.7KB 가 라운드마다 다시 과금된다. 배경
+    Agent 까지 같은 키를 쓰면서, gpt-4o TPM 30,000 한도에서 한 요청이 14,032 토큰을
+    요구해 429 로 죽었다 — 사용자 화면에는 50초 뒤 "응답 생성에 실패했습니다" 만 떴다.
+    (로그: 'Rate limit reached ... Limit 30000, Used 16143, Requested 14032')
+
+    **메시지를 지우지 않고 내용만 줄인다.** assistant(tool_calls) ↔ tool 인접 규약을
+    깨면 API 400 이라, 개수와 순서는 반드시 보존해야 한다.
+
+    **불변식(정직하게):** 상한은 *지난* 라운드 결과들의 합에만 적용된다. 가장 최근
+    결과는 손대지 않는다 — 방금 부른 도구의 답이 잘리면 그 라운드가 통째로 무의미해진다.
+    따라서 이 함수만으로는 전체 크기가 보장되지 않는다. 최신 결과 하나의 크기는
+    **도구가 스스로** 묶어야 한다(read_file 12000자 / read_web_page 6000자). 두 층이
+    같이 있어야 상한이 성립한다.
+    """
+    idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(idx) < 2:
+        return 0
+    older = idx[:-1]
+    total = sum(len(messages[i].get("content") or "") for i in older)
+    if total <= budget:
+        return 0
+    trimmed = 0
+    for i in older:
+        if total <= budget:
+            break
+        c = messages[i].get("content") or ""
+        if len(c) <= _TOOL_STUB_CHARS:
+            continue
+        stub = c[:_TOOL_STUB_CHARS] + (
+            "\n…[앞부분만 남기고 %d자 생략 — 이전 라운드 결과라 접었다. "
+            "다시 필요하면 도구를 한 번 더 호출하라]" % (len(c) - _TOOL_STUB_CHARS))
+        total -= len(c) - len(stub)
+        messages[i]["content"] = stub
+        trimmed += 1
+    if trimmed:
+        logger.info("지난 라운드 도구 결과 %d건을 접어 %d자로 줄임(상한 %d, 최신 결과 제외)",
+                    trimmed, total, budget)
+    return trimmed
+
+
 class ToolFailure(Exception):
     """도구가 **자기 실패를 스스로 알리는** 수단.
 
@@ -100,7 +158,10 @@ class LLMClient:
         # ⚠ 인스턴스 전역 카운터라 **동시 턴에서는 델타가 섞인다**. Phase 0 은 기록만
         #   하고, 정확한 턴별 계수가 필요해지면 호출 스코프 카운터로 승격한다.
         self.api_calls = 0
-    
+        # 마지막 실패의 종류: None | "rate_limit" | "error".
+        # 호출부가 사용자에게 **왜** 실패했는지 말할 수 있게 한다(429 는 고장이 아니다).
+        self.last_error: Optional[str] = None
+
     def initialize(self) -> bool:
         """LLM 클라이언트 초기화"""
         raise NotImplementedError("하위 클래스에서 구현해야 합니다.")
@@ -524,6 +585,8 @@ class OpenAILLMClient(LLMClient):
             _OUT_TOKENS = int(max_output_tokens or 500)
             final_text = ""
             for _round in range(_MAX_TOOL_ROUNDS):
+                # 매 라운드 재전송되는 도구 결과를 상한 안으로 눌러 담는다(429 방지).
+                compact_tool_messages(messages)
                 self.api_calls += 1        # ORC-R1-d 콜 수 계측
                 stream = self.client.chat.completions.create(
                     model=self.model,
@@ -599,6 +662,7 @@ class OpenAILLMClient(LLMClient):
                 final_text = text_this
                 if not final_text.strip():
                     try:
+                        compact_tool_messages(messages)
                         self.api_calls += 1        # ORC-R1-d 콜 수 계측
                         stream2 = self.client.chat.completions.create(
                             model=self.model,
@@ -623,7 +687,12 @@ class OpenAILLMClient(LLMClient):
             return final_text
 
         except Exception as e:
-            logger.error(f"LLM 스트리밍 통신 오류: {e}")
+            # 429(TPM 초과)는 '고장'이 아니라 '한도'다. 같은 문구로 뭉뚱그리면 사용자도
+            # 나중의 나도 원인을 못 찾는다 — 실제로 50초를 기다린 끝에 나온 게
+            # "응답 생성에 실패했습니다" 한 줄이었다.
+            self.last_error = "rate_limit" if _is_rate_limit(e) else "error"
+            logger.error("LLM 스트리밍 통신 오류%s: %s",
+                         " (사용량 한도)" if self.last_error == "rate_limit" else "", e)
             return None
 
 

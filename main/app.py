@@ -2031,7 +2031,15 @@ class MivisApp:
             elif not response:
                 if self.gui:
                     self.gui.set_thinking(False)
-                    self.gui.add_mivis_message("응답 생성에 실패했습니다.")
+                    # 429(TPM 초과)를 '실패' 로 뭉뚱그리면 사용자는 앱이 고장난 줄 안다.
+                    # 실측: 50초를 기다린 끝에 나온 게 "응답 생성에 실패했습니다" 한 줄이었고,
+                    # 원인은 gpt-4o TPM 30,000 한도였다. 원인과 대처를 말해 준다.
+                    if getattr(self.llm_client, "last_error", None) == "rate_limit":
+                        self.gui.add_mivis_message(
+                            "OpenAI 사용량 한도(분당 토큰)에 걸려 이번 답을 만들지 못했습니다. "
+                            "잠시 뒤 다시 물어봐 주세요.")
+                    else:
+                        self.gui.add_mivis_message("응답 생성에 실패했습니다.")
         except Exception as e:
             self.logger.error(f"LLM 통신 오류: {e}")
             if self.gui:

@@ -124,6 +124,10 @@ _MAX_LIST = 500                     # 디렉터리당 표시 항목 상한
 # 16k 모델)를 넘겨 400(context_length_exceeded)이 나는 것을 막는다. 화면 스캔/강조는 전체
 # 페이지에서 그대로 일어나고, LLM '텍스트 view'만 앞부분으로 제한된다.
 _MAX_READ_WEB_CHARS = 6000
+# read_file 이 **LLM 에게** 돌려줄 최대 글자 수. 화면(파일 탭)에는 전문이 그대로 간다.
+# _MAX_READ_BYTES(1MB)는 '이 파일을 열 수 있는가'의 기준이지 'LLM 에 넣을 양'이 아니다 —
+# 둘을 같게 두는 바람에 20.7KB 파일이 라운드마다 재전송돼 TPM 한도를 터뜨렸다.
+_MAX_READ_FILE_CHARS = 12000
 # 이 길이 이상이고 query 가 주어지면 임베딩 RAG(관련 부분만 검색)를 쓴다. 짧으면 그냥 전문.
 _MIN_RAG_CHARS = 3000
 
@@ -378,9 +382,12 @@ def list_directory(path: str = "", app=None, gui=None) -> str:
         return f"오류: {e}"
 
 
-def read_file(path: str, app=None, gui=None) -> str:
+def read_file(path: str, app=None, gui=None, query: str = "") -> str:
     """허용된 읽기 폴더(화이트리스트) 안 텍스트 파일 읽기(읽기 전용). 화이트리스트 밖은 접근 불가.
-    gui 가 주어지면 파일 에이전트 탭에 내용을 시각화 푸시(반환 텍스트는 그대로)."""
+    gui 가 주어지면 파일 에이전트 탭에 **전문 그대로** 시각화 푸시한다(사람이 보는 쪽은 안 자른다).
+
+    LLM 에게 돌려주는 양은 묶는다 — 긴 파일은 query 로 임베딩 검색해 관련 부분만,
+    query 가 없으면 앞부분만. read_web_page 가 이미 쓰는 방식과 같다."""
     roots = _allowed_roots(app)
     rp = _safe_resolve(path, roots)
     if rp is None:
@@ -402,6 +409,7 @@ def read_file(path: str, app=None, gui=None) -> str:
         if size > _MAX_READ_BYTES:
             return f"파일이 너무 큽니다 ({size / 1048576:.1f}MB). 1MB 이하만 읽을 수 있습니다."
         content = rp.read_text(encoding="utf-8", errors="replace")
+        # 화면(파일 탭)에는 **전문 그대로** 보낸다 — 사람이 읽는 쪽은 잘릴 이유가 없다.
         _push(gui, "agentFileRead", {"label": _root_label(rp, roots), "content": content})
         # 사용 기록(FR-PNL-08/09) — AI 가 읽은 파일은 '지금 무슨 작업 중인지'를 아주 잘 나타낸다.
         # 실패해도 읽기 결과에는 영향 없다.
@@ -411,7 +419,35 @@ def read_file(path: str, app=None, gui=None) -> str:
                 tracker.note("agent_read", str(rp), rp.name)
         except Exception:
             pass
-        return content
+        # LLM 에게 주는 텍스트만 상한을 건다. read_web_page 는 6000자로 자르는데
+        # read_file 은 1MB 까지 그대로 흘려보내고 있었다 — 그 값이 **도구 루프의 매
+        # 라운드마다 다시 전송**된다. 실측 사고: 20.7KB README 한 번 읽고 6라운드를
+        # 돌다 gpt-4o TPM 30,000 을 넘겨 429 로 턴이 통째로 죽었다.
+        if len(content) <= _MAX_READ_FILE_CHARS:
+            return content
+        # ① 질문이 있으면 임베딩으로 '관련 부분만' — 앞부분 절단과 달리 뒤쪽 내용을
+        #    버리지 않는다. LLM 이 query 를 빼먹으면 사용자 발화를 질의로 쓴다.
+        q = (query or "").strip()
+        if not q and app is not None:
+            q = str(getattr(app, "_current_user_message", "") or "").strip()
+        if q:
+            client = getattr(getattr(app, "llm_client", None), "client", None) if app else None
+            try:
+                from .agent_rag import retrieve
+            except Exception:
+                retrieve = None
+            if retrieve is not None and client is not None:
+                picked = retrieve(client, str(rp), content, q)
+                if picked:
+                    return ("[파일이 %d자라 '%s' 와 관련된 부분만 전문에서 검색해 발췌함. "
+                            "인용은 아래 발췌 원문 그대로 사용하라. 전문은 화면 '파일' 탭에 있다]"
+                            "\n\n%s" % (len(content), q, picked))
+        # ② 폴백: 앞부분 절단.
+        return (content[:_MAX_READ_FILE_CHARS]
+                + "\n\n…[파일이 %d자라 앞 %d자만 보여준다. 더 필요하면 "
+                  "read_file(path, query='찾는 내용') 으로 다시 요청하라 "
+                  "— 전문은 화면 '파일' 탭에 있다]"
+                % (len(content), _MAX_READ_FILE_CHARS))
     except Exception as e:
         return f"오류: {e}"
 
@@ -434,8 +470,8 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
     def _list_directory(path: str = "") -> str:
         return list_directory(path, app=app, gui=getattr(app, "gui", None))
 
-    def _read_file(path: str) -> str:
-        return read_file(path, app=app, gui=getattr(app, "gui", None))
+    def _read_file(path: str, query: str = "") -> str:
+        return read_file(path, app=app, gui=getattr(app, "gui", None), query=query)
 
     llm_client.register_function(
         name="list_directory",
@@ -461,14 +497,19 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         description=(
             "AI 가 읽도록 허용된 폴더(화이트리스트) 안의 텍스트 파일 내용을 읽는다(읽기 전용). "
             "허용 폴더는 여러 개일 수 있다. 화이트리스트 밖은 접근할 수 없고, "
-            "파일을 쓰거나 수정/삭제할 수는 없다(그런 능력 자체가 없다)."
+            "파일을 쓰거나 수정/삭제할 수는 없다(그런 능력 자체가 없다). "
+            "**긴 파일에는 query 를 함께 줘라** — 그러면 전문을 임베딩 검색해 관련 부분만 "
+            "돌려준다(앞부분만 잘라 보는 것보다 정확하고 토큰도 아낀다)."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "path": {"type": "string",
                          "description": "읽을 텍스트 파일(허용 루트명 기준 상대경로 또는 절대경로). "
-                                        "어느 폴더가 허용되는지는 list_directory() 로 확인한다."}
+                                        "어느 폴더가 허용되는지는 list_directory() 로 확인한다."},
+                "query": {"type": "string",
+                          "description": "이 파일에서 알아내려는 핵심 질문/주제(선택). "
+                                         "긴 파일이면 관련 부분만 추려 읽는다."},
             },
             "required": ["path"],
         },
