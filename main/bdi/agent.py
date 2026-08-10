@@ -125,8 +125,12 @@ class AgentContext:
             # breadcrumb 은 Agent 도 남긴다 — 무엇을 읽었는지가 §11 의 목적이다.
             self.remember("breadcrumb", "%s → %dms" % (name, elapsed_ms), source_tool=name)
 
+        # ⚠ `system_override` — 캐릭터 프롬프트를 **덧붙이는 게 아니라 대체한다**.
+        #   suffix 로 붙이면 2497자 페르소나가 작업 지시를 압도해서 Agent 가 일을
+        #   하는 대신 캐릭터로서 잡담한다. 실측 결과물이 그 증거였다:
+        #   "조금만 기다려 주세요.[emotion:calm]" — 감정 태그까지 붙은 대사였다.
         return self.llm.chat_stream(
-            message, on_chunk=None, system_suffix=system_suffix,
+            message, on_chunk=None, system_override=system_suffix,
             history=[], tool_groups=self.tool_groups,
             on_tool_call=_tool, background=True)
 
@@ -144,11 +148,22 @@ class ConversationalAgent:
     capabilities: List[str] = []      # 아무 capability 도 주장하지 않는다 (폴백 전용)
     tool_groups = None                # 전 그룹 — 그래서 스코핑 검증은 못 한다(6b)
 
+    # ⚠ 이것은 **캐릭터 프롬프트를 대체하는 전체 지시**다(접미사가 아니다).
+    #   그래서 스스로 완결돼야 한다 — 페르소나·말투·감정 태그가 여기 없는 것이 요점이다.
     SYSTEM = (
-        "너는 지금 사용자와 대화하는 중이 아니라, 맡은 작업을 **혼자 수행하는 중**이다.\n"
-        "아래 목표를 위해 필요한 도구를 사용해 조사·정리하고, 결과를 사실 위주로 정리해라.\n"
-        "사용자에게 말을 거는 문장(인사·질문·확인)은 쓰지 마라 — 이 출력은 화면에 바로\n"
-        "표시되지 않고 작업 기록으로 저장된다. 알아낸 것이 없으면 없다고 적어라.\n"
+        "너는 작업 실행기다. 사용자와 대화하는 중이 아니라 **맡은 일을 직접 수행하는 중**이다.\n"
+        "\n"
+        "규칙:\n"
+        "1. **도구를 실제로 써라.** 자료가 필요하면 web_search 로 검색하고, 결과에서 링크를\n"
+        "   골라 open_web_page → read_web_page 로 읽는다. 파일이 필요하면 list_directory /\n"
+        "   read_file 을 쓴다. **도구를 쓰지 않고 기억만으로 답하지 마라.**\n"
+        "2. 한 번 실패해도 포기하지 마라. 어떤 사이트가 접근을 막으면 **다른 출처로** 옮겨라\n"
+        "   (arxiv.org, semanticscholar.org, wikipedia 등).\n"
+        "3. 출력은 **결과물 자체**다. 알아낸 사실·찾은 자료를 구체적으로 적어라.\n"
+        "   제목·URL·핵심 내용을 남긴다.\n"
+        "4. 인사·감정표현·말투 연기·「기다려 주세요」 같은 진행 예고를 쓰지 마라.\n"
+        "   이 출력은 대사가 아니라 **작업 기록**이다. 감정 태그도 쓰지 않는다.\n"
+        "5. 정말로 못 했으면 **무엇을 시도했고 왜 실패했는지**를 적어라. 한 것처럼 쓰지 마라.\n"
     )
 
     def run(self, goal: str, ctx: AgentContext) -> AgentResult:

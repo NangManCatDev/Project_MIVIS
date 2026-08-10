@@ -4449,10 +4449,12 @@ class MivisApp:
         if not store:
             return
         try:
+            # ⚠ 예전에는 `capability` 있는 것만 정리했다. 틀렸다 — `start_intention` 은
+            #   capability 유무와 무관하게 **항상** run 을 띄운다(없으면 폴백 Agent).
+            #   그래서 capability 없는 active 의도도 재시작 뒤엔 도는 run 이 없는 유령이다.
+            #   실측: 그런 의도 하나가 9시간을 살아남아 매 턴 프롬프트에 실렸다.
             n = 0
             for it in store.all_active():
-                if not it.capability:
-                    continue
                 if store.transition(it.id, "suspended", "app_restart", "system"):
                     n += 1
             if n:
@@ -4522,6 +4524,33 @@ class MivisApp:
         finally:
             self.intention_runner and self.intention_runner.forget(handle.intention_id)
             self._push_bdi_update(handle.conversation_id)
+            # 밀려서 못 돌던 의도를 이어서 띄운다.
+            self._pickup_pending_run(handle.conversation_id)
+
+    def _pickup_pending_run(self, conversation_id: str) -> None:
+        """run 자리가 비면 **기다리던 active 의도**를 집어 올린다.
+
+        ⚠ 이게 없어서 의도 하나가 9시간 동안 `active` 인 채 아무 일도 안 일어났다(실측).
+        `max_concurrent_runs=1` 인데 2초 간격으로 두 개가 만들어졌고, 두 번째는
+        `runner.start()` 가 None 을 돌려준 채 **아무도 재시도하지 않았다.**
+        그 의도는 프롬프트에 계속 실려서(orch_len>0) 모델은 매 턴 "작업 중" 이라고
+        믿고 *"준비 중입니다, 기다려 주세요"* 만 반복했다 — 사용자 입장에선 영영 답이 없다.
+
+        거절을 조용히 버리지 않는 것이 요점이다. 자리가 나면 반드시 누군가 잇는다.
+        """
+        store, runner = (getattr(self, "intention_store", None),
+                         getattr(self, "intention_runner", None))
+        if not (store and runner and conversation_id):
+            return
+        try:
+            for it in store.active(conversation_id, limit=self.ACTIVE_INJECT_FULL + 2):
+                if runner.is_running(it.id):
+                    continue
+                if self.start_intention_run(it):
+                    self.logger.info("대기하던 의도를 이어서 시작: %s", it.id)
+                    return
+        except Exception as e:
+            self.logger.debug("대기 run 픽업 실패(무시): %s", e)
 
     def _ask_user_about(self, handle, question: str) -> None:
         """`needs_user` 를 사용자에게 묻는다 — **발화 엔진 경유**(ORC-515).

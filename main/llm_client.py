@@ -123,6 +123,7 @@ class LLMClient:
                     on_tool_call: Optional[Callable[..., None]] = None,
                     on_tool_start: Optional[Callable[[str, dict], None]] = None,
                     background: bool = False,
+                    system_override: Optional[str] = None,
                     reserve_tokens: int = 0) -> Optional[str]:
         """스트리밍 모드로 LLM과 대화
 
@@ -142,8 +143,18 @@ class LLMClient:
         """
         raise NotImplementedError("하위 클래스에서 구현해야 합니다.")
 
-    def _effective_system_prompt(self, system_suffix: Optional[str] = None) -> str:
-        """이번 호출용 시스템 프롬프트 (기본 + 선택적 suffix)."""
+    def _effective_system_prompt(self, system_suffix: Optional[str] = None,
+                                 system_override: Optional[str] = None) -> str:
+        """이번 호출용 시스템 프롬프트 (기본 + 선택적 suffix, 또는 완전 교체).
+
+        `system_override` 는 캐릭터 프롬프트를 **통째로 대체**한다. 백그라운드 Agent 가
+        쓴다 — suffix 로 덧붙이면 2497자짜리 캐릭터 페르소나가 작업 지시를 압도해서,
+        Agent 가 일을 하는 대신 **캐릭터로서 잡담한다.**
+        실측: "논문 찾기" 작업의 결과물이 *"조금만 기다려 주세요.[emotion:calm]"* 였다 —
+        감정 태그까지 붙은 걸 보면 그건 작업 결과가 아니라 대사다.
+        """
+        if system_override:
+            return system_override
         if system_suffix:
             return f"{self.system_prompt}{system_suffix}"
         return self.system_prompt
@@ -461,6 +472,7 @@ class OpenAILLMClient(LLMClient):
                     on_tool_call: Optional[Callable[..., None]] = None,
                     on_tool_start: Optional[Callable[[str, dict], None]] = None,
                     background: bool = False,
+                    system_override: Optional[str] = None,
                     reserve_tokens: int = 0) -> Optional[str]:
         """스트리밍 모드로 OpenAI와 대화.
         history 가 주어지면 그 세션 history 리스트에 기록·참조(멀티세션 격리, 동시성 안전).
@@ -481,7 +493,8 @@ class OpenAILLMClient(LLMClient):
             self._remember_into(hist, "user", message)
 
             # API 호출
-            messages = [{"role": "system", "content": self._effective_system_prompt(system_suffix)}]
+            messages = [{"role": "system",
+                        "content": self._effective_system_prompt(system_suffix, system_override)}]
             messages.extend(self.few_shot)                     # 고정 few-shot(말투 샘플)
             # ORC-405 — 활성 의도 블록이 먹은 만큼 history 예산을 줄인다.
             # 빼지 않으면 장기 의도가 조용히 컨텍스트 한계를 넘긴다.
@@ -706,13 +719,14 @@ class AnthropicLLMClient(LLMClient):
                     on_tool_call: Optional[Callable[..., None]] = None,
                     on_tool_start: Optional[Callable[[str, dict], None]] = None,
                     background: bool = False,
+                    system_override: Optional[str] = None,
                     reserve_tokens: int = 0) -> Optional[str]:
         """스트리밍 모드로 Anthropic과 대화. history 주어지면 그 세션 history 사용(멀티세션).
         인자 의미는 OpenAI 쪽 chat_stream 과 동일하다."""
         hist = history if history is not None else self.conversation_history
         allowed = self._allowed_names(tool_groups, tool_exclude)
         try:
-            effective_system = self._effective_system_prompt(system_suffix)
+            effective_system = self._effective_system_prompt(system_suffix, system_override)
             # 대화 기록에 사용자 메시지 추가(해당 세션)
             self._remember_into(hist, "user", message)
 
