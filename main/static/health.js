@@ -160,7 +160,7 @@
             h += segRow('hl-intensity', '강도', INTENSITY, 'normal');
             h += '<label class="settings-field"><span class="settings-label">소모 칼로리</span>'
                + '<input type="number" id="hl-kcal" class="settings-input" min="0"'
-               + ' placeholder="선택"></label>';
+               + ' placeholder="비워 두면 AI 가 추정합니다"></label>';
         } else if (k.extra === 'fat') {
             h += '<label class="settings-field"><span class="settings-label">체지방률</span>'
                + '<input type="number" id="hl-fat" class="settings-input" step="0.1" min="0"'
@@ -247,12 +247,13 @@
                 return;
             }
             setStatus('기록했습니다', 'ok');
+            var savedKind = _kind;
             renderForm();                       // 입력칸 비우기
             load(_day);
-            // 식단인데 칼로리를 안 적었으면 **저장 뒤에** 추정한다.
+            // 칼로리를 안 적었으면 **저장 뒤에** 추정한다(식단=섭취, 운동=소모).
             // 한 번의 왕복으로 묶지 않는 이유: 추정이 실패해도 기록은 남아야 한다.
-            if (_kind === 'meal' && kcal == null && title) {
-                estimate(res.entry, title, amount);
+            if ((savedKind === 'meal' || savedKind === 'exercise') && kcal == null && title) {
+                estimate(savedKind, res.entry, title, amount);
             }
         }, function (e) {
             _busy = false;
@@ -260,11 +261,11 @@
         });
     }
 
-    function estimate(entry, title, amount) {
+    function estimate(kind, entry, title, amount) {
         var a = api();
         if (!a || typeof a.health_estimate !== 'function' || !entry || !entry.id) return;
-        setStatus('칼로리 추정 중…');
-        a.health_estimate('meal', title, amount).then(function (r) {
+        setStatus(kind === 'exercise' ? '소모 칼로리 추정 중…' : '칼로리 추정 중…');
+        a.health_estimate(kind, title, amount).then(function (r) {
             if (!r || !r.ok) {
                 // 실패해도 기록은 그대로다. 왜 비었는지만 말한다(P-2).
                 setStatus((r && r.reason) || '칼로리를 추정하지 못했습니다', 'warn');
@@ -328,6 +329,7 @@
                  + '<div class="mem-card-head">'
                  + '<span class="mem-cat">' + esc(fmtTime(e.at)) + ' · ' + esc(k.label || e.kind) + '</span>'
                  + (e.estimated ? '<span class="mem-src ai">추정</span>' : '')
+                 + '<button type="button" class="hl-edit" title="고치기">고치기</button>'
                  + '<button type="button" class="mem-del" title="지우기">✕</button>'
                  + '</div>'
                  + '<div class="hl-card-body">' + esc(e.title || '')
@@ -340,6 +342,74 @@
             b.addEventListener('click', function () {
                 var card = b.closest('.mem-card');
                 if (card) remove(Number(card.dataset.id));
+            });
+        });
+        Array.prototype.forEach.call(box.querySelectorAll('.hl-edit'), function (b) {
+            b.addEventListener('click', function () {
+                var card = b.closest('.mem-card');
+                if (!card) return;
+                var id = Number(card.dataset.id);
+                var hit = entries.filter(function (x) { return x.id === id; })[0];
+                if (hit) openEditor(card, hit);
+            });
+        });
+    }
+
+    /* 카드 자리에서 바로 고친다.
+       왜 별도 화면이 아닌가: 고칠 것은 대개 숫자 하나(‘32분’ 을 ‘23분’ 으로)다. 그걸
+       위해 화면을 옮기면 어느 기록을 고치는 중인지 놓친다. 카드가 그 자리에서 폼이 된다.
+       ⚠ 저장소의 UPDATABLE 화이트리스트가 kind·source 를 막으므로, 여기서 무엇을
+       보내든 종류가 바뀌지는 않는다. */
+    function openEditor(card, e) {
+        if (card.querySelector('.hl-editor')) return;      // 이미 열려 있다
+        var k = KINDS[e.kind] || {};
+        var d = e.detail || {};
+        var box = document.createElement('div');
+        box.className = 'hl-editor';
+        box.innerHTML =
+            (k.title ? '<label class="settings-field"><span class="settings-label">'
+                     + esc(k.title.label) + '</span><input type="text" class="settings-input" '
+                     + 'data-f="title" value="' + esc(e.title || '') + '"></label>' : '')
+          + '<label class="settings-field"><span class="settings-label">'
+          + esc(k.amountLabel || '값') + '</span><input type="number" step="0.1" min="0" '
+          + 'class="settings-input" data-f="amount" value="'
+          + (e.amount == null ? '' : e.amount) + '"></label>'
+          + '<label class="settings-field"><span class="settings-label">칼로리</span>'
+          + '<input type="number" min="0" class="settings-input" data-f="kcal" value="'
+          + (e.kcal == null ? '' : e.kcal) + '"></label>'
+          + '<label class="settings-field"><span class="settings-label">메모</span>'
+          + '<input type="text" class="settings-input" data-f="note" value="'
+          + esc(e.note || '') + '"></label>'
+          + '<div class="tts-row"><button type="button" class="toolbar-btn hl-save-edit">저장</button>'
+          + '<button type="button" class="toolbar-btn hl-cancel-edit">취소</button></div>';
+        card.appendChild(box);
+        var first = box.querySelector('input');
+        if (first) { first.focus(); first.select(); }
+
+        function commit() {
+            var f = {};
+            Array.prototype.forEach.call(box.querySelectorAll('input[data-f]'), function (inp) {
+                var name = inp.dataset.f, v = inp.value;
+                if (name === 'amount' || name === 'kcal') f[name] = (v === '' ? null : Number(v));
+                else f[name] = v;
+            });
+            // 사람이 숫자를 직접 고쳤으면 그건 더 이상 추정치가 아니다.
+            if (e.estimated && f.kcal !== e.kcal) f.estimated = 0;
+            var a = api();
+            if (!a || typeof a.health_update !== 'function') { setStatus('고칠 수 없습니다', 'err'); return; }
+            setStatus('저장 중…');
+            a.health_update(e.id, f).then(function (r) {
+                if (r && r.ok) { setStatus('고쳤습니다', 'ok'); load(_day); }
+                else setStatus((r && r.reason) || '고치지 못했습니다', 'err');
+            }, function (err) { setStatus('고치지 못했습니다: ' + err, 'err'); });
+        }
+        box.querySelector('.hl-save-edit').addEventListener('click', commit);
+        box.querySelector('.hl-cancel-edit').addEventListener('click', function () { box.remove(); });
+        Array.prototype.forEach.call(box.querySelectorAll('input'), function (inp) {
+            inp.addEventListener('keydown', function (ev) {
+                if (composing(ev)) return;            // 한글 조합 중에는 확정하지 않는다
+                if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
+                if (ev.key === 'Escape') { ev.preventDefault(); box.remove(); }
             });
         });
     }

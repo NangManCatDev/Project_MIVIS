@@ -428,6 +428,27 @@ body[data-rw="l"] { --readw: min(1456px, 92vw); }
 .hl-bits { color: var(--tx3); font-size: 0.78rem; }
 .hl-note { font-size: 0.75rem; color: var(--tx3); margin-top: 0.2rem; overflow-wrap: anywhere; }
 
+/* 카드 자리에서 바로 고치는 폼. 별도 화면으로 옮기면 어느 기록을 고치는 중인지 놓친다. */
+.hl-edit {
+    margin-left: auto;
+    background: none;
+    border: 1px solid var(--line2);
+    border-radius: var(--pill, 99px);
+    color: var(--tx3);
+    font-size: 0.68rem;
+    padding: 0.05rem 0.5rem;
+    cursor: pointer;
+}
+.hl-edit:hover { color: var(--tx); border-color: var(--rose); }
+/* .mem-del 이 원래 margin-left:auto 로 오른쪽에 붙는다. 고치기가 그 자리를 가져갔으니
+   삭제는 바로 옆에 둔다(둘 다 auto 면 가운데가 벌어진다). */
+.mem-card .hl-edit + .mem-del { margin-left: 0.35rem; }
+.hl-editor {
+    margin-top: 0.5rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--line);
+}
+
 /* 추세 — 라벨 · 스파크라인 · 최근값 한 줄 */
 .hl-trend-row { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.45rem; }
 .hl-trend-k { flex: 0 0 3rem; font-size: 0.75rem; color: var(--tx3); }

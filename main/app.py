@@ -63,6 +63,7 @@ _TOOL_LABELS = {
     "get_upcoming_events":   ("cal", "다음 일정"),
     "get_route_info":        ("map", "길찾기"),
     "get_health_summary":    ("health", "건강 기록"),
+    "get_health_day":        ("health", "그날 기록"),
     "start_intention":       ("bdi", "작업 시작"),
     "resume_intention":      ("bdi", "작업 재개"),
     "advance_intention":     ("bdi", "진행 기록"),
@@ -107,6 +108,20 @@ HEALTH_NUTRITION_PROMPT = (
     "- 분량이 비어 있으면 성인 1인분을 가정하고 confidence 를 낮춘다.\n"
     "- **모르는 음식이면 kcal 을 null 로 두고 confidence 를 low 로 한다.** 지어내지 마라.\n"
     "- 음식이 아니면 kcal 을 null 로 한다.\n"
+)
+
+# 운동 소모 칼로리 추정. 식단과 프롬프트를 나눈 이유는 판단 근거가 완전히 달라서다
+# (음식은 성분표, 운동은 체중·강도·시간).
+# ⚠ 소모 칼로리는 원래 개인차가 크다. confidence 를 높게 부르지 말라고 명시하고,
+#   화면에서도 '약' 을 붙여 추정임을 드러낸다.
+HEALTH_BURN_PROMPT = (
+    "너는 운동 소모 칼로리 추정기다. 아래 JSON 객체 하나만 출력한다.\n"
+    "설명·단위·코드펜스를 붙이지 마라.\n"
+    '{"kcal": 정수 또는 null, "confidence": "low" | "mid" | "high"}\n'
+    "규칙:\n"
+    "- 성인 체중 70kg 을 가정한다. 강도가 주어지면 반영한다(가볍게/보통/힘들게).\n"
+    "- **소모 칼로리는 개인차가 크다.** confidence 를 함부로 high 로 두지 마라.\n"
+    "- 운동이 아니거나 모르면 kcal 을 null 로 한다. 지어내지 마라.\n"
 )
 
 # BDI Belief 추출용 프롬프트(별도 cheap 호출). 캐릭터 말투 금지 — 건조한 사실만, JSON 으로.
@@ -1402,6 +1417,49 @@ class MivisApp:
             L.append("(칼로리는 사용자가 적었거나 AI 가 추정한 값입니다. 단정하지 마세요.)")
             return "\n".join(L)
 
+        def get_health_day(day: str = "") -> str:
+            """특정 날짜에 실제로 뭘 먹고 뭘 했는지. 요약이 아니라 **목록**이다."""
+            if self._health_ready() is not None:
+                return "건강 기록 저장소를 열지 못해 확인할 수 없습니다."
+            from .health_store import today_key
+            import datetime as _dt
+            raw = str(day or "").strip()
+            # 모델은 오늘 날짜를 확실히 모른다. 그래서 **상대 일수도 받는다** —
+            # '어제' 를 물었을 때 모델이 날짜를 지어내 엉뚱한 날을 조회하는 것을 막는다.
+            if not raw:
+                d = today_key()
+            elif raw.isdigit():
+                d = (_dt.date.today() - _dt.timedelta(days=int(raw))).isoformat()
+            elif len(raw) == 10 and raw[4] == "-":
+                d = raw
+            else:
+                return ("날짜를 알아듣지 못했습니다. 'YYYY-MM-DD' 또는 며칠 전인지를 "
+                        "숫자로 주세요(0=오늘, 1=어제).")
+            rows = self.health_store.day(d)
+            if not rows:
+                return "%s 에는 기록이 없습니다." % d
+            names = {"exercise": "운동", "meal": "식단", "body": "체중",
+                     "sleep": "수면", "water": "물"}
+            slots = {"breakfast": "아침", "lunch": "점심", "dinner": "저녁", "snack": "간식"}
+            L = ["%s 기록 %d건" % (d, len(rows))]
+            for r in rows:
+                t = (r.get("at") or "").split("T")[-1][:5]
+                bits = []
+                if r.get("amount") is not None:
+                    bits.append("%g%s%s" % (r["amount"],
+                                            " " if (r.get("unit") or "").isascii() else "",
+                                            r.get("unit") or ""))
+                if r.get("kcal") is not None:
+                    bits.append(("약 " if r.get("estimated") else "") + "%d kcal" % r["kcal"])
+                det = r.get("detail") or {}
+                if isinstance(det, dict) and det.get("slot"):
+                    bits.append(slots.get(det["slot"], det["slot"]))
+                L.append("- %s %s %s%s" % (t, names.get(r["kind"], r["kind"]),
+                                           r.get("title") or "",
+                                           (" · " + " · ".join(bits)) if bits else ""))
+            L.append("('약' 이 붙은 칼로리는 AI 추정치입니다.)")
+            return "\n".join(L)
+
         self.llm_client.register_function(
             name="get_health_summary",
             description=(
@@ -1418,6 +1476,27 @@ class MivisApp:
                 "required": [],
             },
             func=get_health_summary,
+            group="health",
+        )
+        self.llm_client.register_function(
+            name="get_health_day",
+            description=(
+                "특정 날짜에 사용자가 **실제로 먹고 한 것의 목록**을 조회한다. "
+                "'어제 뭐 먹었지', '오늘 운동했나', '그저께 몇 시에 잤어' 처럼 "
+                "특정 날의 내용을 물으면 이 함수를 쓴다(요약이 필요하면 "
+                "get_health_summary 를 쓴다). "
+                "day 에는 며칠 전인지를 숫자로 주는 편이 안전하다 — 0 이 오늘, 1 이 어제다. "
+                "오늘 날짜를 확실히 알 때만 'YYYY-MM-DD' 를 써라."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "day": {"type": "string",
+                            "description": "며칠 전인지 숫자(0=오늘, 1=어제) 또는 YYYY-MM-DD"}
+                },
+                "required": [],
+            },
+            func=get_health_day,
             group="health",
         )
         self.logger.info("Health 조회 함수 등록 완료")
@@ -4707,13 +4786,18 @@ class MivisApp:
             return {"ok": False, "reason": "설정에서 자동 추정이 꺼져 있습니다."}
         food = str(text or "").strip()
         if not food:
-            return {"ok": False, "reason": "음식 이름이 필요합니다."}
+            return {"ok": False,
+                    "reason": ("운동 종목이 필요합니다." if kind == "exercise"
+                               else "음식 이름이 필요합니다.")}
         if not self.llm_client:
             return {"ok": False, "reason": "LLM 이 연결되지 않았습니다."}
+        burn = (kind == "exercise")
         try:
             raw = self.llm_client.complete(
-                system_prompt=HEALTH_NUTRITION_PROMPT,
-                user_content="음식: %s / 분량: %s" % (food[:120], str(amount or "1인분")[:40]),
+                system_prompt=(HEALTH_BURN_PROMPT if burn else HEALTH_NUTRITION_PROMPT),
+                user_content=(("운동: %s / 시간: %s분" % (food[:120], str(amount or "30")[:20]))
+                              if burn else
+                              ("음식: %s / 분량: %s" % (food[:120], str(amount or "1인분")[:40]))),
                 max_tokens=200, temperature=0.1,
                 # 말투가 필요 없는 구조화 추출이라 내부 처리용(싼) 모델을 쓴다.
                 model=getattr(self.llm_client, "aux_model", None))
@@ -4724,10 +4808,11 @@ class MivisApp:
                 return {"ok": False, "reason": "칼로리를 추정하지 못했습니다."}
             out = {"ok": True, "estimated": True, "kcal": int(kcal),
                    "confidence": str(data.get("confidence") or "low")}
-            for k in ("protein", "carb", "fat"):
-                v = data.get(k)
-                if isinstance(v, (int, float)) and 0 <= v <= 300:
-                    out[k] = round(float(v), 1)
+            if not burn:                        # 탄단지는 식단에만 있다
+                for k in ("protein", "carb", "fat"):
+                    v = data.get(k)
+                    if isinstance(v, (int, float)) and 0 <= v <= 300:
+                        out[k] = round(float(v), 1)
             return out
         except Exception as e:
             self.logger.warning("_health_estimate 실패: %s", e)
