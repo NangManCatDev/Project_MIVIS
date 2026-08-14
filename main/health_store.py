@@ -1,0 +1,423 @@
+"""main/health_store.py — 운동·식단·체성분·수면/물 기록 저장소.
+
+**이 파일은 `main/bdi/store.py` 를 모범으로 삼되 한 가지가 다르다.**
+
+`bdi/store.py` 는 `PRAGMA user_version` 으로 스키마 버전을 관리하는데, **그 값은 DB 파일당
+정수 하나뿐이고 `IntentionStore` 가 이미 1 로 소비했다.** 여기서 같은 게이트를 복사하면
+`cur >= SCHEMA_VERSION` 이 참이라 **DDL 이 한 번도 실행되지 않는다 — 그것도 조용히.**
+그래서 같은 DB 를 쓰는 다른 스키마 소유자들의 방식을 따른다:
+`CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info` 로 컬럼 존재를 관측한 뒤 `ALTER`
+(`conversation_state_tracker._initialize_database` 선례).
+
+**표를 하나로 두는 이유.** 화면이 '날짜별 일지'라 기본 질의가 "그날 전부" 다 —
+`WHERE day = ?` 한 번이면 끝난다. 종류마다 표를 나누면 매 조회가 4연타가 되고, 나중에
+삼성헬스가 새 종류를 들고 올 때마다 DDL 을 또 고쳐야 한다. 집계에 쓰는 수치만 실컬럼으로
+빼고(`amount`/`kcal`) 종류별 나머지는 `detail` JSON 에 넣는다.
+
+**`source`/`ext_id` 는 지금 아무도 안 쓴다.** 삼성헬스 가져오기가 붙을 자리를 미리 판 것이다 —
+`(source, ext_id)` 부분 유니크 인덱스가 같은 내보내기 파일을 두 번 읽어도 중복이 안 생기게
+한다. 나중에 스키마를 바꾸지 않고 `import_rows()` 에 호출부만 붙이면 된다.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["HealthStore", "KINDS"]
+
+# 기록 종류. 화면의 서브폼과 1:1 이고, 삼성헬스 가져오기도 이 값으로 매핑한다.
+KINDS = ("exercise", "meal", "body", "sleep", "water")
+
+# 종류별 `amount` 의 단위와 **있을 법한 범위**. 범위 밖은 저장하지 않는다.
+#   왜 필요한가: 손가락이 미끄러져 체중 724 kg 이 들어가면 추세 그래프가 통째로 납작해지고,
+#   그걸 지우기 전까지 화면이 거짓말을 한다. 숫자 하나가 나머지 전부를 못 쓰게 만든다.
+#   상한은 넉넉하게 잡는다 — 막는 것은 오타지 특이한 사람이 아니다.
+LIMITS = {
+    "exercise": ("분", 1, 1440),        # 하루를 넘길 수 없다
+    "meal":     ("인분", 0.1, 20),
+    "body":     ("kg", 20, 400),
+    "sleep":    ("시간", 0, 24),
+    "water":    ("L", 0, 20),
+}
+KCAL_MAX = 20000                        # 한 건 기준. 이걸 넘으면 자릿수 오타다
+
+# 문자열 길이 상한 — 코드로 강제한다. BDI 에서 LLM 출력 전문이 그대로 들어가
+# 네 곳에 중복 저장된 실측 사고가 있었다(store.py STATUS_REASON_MAX 주석 참조).
+TITLE_MAX = 120
+NOTE_MAX = 500
+DETAIL_MAX = 2000
+
+# 갱신 허용 컬럼. **모델·렌더러가 준 dict 를 그대로 흘리지 않는다** —
+# 여기가 열려 있으면 `kind`/`source`/`created_at` 까지 바꿔 집계를 조용히 망가뜨릴 수 있다.
+UPDATABLE = ("day", "at", "title", "amount", "unit", "kcal", "estimated", "detail", "note")
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS health_entries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    day        TEXT NOT NULL,
+    at         TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    title      TEXT NOT NULL DEFAULT '',
+    amount     REAL,
+    unit       TEXT,
+    kcal       INTEGER,
+    estimated  INTEGER NOT NULL DEFAULT 0,
+    detail     TEXT,
+    note       TEXT,
+    source     TEXT NOT NULL DEFAULT 'manual',
+    ext_id     TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_health_day ON health_entries(day, kind);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_health_ext
+    ON health_entries(source, ext_id) WHERE ext_id IS NOT NULL;
+"""
+
+# `executescript()` 로 돌리면 안 된다 — 그 메서드는 대기 중인 트랜잭션을 **암묵 COMMIT**
+# 한 뒤 스크립트를 실행해서, BEGIN IMMEDIATE 로 연 마이그레이션 트랜잭션이 DDL 직전에
+# 끊긴다. 한 문씩 execute 한다(bdi/store.py 와 같은 이유).
+_DDL_STATEMENTS = [s.strip() for s in _DDL.split(";") if s.strip()]
+
+
+def _now() -> str:
+    return datetime.now().isoformat()
+
+
+def today_key() -> str:
+    """일지의 축이 되는 로컬 날짜 키. 렌더러의 `todayKey()`(panels.js)와 같은 형식."""
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _clip(v, limit: int) -> Optional[str]:
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s[:limit] if s else ""
+
+
+def _num(v) -> Optional[float]:
+    """숫자만 통과. 빈 문자열·None·쓰레기는 전부 None 이다.
+
+    **0 과 '모름' 을 구분하려고** None 을 살린다 — 체중을 안 적은 날과 0kg 인 날은 다르다.
+    """
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and abs(f) != float("inf") else None      # NaN/Inf 배제
+
+
+class HealthStore:
+    """`health_entries` 한 표의 유일한 소유자.
+
+    자기 연결을 쓴다. `ConversationStateTracker` 의 연결을 빌리지 않는 이유는 그쪽이
+    **하나의 연결을 여러 스레드가 공유**하는 형태라, 여기서 `BEGIN IMMEDIATE` 를 걸면
+    남의 스레드가 쓰던 트랜잭션에 얹혀 버리기 때문이다(bdi/store.py 와 같은 판단).
+    """
+
+    def __init__(self, db_path: str, *, wal: bool = True, timeout: float = 10.0):
+        self.db_path = Path(db_path)
+        # 렌더러 요청 스레드와 도구 호출 스레드가 함께 쓴다.
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False,
+                                     timeout=timeout, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        # 재진입 가능해야 한다 — add() 안에서 다시 _tx() 를 여는 경로가 생길 수 있다.
+        self._lock = threading.RLock()
+        self.wal_enabled = False
+        self._conn.execute("PRAGMA busy_timeout = %d" % int(timeout * 1000))
+        if wal:
+            self._enable_wal()
+
+    # ── 연결·트랜잭션 ────────────────────────────────────────────────────────
+    def _enable_wal(self) -> None:
+        """WAL 은 **DB 파일에 눌러붙는 설정**이라 같은 파일을 쓰는 다른 소비자에게도
+        적용된다. 이미 켜져 있을 가능성이 높고, 못 켜도 그냥 포기한다(busy_timeout 만으로)."""
+        try:
+            mode = self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            self.wal_enabled = str(mode).lower() == "wal"
+        except Exception as e:
+            logger.warning("health: WAL 전환 예외(무시): %s", e)
+
+    @contextmanager
+    def _tx(self):
+        """`BEGIN IMMEDIATE` ~ `COMMIT`. 중첩되면 바깥 트랜잭션에 합류한다.
+
+        `with self._conn:` 을 쓰지 않는다 — 그건 정상 종료 시 `commit()` 을 호출해
+        바깥 트랜잭션까지 끊는다.
+        """
+        with self._lock:
+            nested = self._conn.in_transaction
+            if not nested:
+                self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                if not nested:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                raise
+            else:
+                if not nested:
+                    self._conn.execute("COMMIT")
+
+    def _q(self, sql: str, params=()) -> List[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    # ── 스키마 ───────────────────────────────────────────────────────────────
+    def migrate(self) -> bool:
+        """표·인덱스를 만들고, 나중에 컬럼이 늘면 관측해서 붙인다.
+
+        **`PRAGMA user_version` 을 쓰지 않는다** — 파일 머리말 참조. 대신 컬럼 존재를
+        직접 보고 없는 것만 `ALTER` 한다. 이 방식은 버전 숫자를 공유하지 않으므로
+        같은 DB 에 소유자가 여럿이어도 서로를 막지 않는다.
+
+        반환: **성공했는가**(바뀐 게 있는가가 아니다). `IF NOT EXISTS` 는 표를 만들었는지
+        아닌지를 알려주지 않으므로 '변경 여부'를 정직하게 셀 수 없다 — 그걸 반환하면
+        첫 기동에 표를 만들고도 False 가 나와 호출부가 오해한다.
+        """
+        try:
+            with self._tx() as conn:
+                for stmt in _DDL_STATEMENTS:
+                    conn.execute(stmt)
+                # 앞으로 컬럼이 늘면 여기에 (이름, DDL 조각) 을 추가한다.
+                # CREATE TABLE IF NOT EXISTS 는 기존 표의 스키마를 바꾸지 않으므로
+                # ALTER 가 따로 필요하다.
+                wanted: Dict[str, str] = {}
+                have = {r["name"] for r in conn.execute("PRAGMA table_info(health_entries)")}
+                for col, ddl in wanted.items():
+                    if col not in have:
+                        conn.execute("ALTER TABLE health_entries ADD COLUMN %s" % ddl)
+                        logger.info("health 스키마: 컬럼 %s 추가", col)
+            n = self._q("SELECT COUNT(*) c FROM health_entries")[0]["c"]
+            logger.info("health 스키마 준비 완료 (기록 %d건, WAL=%s)", n, self.wal_enabled)
+            return True
+        except Exception as e:
+            logger.error("health 마이그레이션 실패: %s", e, exc_info=True)
+            return False
+
+    # ── 쓰기 ─────────────────────────────────────────────────────────────────
+    def add(self, kind: str, *, day: Optional[str] = None, at: Optional[str] = None,
+            title: str = "", amount=None, unit: Optional[str] = None, kcal=None,
+            estimated: bool = False, detail: Optional[Any] = None,
+            note: Optional[str] = None, source: str = "manual",
+            ext_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """기록 한 건. 실패하면 None — 예외를 밖으로 내지 않는다."""
+        kind = str(kind or "").strip()
+        if kind not in KINDS:
+            logger.warning("health.add: 알 수 없는 종류 %r", kind)
+            return None
+        now = _now()
+        day = _clip(day, 10) or today_key()
+        at = _clip(at, 40) or now
+        # 범위 밖 수치는 저장하지 않는다. 한 건의 오타가 추세 그래프를 통째로 망친다.
+        amount = _num(amount)
+        lo_hi = LIMITS.get(kind)
+        if amount is not None and lo_hi and not (lo_hi[1] <= amount <= lo_hi[2]):
+            logger.warning("health.add: %s 의 값 %s 이(가) 범위(%s~%s) 밖 — 저장하지 않음",
+                           kind, amount, lo_hi[1], lo_hi[2])
+            return None
+        kcal_n = _num(kcal)
+        if kcal_n is not None and not (0 <= kcal_n <= KCAL_MAX):
+            kcal_n = None                 # 칼로리만 버린다 — 기록 자체는 남길 가치가 있다
+        if isinstance(detail, (dict, list)):
+            try:
+                detail = json.dumps(detail, ensure_ascii=False)
+            except Exception:
+                detail = None
+        try:
+            with self._tx() as conn:
+                cur = conn.execute(
+                    "INSERT INTO health_entries(day, at, kind, title, amount, unit, kcal,"
+                    " estimated, detail, note, source, ext_id, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (day, at, kind, _clip(title, TITLE_MAX) or "", amount,
+                     _clip(unit, 12) or (lo_hi[0] if lo_hi else None),
+                     int(kcal_n) if kcal_n is not None else None,
+                     1 if estimated else 0, _clip(detail, DETAIL_MAX),
+                     _clip(note, NOTE_MAX), _clip(source, 20) or "manual",
+                     _clip(ext_id, 120) or None, now, now))
+                rid = cur.lastrowid
+            return self.get(rid)
+        except sqlite3.IntegrityError:
+            # (source, ext_id) 중복 = 같은 외부 기록을 다시 가져왔다. 오류가 아니다.
+            logger.info("health.add: 이미 가져온 외부 기록 (source=%s ext_id=%s)", source, ext_id)
+            return None
+        except Exception as e:
+            logger.error("health.add 실패: %s", e, exc_info=True)
+            return None
+
+    def update(self, entry_id: int, **fields) -> bool:
+        """`UPDATABLE` 에 있는 칸만 바꾼다. 나머지는 조용히 무시한다."""
+        sets, params = [], []
+        for k, v in (fields or {}).items():
+            if k not in UPDATABLE:
+                continue
+            if k in ("amount",):
+                v = _num(v)
+            elif k == "kcal":
+                v = int(_num(v)) if _num(v) is not None else None
+            elif k == "estimated":
+                v = 1 if v else 0
+            elif k == "detail" and isinstance(v, (dict, list)):
+                v = json.dumps(v, ensure_ascii=False)[:DETAIL_MAX]
+            elif isinstance(v, str):
+                v = _clip(v, NOTE_MAX if k == "note" else TITLE_MAX)
+            sets.append("%s = ?" % k)
+            params.append(v)
+        if not sets:
+            return False
+        sets.append("updated_at = ?")
+        params.extend([_now(), int(entry_id)])
+        try:
+            with self._tx() as conn:
+                cur = conn.execute(
+                    "UPDATE health_entries SET %s WHERE id = ?" % ", ".join(sets), params)
+                return cur.rowcount > 0
+        except Exception as e:
+            logger.error("health.update 실패(%s): %s", entry_id, e, exc_info=True)
+            return False
+
+    def delete(self, entry_id: int) -> bool:
+        try:
+            with self._tx() as conn:
+                return conn.execute("DELETE FROM health_entries WHERE id = ?",
+                                    (int(entry_id),)).rowcount > 0
+        except Exception as e:
+            logger.error("health.delete 실패(%s): %s", entry_id, e, exc_info=True)
+            return False
+
+    def import_rows(self, rows: List[Dict[str, Any]], source: str = "samsung") -> Dict[str, int]:
+        """외부에서 가져온 기록을 넣는다. **지금은 호출부가 없다 — 자리다.**
+
+        `(source, ext_id)` 유니크 인덱스가 중복을 막으므로 같은 파일을 두 번 읽어도
+        안전하다. 삼성헬스 내보내기 파일의 실제 형식을 확인한 뒤 그 파서만 앞에 붙이면 된다.
+        """
+        added = skipped = 0
+        for r in (rows or []):
+            got = self.add(source=source, **{k: v for k, v in (r or {}).items()
+                                             if k != "source"})
+            if got:
+                added += 1
+            else:
+                skipped += 1
+        return {"added": added, "skipped": skipped}
+
+    # ── 읽기 ─────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _row(r: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(r)
+        raw = d.get("detail")
+        if raw:
+            try:
+                d["detail"] = json.loads(raw)
+            except Exception:
+                pass                      # 문자열 그대로 둔다 — 표시에는 지장 없다
+        d["estimated"] = bool(d.get("estimated"))
+        return d
+
+    def get(self, entry_id: int) -> Optional[Dict[str, Any]]:
+        rows = self._q("SELECT * FROM health_entries WHERE id = ?", (int(entry_id),))
+        return self._row(rows[0]) if rows else None
+
+    def day(self, day: str) -> List[Dict[str, Any]]:
+        """그날의 모든 기록. 시각순."""
+        return [self._row(r) for r in self._q(
+            "SELECT * FROM health_entries WHERE day = ? ORDER BY at, id", (str(day),))]
+
+    def totals(self, day: str) -> Dict[str, Any]:
+        """그날 요약. **값이 없으면 None 이다 — 0 이 아니다.**
+
+        0 으로 채우면 "안 적은 날" 과 "0 인 날" 이 화면에서 같아 보인다.
+        """
+        out: Dict[str, Any] = {"intake_kcal": None, "burn_kcal": None,
+                               "weight": None, "sleep": None, "water": None,
+                               "exercise_min": None, "counts": {}}
+        try:
+            for r in self._q(
+                    "SELECT kind, COUNT(*) n, SUM(kcal) kc, SUM(amount) am,"
+                    " MAX(at) last_at FROM health_entries WHERE day = ? GROUP BY kind",
+                    (str(day),)):
+                k = r["kind"]
+                out["counts"][k] = r["n"]
+                if k == "meal":
+                    out["intake_kcal"] = r["kc"]
+                elif k == "exercise":
+                    out["burn_kcal"] = r["kc"]
+                    out["exercise_min"] = r["am"]
+                elif k == "sleep":
+                    out["sleep"] = r["am"]
+                elif k == "water":
+                    out["water"] = r["am"]
+            # 체중은 합이 아니라 **그날 마지막 값**이다.
+            w = self._q("SELECT amount FROM health_entries WHERE day = ? AND kind = 'body'"
+                        " AND amount IS NOT NULL ORDER BY at DESC, id DESC LIMIT 1", (str(day),))
+            if w:
+                out["weight"] = w[0]["amount"]
+        except Exception as e:
+            logger.error("health.totals 실패(%s): %s", day, e, exc_info=True)
+        return out
+
+    def range_totals(self, from_day: str, to_day: str) -> List[Dict[str, Any]]:
+        """스파크라인용 일별 집계. 기록이 없는 날은 **행이 없다**(호출부가 채운다)."""
+        try:
+            return [dict(r) for r in self._q(
+                "SELECT day,"
+                " SUM(CASE WHEN kind='meal'     THEN kcal   END) intake_kcal,"
+                " SUM(CASE WHEN kind='exercise' THEN kcal   END) burn_kcal,"
+                " SUM(CASE WHEN kind='exercise' THEN amount END) exercise_min,"
+                " MAX(CASE WHEN kind='body'     THEN amount END) weight,"
+                " SUM(CASE WHEN kind='sleep'    THEN amount END) sleep,"
+                " SUM(CASE WHEN kind='water'    THEN amount END) water"
+                " FROM health_entries WHERE day BETWEEN ? AND ? GROUP BY day ORDER BY day",
+                (str(from_day), str(to_day)))]
+        except Exception as e:
+            logger.error("health.range_totals 실패: %s", e, exc_info=True)
+            return []
+
+    def summary(self, days: int = 7) -> Dict[str, Any]:
+        """최근 N일 요약. AI 읽기 도구와 '오늘 요약' 카드가 같이 쓴다."""
+        try:
+            end = datetime.now()
+            start = end - timedelta(days=max(1, int(days)) - 1)
+            f, t = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+            rows = self.range_totals(f, t)
+            ex_days = [r for r in rows if (r.get("exercise_min") or 0) > 0]
+            weights = [r["weight"] for r in rows if r.get("weight") is not None]
+            intakes = [r["intake_kcal"] for r in rows if r.get("intake_kcal") is not None]
+            sleeps = [r["sleep"] for r in rows if r.get("sleep") is not None]
+            return {
+                "from": f, "to": t, "days": len(rows),
+                "exercise_days": len(ex_days),
+                "exercise_min_total": sum(r.get("exercise_min") or 0 for r in ex_days),
+                "intake_kcal_avg": (sum(intakes) / len(intakes)) if intakes else None,
+                "weight_first": weights[0] if weights else None,
+                "weight_last": weights[-1] if weights else None,
+                "sleep_avg": (sum(sleeps) / len(sleeps)) if sleeps else None,
+                "total_entries": sum(1 for _ in self._q(
+                    "SELECT 1 FROM health_entries WHERE day BETWEEN ? AND ?", (f, t))),
+            }
+        except Exception as e:
+            logger.error("health.summary 실패: %s", e, exc_info=True)
+            return {}

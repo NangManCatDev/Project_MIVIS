@@ -69,6 +69,9 @@ _WS_RETURN = {
     "char_create_save", "char_activate",
     "char_load_examples", "char_save_examples",
     "bdi_get_state", "bdi_get_last_trace", "bdi_save_beliefs",
+    # Health 앱 — app.py 의 _health_* · webview_gui.JsApi · preload.js 와 같은 이름
+    "health_day", "health_add", "health_update", "health_delete",
+    "health_range", "health_estimate",
     "bdi_cancel_run",        # 진행 중 백그라운드 작업 중단 (§13.2)
     "create_conversation", "list_conversations",
     "reopen_conversation", "delete_conversation", "rename_conversation",

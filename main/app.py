@@ -62,6 +62,7 @@ _TOOL_LABELS = {
     "get_events_by_range":   ("cal", "기간 일정"),
     "get_upcoming_events":   ("cal", "다음 일정"),
     "get_route_info":        ("map", "길찾기"),
+    "get_health_summary":    ("health", "건강 기록"),
     "start_intention":       ("bdi", "작업 시작"),
     "resume_intention":      ("bdi", "작업 재개"),
     "advance_intention":     ("bdi", "진행 기록"),
@@ -93,6 +94,20 @@ def _size_hint(n: int) -> str:
     if n < 1024:
         return "%dB" % n
     return "%.1fKB" % (n / 1024.0)
+
+# Health 영양 추정 프롬프트. 캐릭터 말투 금지 — JSON 하나만.
+# ⚠ **모르면 null 을 내라고 명시한다.** 지어낸 숫자가 '추정' 칩을 달고 합계에 들어가면
+#   사용자는 그것을 자기 식단으로 믿는다. 모른다고 하는 편이 낫다.
+HEALTH_NUTRITION_PROMPT = (
+    "너는 영양 성분 추정기다. 한국 음식 기준으로 판단하고 아래 JSON 객체 하나만 출력한다.\n"
+    "설명·단위·코드펜스를 붙이지 마라.\n"
+    '{"kcal": 정수 또는 null, "carb": 그램수, "protein": 그램수, "fat": 그램수,\n'
+    ' "confidence": "low" | "mid" | "high"}\n'
+    "규칙:\n"
+    "- 분량이 비어 있으면 성인 1인분을 가정하고 confidence 를 낮춘다.\n"
+    "- **모르는 음식이면 kcal 을 null 로 두고 confidence 를 low 로 한다.** 지어내지 마라.\n"
+    "- 음식이 아니면 kcal 을 null 로 한다.\n"
+)
 
 # BDI Belief 추출용 프롬프트(별도 cheap 호출). 캐릭터 말투 금지 — 건조한 사실만, JSON 으로.
 BELIEF_EXTRACT_PROMPT = (
@@ -494,6 +509,13 @@ class MivisApp:
                     "cache_ttl_low_accuracy_sec": 60
                 }
             },
+            # Health 앱 설정. **최상위에 둔다** — llm.* 안에 두면 캐릭터를 바꿀 때
+            # _apply_character_to_config 가 통째로 덮어쓰거나 pop 해서 사라진다.
+            # 기록 데이터 자체는 여기 넣지 않는다(state.db 의 health_entries).
+            "health": {
+                # 음식 칼로리·영양소를 LLM 에게 추정시킬지. 끄면 사용자가 적은 값만 저장.
+                "nutrition_estimate": True,
+            },
             "agent_fs": {
                 # AI 가 읽도록 허용된 폴더 화이트리스트(절대경로 배열). 기본 작업폴더
                 # (agent_workspace)는 코드에서 항상 포함되므로 여기엔 사용자가 설정창에서
@@ -627,6 +649,16 @@ class MivisApp:
             self.gui.register_callback("tts_set_model", self._tts_set_model)
             # 캐릭터 생성 탭 — 활성화(이미지+프롬프트+TTS 전환)
             self.gui.register_callback("char_activate", self._char_activate)
+
+            # Health 앱 — 반환값이 있는 브리지 6개.
+            # ⚠ 이름은 webview_gui.JsApi · ws_gui._WS_RETURN · preload.js
+            #   WS_RETURN_METHODS 와 **한 글자도 다르면 안 된다.**
+            self.gui.register_callback("health_day", self._health_day)
+            self.gui.register_callback("health_add", self._health_add)
+            self.gui.register_callback("health_update", self._health_update)
+            self.gui.register_callback("health_delete", self._health_delete)
+            self.gui.register_callback("health_range", self._health_range)
+            self.gui.register_callback("health_estimate", self._health_estimate)
             return True
         except Exception as e:
             self.logger.error(f"GUI 초기화 실패: {e}")
@@ -1320,7 +1352,76 @@ class MivisApp:
         )
 
         self.logger.info("캘린더 조회 함수 등록 완료")
-    
+
+    def _register_health_tools(self):
+        """챗 AI 가 건강 기록을 **읽는** 도구. 쓰기 도구는 만들지 않는다.
+
+        `agent_tools.py` 머리말 원칙 3 이 "쓰기/삭제는 구현하지 않는다 — 능력 부재로
+        강제" 라고 계약한다. 건강 기록에 AI 가 쓰면 *"내가 안 먹은 게 먹었다고 적혀
+        있다"* 가 되고, 그건 버그가 아니라 데이터 오염이다. 그 계약을 여기서 깨지 않는다.
+
+        `group="health"` 를 주는 이유: 메인 대화는 `tool_groups=None`(전체)이라 그대로
+        노출되지만, 범위가 지정된 백그라운드 Agent(예: calendar) 턴에는 안 새어 든다.
+        `core` 로 두면 모든 Agent 턴에 실린다.
+        """
+        if not self.llm_client:
+            return
+
+        def get_health_summary(days: str = "7") -> str:
+            """최근 N일의 운동·식단·체중·수면 요약."""
+            # 브리지와 같은 지연 초기화를 쓴다 — 기동 순서에 의존하지 않게.
+            if self._health_ready() is not None:
+                return "건강 기록 저장소를 열지 못해 확인할 수 없습니다."
+            store = self.health_store
+            try:
+                n = max(1, min(90, int(days)))
+            except Exception:
+                n = 7
+            s = store.summary(n) or {}
+            if not s or not s.get("total_entries"):
+                # **없는 것을 있는 것처럼 말하지 않게** 명시한다(P-2).
+                return ("최근 %d일간 기록된 건강 데이터가 없습니다. "
+                        "Health 탭에서 직접 기록할 수 있습니다." % n)
+            L = ["최근 %d일 (%s ~ %s)" % (n, s.get("from"), s.get("to"))]
+            if s.get("exercise_days"):
+                L.append("- 운동: %d일 · 총 %d분" % (s["exercise_days"],
+                                                  int(s.get("exercise_min_total") or 0)))
+            else:
+                L.append("- 운동 기록 없음")
+            if s.get("intake_kcal_avg") is not None:
+                L.append("- 하루 평균 섭취: 약 %d kcal (기록한 날 기준)"
+                         % int(s["intake_kcal_avg"]))
+            if s.get("weight_last") is not None:
+                first, last = s.get("weight_first"), s["weight_last"]
+                if first is not None and abs(last - first) >= 0.1:
+                    L.append("- 체중: %.1f kg → %.1f kg (%+.1f)" % (first, last, last - first))
+                else:
+                    L.append("- 체중: %.1f kg" % last)
+            if s.get("sleep_avg") is not None:
+                L.append("- 하루 평균 수면: %.1f시간" % s["sleep_avg"])
+            L.append("(칼로리는 사용자가 적었거나 AI 가 추정한 값입니다. 단정하지 마세요.)")
+            return "\n".join(L)
+
+        self.llm_client.register_function(
+            name="get_health_summary",
+            description=(
+                "사용자의 최근 운동·식단·체중·수면 기록 요약을 조회한다. "
+                "'요즘 운동 어땠어', '이번 주 몇 번 뛰었지', '살 빠졌어?', "
+                "'어제 뭐 먹었지' 처럼 건강·운동·식단·체중을 물으면 이 함수를 호출하라. "
+                "기록이 없으면 없다고 답한다 — 추측하지 마라."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "days": {"type": "string", "description": "며칠치인지 (기본 7, 최대 90)"}
+                },
+                "required": [],
+            },
+            func=get_health_summary,
+            group="health",
+        )
+        self.logger.info("Health 조회 함수 등록 완료")
+
     def _initialize_transport(self):
         """교통 정보 서비스 초기화"""
         location_config = self.config.get("location", {})
@@ -1682,6 +1783,9 @@ class MivisApp:
                 self._register_transport_functions()
                 # Main Chat 에이전트 행동 권한 도구 등록 (코드로 제한 강제)
                 self._register_agent_tools()
+                # Health 조회 도구 — 읽기 전용. 저장소가 아직 없어도 등록해 둔다
+                # (도구 안에서 store 유무를 보고 '없습니다' 를 답한다).
+                self._register_health_tools()
                 # 의도 도구 — 저장소가 아직 없으면 조용히 넘어가고,
                 # _init_intention_store 가 나중에 다시 부른다(기동 순서상 LLM 이 먼저다).
                 self._register_intention_tools()
@@ -4484,6 +4588,151 @@ class MivisApp:
         if self.gui:
             self.gui.run()   # webview.start() — 메인 스레드 블로킹, 로딩 화면 즉시 표시
     
+    def _init_health_store(self):
+        """Health 저장소를 열고 스키마를 올린다.
+
+        **여기서 나는 어떤 예외도 앱을 세우지 못한다.** 실패하면 `self.health_store` 가
+        None 이고 브리지가 `{"ok": False, "reason": …}` 를 돌려준다 — Health 탭만 못 쓰고
+        나머지는 그대로 산다.
+        """
+        self.health_store = None
+        try:
+            from .health_store import HealthStore
+            store = HealthStore(self.state_db_path())
+            store.migrate()
+            self.health_store = store
+        except Exception as e:
+            self.logger.warning("Health 저장소 초기화 실패(Health 탭만 비활성): %s", e,
+                                exc_info=True)
+
+    # ── Health 브리지 ────────────────────────────────────────────────────────
+    # ⚠ 새 반환-메서드는 **네 곳**에 함께 넣어야 한다 — 여기(+register_callback) ·
+    #   webview_gui.JsApi · ws_gui._WS_RETURN · electron_poc/preload.js
+    #   WS_RETURN_METHODS. 하나라도 빠지면 렌더러에서 조용히 'not allowed' 가 된다.
+
+    def _health_ready(self):
+        """저장소가 살아 있나. 없으면 **여기서 한 번 더 열어 본다.**
+
+        기동 시 초기화(`_init_health_store`)는 `_initialize_proactive_conversation` 블록
+        안에 있어서, 그 블록이 일찍 빠지거나(능동적 대화 비활성) 앞에서 예외가 나면
+        Health 저장소도 함께 안 열린다 — **실측으로 그렇게 됐다.** 이 앱과 아무 상관 없는
+        설정 하나가 Health 를 통째로 죽이면 안 되므로, 순서 의존을 여기서 끊는다.
+
+        그래도 안 열리면 **왜 없는지**를 실어 보낸다(P-2) — 화면이 '기록이 없습니다' 로
+        뭉개면 사용자는 저장소가 죽은 걸 영영 모른다.
+        """
+        if not getattr(self, "health_store", None):
+            self._init_health_store()
+        if not getattr(self, "health_store", None):
+            return {"ok": False, "reason": "건강 기록 저장소를 열지 못했습니다."}
+        return None
+
+    def _health_day(self, day: str = "") -> dict:
+        bad = self._health_ready()
+        if bad:
+            return bad
+        try:
+            from .health_store import today_key
+            d = str(day or "").strip() or today_key()
+            return {"ok": True, "day": d,
+                    "entries": self.health_store.day(d),
+                    "totals": self.health_store.totals(d)}
+        except Exception as e:
+            self.logger.error("_health_day 오류: %s", e, exc_info=True)
+            return {"ok": False, "reason": str(e)}
+
+    def _health_add(self, entry: dict = None) -> dict:
+        bad = self._health_ready()
+        if bad:
+            return bad
+        e = entry if isinstance(entry, dict) else {}
+        kind = str(e.get("kind") or "")
+        try:
+            row = self.health_store.add(
+                kind, day=e.get("day"), at=e.get("at"), title=e.get("title") or "",
+                amount=e.get("amount"), unit=e.get("unit"), kcal=e.get("kcal"),
+                estimated=bool(e.get("estimated")), detail=e.get("detail"),
+                note=e.get("note"))
+            if not row:
+                # 종류가 틀렸거나 값이 범위 밖이다. 어느 쪽인지 화면이 말할 수 있어야 한다.
+                return {"ok": False, "reason": "기록을 저장하지 못했습니다(값을 확인해 주세요)."}
+            return {"ok": True, "entry": row}
+        except Exception as ex:
+            self.logger.error("_health_add 오류: %s", ex, exc_info=True)
+            return {"ok": False, "reason": str(ex)}
+
+    def _health_update(self, entry_id: int = 0, fields: dict = None) -> dict:
+        bad = self._health_ready()
+        if bad:
+            return bad
+        try:
+            ok = self.health_store.update(int(entry_id or 0),
+                                          **(fields if isinstance(fields, dict) else {}))
+            return {"ok": bool(ok), "entry": self.health_store.get(int(entry_id or 0))}
+        except Exception as e:
+            self.logger.error("_health_update 오류: %s", e, exc_info=True)
+            return {"ok": False, "reason": str(e)}
+
+    def _health_delete(self, entry_id: int = 0) -> dict:
+        bad = self._health_ready()
+        if bad:
+            return bad
+        try:
+            return {"ok": bool(self.health_store.delete(int(entry_id or 0)))}
+        except Exception as e:
+            self.logger.error("_health_delete 오류: %s", e, exc_info=True)
+            return {"ok": False, "reason": str(e)}
+
+    def _health_range(self, from_day: str = "", to_day: str = "") -> dict:
+        bad = self._health_ready()
+        if bad:
+            return bad
+        try:
+            return {"ok": True, "days": self.health_store.range_totals(from_day, to_day)}
+        except Exception as e:
+            self.logger.error("_health_range 오류: %s", e, exc_info=True)
+            return {"ok": False, "reason": str(e)}
+
+    def _health_estimate(self, kind: str = "meal", text: str = "",
+                         amount=None) -> dict:
+        """음식의 칼로리·영양소를 LLM 으로 추정한다.
+
+        **저장과는 별개 호출이다.** 추정이 실패해도 이미 저장된 기록은 그대로 남는다 —
+        하나로 묶으면 추정 실패가 "먹은 걸 기록 못 함" 이 된다.
+        """
+        bad = self._health_ready()
+        if bad:
+            return bad
+        if not (self.config.get("health", {}) or {}).get("nutrition_estimate", True):
+            return {"ok": False, "reason": "설정에서 자동 추정이 꺼져 있습니다."}
+        food = str(text or "").strip()
+        if not food:
+            return {"ok": False, "reason": "음식 이름이 필요합니다."}
+        if not self.llm_client:
+            return {"ok": False, "reason": "LLM 이 연결되지 않았습니다."}
+        try:
+            raw = self.llm_client.complete(
+                system_prompt=HEALTH_NUTRITION_PROMPT,
+                user_content="음식: %s / 분량: %s" % (food[:120], str(amount or "1인분")[:40]),
+                max_tokens=200, temperature=0.1,
+                # 말투가 필요 없는 구조화 추출이라 내부 처리용(싼) 모델을 쓴다.
+                model=getattr(self.llm_client, "aux_model", None))
+            data = self._parse_json_object(raw) or {}
+            kcal = data.get("kcal")
+            if kcal is None or not isinstance(kcal, (int, float)) or not (0 <= kcal <= 5000):
+                # **0 을 채워 넣지 않는다** — "0 kcal 먹었다"가 되어 합계가 거짓말을 한다.
+                return {"ok": False, "reason": "칼로리를 추정하지 못했습니다."}
+            out = {"ok": True, "estimated": True, "kcal": int(kcal),
+                   "confidence": str(data.get("confidence") or "low")}
+            for k in ("protein", "carb", "fat"):
+                v = data.get(k)
+                if isinstance(v, (int, float)) and 0 <= v <= 300:
+                    out[k] = round(float(v), 1)
+            return out
+        except Exception as e:
+            self.logger.warning("_health_estimate 실패: %s", e)
+            return {"ok": False, "reason": "칼로리를 추정하지 못했습니다."}
+
     def _init_intention_store(self):
         """Intention 저장소를 열고 스키마를 올린다 (설계서 §16, Phase 1).
 
@@ -4820,6 +5069,7 @@ class MivisApp:
             # 실패해도 앱은 그대로 산다. Phase 1 에서 이 저장소를 **읽는 곳이 아직 없고**,
             # 사후 추출기는 store 가 없으면 예전처럼 tracker 가 KV 에 직접 쓴다.
             self._init_intention_store()
+            self._init_health_store()
 
             # 1b. 활성 대화(세션) 확정 — 가장 최근 활성 대화를 잇거나, 없으면 새로 만든다.
             convs = self.state_tracker.list_conversations(include_archived=False)

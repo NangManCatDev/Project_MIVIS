@@ -1,28 +1,470 @@
 /**
- * MIVIS — Health (빠른 도구)
+ * MIVIS — Health (운동·식단 일지)
  *
- * ⚠ **지금은 버튼만 있다.** 패널·데이터·연동은 아직 없다.
+ * 빠른 도구 타일을 누르면 새 탭이 열린다. **날짜별 일지**다 — 날짜 하나를 고르면 그날의
+ * 모든 기록이 한 장에 나온다. 기본은 오늘.
  *
- * 이 파일이 지금 존재하는 이유는 두 가지다.
- *   1) 빠른 도구 타일의 `action` 이 가리킬 함수가 실제로 있어야 한다. apps.js 의
- *      launchApp 은 `window[app.action]` 이 함수가 아니면 **조용히 아무것도 안 한다**
- *      — 사용자에게는 고장난 버튼으로 보인다. 그래서 아직 할 일이 없더라도
- *      "아직 준비 중" 이라고 말하는 함수를 둔다.
- *   2) 실제 구현이 들어올 자리를 못박아 둔다. 패널을 만들 때 이 파일 안에서
- *      openHealth 를 진짜 동작으로 바꾸면 되고, 등록부(apps.js)는 건드릴 필요가 없다.
+ * 탭 골격은 `char_create_tab.js:14-75` 와 같은 형태다(pane 은 index.html 에 정적으로 있고
+ * 여기서는 탭 버튼만 만든다). `apps.js` 는 손대지 않는다 — 타일이 이미 등록돼 있다.
+ *
+ * ⚠ **여기서 throw 하면 흔적 없이 먹통이 된다.** `apps.js` 의 launchApp 은
+ *   `try { fn(); } catch (e) {}` 로 예외를 삼킨다. 사용자에게는 '눌러도 아무 일 없는 버튼'
+ *   으로만 보인다. 그래서 진입점을 통째로 감싸고 실패를 알림으로 내보낸다.
  */
 'use strict';
 
 (function () {
 
-    /** 빠른 도구 'Health' 타일 클릭 (apps.js action). */
-    window.openHealth = function () {
-        // MivisNotify 는 notify.js 가 늦게 로드될 수 있으므로 호출 시점에 찾는다.
-        if (typeof window.MivisNotify === 'function') {
-            window.MivisNotify('info', 'Health', '아직 준비 중입니다. 버튼만 만들어 둔 상태예요.');
+    var PANE = 'pane-health';
+    var TAB_LABEL = 'Health';
+    var _tabCreated = false;
+    var _day = null;            // 'YYYY-MM-DD' — 지금 보고 있는 날
+    var _kind = 'exercise';     // 추가 폼에서 고른 종류
+    var _busy = false;
+
+    var DOW = ['일', '월', '화', '수', '목', '금', '토'];
+
+    // 종류별 폼 정의. 라벨·단위·placeholder 가 한 곳에 모여 있어야 추가할 때 한 군데만 본다.
+    var KINDS = {
+        exercise: {
+            label: '운동', unit: '분', amountLabel: '시간',
+            title: { label: '종목', ph: '달리기' },
+            extra: 'intensity',
+        },
+        meal: {
+            label: '식단', unit: '인분', amountLabel: '양',
+            title: { label: '음식', ph: '김치찌개' },
+            extra: 'slot',
+        },
+        body:  { label: '체중', unit: 'kg', amountLabel: '체중', title: null, extra: 'fat' },
+        sleep: { label: '수면', unit: '시간', amountLabel: '잔 시간', title: null, extra: null },
+        water: { label: '물',  unit: 'L',   amountLabel: '마신 양', title: null, extra: null },
+    };
+    var SLOTS = [['breakfast', '아침'], ['lunch', '점심'], ['dinner', '저녁'], ['snack', '간식']];
+    var INTENSITY = [['easy', '가볍게'], ['normal', '보통'], ['hard', '힘들게']];
+
+    function $(id) { return document.getElementById(id); }
+    function api() { return (window.pywebview && window.pywebview.api) ? window.pywebview.api : null; }
+    function esc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+            return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c];
+        });
+    }
+    // 한글 조합 중에는 확정하지 않는다 — 없으면 '김치찌개' 조합 중 Enter 가 두 건을 만든다.
+    function composing(e) { return e.isComposing || e.keyCode === 229; }
+
+    // pywebview 는 api 객체가 먼저 뜨고 메서드는 잠깐 뒤에 함수로 붙는다(특히 풀스크린).
+    // 객체 유무가 아니라 **그 메서드가 함수인지**를 폴링해야 빈손 로드를 막는다.
+    function whenApiMethodReady(name, cb, tries) {
+        tries = (tries == null) ? 50 : tries;
+        var a = api();
+        if (a && typeof a[name] === 'function') { cb(a); return; }
+        if (tries <= 0) { setStatus('Health API 를 불러오지 못했습니다', 'err'); return; }
+        setTimeout(function () { whenApiMethodReady(name, cb, tries - 1); }, 100);
+    }
+
+    function setStatus(msg, kind) {
+        var el = $('hl-status');
+        if (!el) return;
+        el.textContent = msg || '';
+        el.className = 'ed-status' + (kind ? ' ' + kind : '');
+    }
+
+    // ── 날짜 ────────────────────────────────────────────────────────────────
+    function todayKey() {
+        var d = new Date();
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+             + '-' + String(d.getDate()).padStart(2, '0');
+    }
+    function shiftDay(key, delta) {
+        var p = String(key).split('-');
+        var d = new Date(+p[0], +p[1] - 1, +p[2]);
+        d.setDate(d.getDate() + delta);
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+             + '-' + String(d.getDate()).padStart(2, '0');
+    }
+    function labelDay(key) {
+        var p = String(key).split('-');
+        var d = new Date(+p[0], +p[1] - 1, +p[2]);
+        var s = p[0] + '.' + p[1] + '.' + p[2] + ' (' + DOW[d.getDay()] + ')';
+        if (key === todayKey()) return s + ' · 오늘';
+        return s;
+    }
+    function fmtTime(iso) {
+        var t = String(iso || '').split('T')[1] || '';
+        return t.slice(0, 5) || '--:--';
+    }
+
+    // ── 숫자 표기 ───────────────────────────────────────────────────────────
+    // 라틴 단위는 숫자+공백(`72.4 kg`), 한글 조수사는 붙여쓰기(`32분`). 저장소 규칙과 같다.
+    function unitJoin(v, unit) {
+        if (v == null) return '—';
+        var n = (Math.round(v * 10) / 10);
+        var s = (n % 1 === 0) ? String(n) : n.toFixed(1);
+        return /^[a-zA-Z]/.test(unit) ? (s + ' ' + unit) : (s + unit);
+    }
+
+    // ── 탭 생성/활성화 (char_create_tab.js 와 같은 골격) ─────────────────────
+    function ensureTab() {
+        if (_tabCreated) return;
+        var tabbar = $('shell-tabs');
+        if (!tabbar) return;
+        var tab = document.createElement('button');
+        tab.className = 'shell-tab';
+        tab.setAttribute('role', 'tab');
+        tab.dataset.pane = PANE;
+        tab.id = 'shell-tab-health';
+        var label = document.createElement('span');
+        label.className = 'tab-label';
+        label.textContent = TAB_LABEL;
+        var close = document.createElement('span');
+        close.className = 'tab-close';
+        close.textContent = '×';
+        close.title = '닫기';
+        tab.appendChild(label); tab.appendChild(close);
+        tabbar.appendChild(tab);
+        tab.addEventListener('click', function (ev) { if (ev.target === close) return; activate(); });
+        close.addEventListener('click', function (ev) { ev.stopPropagation(); closeTab(); });
+        _tabCreated = true;
+    }
+    function activate() { if (window.activatePane) window.activatePane(PANE); }
+    function closeTab() {
+        var tab = $('shell-tab-health');
+        var wasActive = tab && tab.classList.contains('active');
+        if (tab && tab.parentNode) tab.parentNode.removeChild(tab);
+        _tabCreated = false;
+        if (wasActive && window.activatePane) window.activatePane('pane-shell');
+    }
+
+    // ── 추가 폼 ─────────────────────────────────────────────────────────────
+    function renderForm() {
+        var box = $('hl-form');
+        if (!box) return;
+        var k = KINDS[_kind] || KINDS.exercise;
+        var h = '';
+        if (k.title) {
+            h += '<label class="settings-field"><span class="settings-label">' + esc(k.title.label)
+               + '</span><input type="text" id="hl-title" class="settings-input" placeholder="'
+               + esc(k.title.ph) + '"></label>';
+        }
+        h += '<label class="settings-field"><span class="settings-label">' + esc(k.amountLabel)
+           + '</span><input type="number" id="hl-amount" class="settings-input" step="0.1" min="0"'
+           + ' placeholder="' + esc(k.unit) + '"></label>';
+
+        if (k.extra === 'slot') {
+            h += segRow('hl-slot', '끼니', SLOTS, 'lunch');
+            h += '<label class="settings-field"><span class="settings-label">칼로리</span>'
+               + '<input type="number" id="hl-kcal" class="settings-input" min="0"'
+               + ' placeholder="비워 두면 AI 가 추정합니다"></label>';
+        } else if (k.extra === 'intensity') {
+            h += segRow('hl-intensity', '강도', INTENSITY, 'normal');
+            h += '<label class="settings-field"><span class="settings-label">소모 칼로리</span>'
+               + '<input type="number" id="hl-kcal" class="settings-input" min="0"'
+               + ' placeholder="선택"></label>';
+        } else if (k.extra === 'fat') {
+            h += '<label class="settings-field"><span class="settings-label">체지방률</span>'
+               + '<input type="number" id="hl-fat" class="settings-input" step="0.1" min="0"'
+               + ' placeholder="% (선택)"></label>';
+        }
+        h += '<label class="settings-field"><span class="settings-label">메모</span>'
+           + '<input type="text" id="hl-note" class="settings-input" placeholder="선택"></label>';
+        box.innerHTML = h;
+
+        // Enter 로 저장 — 조합 중에는 무시한다.
+        Array.prototype.forEach.call(box.querySelectorAll('input'), function (inp) {
+            inp.addEventListener('keydown', function (e) {
+                if (composing(e)) return;
+                if (e.key === 'Enter') { e.preventDefault(); save(); }
+            });
+        });
+        bindSeg(box);
+    }
+    function segRow(id, label, pairs, def) {
+        var s = '<div class="settings-field"><span class="settings-label">' + esc(label)
+              + '</span><div class="fseg" id="' + id + '" role="group">';
+        pairs.forEach(function (p) {
+            s += '<button type="button" data-v="' + p[0] + '" aria-pressed="'
+               + (p[0] === def ? 'true' : 'false') + '">' + esc(p[1]) + '</button>';
+        });
+        return s + '</div></div>';
+    }
+    function bindSeg(root) {
+        Array.prototype.forEach.call(root.querySelectorAll('.fseg'), function (seg) {
+            seg.addEventListener('click', function (ev) {
+                var b = ev.target.closest ? ev.target.closest('button[data-v]') : null;
+                if (!b || !seg.contains(b)) return;
+                Array.prototype.forEach.call(seg.querySelectorAll('button'), function (x) {
+                    x.setAttribute('aria-pressed', String(x === b));
+                });
+            });
+        });
+    }
+    function segValue(id, def) {
+        var seg = $(id);
+        if (!seg) return def;
+        var on = seg.querySelector('button[aria-pressed="true"]');
+        return on ? on.dataset.v : def;
+    }
+
+    // ── 저장 ────────────────────────────────────────────────────────────────
+    function save() {
+        if (_busy) return;
+        var a = api();
+        if (!a || typeof a.health_add !== 'function') { setStatus('저장할 수 없습니다', 'err'); return; }
+        var k = KINDS[_kind] || KINDS.exercise;
+        var amountEl = $('hl-amount');
+        var amount = amountEl && amountEl.value !== '' ? Number(amountEl.value) : null;
+        if (amount == null || !isFinite(amount)) {
+            setStatus(k.amountLabel + '을(를) 적어 주세요', 'warn');
+            if (amountEl) amountEl.focus();
             return;
         }
-        // 알림이 없으면 최소한 콘솔에는 남긴다 — 흔적 없는 클릭을 만들지 않는다.
-        if (window.console) console.info('[health] 아직 준비 중입니다(버튼만 구현됨).');
+        var title = ($('hl-title') || {}).value || '';
+        var kcalEl = $('hl-kcal');
+        var kcal = kcalEl && kcalEl.value !== '' ? Number(kcalEl.value) : null;
+        var detail = {};
+        if (_kind === 'meal') detail.slot = segValue('hl-slot', 'lunch');
+        if (_kind === 'exercise') detail.intensity = segValue('hl-intensity', 'normal');
+        if (_kind === 'body' && $('hl-fat') && $('hl-fat').value !== '') {
+            detail.fat_pct = Number($('hl-fat').value);
+        }
+
+        // 오늘이 아닌 날에 적으면 시각을 모른다. **정오**로 둔다 — 자정은 전날/다음날
+        // 경계에 걸려 어느 날 기록인지 흔들린다.
+        var at = (_day === todayKey()) ? new Date().toISOString().slice(0, 19)
+                                       : (_day + 'T12:00:00');
+
+        _busy = true;
+        setStatus('저장 중…');
+        a.health_add({
+            kind: _kind, day: _day, at: at, title: title, amount: amount,
+            unit: k.unit, kcal: kcal, detail: detail,
+            note: ($('hl-note') || {}).value || '',
+        }).then(function (res) {
+            _busy = false;
+            if (!res || !res.ok) {
+                setStatus((res && res.reason) || '저장하지 못했습니다', 'err');
+                return;
+            }
+            setStatus('기록했습니다', 'ok');
+            renderForm();                       // 입력칸 비우기
+            load(_day);
+            // 식단인데 칼로리를 안 적었으면 **저장 뒤에** 추정한다.
+            // 한 번의 왕복으로 묶지 않는 이유: 추정이 실패해도 기록은 남아야 한다.
+            if (_kind === 'meal' && kcal == null && title) {
+                estimate(res.entry, title, amount);
+            }
+        }, function (e) {
+            _busy = false;
+            setStatus('저장하지 못했습니다: ' + e, 'err');
+        });
+    }
+
+    function estimate(entry, title, amount) {
+        var a = api();
+        if (!a || typeof a.health_estimate !== 'function' || !entry || !entry.id) return;
+        setStatus('칼로리 추정 중…');
+        a.health_estimate('meal', title, amount).then(function (r) {
+            if (!r || !r.ok) {
+                // 실패해도 기록은 그대로다. 왜 비었는지만 말한다(P-2).
+                setStatus((r && r.reason) || '칼로리를 추정하지 못했습니다', 'warn');
+                return;
+            }
+            var d = entry.detail || {};
+            ['protein', 'carb', 'fat'].forEach(function (n) { if (r[n] != null) d[n] = r[n]; });
+            a.health_update(entry.id, { kcal: r.kcal, estimated: 1, detail: d })
+                .then(function () { setStatus('칼로리를 추정했습니다', 'ok'); load(_day); });
+        }, function () { setStatus('칼로리를 추정하지 못했습니다', 'warn'); });
+    }
+
+    function remove(id) {
+        var a = api();
+        if (!a || typeof a.health_delete !== 'function') return;
+        a.health_delete(id).then(function (r) {
+            if (r && r.ok) { setStatus('지웠습니다', 'ok'); load(_day); }
+            else setStatus((r && r.reason) || '지우지 못했습니다', 'err');
+        });
+    }
+
+    // ── 렌더 ────────────────────────────────────────────────────────────────
+    function renderSummary(t) {
+        var box = $('hl-summary'), note = $('hl-sum-note');
+        if (!box) return;
+        var cells = [
+            ['섭취', t.intake_kcal == null ? null : unitJoin(t.intake_kcal, 'kcal')],
+            ['소모', t.burn_kcal == null ? null : unitJoin(t.burn_kcal, 'kcal')],
+            ['운동', t.exercise_min == null ? null : unitJoin(t.exercise_min, '분')],
+            ['체중', t.weight == null ? null : unitJoin(t.weight, 'kg')],
+            ['수면', t.sleep == null ? null : unitJoin(t.sleep, '시간')],
+            ['물', t.water == null ? null : unitJoin(t.water, 'L')],
+        ];
+        box.innerHTML = cells.map(function (c) {
+            // 값이 없으면 '—' 다. 0 으로 채우면 '안 적은 날' 과 '0 인 날' 이 같아 보인다.
+            return '<div class="hl-cell"><div class="hl-cell-k">' + esc(c[0]) + '</div>'
+                 + '<div class="hl-cell-v mono">' + esc(c[1] == null ? '—' : c[1]) + '</div></div>';
+        }).join('');
+        if (note) note.textContent = '';
+    }
+
+    function renderList(entries) {
+        var box = $('hl-list'), cnt = $('hl-count');
+        if (!box) return;
+        if (cnt) cnt.textContent = entries.length ? (entries.length + '건') : '';
+        if (!entries.length) {
+            box.innerHTML = '<div class="bdi-empty">이 날의 기록이 없습니다. 위에서 하나 적어 두세요.</div>';
+            return;
+        }
+        box.innerHTML = entries.map(function (e) {
+            var k = KINDS[e.kind] || {};
+            var d = e.detail || {};
+            var bits = [];
+            if (e.amount != null) bits.push(unitJoin(e.amount, e.unit || k.unit || ''));
+            if (e.kcal != null) bits.push((e.estimated ? '약 ' : '') + unitJoin(e.kcal, 'kcal'));
+            if (d.slot) bits.push((SLOTS.filter(function (s) { return s[0] === d.slot; })[0] || [, d.slot])[1]);
+            if (d.intensity) bits.push((INTENSITY.filter(function (s) { return s[0] === d.intensity; })[0] || [, d.intensity])[1]);
+            if (d.fat_pct != null) bits.push('체지방 ' + d.fat_pct + '%');
+            // ⚠ .mem-cat/.mem-src/.mem-del 은 .mem-card 안에서만 스타일이 걸린다.
+            return '<div class="mem-card" data-id="' + e.id + '">'
+                 + '<div class="mem-card-head">'
+                 + '<span class="mem-cat">' + esc(fmtTime(e.at)) + ' · ' + esc(k.label || e.kind) + '</span>'
+                 + (e.estimated ? '<span class="mem-src ai">추정</span>' : '')
+                 + '<button type="button" class="mem-del" title="지우기">✕</button>'
+                 + '</div>'
+                 + '<div class="hl-card-body">' + esc(e.title || '')
+                 + (bits.length ? '<span class="mono hl-bits"> ' + esc(bits.join(' · ')) + '</span>' : '')
+                 + '</div>'
+                 + (e.note ? '<div class="hl-note">' + esc(e.note) + '</div>' : '')
+                 + '</div>';
+        }).join('');
+        Array.prototype.forEach.call(box.querySelectorAll('.mem-del'), function (b) {
+            b.addEventListener('click', function () {
+                var card = b.closest('.mem-card');
+                if (card) remove(Number(card.dataset.id));
+            });
+        });
+    }
+
+    /* 최근 7일 추세. `sysmon.js` 의 spark() 는 0..max 정규화라 체중처럼 범위가 좁은 값
+       (71.8~73.1)이 화면에서 직선이 된다. 여기서는 **데이터의 min~max** 로 정규화한다. */
+    function sparkRange(points) {
+        var vals = points.filter(function (v) { return v != null; });
+        if (vals.length < 2) return null;
+        var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+        var span = (hi - lo) || 1;
+        var n = points.length, out = [];
+        for (var i = 0; i < n; i++) {
+            if (points[i] == null) continue;
+            var x = (n === 1) ? 0 : (i / (n - 1)) * 100;
+            var y = 39 - ((points[i] - lo) / span) * 38;
+            out.push(x.toFixed(1) + ',' + y.toFixed(1));
+        }
+        return { points: out.join(' '), lo: lo, hi: hi };
+    }
+
+    function renderTrend(days) {
+        var box = $('hl-trend');
+        if (!box) return;
+        var keys = [];
+        for (var i = 6; i >= 0; i--) keys.push(shiftDay(todayKey(), -i));
+        var byDay = {};
+        (days || []).forEach(function (d) { byDay[d.day] = d; });
+
+        var rows = [
+            ['체중', 'weight', 'kg'],
+            ['섭취', 'intake_kcal', 'kcal'],
+            ['운동', 'exercise_min', '분'],
+        ];
+        var html = rows.map(function (r) {
+            var series = keys.map(function (k) {
+                var v = byDay[k] ? byDay[k][r[1]] : null;
+                return (v == null) ? null : Number(v);
+            });
+            var sp = sparkRange(series);
+            var last = null;
+            for (var j = series.length - 1; j >= 0; j--) { if (series[j] != null) { last = series[j]; break; } }
+            if (!sp) {
+                return '<div class="hl-trend-row"><span class="hl-trend-k">' + esc(r[0]) + '</span>'
+                     + '<span class="bdi-empty hl-trend-empty">기록이 두 번 이상 쌓이면 추세를 그립니다</span></div>';
+            }
+            return '<div class="hl-trend-row"><span class="hl-trend-k">' + esc(r[0]) + '</span>'
+                 + '<svg class="spark spark-sm" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">'
+                 + '<polyline points="' + sp.points + '"/></svg>'
+                 + '<span class="hl-trend-v mono">' + esc(unitJoin(last, r[2])) + '</span></div>';
+        }).join('');
+        box.innerHTML = html;
+    }
+
+    // ── 로드 ────────────────────────────────────────────────────────────────
+    function load(day) {
+        _day = day || _day || todayKey();
+        var lbl = $('hl-date');
+        if (lbl) lbl.textContent = labelDay(_day);
+        var jump = $('hl-jump');
+        if (jump) jump.value = _day;
+
+        whenApiMethodReady('health_day', function (a) {
+            a.health_day(_day).then(function (res) {
+                if (!res || !res.ok) {
+                    setStatus((res && res.reason) || '기록을 불러오지 못했습니다', 'err');
+                    var box = $('hl-list');
+                    if (box) {
+                        box.innerHTML = '<div class="bdi-empty">기록을 불러오지 못했습니다 — '
+                                      + esc((res && res.reason) || '알 수 없는 오류') + '</div>';
+                    }
+                    return;
+                }
+                setStatus('');
+                renderSummary(res.totals || {});
+                renderList(res.entries || []);
+            }, function (e) { setStatus('불러오지 못했습니다: ' + e, 'err'); });
+
+            if (typeof a.health_range === 'function') {
+                a.health_range(shiftDay(todayKey(), -6), todayKey()).then(function (r) {
+                    if (r && r.ok) renderTrend(r.days || []);
+                }, function () { /* 추세는 없어도 본 기능은 돈다 */ });
+            }
+        });
+    }
+
+    // ── 진입점 ──────────────────────────────────────────────────────────────
+    window.openHealth = function () {
+        // ⚠ apps.js:119 가 예외를 삼킨다 → 여기서 throw 하면 '고장난 버튼' 이 된다.
+        try {
+            ensureTab();
+            activate();
+            if (!_day) _day = todayKey();
+            renderForm();
+            load(_day);
+        } catch (e) {
+            if (typeof window.MivisNotify === 'function') {
+                window.MivisNotify('err', 'Health', '화면을 열지 못했습니다: ' + e);
+            }
+            if (window.console) console.error('[health] openHealth 실패:', e);
+        }
     };
+    // --shot 검증 스크립트가 화면을 다시 그리게 하는 훅.
+    window.MivisHealthRefresh = function () { if (_day) load(_day); };
+
+    document.addEventListener('DOMContentLoaded', function () {
+        var prev = $('hl-prev'), next = $('hl-next'), today = $('hl-today'), jump = $('hl-jump');
+        if (prev) prev.addEventListener('click', function () { load(shiftDay(_day || todayKey(), -1)); });
+        if (next) next.addEventListener('click', function () { load(shiftDay(_day || todayKey(), 1)); });
+        if (today) today.addEventListener('click', function () { load(todayKey()); });
+        if (jump) jump.addEventListener('change', function () { if (jump.value) load(jump.value); });
+        var save_ = $('hl-save');
+        if (save_) save_.addEventListener('click', save);
+        // ⚠ `.fseg` 선택자를 문서 전역으로 쓰면 집중 모드 컨트롤까지 잡는다. pane 안으로 좁힌다.
+        var kindSeg = $('hl-kind');
+        if (kindSeg) {
+            kindSeg.addEventListener('click', function (ev) {
+                var b = ev.target.closest ? ev.target.closest('button[data-hk]') : null;
+                if (!b) return;
+                _kind = b.dataset.hk;
+                Array.prototype.forEach.call(kindSeg.querySelectorAll('button'), function (x) {
+                    x.setAttribute('aria-pressed', String(x === b));
+                });
+                renderForm();
+            });
+        }
+    });
 }());

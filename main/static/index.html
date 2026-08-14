@@ -834,6 +834,57 @@
                         </section>
                     </div>
                 </div>
+
+                <!-- ─── Health — 운동·식단 일지 (health.js) ───────────────────────────
+                     날짜별 일지다. 날짜를 고르면 그날의 모든 기록이 한 장에 나온다.
+                     ⚠ pane 클래스에 display/flex-direction 을 쓰지 않는다 — .pane.active 가 정한다.
+                     ⚠ id 를 'pane-chat-' 으로 시작하면 chat_tab.js 가 cid 로 파싱한다. -->
+                <div id="pane-health" class="pane settings-pane">
+                    <div class="settings-bar">
+                        <span class="settings-title">Health</span>
+                        <button id="hl-prev" class="toolbar-btn" type="button" title="이전 날">◀</button>
+                        <span id="hl-date" class="mono">—</span>
+                        <button id="hl-next" class="toolbar-btn" type="button" title="다음 날">▶</button>
+                        <button id="hl-today" class="toolbar-btn" type="button">오늘</button>
+                        <!-- 먼 날짜로 건너뛸 때만 쓴다. 일상 이동은 ◀/▶ 가 처리한다. -->
+                        <input type="date" id="hl-jump" class="settings-input hl-jump" title="날짜 선택">
+                        <span class="ed-spacer"></span>
+                        <span id="hl-status" class="ed-status"></span>
+                    </div>
+                    <div class="settings-scroll">
+                        <section class="settings-section">
+                            <div class="settings-section-title">요약</div>
+                            <div id="hl-summary" class="hl-sum"></div>
+                            <p class="settings-hint" id="hl-sum-note"></p>
+                        </section>
+
+                        <section class="settings-section">
+                            <div class="settings-section-title">기록 추가</div>
+                            <div class="fseg" id="hl-kind" role="group" aria-label="기록 종류">
+                                <button type="button" data-hk="exercise" aria-pressed="true">운동</button>
+                                <button type="button" data-hk="meal" aria-pressed="false">식단</button>
+                                <button type="button" data-hk="body" aria-pressed="false">체중</button>
+                                <button type="button" data-hk="sleep" aria-pressed="false">수면</button>
+                                <button type="button" data-hk="water" aria-pressed="false">물</button>
+                            </div>
+                            <div id="hl-form"></div>
+                            <div class="tts-row">
+                                <button id="hl-save" class="toolbar-btn" type="button">기록</button>
+                            </div>
+                            <p class="settings-hint">삼성헬스·갤럭시워치 기록 가져오기는 다음 단계입니다.</p>
+                        </section>
+
+                        <section class="settings-section">
+                            <div class="settings-section-title">그날의 기록<span class="settings-adv" id="hl-count"></span></div>
+                            <div id="hl-list" class="mem-list"></div>
+                        </section>
+
+                        <section class="settings-section settings-section-muted">
+                            <div class="settings-section-title">최근 7일</div>
+                            <div id="hl-trend"></div>
+                        </section>
+                    </div>
+                </div>
                 </div>
 
                 <!-- 입력 영역 (FR-INP-01) — 무대 내부, 모든 채팅 pane 이 공유.

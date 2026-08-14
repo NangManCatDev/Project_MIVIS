@@ -306,6 +306,35 @@ class JsApi:
             logger.error("bdi_cancel_run 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
+    # ── Health 앱 (main/health_store.py) ─────────────────────────────────────
+    # ⚠ 여기에만 넣으면 Electron 경로에서 안 보인다. ws_gui._WS_RETURN 과
+    #   electron_poc/preload.js 의 WS_RETURN_METHODS 에도 같은 이름을 넣어야 한다.
+    def _health_call(self, name: str, *args) -> dict:
+        try:
+            cb = self._gui.callbacks.get(name)
+            return cb(*args) if cb else {"ok": False, "reason": "콜백 없음: %s" % name}
+        except Exception as e:
+            logger.error("%s 오류: %s", name, e)
+            return {"ok": False, "reason": str(e)}
+
+    def health_day(self, day: str = "") -> dict:
+        return self._health_call("health_day", day)
+
+    def health_add(self, entry: dict = None) -> dict:
+        return self._health_call("health_add", entry)
+
+    def health_update(self, entry_id: int = 0, fields: dict = None) -> dict:
+        return self._health_call("health_update", entry_id, fields)
+
+    def health_delete(self, entry_id: int = 0) -> dict:
+        return self._health_call("health_delete", entry_id)
+
+    def health_range(self, from_day: str = "", to_day: str = "") -> dict:
+        return self._health_call("health_range", from_day, to_day)
+
+    def health_estimate(self, kind: str = "meal", text: str = "", amount=None) -> dict:
+        return self._health_call("health_estimate", kind, text, amount)
+
     def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> dict:
         """BDI 탭에서 메모리(belief) 카드를 편집/추가/삭제한 결과를 저장(요청-응답).
         facts = [{text, category, source}] 전체 목록."""

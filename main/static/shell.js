@@ -49,7 +49,10 @@
         bolt:    '<path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z"/>',
         chip:    '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
         alert:   '<path d="M12 3 2 20h20L12 3Z"/><path d="M12 10v4M12 17h.01"/>',
-        inbox:   '<path d="M3 12h5l2 3h4l2-3h5"/><path d="M5 5h14l2 7v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5Z"/>'
+        inbox:   '<path d="M3 12h5l2 3h4l2-3h5"/><path d="M5 5h14l2 7v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5Z"/>',
+        // 하트 + 맥박선. apps.js 의 빠른 도구 타일과 같은 도형이라 탭과 타일이 같아 보인다.
+        heart:   '<path d="M12 20.3S4.3 15.5 4.3 10.4A4.1 4.1 0 0 1 12 8.2a4.1 4.1 0 0 1 7.7 2.2c0 5.1-7.7 9.9-7.7 9.9Z"/>'
+               + '<path d="M5.2 12.6h2.9l1.4-2.5 2.1 4.4 1.5-2.8 1 .9h4.7"/>'
     };
 
     // 탭 pane id → 타입 아이콘 (FR-TAB-01: 대화=말풍선, 앱=고유 아이콘)
@@ -63,6 +66,9 @@
         if (pid.indexOf('pane-term') === 0) return ICON.term;
         if (pid.indexOf('pane-media') === 0) return ICON.image;
         if (pid.indexOf('pane-agent') === 0) return ICON.bolt;
+        // 사용자가 대화 속 링크를 눌러 연 웹 탭(chat_links.js → agent_browser 사용자 슬롯).
+        if (pid.indexOf('pane-user') === 0) return ICON.globe;
+        if (pid.indexOf('pane-health') === 0) return ICON.heart;
         return ICON.file;
     }
 

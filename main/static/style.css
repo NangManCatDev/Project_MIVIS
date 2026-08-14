@@ -397,6 +397,44 @@ body[data-rw="l"] { --readw: min(1456px, 92vw); }
 .fseg button:disabled { opacity: .35; cursor: default; }
 .fzv { min-width: 22px; text-align: center; font-size: var(--fs-2); color: var(--tx2); }
 
+/* ════════════════════ Health — 운동·식단 일지 (health.js) ════════════════════
+   껍데기는 .settings-pane/.settings-bar/.settings-scroll 정본을 그대로 쓴다.
+   ⚠ 여기에 display/flex-direction 을 쓰지 않는다 — .pane.active 가 정한다.
+   --acc 만 지정하면 .spark polyline 의 stroke 가 자동으로 따라온다. */
+#pane-health { --acc: var(--rose); }
+
+/* 날짜 점프용 네이티브 피커. 일상 이동은 ◀/▶ 가 하고 이건 먼 날짜로 건너뛸 때만 쓴다.
+   크롬 기본 달력 아이콘이 어두운 배경에서 안 보여 반전시킨다. */
+.hl-jump { flex: 0 0 auto; width: 9.5rem; }
+.hl-jump::-webkit-calendar-picker-indicator { filter: invert(1); opacity: .55; cursor: pointer; }
+.hl-jump::-webkit-calendar-picker-indicator:hover { opacity: 1; }
+
+/* 요약 — 값이 없으면 '—'. 0 으로 채우면 '안 적은 날' 과 '0 인 날' 이 같아 보인다. */
+.hl-sum { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.hl-cell {
+    flex: 1 1 5.5rem;
+    background: var(--s0);
+    border: 1px solid var(--line);
+    border-radius: var(--r2, 13px);
+    padding: 0.5rem 0.7rem;
+}
+.hl-cell-k { font-size: 0.7rem; color: var(--tx3); }
+/* 숫자와 단위가 갈라지면 '520 / kcal' 로 두 줄이 되어 칸 높이가 들쭉날쭉해진다.
+   한 줄로 붙이고 대신 칸이 넓어지게 둔다. */
+.hl-cell-v { font-size: 1.02rem; color: var(--tx); margin-top: 0.15rem; white-space: nowrap; }
+
+/* 카드 본문 — .mem-card 안이라 머리글(.mem-cat/.mem-src/.mem-del)은 기존 스타일이 걸린다. */
+.hl-card-body { font-size: 0.86rem; color: var(--tx); }
+.hl-bits { color: var(--tx3); font-size: 0.78rem; }
+.hl-note { font-size: 0.75rem; color: var(--tx3); margin-top: 0.2rem; overflow-wrap: anywhere; }
+
+/* 추세 — 라벨 · 스파크라인 · 최근값 한 줄 */
+.hl-trend-row { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.45rem; }
+.hl-trend-k { flex: 0 0 3rem; font-size: 0.75rem; color: var(--tx3); }
+.hl-trend-row .spark { flex: 1 1 auto; min-width: 0; }
+.hl-trend-v { flex: 0 0 auto; font-size: 0.8rem; color: var(--tx2); }
+.hl-trend-empty { flex: 1 1 auto; margin: 0; font-size: 0.74rem; }
+
 /* 집중 모드는 대화 화면 전용이다 — 웹뷰·설정·터미널 탭에서 켜면 그 pane 이 창을
    통째로 덮는다(그리드가 1열로 접히므로). focus_mode.js 가 클래스를 안 붙이도록
    막지만, **누를 수 없는 버튼을 보여 주는 것도 고장으로 보인다.** 같이 숨긴다. */
