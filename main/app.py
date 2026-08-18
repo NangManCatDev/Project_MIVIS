@@ -4694,8 +4694,20 @@ class MivisApp:
         None 이고 브리지가 `{"ok": False, "reason": …}` 를 돌려준다 — Health 탭만 못 쓰고
         나머지는 그대로 산다.
         """
+        # 브리지의 지연 초기화와 기동 경로가 **다른 스레드에서** 동시에 들어올 수 있다.
+        # 잠금이 없으면 저장소가 둘 열리고, 그 순간 RLock 의 상호배제가 무의미해진다.
+        lock = getattr(self, "_health_init_lock", None)
+        if lock is None:
+            lock = self._health_init_lock = threading.Lock()
+        with lock:
+            if getattr(self, "health_store", None) is not None:
+                return                   # 이미 열려 있다. 두 번 열면 RLock 이 무의미해진다.
+            self._open_health_store()
+
+    def _open_health_store(self):
         self.health_store = None
-        self._health_job = None          # 가져오기는 동시에 하나만 (설정은 _health_import_start)
+        self._health_job = None          # 화면의 수동 가져오기 손잡이
+        self._health_watch_job = None    # 감시기의 것 — 둘을 섞지 않는다
         try:
             from .health_store import HealthStore
             store = HealthStore(self.state_db_path())
@@ -4707,6 +4719,11 @@ class MivisApp:
 
     def _init_health_watch(self):
         """폴더 감시기. **여기서 나는 예외도 앱을 세우지 못한다.**"""
+        if getattr(self, "health_watcher", None) is not None:
+            # 기동 경로와 브리지의 지연 초기화가 겹치면 감시기가 둘 뜬다(실측: 스레드
+            # 'health-watch' 2개). 이미 있으면 그걸 쓴다.
+            self.health_watcher.start()
+            return
         self.health_watcher = None
         try:
             from .health_watch import HealthWatcher
@@ -4729,17 +4746,25 @@ class MivisApp:
         if bad:
             raise RuntimeError(bad.get("reason", "저장소를 열지 못했습니다"))
         from .health_import import HealthImportJob
-        job = HealthImportJob(path, {"dry_run": False}, store=self.health_store,
-                              emit=self._health_import_emit)
-        self._health_job = job
+        # **`_health_job` 을 건드리지 않는다.** 그건 화면의 수동 가져오기 손잡이다.
+        # 덮어쓰면 사용자의 '중단' 이 엉뚱한 작업을 가리키고("진행 중인 가져오기가
+        # 없습니다"), 화면의 리포트가 고른 적 없는 파일 결과로 바뀐다.
+        # emit 도 주지 않는다 — 진행률 push 가 수동 리포트 UI 를 가로챈다.
+        job = HealthImportJob(path, {"dry_run": False}, store=self.health_store, emit=None)
+        self._health_watch_job = job
         job.run()                       # 이미 감시 스레드 안이다 — 또 스레드를 만들지 않는다
         rep = job.report or {}
         res = rep.get("result") or {}
         name = os.path.basename(path)
-        if job.state == "failed" or res.get("failed"):
+        if job.state == "failed" or res.get("failed") or job.state == "cancelled":
             msg = rep.get("reason") or "저장 중 오류가 나서 아무것도 저장되지 않았습니다."
+            if rep.get("needs_password"):
+                msg = "비밀번호가 걸린 파일이라 자동 가져오기로는 열 수 없습니다."
             self._health_notify("err", "가져오기 실패", "%s — %s" % (name, msg))
-        elif res.get("added"):
+            # **예외를 올린다.** 삼키면 감시기가 이 파일을 '처리 완료' 로 지문에 남겨
+            # 그 스냅샷을 영영 다시 안 읽고, 상태줄도 정상 순회와 구분되지 않는다.
+            raise RuntimeError(msg)
+        if res.get("added"):
             extra = ""
             if rep.get("unsupported"):
                 extra = " · 담을 곳 없음 %d" % len(rep["unsupported"])
@@ -4751,6 +4776,7 @@ class MivisApp:
             why = ("담을 수 있는 기록이 없습니다"
                    if rep.get("unsupported") or rep.get("internals") else "새 기록이 없습니다")
             self._health_notify("info", "건강 기록 확인", "%s — %s" % (name, why))
+        # 여기까지 왔으면 성공이다. 실패 분기는 위에서 예외로 빠졌다.
         if self.health_watcher:
             self.health_watcher.last_result = "%s: 새로 %d건" % (name, res.get("added", 0))
 

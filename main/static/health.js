@@ -598,6 +598,8 @@
             if (!_day) _day = todayKey();
             renderForm();
             load(_day);
+            loadWatch(null);        // 탭을 열 때마다 감시 상태를 다시 묻는다
+            watchPoll(true);
         } catch (e) {
             if (typeof window.MivisNotify === 'function') {
                 window.MivisNotify('err', 'Health', '화면을 열지 못했습니다: ' + e);
@@ -861,8 +863,14 @@
         if (on) on.checked = !!st.enabled;
         if (f) f.textContent = st.folder || '지정 안 됨';
         if (!s) return;
+        // ⚠ 순서가 곧 정직성이다. '멈췄다'와 '문제'가 '정상' 보다 먼저 와야 한다 —
+        //   안 그러면 죽은 감시기가 '30분마다 봅니다' 라고 쓴다.
         if (!st.folder) {
             s.textContent = '폴더를 먼저 고르세요.';
+        } else if (st.enabled && st.alive === false) {
+            s.textContent = '감시가 멈췄습니다 — 껐다 다시 켜 주세요.';
+            s.className = 'settings-hint hl-imp-bad';
+            return;
         } else if (st.last_error) {
             s.textContent = '문제: ' + st.last_error;
             s.className = 'settings-hint hl-imp-bad';
@@ -876,6 +884,20 @@
                 + (st.last_result ? ' · ' + st.last_result : '');
         }
         s.className = 'settings-hint';
+    }
+
+    // 상태를 **다시 묻지 않으면** 기동 직후 스냅샷이 세션 내내 박혀 있다. 새벽에 순회가
+    // 세운 last_error 도 화면에 영영 안 뜬다 — 감시가 멈춘 걸 알아챌 경로가 사라진다.
+    // Health 탭이 보이는 동안에만 돈다(안 보이는 화면을 폴링할 이유가 없다).
+    var _watchTimer = null;
+    function watchPoll(on) {
+        if (_watchTimer) { clearInterval(_watchTimer); _watchTimer = null; }
+        if (!on) return;
+        _watchTimer = setInterval(function () {
+            var pane = document.getElementById(PANE);
+            if (!pane || !pane.classList.contains('active')) return;
+            loadWatch(null);
+        }, 60000);
     }
 
     function loadWatch(fields) {
