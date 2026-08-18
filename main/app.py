@@ -4755,10 +4755,19 @@ class MivisApp:
             self.health_watcher.last_result = "%s: 새로 %d건" % (name, res.get("added", 0))
 
     def _health_notify(self, level: str, title: str, body: str) -> None:
+        """알림 하나. 이름은 렌더러의 전역 함수 이름과 **글자 그대로** 같아야 한다.
+
+        `push_js(fn)` 은 `window[fn]` 을 부른다. 렌더러가 정의한 것은
+        `window.MivisNotify` 인데 여기서 `mivisNotify` 로 보내고 있었다 — 자바스크립트는
+        대소문자를 가리므로 **알림이 통째로 사라졌다.** 자동 가져오기는 화면을 안 보는
+        기능이라, 알림이 없으면 사용자는 그게 도는지조차 모른다.
+        인자 순서도 렌더러와 같다: notify(level, title, sub) — level 은
+        info | ok | warn | err.
+        """
         try:
             fn = getattr(self.gui, "push_js", None)
             if fn:
-                fn("mivisNotify", level, title, body)
+                fn("MivisNotify", level, title, body)
         except Exception:
             pass
 
