@@ -52,6 +52,11 @@ EXT_ID_MAX = 120
 # 인코딩은 이 순서로만 시도한다. 뒤집으면 mojibake 가 예외 없이 통과해 버린다.
 ENCODINGS = ("utf-8-sig", "utf-8", "cp949")
 
+# CSV 한 칸의 기본 상한은 131,072자다. base64 로 박아 넣은 컬럼이 그걸 넘으면
+# csv.Error 가 나고 **그 지점부터 파일 나머지가 통째로 사라진다.** 상한을 올리되
+# 무제한은 아니다 — 손상 파일 하나가 메모리를 다 먹는 걸 막아야 한다.
+csv.field_size_limit(8 * 1024 * 1024)
+
 CSV_EXT = (".csv",)
 SQLITE_EXT = (".db", ".sqlite", ".sqlite3")
 
@@ -75,6 +80,11 @@ SIGNS: Dict[str, Dict[str, List[str]]] = {
                  "cols": ["amount", "unit"]},
 }
 SCORE_MIN = 4                   # 이 아래면 unknown 으로 보고한다 (조용히 버리지 않는다)
+
+# 한 기록을 여러 행으로 쪼갠 '조각' 파일의 신호. 이걸 독립 기록으로 받으면 같은 밤이
+# 조각 수만큼 더해지고, 조각마다 datauuid 가 달라 **중복 방지로는 원리적으로 못 막는다.**
+FRAGMENT_NAME = ("sleep_stage", "_stage", "segment", "live_data", "location_data")
+FRAGMENT_COLS = ("sleep_id", "exercise_id", "parent_id", "stage")
 
 # 참고표(사전)는 **이름이 아니라 구조로** 가른다. 같은 `food_info` 라도 실측 픽스처에서
 # 한쪽은 start_time·meal_type·datauuid 를 갖춘 진짜 식사 기록이었고 다른 쪽은 시각이 없는
@@ -274,7 +284,7 @@ def resolve_container(path: str, password: Optional[str] = None) -> Dict[str, An
         # 폴더 안에 월별 export ZIP 이 여러 개 있는 건 흔한 모양이다(실측 픽스처에서 5개).
         # 한 겹만 열어 준다 — 안 열면 "안 읽은 파일: .zip 5개" 라고만 쓰고 데이터를 통째로
         # 놓친다. ZIP 안의 ZIP 까지 파고들지는 않는다(폭탄 방어).
-        extra, closers, opened, locked = [], [], [], []
+        extra, closers, opened, locked, nested = [], [], [], [], []
         for e in [x for x in entries if x.ext == ".zip"]:
             try:
                 zf = zipfile.ZipFile(e.path)
@@ -289,13 +299,18 @@ def resolve_container(path: str, password: Optional[str] = None) -> Dict[str, An
                         locked.append(os.path.basename(e.name))
                         zf.close()
                         continue
-                # 중첩의 중첩은 열지 않는다 — ZIP 폭탄을 한 겹에서 끊는다.
-                extra.extend(
-                    Entry("%s!%s" % (e.name, _member_name(i)),
-                          "%s!%s" % (e.path, _member_name(i)),
-                          i.file_size, lambda z=zf, n=i.filename: z.open(n))
-                    for i in zf.infolist()
-                    if not i.is_dir() and not _member_name(i).lower().endswith(".zip"))
+                # 중첩의 중첩은 **열지** 않는다 — ZIP 폭탄을 한 겹에서 끊는다.
+                # 다만 Entry 는 만든다. **열지 않는 것과 없던 일로 하는 것은 다르다** —
+                # 안 만들면 그 파일이 존재했다는 사실이 네 칸 어디에도 안 남는다.
+                # (Entry 만 있으면 build_plan 이 ignored['.zip'] 로 세어 준다)
+                for i in zf.infolist():
+                    if i.is_dir():
+                        continue
+                    nm = _member_name(i)
+                    extra.append(Entry("%s!%s" % (e.name, nm), "%s!%s" % (e.path, nm),
+                                       i.file_size, lambda z=zf, n=i.filename: z.open(n)))
+                    if nm.lower().endswith(".zip"):
+                        nested.append("%s!%s" % (e.name, nm))
                 closers.append(zf.close)
                 opened.append(e.name)
             except Exception as ex:
@@ -306,6 +321,12 @@ def resolve_container(path: str, password: Optional[str] = None) -> Dict[str, An
             note += " · 안쪽 ZIP %d개를 열었습니다" % len(opened)
         closer = (lambda cs=closers: [c() for c in cs]) if closers else None
         con = Container("dir", path, entries, note, closer)
+        if nested:
+            # ignored 는 확장자별 개수뿐이라 '어느 달이 빠졌는지' 를 말해 주지 못한다.
+            con.warnings.append(
+                "ZIP 안에 또 ZIP 이 %d개 있습니다(%s). 안전을 위해 한 겹만 열었습니다 — "
+                "그 안쪽을 가져오려면 먼저 압축을 풀고 그 폴더를 골라 주세요."
+                % (len(nested), ", ".join(os.path.basename(n) for n in nested[:3])))
         if truncated:
             con.warnings.append(
                 "폴더가 %d단계보다 깊어 %d곳은 들어가지 않았습니다(예: %s). 더 안쪽 폴더를 "
@@ -498,25 +519,6 @@ def _codec_for(entry: "Entry", head: bytes) -> Tuple[str, str]:
     return "utf-8", label("utf-8", " · ⚠ 일부 글자를 못 읽습니다")
 
 
-def _decode_head(raw: bytes) -> Tuple[str, str]:
-    """앞부분 바이트를 문자열로. 두 번째 값은 **사람에게 보여줄 정직한 이름**이다.
-
-    ⚠ 성공한 코덱 이름을 그대로 쓰면 안 된다. `utf-8-sig` 는 BOM 이 **없는** UTF-8 도
-    문제없이 디코드하기 때문에, 그 이름을 리포트에 실으면 BOM 이 없는 파일에까지
-    "BOM 있음" 이라고 쓰는 꼴이 된다. BOM 유무는 코덱이 아니라 **첫 3바이트**로 판정한다.
-    """
-    has_bom = raw[:3] == b"\xef\xbb\xbf"
-    for enc in ENCODINGS:
-        try:
-            text = raw.decode(enc)
-        except (UnicodeDecodeError, LookupError):
-            continue
-        if enc in ("utf-8-sig", "utf-8"):
-            return text, ("utf-8 (BOM 있음)" if has_bom else "utf-8 (BOM 없음)")
-        return text, enc
-    return raw.decode("utf-8", errors="replace"), "utf-8 (일부 글자 유실)"
-
-
 def _looks_binary(raw: bytes) -> bool:
     if b"\x00" in raw[:4096]:
         return True
@@ -612,13 +614,29 @@ def _judge_preamble(rows: List[List[str]]) -> Tuple[int, str]:
 # ═══ 종류 추론 ═══════════════════════════════════════════════════════════════
 
 def infer_kind(name: str, columns: List[str]) -> Dict[str, Any]:
-    low_name = str(name or "").lower()
+    # 신호어는 **파일 자신의 이름**에서만 찾는다. 경로 전체에 부분 일치시키면 조상 폴더나
+    # 중첩 ZIP 이름의 토큰 하나가 그 아래 모든 CSV 를 컬럼도 보기 전에 확정해 버린다 —
+    # 'heart_rate 백업/…exercise.csv' 가 통째로 '심박수' 로 분류돼 운동 기록이 버려졌다.
+    # '!'(중첩 ZIP 구분자)를 '/' 보다 먼저 잘라야 'a.zip!sub/x.csv' 에서 x.csv 가 나온다.
+    low_name = (str(name or "").lower().replace("\\", "/")
+                .rsplit("!", 1)[-1].rsplit("/", 1)[-1])
     colset = set(columns or [])
 
     for sign, label in UNSUPPORTED_SIGNS.items():
         if sign in low_name:
             return {"kind": None, "status": "unsupported", "label": label,
                     "why": "파일 이름에 '%s' 가 있습니다" % sign}
+
+    # 한 기록을 여러 행으로 쪼갠 '조각' 파일. 이름보다 **부모 id 컬럼**이 결정적이다 —
+    # sleep_id/exercise_id 가 있다는 건 이 행이 독립 기록이 아니라 남의 일부라는 뜻이다.
+    # 이걸 그냥 받으면 같은 밤이 조각 수만큼 더해지고, datauuid 가 조각마다 달라
+    # **중복 방지로는 원리적으로 못 막는다.** 재-import 를 해도 사라지지 않는다.
+    frag = [w for w in FRAGMENT_NAME if w in low_name] + \
+           [c for c in FRAGMENT_COLS if c in colset]
+    if frag:
+        return {"kind": None, "status": "unsupported", "label": "조각(구간) 기록",
+                "why": "한 기록을 여러 행으로 쪼갠 파일로 보입니다(%s). 합계가 두 배가 "
+                       "되지 않게 넣지 않았습니다" % ", ".join(frag[:2])}
 
     scores: Dict[str, int] = {}
     for kind, sig in SIGNS.items():
@@ -693,6 +711,8 @@ def map_fields(kind: str, columns: List[str], raw_columns: List[str],
 
 _ISO_PATTERNS = ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
                  "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d")
+_EPOCH_MIN = -2208988800.0      # 1900-01-01
+_EPOCH_MAX = 253402300799.0     # 9999-12-31
 
 
 def parse_offset(v) -> Optional[datetime.timedelta]:
@@ -700,19 +720,29 @@ def parse_offset(v) -> Optional[datetime.timedelta]:
     if v is None or v == "":
         return None
     s = str(v).strip()
-    m = re.search(r"([+-])(\d{2}):?(\d{2})", s)
+    # `UTC+0900` / `+09:00` 만 받는다. **끝까지 맞물려야** 한다 — 예전엔 search 라
+    # `-999999999999999` 에서 앞 네 자리를 집어 '-99시간 99분' 을 만들어 냈다.
+    m = re.fullmatch(r"(?:UTC|GMT)?\s*([+-])(\d{2}):?(\d{2})", s, re.IGNORECASE)
     if m:
         sign = 1 if m.group(1) == "+" else -1
-        return datetime.timedelta(hours=sign * int(m.group(2)),
-                                  minutes=sign * int(m.group(3)))
+        hh, mm = int(m.group(2)), int(m.group(3))
+        if hh > 14 or mm > 59:
+            return None
+        return datetime.timedelta(hours=sign * hh, minutes=sign * mm)
     n = _num(s)
     if n is None:
         return None
-    if abs(n) > 100000:                       # 밀리초로 본다
-        return datetime.timedelta(milliseconds=n)
-    if abs(n) <= 14:                          # 시간 단위
-        return datetime.timedelta(hours=n)
-    return None
+    try:
+        if abs(n) > 100000:                   # 밀리초로 본다
+            td = datetime.timedelta(milliseconds=n)
+        elif abs(n) <= 14:                    # 시간 단위
+            td = datetime.timedelta(hours=n)
+        else:
+            return None
+    except (OverflowError, ValueError):
+        return None                           # 1e30 같은 쓰레기 — 행 하나만 버린다
+    # 지구상 시간대는 ±14시간을 넘지 않는다. 그 밖은 오프셋이 아니라 오염된 값이다.
+    return td if abs(td.total_seconds()) <= 14 * 3600 else None
 
 
 def parse_time(v, offset: Optional[datetime.timedelta]) -> Tuple[Optional[datetime.datetime], str]:
@@ -729,24 +759,35 @@ def parse_time(v, offset: Optional[datetime.timedelta]) -> Tuple[Optional[dateti
     if n is not None and re.fullmatch(r"-?\d+(\.0+)?", s):
         digits = len(s.split(".")[0].lstrip("-"))
         if digits >= 12:
-            base = datetime.datetime.fromtimestamp(n / 1000.0, datetime.timezone.utc)
-            how = "에폭 밀리초"
+            secs, how = n / 1000.0, "에폭 밀리초"
         elif digits >= 9:
-            base = datetime.datetime.fromtimestamp(n, datetime.timezone.utc)
-            how = "에폭 초"
+            secs, how = n, "에폭 초"
         else:
             return None, "숫자지만 시각으로 보이지 않습니다(%s)" % s
-        if offset is not None:
-            return base.replace(tzinfo=None) + offset, how + " + time_offset"
-        return base.astimezone().replace(tzinfo=None), how + " + PC 시간대"
+        # 나노초(19자리)·마이크로초(16자리) 값이 실제로 온다. 게이트가 없으면
+        # fromtimestamp 가 OSError 를 던지고, 그게 임포트 **스레드를 죽여**
+        # 리포트가 영영 안 오고 화면은 '가져오는 중' 에 영구히 멈춘다(실측 재현).
+        if not (_EPOCH_MIN <= secs <= _EPOCH_MAX):
+            return None, ("시각 범위를 벗어났습니다(%s — 나노초/마이크로초 단위일 수 "
+                          "있습니다)" % s[:24])
+        try:
+            base = datetime.datetime.fromtimestamp(secs, datetime.timezone.utc)
+            if offset is not None:
+                return base.replace(tzinfo=None) + offset, how + " + time_offset"
+            return base.astimezone().replace(tzinfo=None), how + " + PC 시간대"
+        except (OSError, OverflowError, ValueError):
+            return None, "시각으로 바꾸지 못했습니다(%s)" % s[:24]
     core = s.replace("Z", "").split("+")[0].strip()
     for pat in _ISO_PATTERNS:
         try:
             base = datetime.datetime.strptime(core, pat)
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
-        if offset is not None:
-            return base + offset, "UTC 문자열 + time_offset"
+        try:
+            if offset is not None:
+                return base + offset, "UTC 문자열 + time_offset"
+        except (OverflowError, ValueError):
+            return None, "시각에 시간대를 더하지 못했습니다(%s)" % s[:24]
         return base, "문자열(시간대 정보 없음 — 로컬 시간으로 읽었습니다)"
     return None, "시각 형식을 알 수 없습니다(%s)" % s[:24]
 
@@ -769,8 +810,19 @@ def _to_amount(kind: str, raw, unit_hint: str) -> Tuple[Optional[float], str]:
             return n / 60.0, "분 → 시간"
         return n, "시간 그대로"
     if kind == "water":
-        if "ml" in (unit_hint or "").lower() or n > 50:
+        # 값 크기(n > 50)로만 갈랐더니 '한 잔'(amount=1, unit=glass) 이 **1 L** 로 들어갔다.
+        # 하루 8잔이면 8 L 이고, LIMITS(0~20)도 SANE_MEDIAN(0.05~6)도 통과해 아무도 못 막는다.
+        # 그래서 단위를 읽고, 모르는 단위면 **추측하지 않고 수량 없이 저장한다**(0분 운동과 같은 처리).
+        u = str(unit_hint or "").strip().lower()
+        if any(w in u for w in _WATER_ML):
             return n / 1000.0, "ml → L"
+        if any(w in u for w in _WATER_COUNT):
+            return None, "잔 수(%s) — 한 잔의 용량을 알 수 없어 수량 없이 저장" % unit_hint
+        if u and not any(w in u for w in _WATER_L):
+            return None, "모르는 단위(%s) — 수량 없이 저장" % unit_hint
+        if not u:
+            return ((n / 1000.0, "ml → L(단위 칸 없음 — 값 크기로 추정)") if n > 50
+                    else (n, "L 그대로(단위 칸 없음 — 값 크기로 추정)"))
         return n, "L 그대로"
     if kind == "body":
         # 파운드로 적힌 export 가 있다(실측). 159.6 lb 를 kg 칸에 그대로 넣으면
@@ -781,6 +833,11 @@ def _to_amount(kind: str, raw, unit_hint: str) -> Tuple[Optional[float], str]:
         return n, "kg 그대로"
     return n, "그대로"
 
+
+# 물 단위. '잔/컵' 은 **부피가 아니다** — 한 잔이 몇 ml 인지 우리는 모른다.
+_WATER_ML = ("ml", "밀리", "cc")
+_WATER_L = ("l", "ℓ", "리터", "litre", "liter")
+_WATER_COUNT = ("glass", "cup", "잔", "컵", "회", "개")
 
 # '인분' 으로 볼 수 있는 단위. 이 밖의 단위(g/ml/oz…)는 분량이지 인분이 아니다.
 _SERVING_UNITS = ("", "인분", "serving", "servings", "portion", "회", "개")
@@ -820,42 +877,93 @@ def _fit_detail(detail: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def utc_seed(v) -> Optional[str]:
+    """해시 씨앗용 **시간대 독립** 키.
+
+    PC 시간대는 기록 내용이 아니라 환경이다. 접힌 로컬 시각을 씨앗에 넣으면, 여행 가서
+    시간대를 바꾸거나 PC 를 옮긴 뒤 같은 파일을 다시 넣었을 때 **과거 전량이 새 기록으로
+    다시 들어온다.** 그래서 파일에 적힌 값 자체를 키로 쓴다.
+    """
+    s = str(v or "").strip()
+    if not s:
+        return None
+    n = _num(s)
+    if n is not None and re.fullmatch(r"-?\d+(\.0+)?", s):
+        d = len(s.split(".")[0].lstrip("-"))
+        if d >= 12:
+            return "e%d" % int(n)            # 에폭 ms — 이미 절대시각이다
+        if d >= 9:
+            return "e%d" % int(n * 1000)
+        return None
+    return "s%s" % s                          # 문자열은 파일에 적힌 그대로
+
+
 def make_ext_id(kind: str, uuid_val, when: Optional[datetime.datetime],
-                amount, title) -> Optional[str]:
+                amount, title, extra: str = "", time_key: Optional[str] = None
+                ) -> Optional[str]:
     """중복 방지의 전부. **파일명·행번호·export 타임스탬프를 재료로 쓰지 않는다** —
-    다음 달 재-export 때 같은 기록이 다른 id 가 되어 전량 중복되기 때문이다."""
+    다음 달 재-export 때 같은 기록이 다른 id 가 되어 전량 중복되기 때문이다.
+
+    `extra` 는 행을 구분하는 추가 재료다. 식단은 g/ml 를 1인분으로 접기 때문에 수량이
+    구분자 역할을 못 한다 — 같은 끼니에 같은 음식이 두 줄이면(리필·추가분) 씨앗이 같아져
+    **두 번째 줄이 '이미 있던 것' 으로 위장되어 사라진다.** 원문 분량을 씨앗에 넣어 막는다.
+    """
     u = str(uuid_val or "").strip()
     if u:
         cand = "%s:%s" % (kind, u)
         if len(cand) <= EXT_ID_MAX:
             return cand
         return "%s:h:%s" % (kind, hashlib.sha1(cand.encode("utf-8")).hexdigest()[:32])
-    if when is None:
+    key = time_key or (when.isoformat() if when is not None else None)
+    if key is None:
         return None                          # 재료가 없다 — 넣지 않는다(조용히 두 배가 된다)
-    seed = "%s|%s|%s|%s" % (kind, when.isoformat(), amount, str(title or "")[:40])
+    # 해시가 어차피 32자로 접히므로 제목을 40자에서 자를 이유가 없다(긴 메뉴명 충돌).
+    seed = "%s|%s|%s|%s|%s" % (kind, key, amount, extra, str(title or "")[:120])
     return "%s:h:%s" % (kind, hashlib.sha1(seed.encode("utf-8")).hexdigest()[:32])
 
 
 # ═══ 파일 하나를 행으로 ══════════════════════════════════════════════════════
 
-def iter_rows(entry: Entry, fp: Fingerprint) -> Iterator[List[str]]:
-    """스트리밍. 파일을 통째로 리스트에 담지 않는다."""
+def iter_rows(entry: Entry, fp: Fingerprint,
+              on_cut: Optional[Callable[[str], None]] = None) -> Iterator[List[str]]:
+    """스트리밍. 파일을 통째로 리스트에 담지 않는다.
+
+    **중간에 끊기면 조용히 끝내지 않는다.** 제너레이터가 그냥 멈추면 호출부는 그걸
+    '파일이 여기서 끝났다' 와 구분할 수 없어, 41행 중 21행만 들어오고도 화면엔
+    "새로 20건" 만 뜬다 — 사라진 21행이 네 칸 어디에도 안 잡힌다(실측 재현).
+    끊긴 사유를 `on_cut` 으로 밖에 알린다. 몇 행이 사라졌는지는 알 수 없으므로
+    그것도 그대로 말한다.
+    """
     enc = fp.codec or "utf-8"
     try:
         fh = entry.open()
     except Exception as e:
         logger.warning("health_import: %s 를 열지 못했습니다: %s", entry.name, e)
+        if on_cut:
+            on_cut("파일을 열지 못했습니다: %s" % e)
         return
     try:
-        text = io.TextIOWrapper(fh, encoding=enc, errors="replace", newline="")
+        # errors="replace" 로 읽으면 깨진 글자가 조용히 통과하고, 그 깨진 제목이
+        # 해시 ext_id 의 재료가 되어 재-import 때 중복까지 만든다. 엄격하게 읽고
+        # 실패하면 그 사실을 말한다.
+        text = io.TextIOWrapper(fh, encoding=enc, errors="strict", newline="")
         reader = csv.reader(text, delimiter=fp.delimiter)
         for i, row in enumerate(reader):
             if i < fp.preamble + 1:
                 continue
             if row:
                 yield row
+    except UnicodeDecodeError as e:
+        logger.warning("health_import: %s 인코딩(%s)으로 끝까지 못 읽었습니다: %s",
+                       entry.name, enc, e)
+        if on_cut:
+            on_cut("%s 로 읽다가 중간에서 실패했습니다 — 이 지점부터의 행은 "
+                   "가져오지 못했습니다" % enc)
     except Exception as e:
         logger.warning("health_import: %s 읽는 중 중단: %s", entry.name, e)
+        if on_cut:
+            on_cut("읽는 중 끊겼습니다(%s) — 이 지점부터의 행은 가져오지 못했습니다"
+                   % type(e).__name__)
     finally:
         try:
             fh.close()
@@ -971,9 +1079,15 @@ def _estimate_rows(entry: Entry, fp: Fingerprint) -> int:
 
 # ═══ 실행 ════════════════════════════════════════════════════════════════════
 
-def convert_file(entry: Entry, item: Dict[str, Any]) -> Tuple[List[Dict[str, Any]],
-                                                              Dict[str, Any]]:
-    """계획 한 줄을 실제 행으로 바꾼다. 거부 사유를 세어서 함께 돌려준다."""
+def convert_file(entry: Entry, item: Dict[str, Any],
+                 cancel: Optional[threading.Event] = None
+                 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """계획 한 줄을 실제 행으로 바꾼다. 거부 사유를 세어서 함께 돌려준다.
+
+    `cancel` 을 받는 이유: 이걸 안 보면 30만 행짜리 파일에서 '중단' 을 눌러도 그 파일을
+    끝까지 변환한 뒤에야 멈춘다. 그동안 dict 30만 개가 메모리에 쌓이고 화면은 계속
+    '가져오는 중' 이다.
+    """
     kind = item["kind"]
     fp = fingerprint(entry)
     if fp.error:
@@ -999,7 +1113,13 @@ def convert_file(entry: Entry, item: Dict[str, Any]) -> Tuple[List[Dict[str, Any
         i = pick.get(field)
         return r[i] if i is not None and i < len(r) else None
 
-    for lineno, raw_row in enumerate(iter_rows(entry, fp), start=fp.preamble + 2):
+    cut_reasons: List[str] = []
+    cancelled = False
+    for lineno, raw_row in enumerate(iter_rows(entry, fp, cut_reasons.append),
+                                     start=fp.preamble + 2):
+        if cancel is not None and (lineno & 0x1FF) == 0 and cancel.is_set():
+            cancelled = True
+            break
         r = _row_dict(raw_row, ncols)
         off = parse_offset(cell(r, "offset"))
         when, how = parse_time(cell(r, "start"), off)
@@ -1060,7 +1180,11 @@ def convert_file(entry: Entry, item: Dict[str, Any]) -> Tuple[List[Dict[str, Any
         if amount is not None:
             ok_amounts.append(amount)       # 범위를 통과한 값만 — 중앙값은 이걸로 본다
 
-        ext_id = make_ext_id(kind, cell(r, "ext"), when, amount, title)
+        # 씨앗은 **파일에 적힌 값**으로 만든다 — 접힌 로컬 시각도, 1인분으로 접은 수량도
+        # 쓰지 않는다. 둘 다 우리 쪽 가공물이라 환경이 바뀌면 같은 기록이 다른 id 가 된다.
+        ext_id = make_ext_id(kind, cell(r, "ext"), when, amount, title,
+                             extra="%s|%s" % (serving, "" if kcal is None else int(kcal)),
+                             time_key=utc_seed(cell(r, "start")))
         if not ext_id:
             bump("no_ext_id", "%s행" % lineno)
             continue
@@ -1086,12 +1210,8 @@ def convert_file(entry: Entry, item: Dict[str, Any]) -> Tuple[List[Dict[str, Any
             "detail": _fit_detail(detail), "ext_id": ext_id,
         })
 
-    # 단위 계수를 잘못 잡으면 전량이 조용히 사라진다. 그걸 사후 검증하되,
-    # **판정 자체가 오타 한 건에 흔들리면 안 된다.** 그래서 두 가지를 지킨다.
-    #   ① 표본이 UNIT_JUDGE_MIN 미만이면 판정하지 않는다 (LIMITS 가 이미 지키고 있다)
-    #   ② 중앙값은 **범위를 통과한 값**으로 낸다 — 이상치가 모집단을 끌고 가지 못하게
-    # 계수가 진짜 틀렸다면 소수가 아니라 대부분이 범위 밖으로 튄다. 그건 ①에서 잡는다.
-    # 판정 기준은 **중앙값 하나**다. 거부 비율로 판정했더니 0분 운동 3건(정당한 값이다)
+    # 단위 계수를 잘못 잡으면 전량이 조용히 사라진다. 판정 기준은 **중앙값 하나**다.
+    # 표본이 UNIT_JUDGE_MIN 미만이면 아예 판정하지 않는다(LIMITS 가 이미 지키고 있다). 거부 비율로 판정했더니 0분 운동 3건(정당한 값이다)
     # 때문에 비율이 57%가 되어 같은 파일의 정상 30·60·45분까지 함께 막혔다.
     # 계수가 진짜 틀렸다면 소수가 아니라 **분포 전체**가 어긋나므로 중앙값이 잡아낸다.
     # 중앙값은 이상치 몇 건에 흔들리지 않는다 — 그게 평균 대신 중앙값을 쓰는 이유다.
@@ -1105,7 +1225,7 @@ def convert_file(entry: Entry, item: Dict[str, Any]) -> Tuple[List[Dict[str, Any
                    % (_unit_join(med, u), sane[0], sane[1], unit_note or "그대로"))
     return rows, {"reasons": reasons, "samples": samples, "time_how": how_time,
                   "unit_note": unit_note, "median": med, "unit_suspect": suspect,
-                  "exercise_codes": codes}
+                  "exercise_codes": codes, "cut": cut_reasons, "cancelled": cancelled}
 
 
 # ═══ 잡 — UI 를 막지 않는다 ═══════════════════════════════════════════════════
@@ -1183,6 +1303,16 @@ class HealthImportJob(object):
                 return
             self.state = "importing"
             self._apply(container, plan)
+        except BaseException as e:
+            # **여기가 없으면 스레드가 죽고 리포트가 영영 안 온다.** 화면은 '가져오는 중'
+            # 에 영구히 멈추고, 그 사이 저장된 부분은 남아 사용자는 뭐가 들어갔는지 모른다.
+            logger.error("health_import: 가져오기 중단: %s", e, exc_info=True)
+            rep = dict(self.report or {})
+            rep.update({"ok": False,
+                        "reason": "가져오는 중 오류가 났습니다: %s" % e})
+            self.state = "failed"
+            self.report = rep
+            self._emit({"phase": "failed", "report": rep})
         finally:
             container.close()
 
@@ -1192,7 +1322,7 @@ class HealthImportJob(object):
         total_bytes = sum(it.get("bytes", 0) for it in ready) or 1
         done_bytes = 0
         result = {"seen": 0, "added": 0, "duplicated": 0, "rejected": 0,
-                  "reasons": {}, "samples": [], "files": []}
+                  "failed": False, "reasons": {}, "samples": [], "files": []}
 
         for it in ready:
             if self.cancel.is_set():
@@ -1202,7 +1332,7 @@ class HealthImportJob(object):
                 continue
             self._emit({"phase": "import", "file": it["file"],
                         "done": done_bytes, "total": total_bytes})
-            rows, meta = convert_file(entry, it)
+            rows, meta = convert_file(entry, it, cancel=self.cancel)
             fileinfo = {"file": it["file"], "kind": it["kind"],
                         "time_how": meta.get("time_how", ""),
                         "unit_note": meta.get("unit_note", ""),
@@ -1228,8 +1358,20 @@ class HealthImportJob(object):
             result["samples"].extend((wrote.get("samples") or [])[:3])
             fileinfo["added"] = wrote.get("added", 0)
             fileinfo["duplicated"] = wrote.get("duplicated", 0)
+            if wrote.get("failed"):
+                # 트랜잭션이 통째로 롤백됐다. '완료' 라고 쓰면 안 된다.
+                result["failed"] = True
+                fileinfo["error"] = "저장 실패 — 이 파일은 한 건도 저장되지 않았습니다."
+            if meta.get("cut"):
+                fileinfo["cut"] = meta["cut"][:2]
+                result["failed"] = result["failed"]      # cut 은 실패가 아니라 부분 유실
+            if meta.get("cancelled"):
+                fileinfo["cut"] = (fileinfo.get("cut") or []) + ["중단해서 이 파일은 일부만 읽었습니다"]
             result["files"].append(fileinfo)
             done_bytes += it.get("bytes", 0)
+            # 파일마다 공개한다 — 중간에 죽어도 여기까지의 셈은 남는다.
+            plan["result"] = result
+            self.report = plan
 
         plan["result"] = result
         self.report = plan

@@ -703,7 +703,8 @@
         box.innerHTML = reportHtml(rep, phase);
         var run = $('hl-imp-run');
         if (run) run.addEventListener('click', function () { startImport(false); });
-        if (phase === 'done' && typeof window.MivisHealthRefresh === 'function') {
+        if (phase === 'done' && !(rep.result && rep.result.failed) &&
+            typeof window.MivisHealthRefresh === 'function') {
             window.MivisHealthRefresh();
         }
     }
@@ -720,10 +721,17 @@
 
         // ① 가져올 것 / 가져온 것
         if (res) {
-            h += '<div class="hl-imp-sum"><b>가져오기 ' +
-                 (phase === 'cancelled' ? '중단됨' : '완료') + '</b> — 새로 ' +
-                 num(res.added) + '건, 이미 있던 것 ' + num(res.duplicated) +
+            // '완료' 라고 쓰면 안 되는 경우가 둘 있다. 저장이 롤백됐거나(res.failed),
+            // 중단됐거나. 숫자만 보여주면 사용자는 성공으로 읽는다.
+            var head = res.failed ? '가져오기 실패'
+                     : (phase === 'cancelled' ? '가져오기 중단됨' : '가져오기 완료');
+            h += '<div class="hl-imp-sum' + (res.failed ? ' hl-imp-bad' : '') + '"><b>' + head +
+                 '</b> — 새로 ' + num(res.added) + '건, 이미 있던 것 ' + num(res.duplicated) +
                  '건, 제외 ' + num(res.rejected) + '건</div>';
+            if (res.failed) {
+                h += '<p class="hl-imp-bad">저장 중 오류가 나서 그 묶음은 통째로 취소됐습니다. ' +
+                     '저장된 기록이 없습니다 — 다시 가져오세요.</p>';
+            }
             var rs = res.reasons || {};
             var why = Object.keys(rs).map(function (k) {
                 return '<li>' + esc(REASON_TEXT[k] || k) + ' <b class="mono">' + num(rs[k]) + '</b></li>';
@@ -734,8 +742,14 @@
                      ' · ' + esc(s.detail || JSON.stringify(s.row || {})) + '</div>';
             });
             (res.files || []).forEach(function (f) {
-                if (f.skipped) h += '<div class="hl-imp-bad">' + esc(f.file) + ' — ' +
+                if (f.skipped) h += '<div class="hl-imp-bad">' + esc(baseName(f.file)) + ' — ' +
                                     esc(f.skipped) + '</div>';
+                if (f.error) h += '<div class="hl-imp-bad">' + esc(baseName(f.file)) + ' — ' +
+                                  esc(f.error) + '</div>';
+                (f.cut || []).forEach(function (c) {
+                    h += '<div class="hl-imp-bad">' + esc(baseName(f.file)) + ' — ' + esc(c) +
+                         '</div>';
+                });
             });
         } else {
             h += '<div class="hl-imp-sum"><b>분석 결과</b> — 아직 아무것도 저장하지 않았습니다. ' +

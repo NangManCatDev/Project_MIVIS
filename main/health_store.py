@@ -202,7 +202,17 @@ class HealthStore:
                 raise
             else:
                 if not nested:
-                    self._conn.execute("COMMIT")
+                    try:
+                        self._conn.execute("COMMIT")
+                    except BaseException:
+                        # COMMIT 이 실패하면(디스크 가득참 등) 이 자리는 except 절을 안 탄다.
+                        # 여기서 되돌리지 않으면 **트랜잭션이 열린 채로 남아** 다음 쓰기가
+                        # 남의 미완료 트랜잭션에 합류하고, 읽기는 커밋되지 않은 행을 본다.
+                        try:
+                            self._conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        raise
 
     def _q(self, sql: str, params=()) -> List[sqlite3.Row]:
         with self._lock:
@@ -351,10 +361,18 @@ class HealthStore:
         `(source, ext_id)` 부분 유니크 인덱스가 중복을 막는다. 그래서 **`ext_id` 없는 행은
         받지 않는다** — 받으면 재-import 때 조용히 두 배가 된다.
 
-        반환: `{seen, added, duplicated, rejected, reasons{}, samples[], dropped_keys[]}`
+        **셈은 COMMIT 이 실제로 돌아온 뒤에야 사실이 된다.** 루프 전체가 트랜잭션 하나
+        안에 있어서, 뒤쪽 배치나 COMMIT 이 실패하면 앞서 넣은 행까지 전부 ROLLBACK 된다.
+        그런데 `total_changes` 는 연결 수명 카운터라 ROLLBACK 이 되돌려 주지 않는다 —
+        그대로 보고하면 **DB 는 비었는데 화면은 "새로 1,200건 완료"** 라고 쓴다(실측 재현).
+        그래서 중간 셈은 `staged` 에 모아 두고 커밋 성공 시에만 result 로 옮긴다.
+
+        반환: `{seen, added, duplicated, rejected, failed, reasons{}, samples[], dropped_keys[]}`
         """
         result: Dict[str, Any] = {"seen": 0, "added": 0, "duplicated": 0, "rejected": 0,
-                                  "reasons": {}, "samples": [], "dropped_keys": []}
+                                  "failed": False, "reasons": {}, "samples": [],
+                                  "dropped_keys": []}
+        staged = {"added": 0, "duplicated": 0}      # 커밋 전에는 아직 사실이 아니다
 
         def bad(why: str, row: Dict[str, Any]) -> None:
             result["rejected"] += 1
@@ -379,8 +397,8 @@ class HealthStore:
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", pending)
             # executemany 의 rowcount 는 못 믿는다. total_changes 차이로 센다.
             got = conn.total_changes - before
-            result["added"] += got
-            result["duplicated"] += len(pending) - got   # 중복과 추가가 정확히 갈린다
+            staged["added"] += got
+            staged["duplicated"] += len(pending) - got   # 중복과 추가가 정확히 갈린다
             pending.clear()
 
         try:
@@ -434,8 +452,16 @@ class HealthStore:
                             result["reasons"]["cancelled"] = 1
                             break
                 flush(conn)
+            # 여기 도달 = COMMIT 이 실제로 돌아왔다. 그제서야 셈이 사실이 된다.
+            result["added"] = staged["added"]
+            result["duplicated"] = staged["duplicated"]
         except Exception as e:
             logger.error("health.import_rows 실패: %s", e, exc_info=True)
+            # 트랜잭션 하나가 통째로 ROLLBACK 됐다 — 한 행도 남지 않았다.
+            # rejected/reasons/samples 는 DB 이전에 걸러낸 것이라 그대로 사실이다.
+            result["failed"] = True
+            result["added"] = 0
+            result["duplicated"] = 0
             result["reasons"]["db_error"] = result["reasons"].get("db_error", 0) + 1
         result["dropped_keys"] = sorted(dropped)
         return result
