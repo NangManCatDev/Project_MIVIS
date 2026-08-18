@@ -24,7 +24,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'bdi_get_state', 'bdi_get_last_trace', 'bdi_save_beliefs',
   // Health 앱 — Python 쪽에 def 만 써 두면 Electron 경로에선 안 보인다.
   'health_day', 'health_add', 'health_update', 'health_delete',
-  'health_range', 'health_estimate',
+  'health_range', 'health_estimate', 'health_set_goals',
   'bdi_cancel_run',   // 진행 중 백그라운드 작업 중단(§13.2)
   'user_avatar',
   'create_conversation', 'list_conversations',

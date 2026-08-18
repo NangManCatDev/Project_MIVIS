@@ -428,6 +428,26 @@ body[data-rw="l"] { --readw: min(1456px, 92vw); }
 .hl-bits { color: var(--tx3); font-size: 0.78rem; }
 .hl-note { font-size: 0.75rem; color: var(--tx3); margin-top: 0.2rem; overflow-wrap: anywhere; }
 
+/* 목표 대비 진행.
+   ⚠ **같은 막대가 항목마다 다른 뜻이다** — 섭취 120% 는 나쁘고 운동 120% 는 좋다.
+   그래서 색은 보조일 뿐이고 상태를 글자(달성/초과/더 필요)로 항상 함께 적는다
+   (PALETTE.md P-3 — 색 단독 금지). */
+.hl-goal { margin-bottom: 0.55rem; }
+.hl-goal-top {
+    display: flex; align-items: baseline; gap: 0.5rem;
+    font-size: 0.76rem; margin-bottom: 0.25rem;
+}
+.hl-goal-k { color: var(--tx2); }
+.hl-goal-s { font-size: 0.68rem; color: var(--tx3); }
+.hl-goal-v { margin-left: auto; color: var(--tx3); font-size: 0.74rem; }
+/* 막대 색은 상태를 따른다. .gbar i 의 기본 그라디언트를 덮는다. */
+.hl-goal.hit  .gbar i { background: var(--ok); }
+.hl-goal.over .gbar i { background: var(--warn); }
+.hl-goal.hit  .hl-goal-s { color: var(--ok); }
+.hl-goal.over .hl-goal-s { color: var(--warn); }
+/* 아직 안 적은 항목은 막대를 비워 두고 회색으로 — 0 을 달성 0% 로 읽히면 안 된다. */
+.hl-goal.none .hl-goal-v { color: var(--tx-off); }
+
 /* 카드 자리에서 바로 고치는 폼. 별도 화면으로 옮기면 어느 기록을 고치는 중인지 놓친다. */
 .hl-edit {
     margin-left: auto;

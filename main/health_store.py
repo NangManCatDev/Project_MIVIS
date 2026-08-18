@@ -49,6 +49,23 @@ LIMITS = {
 }
 KCAL_MAX = 20000                        # 한 건 기준. 이걸 넘으면 자릿수 오타다
 
+# ── 목표 ────────────────────────────────────────────────────────────────────
+# **방향이 항목마다 다르다.** 이걸 뭉개면 같은 진행바가 정반대를 뜻하게 된다 —
+# 섭취 120% 는 나쁜 소식이고 운동 120% 는 좋은 소식이다. 화면이 그걸 구분해서
+# 칠하고 말하려면 방향을 데이터로 들고 있어야 한다.
+#   at_most  — 넘지 않는 게 목표(섭취 칼로리)
+#   at_least — 채우는 게 목표(운동·물·수면·소모)
+#   target   — 가까워지는 게 목표(체중)
+GOALS = {
+    "kcal_in":       ("at_most",  "하루 섭취", "kcal", 500, 8000),
+    "kcal_burn":     ("at_least", "하루 소모", "kcal", 50, 5000),
+    "exercise_min":  ("at_least", "하루 운동", "분", 5, 600),
+    "exercise_days": ("at_least", "주 운동 일수", "일", 1, 7),
+    "water":         ("at_least", "하루 물", "L", 0.5, 10),
+    "sleep":         ("at_least", "하루 수면", "시간", 3, 14),
+    "weight":        ("target",   "목표 체중", "kg", 20, 400),
+}
+
 # 문자열 길이 상한 — 코드로 강제한다. BDI 에서 LLM 출력 전문이 그대로 들어가
 # 네 곳에 중복 저장된 실측 사고가 있었다(store.py STATUS_REASON_MAX 주석 참조).
 TITLE_MAX = 120
@@ -82,6 +99,12 @@ CREATE INDEX IF NOT EXISTS idx_health_day ON health_entries(day, kind);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_health_ext
     ON health_entries(source, ext_id) WHERE ext_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS health_goals (
+    key        TEXT PRIMARY KEY,
+    value      REAL NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 # `executescript()` 로 돌리면 안 된다 — 그 메서드는 대기 중인 트랜잭션을 **암묵 COMMIT**
@@ -395,6 +418,92 @@ class HealthStore:
         except Exception as e:
             logger.error("health.range_totals 실패: %s", e, exc_info=True)
             return []
+
+    # ── 목표 ─────────────────────────────────────────────────────────────────
+    def goals(self) -> Dict[str, float]:
+        """정해 둔 목표만 돌려준다. **안 정한 것은 키가 아예 없다** — 0 을 채우면
+        '목표 0 kcal' 이 되어 화면이 달성률 무한대를 그린다."""
+        try:
+            return {r["key"]: r["value"] for r in self._q("SELECT key, value FROM health_goals")
+                    if r["key"] in GOALS}
+        except Exception as e:
+            logger.error("health.goals 실패: %s", e, exc_info=True)
+            return {}
+
+    def set_goals(self, fields: Dict[str, Any]) -> Dict[str, float]:
+        """목표를 저장한다. 빈 값(None/'')은 **그 목표를 지우는 것**으로 본다 —
+        사용자가 칸을 비웠는데 옛 목표가 남아 있으면 화면이 유령 분모를 쓴다."""
+        now = _now()
+        try:
+            with self._tx() as conn:
+                for k, v in (fields or {}).items():
+                    if k not in GOALS:
+                        continue
+                    num = _num(v)
+                    if num is None:
+                        conn.execute("DELETE FROM health_goals WHERE key = ?", (k,))
+                        continue
+                    lo, hi = GOALS[k][3], GOALS[k][4]
+                    if not (lo <= num <= hi):
+                        logger.warning("health.set_goals: %s=%s 가 범위(%s~%s) 밖 — 무시",
+                                       k, num, lo, hi)
+                        continue
+                    conn.execute(
+                        "INSERT INTO health_goals(key, value, updated_at) VALUES(?,?,?)"
+                        " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
+                        " updated_at = excluded.updated_at", (k, num, now))
+        except Exception as e:
+            logger.error("health.set_goals 실패: %s", e, exc_info=True)
+        return self.goals()
+
+    def progress(self, day: str) -> Dict[str, Any]:
+        """그날의 목표 대비 진행. 목표가 없는 항목은 **결과에 없다.**
+
+        `exercise_days` 만 주 단위다 — 최근 7일에 운동한 날 수를 센다.
+        `weight` 는 달성률이 아니라 **남은 거리**를 준다(72.4 → 70.0 이면 2.4 kg).
+        """
+        out: Dict[str, Any] = {}
+        try:
+            g = self.goals()
+            if not g:
+                return out
+            t = self.totals(day)
+            cur = {
+                "kcal_in": t.get("intake_kcal"),
+                "kcal_burn": t.get("burn_kcal"),
+                "exercise_min": t.get("exercise_min"),
+                "water": t.get("water"),
+                "sleep": t.get("sleep"),
+                "weight": t.get("weight"),
+            }
+            if "exercise_days" in g:
+                start = (datetime.now() - timedelta(days=6)).strftime("%Y-%m-%d")
+                rows = self.range_totals(start, day)
+                cur["exercise_days"] = sum(1 for r in rows if (r.get("exercise_min") or 0) > 0)
+            for k, target in g.items():
+                spec = GOALS.get(k)
+                if not spec:
+                    continue
+                direction, label, unit = spec[0], spec[1], spec[2]
+                v = cur.get(k)
+                item = {"key": k, "label": label, "unit": unit, "direction": direction,
+                        "target": target, "current": v}
+                if v is None:
+                    item["state"] = "none"            # 아직 안 적었다 ≠ 0
+                elif direction == "target":
+                    item["remain"] = round(v - target, 1)
+                    item["state"] = "hit" if abs(v - target) < 0.05 else "away"
+                else:
+                    pct = (v / target) if target else 0
+                    item["pct"] = round(pct * 100)
+                    if direction == "at_most":
+                        item["state"] = "over" if pct > 1 else "ok"
+                    else:
+                        item["state"] = "hit" if pct >= 1 else "under"
+                out[k] = item
+        except Exception as e:
+            logger.error("health.progress 실패(%s): %s", day, e, exc_info=True)
+        return out
 
     def summary(self, days: int = 7) -> Dict[str, Any]:
         """최근 N일 요약. AI 읽기 도구와 '오늘 요약' 카드가 같이 쓴다."""

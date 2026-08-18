@@ -307,6 +307,97 @@
         if (note) note.textContent = '';
     }
 
+    /* 목표 대비 진행.
+       ⚠ **같은 진행바가 항목마다 다른 뜻이다.** 섭취 120% 는 나쁜 소식이고 운동 120%
+       는 좋은 소식이다. 그래서 색만으로 말하지 않고(팔레트 P-3 — 색 단독 금지) 상태를
+       글자로 함께 적는다: 달성 / 초과 / 남음 / 아직. */
+    var GOAL_ORDER = ['kcal_in', 'kcal_burn', 'exercise_min', 'exercise_days',
+                      'water', 'sleep', 'weight'];
+    var STATE_TEXT = { hit: '달성', over: '초과', under: '더 필요', ok: '여유', none: '아직 없음' };
+
+    function renderProgress(prog) {
+        var box = $('hl-progress');
+        if (!box) return;
+        var keys = GOAL_ORDER.filter(function (k) { return prog && prog[k]; });
+        if (!keys.length) {
+            // 목표가 없으면 진행바를 아예 그리지 않는다 — 분모 없는 막대는
+            // 사용자에게 존재하지 않는 목표를 읽게 만든다.
+            box.innerHTML = '';
+            return;
+        }
+        box.innerHTML = keys.map(function (k) {
+            var p = prog[k];
+            var right, fill = 0, cls = p.state;
+            if (p.state === 'none') {
+                right = '아직 없음';
+            } else if (p.direction === 'target') {
+                var r = p.remain;
+                right = (Math.abs(r) < 0.05) ? '달성'
+                      : (r > 0 ? unitJoin(r, p.unit) + ' 남음' : unitJoin(-r, p.unit) + ' 아래');
+                fill = 100;
+            } else {
+                fill = Math.max(0, Math.min(100, p.pct));
+                right = unitJoin(p.current, p.unit) + ' / ' + unitJoin(p.target, p.unit)
+                      + ' · ' + p.pct + '%';
+            }
+            return '<div class="hl-goal ' + cls + '">'
+                 + '<div class="hl-goal-top"><span class="hl-goal-k">' + esc(p.label) + '</span>'
+                 + '<span class="hl-goal-s">' + esc(STATE_TEXT[p.state] || '') + '</span>'
+                 + '<span class="hl-goal-v mono">' + esc(right) + '</span></div>'
+                 + '<div class="gbar"><i style="width:' + fill + '%"></i></div></div>';
+        }).join('');
+    }
+
+    function renderGoalForm(goals) {
+        var box = $('hl-goals');
+        if (!box || box.dataset.filled === '1') {
+            // 한 번 그린 뒤에는 값만 맞춘다 — 매번 다시 그리면 타이핑 중에 칸이 날아간다.
+            if (box) {
+                Array.prototype.forEach.call(box.querySelectorAll('input[data-g]'), function (i) {
+                    if (document.activeElement !== i) {
+                        var v = (goals || {})[i.dataset.g];
+                        i.value = (v == null ? '' : v);
+                    }
+                });
+            }
+            return;
+        }
+        var SPEC = [
+            ['kcal_in', '하루 섭취', 'kcal'], ['kcal_burn', '하루 소모', 'kcal'],
+            ['exercise_min', '하루 운동', '분'], ['exercise_days', '주 운동 일수', '일'],
+            ['water', '하루 물', 'L'], ['sleep', '하루 수면', '시간'],
+            ['weight', '목표 체중', 'kg'],
+        ];
+        box.innerHTML = SPEC.map(function (s) {
+            var v = (goals || {})[s[0]];
+            return '<label class="settings-field"><span class="settings-label">' + esc(s[1])
+                 + '</span><input type="number" step="0.1" min="0" class="settings-input"'
+                 + ' data-g="' + s[0] + '" placeholder="' + esc(s[2]) + '" value="'
+                 + (v == null ? '' : v) + '"></label>';
+        }).join('');
+        box.dataset.filled = '1';
+        Array.prototype.forEach.call(box.querySelectorAll('input'), function (inp) {
+            inp.addEventListener('keydown', function (e) {
+                if (composing(e)) return;
+                if (e.key === 'Enter') { e.preventDefault(); saveGoals(); }
+            });
+        });
+    }
+
+    function saveGoals() {
+        var box = $('hl-goals'), a = api();
+        if (!box || !a || typeof a.health_set_goals !== 'function') return;
+        var f = {};
+        Array.prototype.forEach.call(box.querySelectorAll('input[data-g]'), function (i) {
+            f[i.dataset.g] = (i.value === '' ? null : Number(i.value));
+        });
+        setStatus('목표 저장 중…');
+        a.health_set_goals(f).then(function (r) {
+            if (r && r.ok) { setStatus('목표를 저장했습니다', 'ok'); load(_day); }
+            else setStatus((r && r.reason) || '목표를 저장하지 못했습니다', 'err');
+        }, function (e) { setStatus('목표를 저장하지 못했습니다: ' + e, 'err'); });
+    }
+
     function renderList(entries) {
         var box = $('hl-list'), cnt = $('hl-count');
         if (!box) return;
@@ -485,6 +576,8 @@
                 }
                 setStatus('');
                 renderSummary(res.totals || {});
+                renderProgress(res.progress || {});
+                renderGoalForm(res.goals || {});
                 renderList(res.entries || []);
             }, function (e) { setStatus('불러오지 못했습니다: ' + e, 'err'); });
 
@@ -523,6 +616,8 @@
         if (jump) jump.addEventListener('change', function () { if (jump.value) load(jump.value); });
         var save_ = $('hl-save');
         if (save_) save_.addEventListener('click', save);
+        var gs = $('hl-goals-save');
+        if (gs) gs.addEventListener('click', saveGoals);
         // ⚠ `.fseg` 선택자를 문서 전역으로 쓰면 집중 모드 컨트롤까지 잡는다. pane 안으로 좁힌다.
         var kindSeg = $('hl-kind');
         if (kindSeg) {

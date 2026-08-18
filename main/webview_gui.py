@@ -335,6 +335,9 @@ class JsApi:
     def health_estimate(self, kind: str = "meal", text: str = "", amount=None) -> dict:
         return self._health_call("health_estimate", kind, text, amount)
 
+    def health_set_goals(self, fields: dict = None) -> dict:
+        return self._health_call("health_set_goals", fields)
+
     def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> dict:
         """BDI 탭에서 메모리(belief) 카드를 편집/추가/삭제한 결과를 저장(요청-응답).
         facts = [{text, category, source}] 전체 목록."""

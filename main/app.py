@@ -674,6 +674,7 @@ class MivisApp:
             self.gui.register_callback("health_delete", self._health_delete)
             self.gui.register_callback("health_range", self._health_range)
             self.gui.register_callback("health_estimate", self._health_estimate)
+            self.gui.register_callback("health_set_goals", self._health_set_goals)
             return True
         except Exception as e:
             self.logger.error(f"GUI 초기화 실패: {e}")
@@ -1414,6 +1415,18 @@ class MivisApp:
                     L.append("- 체중: %.1f kg" % last)
             if s.get("sleep_avg") is not None:
                 L.append("- 하루 평균 수면: %.1f시간" % s["sleep_avg"])
+            # 목표를 정해 뒀으면 오늘 기준으로 어디쯤인지도 알린다. 목표가 있는데 AI 가
+            # 그걸 모르면 "요즘 어때?" 에 반쪽만 답한다.
+            try:
+                from .health_store import today_key as _tk
+                prog = store.progress(_tk())
+            except Exception:
+                prog = {}
+            named = {"hit": "달성", "over": "초과", "under": "부족", "ok": "여유 있음"}
+            hits = [("%s %s" % (p["label"], named.get(p["state"], "")))
+                    for p in prog.values() if p.get("state") in named]
+            if hits:
+                L.append("- 오늘 목표: " + ", ".join(hits))
             L.append("(칼로리는 사용자가 적었거나 AI 가 추정한 값입니다. 단정하지 마세요.)")
             return "\n".join(L)
 
@@ -4713,9 +4726,13 @@ class MivisApp:
         try:
             from .health_store import today_key
             d = str(day or "").strip() or today_key()
+            # 목표·진행을 같은 응답에 실어 보낸다 — 따로 부르면 화면이 두 번 왕복하고,
+            # 그 사이에 요약과 진행바가 서로 다른 날을 가리키는 순간이 생긴다.
             return {"ok": True, "day": d,
                     "entries": self.health_store.day(d),
-                    "totals": self.health_store.totals(d)}
+                    "totals": self.health_store.totals(d),
+                    "goals": self.health_store.goals(),
+                    "progress": self.health_store.progress(d)}
         except Exception as e:
             self.logger.error("_health_day 오류: %s", e, exc_info=True)
             return {"ok": False, "reason": str(e)}
@@ -4770,6 +4787,20 @@ class MivisApp:
             return {"ok": True, "days": self.health_store.range_totals(from_day, to_day)}
         except Exception as e:
             self.logger.error("_health_range 오류: %s", e, exc_info=True)
+            return {"ok": False, "reason": str(e)}
+
+    def _health_set_goals(self, fields: dict = None) -> dict:
+        """목표 저장. 빈 값은 그 목표를 **지운다** — 칸을 비웠는데 옛 목표가 남으면
+        화면이 유령 분모로 달성률을 그린다."""
+        bad = self._health_ready()
+        if bad:
+            return bad
+        try:
+            return {"ok": True,
+                    "goals": self.health_store.set_goals(
+                        fields if isinstance(fields, dict) else {})}
+        except Exception as e:
+            self.logger.error("_health_set_goals 오류: %s", e, exc_info=True)
             return {"ok": False, "reason": str(e)}
 
     def _health_estimate(self, kind: str = "meal", text: str = "",
