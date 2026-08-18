@@ -338,6 +338,17 @@ class JsApi:
     def health_set_goals(self, fields: dict = None) -> dict:
         return self._health_call("health_set_goals", fields)
 
+    # 삼성헬스·워치 가져오기. 셋 다 **즉시 반환**한다 — 실제 작업은 데몬 스레드가 하고
+    # 진행률은 push(`healthImport`)로 흘린다. 그래서 LONG_METHODS 예외가 필요 없다.
+    def health_import_start(self, path: str = "", opts: dict = None) -> dict:
+        return self._health_call("health_import_start", path, opts)
+
+    def health_import_status(self, job_id: str = "") -> dict:
+        return self._health_call("health_import_status", job_id)
+
+    def health_import_cancel(self, job_id: str = "") -> dict:
+        return self._health_call("health_import_cancel", job_id)
+
     def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> dict:
         """BDI 탭에서 메모리(belief) 카드를 편집/추가/삭제한 결과를 저장(요청-응답).
         facts = [{text, category, source}] 전체 목록."""

@@ -872,7 +872,19 @@
                             <div class="tts-row">
                                 <button id="hl-save" class="toolbar-btn" type="button">기록</button>
                             </div>
-                            <p class="settings-hint">삼성헬스·갤럭시워치 기록 가져오기는 다음 단계입니다.</p>
+                        </section>
+
+                        <section class="settings-section">
+                            <div class="settings-section-title">워치·폰에서 가져오기<span class="settings-adv" id="hl-imp-state"></span></div>
+                            <p class="settings-hint">삼성헬스 → 더보기(⋮) → 설정 → <b>개인 데이터 다운로드</b> 로 만든 폴더나 ZIP 을 고르세요. 먼저 <b>무엇이 들었는지만 보여 주고</b>, 확인하신 뒤에 가져옵니다.</p>
+                            <div class="tts-row">
+                                <button id="hl-imp-dir" class="toolbar-btn" type="button">폴더 고르기</button>
+                                <button id="hl-imp-file" class="toolbar-btn" type="button">파일 고르기 (.zip/.csv)</button>
+                                <button id="hl-imp-cancel" class="toolbar-btn" type="button" hidden>중단</button>
+                            </div>
+                            <div id="hl-imp-path" class="settings-hint mono" hidden></div>
+                            <div id="hl-imp-prog" class="hl-prog" hidden><i></i></div>
+                            <div id="hl-imp-report"></div>
                         </section>
 
                         <section class="settings-section">

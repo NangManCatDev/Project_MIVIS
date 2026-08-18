@@ -675,6 +675,9 @@ class MivisApp:
             self.gui.register_callback("health_range", self._health_range)
             self.gui.register_callback("health_estimate", self._health_estimate)
             self.gui.register_callback("health_set_goals", self._health_set_goals)
+            self.gui.register_callback("health_import_start", self._health_import_start)
+            self.gui.register_callback("health_import_status", self._health_import_status)
+            self.gui.register_callback("health_import_cancel", self._health_import_cancel)
             return True
         except Exception as e:
             self.logger.error(f"GUI 초기화 실패: {e}")
@@ -4688,6 +4691,7 @@ class MivisApp:
         나머지는 그대로 산다.
         """
         self.health_store = None
+        self._health_job = None          # 가져오기는 동시에 하나만 (설정은 _health_import_start)
         try:
             from .health_store import HealthStore
             store = HealthStore(self.state_db_path())
@@ -4802,6 +4806,52 @@ class MivisApp:
         except Exception as e:
             self.logger.error("_health_set_goals 오류: %s", e, exc_info=True)
             return {"ok": False, "reason": str(e)}
+
+    # ── 삼성헬스·갤럭시워치 가져오기 ────────────────────────────────────────
+    # 세 메서드 모두 **즉시 반환**한다. 실제 작업은 데몬 스레드가 하고 진행은
+    # push(`healthImport`)로 흘린다 — 렌더러 Promise 는 15초에 끊긴다(preload.js).
+    def _health_import_emit(self, payload: dict) -> None:
+        """시각화 실패가 가져오기를 멈추면 안 된다 — 전부 삼킨다."""
+        try:
+            fn = getattr(self.gui, "push_js", None)
+            if fn:
+                fn("healthImport", payload)
+        except Exception:
+            pass
+
+    def _health_import_start(self, path: str = "", opts: dict = None) -> dict:
+        bad = self._health_ready()
+        if bad:
+            return bad
+        job = getattr(self, "_health_job", None)
+        if job is not None and job.alive():
+            return {"ok": False, "reason": "이미 가져오는 중입니다."}
+        if not path:
+            return {"ok": False, "reason": "가져올 폴더나 파일을 먼저 골라 주세요."}
+        try:
+            from .health_import import HealthImportJob
+            job = HealthImportJob(path, opts or {}, store=self.health_store,
+                                  emit=self._health_import_emit)
+            self._health_job = job
+            job.start()                       # join 하지 않는다
+            return {"ok": True, "job": job.id,
+                    "dry_run": bool((opts or {}).get("dry_run", True))}
+        except Exception as e:
+            self.logger.error("_health_import_start 오류: %s", e, exc_info=True)
+            return {"ok": False, "reason": str(e)}
+
+    def _health_import_status(self, job_id: str = "") -> dict:
+        job = getattr(self, "_health_job", None)
+        if job is None:
+            return {"ok": True, "job": None}
+        return {"ok": True, "job": job.id, "state": job.state, "report": job.report}
+
+    def _health_import_cancel(self, job_id: str = "") -> dict:
+        job = getattr(self, "_health_job", None)
+        if job is None or not job.alive():
+            return {"ok": False, "reason": "진행 중인 가져오기가 없습니다."}
+        job.cancel.set()                      # 신호만. 실제 정지는 다음 배치 경계에서.
+        return {"ok": True}
 
     def _health_estimate(self, kind: str = "meal", text: str = "",
                          amount=None) -> dict:

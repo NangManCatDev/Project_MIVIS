@@ -76,6 +76,12 @@ DETAIL_MAX = 2000
 # 여기가 열려 있으면 `kind`/`source`/`created_at` 까지 바꿔 집계를 조용히 망가뜨릴 수 있다.
 UPDATABLE = ("day", "at", "title", "amount", "unit", "kcal", "estimated", "detail", "note")
 
+# 가져오기가 받아들이는 칸. 파서가 준 dict 를 `**kwargs` 로 펴면 예상 밖 키 하나에
+# `TypeError` 가 나고 임포트 전체가 죽는다 — 그래서 여기서 걸러 이름만 보고한다.
+# `source` 가 없는 건 일부러다: 출처는 호출자가 인자로 주고 행이 못 사칭하게 한다.
+_IMPORT_KEYS = ("kind", "day", "at", "title", "amount", "unit", "kcal",
+                "estimated", "detail", "note", "ext_id")
+
 _DDL = """
 CREATE TABLE IF NOT EXISTS health_entries (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -331,21 +337,108 @@ class HealthStore:
             logger.error("health.delete 실패(%s): %s", entry_id, e, exc_info=True)
             return False
 
-    def import_rows(self, rows: List[Dict[str, Any]], source: str = "samsung") -> Dict[str, int]:
-        """외부에서 가져온 기록을 넣는다. **지금은 호출부가 없다 — 자리다.**
+    def import_rows(self, rows: List[Dict[str, Any]], source: str = "samsung", *,
+                    batch: int = 500, progress=None, cancel=None) -> Dict[str, Any]:
+        """외부에서 가져온 기록을 배치로 넣는다. 호출부는 `health_import.py` 다.
 
-        `(source, ext_id)` 유니크 인덱스가 중복을 막으므로 같은 파일을 두 번 읽어도
-        안전하다. 삼성헬스 내보내기 파일의 실제 형식을 확인한 뒤 그 파서만 앞에 붙이면 된다.
+        예전 판은 행마다 `add()` 를 불렀는데 세 가지가 문제였다.
+        ① dict 를 `**kwargs` 로 그대로 펴서 **예상 밖 키 하나에 `TypeError`** 가 나고, 그
+           예외는 `add()` 의 try 바깥에서 터져 임포트 전체를 죽였다. → 화이트리스트로 막는다.
+        ② `{added, skipped}` 뿐이라 중복·범위밖·종류불명을 한 칸에 뭉갰다. **"왜 안 들어갔나"
+           를 못 말하는 게 이 기능의 최악**이라 사유별로 센다.
+        ③ 행마다 `BEGIN IMMEDIATE ~ COMMIT` 이라 수만 행이면 커밋도 수만 번이었다.
+
+        `(source, ext_id)` 부분 유니크 인덱스가 중복을 막는다. 그래서 **`ext_id` 없는 행은
+        받지 않는다** — 받으면 재-import 때 조용히 두 배가 된다.
+
+        반환: `{seen, added, duplicated, rejected, reasons{}, samples[], dropped_keys[]}`
         """
-        added = skipped = 0
-        for r in (rows or []):
-            got = self.add(source=source, **{k: v for k, v in (r or {}).items()
-                                             if k != "source"})
-            if got:
-                added += 1
-            else:
-                skipped += 1
-        return {"added": added, "skipped": skipped}
+        result: Dict[str, Any] = {"seen": 0, "added": 0, "duplicated": 0, "rejected": 0,
+                                  "reasons": {}, "samples": [], "dropped_keys": []}
+
+        def bad(why: str, row: Dict[str, Any]) -> None:
+            result["rejected"] += 1
+            result["reasons"][why] = result["reasons"].get(why, 0) + 1
+            if len([s for s in result["samples"] if s["reason"] == why]) < 5:
+                result["samples"].append({"reason": why, "row": {
+                    k: row.get(k) for k in ("kind", "day", "at", "title", "amount")}})
+
+        now = _now()
+        src = _clip(source, 20) or "samsung"
+        dropped: set = set()
+        pending: List[tuple] = []
+        total = len(rows or [])
+
+        def flush(conn) -> None:
+            if not pending:
+                return
+            before = conn.total_changes
+            conn.executemany(
+                "INSERT OR IGNORE INTO health_entries(day, at, kind, title, amount, unit,"
+                " kcal, estimated, detail, note, source, ext_id, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", pending)
+            # executemany 의 rowcount 는 못 믿는다. total_changes 차이로 센다.
+            got = conn.total_changes - before
+            result["added"] += got
+            result["duplicated"] += len(pending) - got   # 중복과 추가가 정확히 갈린다
+            pending.clear()
+
+        try:
+            with self._tx() as conn:
+                for r in (rows or []):
+                    result["seen"] += 1
+                    r = r or {}
+                    for k in r:
+                        if k not in _IMPORT_KEYS:
+                            dropped.add(k)              # 죽지 않는다. 이름만 모아 보고한다.
+                    kind = str(r.get("kind") or "").strip()
+                    if kind not in KINDS:
+                        bad("unknown_kind", r)
+                        continue
+                    ext_id = _clip(r.get("ext_id"), 120)
+                    if not ext_id:
+                        bad("no_ext_id", r)
+                        continue
+                    amount = _num(r.get("amount"))
+                    lo_hi = LIMITS.get(kind)
+                    if amount is not None and lo_hi and not (lo_hi[1] <= amount <= lo_hi[2]):
+                        bad("out_of_range", r)
+                        continue
+                    kcal = _num(r.get("kcal"))
+                    if kcal is not None and not (0 <= kcal <= KCAL_MAX):
+                        kcal = None                     # 칼로리만 버리고 기록은 남긴다
+                        result["reasons"]["kcal_dropped"] = \
+                            result["reasons"].get("kcal_dropped", 0) + 1
+                    detail = r.get("detail")
+                    if isinstance(detail, (dict, list)):
+                        try:
+                            detail = json.dumps(detail, ensure_ascii=False)
+                        except Exception:
+                            detail = None
+                    pending.append((
+                        _clip(r.get("day"), 10) or today_key(),
+                        _clip(r.get("at"), 40) or now, kind,
+                        _clip(r.get("title"), TITLE_MAX) or "", amount,
+                        _clip(r.get("unit"), 12) or (lo_hi[0] if lo_hi else None),
+                        int(kcal) if kcal is not None else None,
+                        1 if r.get("estimated") else 0, _clip(detail, DETAIL_MAX),
+                        _clip(r.get("note"), NOTE_MAX), src, ext_id, now, now))
+                    if len(pending) >= max(1, int(batch)):
+                        flush(conn)
+                        if progress:
+                            try:
+                                progress(result["seen"], total)
+                            except Exception:
+                                pass
+                        if cancel is not None and cancel.is_set():
+                            result["reasons"]["cancelled"] = 1
+                            break
+                flush(conn)
+        except Exception as e:
+            logger.error("health.import_rows 실패: %s", e, exc_info=True)
+            result["reasons"]["db_error"] = result["reasons"].get("db_error", 0) + 1
+        result["dropped_keys"] = sorted(dropped)
+        return result
 
     # ── 읽기 ─────────────────────────────────────────────────────────────────
     @staticmethod

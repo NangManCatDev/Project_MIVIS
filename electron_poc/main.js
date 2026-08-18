@@ -1,6 +1,6 @@
 // [PoC step-2] 우리 진짜 index.html 을 Electron 에 띄우고, window.pywebview.api 를
 // IPC→Node 로 제공해 파일탐색/콘솔이 실제 동작하는지 검증.
-const { app, BrowserWindow, ipcMain, screen, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, Notification, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -948,6 +948,35 @@ ipcMain.handle('api:boot_log_dir', () => {
     fs.mkdirSync(dir, { recursive: true });
     return dir;
   } catch (err) { return null; }
+});
+
+// 건강 데이터 가져오기 — 폴더 하나 또는 파일 하나를 고른다.
+// Tk 를 쓰는 pick_folder(webview_gui.py)와 달리 여기는 Node dialog 다. 사람이 다이얼로그를
+// 붙잡고 있어도 ipcRenderer.invoke 에는 타임아웃이 없어서, pick_folder 가 브리지 15초
+// 타임아웃과 싸우느라 LONG_METHODS 예외까지 만들어야 했던 문제를 구조적으로 피한다.
+// Windows 다이얼로그는 openFile 과 openDirectory 를 **동시에 못 켠다** — 그래서 mode 로
+// 나눠 받고 화면에도 버튼이 둘이다.
+ipcMain.handle('api:pick_path', async (e, opts) => {
+  const o = opts || {};
+  try {
+    const parent = mainWin && !mainWin.isDestroyed() ? mainWin : null;   // 키오스크 위에 모달로
+    const args = {
+      title: o.title || '가져올 항목 선택',
+      properties: (o.mode === 'dir') ? ['openDirectory'] : ['openFile'],
+    };
+    if (o.defaultPath) args.defaultPath = o.defaultPath;
+    if (o.mode !== 'dir') {
+      args.filters = [{ name: '건강 데이터', extensions: ['zip', 'csv', 'db', 'sqlite'] },
+                      { name: '모든 파일', extensions: ['*'] }];
+    }
+    const r = parent ? await dialog.showOpenDialog(parent, args)
+                     : await dialog.showOpenDialog(args);
+    // 취소는 오류가 아니다. 빈 경로로 돌려주고 화면은 아무 말도 하지 않는다.
+    if (r.canceled || !r.filePaths || !r.filePaths.length) return { ok: true, path: '' };
+    return { ok: true, path: r.filePaths[0] };
+  } catch (err) {
+    return { ok: false, error: String(err), path: '' };
+  }
 });
 
 // 시스템 모니터 — PANEL(CPU/메모리/프로세스/네트워크) 실시간 값.

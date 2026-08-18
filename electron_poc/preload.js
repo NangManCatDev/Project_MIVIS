@@ -25,6 +25,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   // Health 앱 — Python 쪽에 def 만 써 두면 Electron 경로에선 안 보인다.
   'health_day', 'health_add', 'health_update', 'health_delete',
   'health_range', 'health_estimate', 'health_set_goals',
+  'health_import_start', 'health_import_status', 'health_import_cancel',
   'bdi_cancel_run',   // 진행 중 백그라운드 작업 중단(§13.2)
   'user_avatar',
   'create_conversation', 'list_conversations',
@@ -43,7 +44,8 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
 const IPC_METHODS = ['list_displays', 'fs_list', 'fs_read', 'fs_save',
   'term_init', 'term_run', 'term_complete', 'open_app', 'open_url_external', 'sys_stats',
   'os_notify',        // FR-NTF-06 창 비활성 시 OS 알림
-  'boot_log_dir'];    // 부팅 로그 저장 폴더(%APPDATA%/MIVIS/logs) — 만들고 경로를 돌려준다
+  'boot_log_dir',    // 부팅 로그 저장 폴더(%APPDATA%/MIVIS/logs) — 만들고 경로를 돌려준다
+  'pick_path'];      // 건강 데이터 가져오기 — OS 파일/폴더 선택창(경로 문자열만 반환)
 
 // ── Python WebSocket ──
 var ws = null, wsReady = false, sendQueue = [];

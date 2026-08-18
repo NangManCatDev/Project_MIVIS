@@ -605,6 +605,246 @@
             if (window.console) console.error('[health] openHealth 실패:', e);
         }
     };
+    // ── 워치·폰에서 가져오기 ────────────────────────────────────────────────
+    // 이 화면의 계약은 **네 칸**이다: 가져올 것 / 못 담는 것 / 못 알아본 것 / 안 읽은 것.
+    // "0건 가져왔습니다" 는 쓰지 않는다 — 실패와 구분이 안 되는 문장이라서다.
+    // 못 알아본 파일은 **컬럼 이름까지** 보여 준다. 실물 export 를 처음 만나는 날
+    // 이 화면 하나로 매핑표를 확정할 수 있어야 한다.
+    var _impPath = '';
+    var _impBusy = false;
+    var PHASE_TEXT = { scan: '훑는 중', plan: '분석 완료', import: '가져오는 중',
+                       done: '완료', failed: '실패', cancelled: '중단됨' };
+
+    function impSet(msg) { var el = $('hl-imp-state'); if (el) el.textContent = msg || ''; }
+
+    function impBusy(on, phase) {
+        _impBusy = !!on;
+        var c = $('hl-imp-cancel'), p = $('hl-imp-prog');
+        if (c) c.hidden = !on;
+        if (p) p.hidden = !on;
+        ['hl-imp-dir', 'hl-imp-file'].forEach(function (id) {
+            var b = $(id); if (b) b.disabled = !!on;
+        });
+        impSet(PHASE_TEXT[phase] || (on ? '진행 중' : ''));
+    }
+
+    function pickPath(mode) {
+        var a = api();
+        if (!a || typeof a.pick_path !== 'function') {
+            impSet('파일 선택창을 열 수 없습니다');
+            return;
+        }
+        Promise.resolve(a.pick_path({ mode: mode, title: '가져올 건강 데이터 선택' }))
+            .then(function (r) {
+                if (!r || !r.ok) { impSet((r && r.error) || '선택창을 열지 못했습니다'); return; }
+                if (!r.path) return;              // 취소는 오류가 아니다 — 아무 말도 하지 않는다
+                _impPath = r.path;
+                var el = $('hl-imp-path');
+                if (el) { el.hidden = false; el.textContent = r.path; }
+                startImport(true);
+            })
+            .catch(function (e) { impSet('선택 실패: ' + e); });
+    }
+
+    function startImport(dry, password) {
+        if (!_impPath) { impSet('먼저 폴더나 파일을 고르세요'); return; }
+        whenApiMethodReady('health_import_start', function (a) {
+            impBusy(true, dry ? 'scan' : 'import');
+            var opts = { dry_run: !!dry };
+            if (password) opts.password = password;
+            Promise.resolve(a.health_import_start(_impPath, opts))
+                .then(function (r) {
+                    if (!r || !r.ok) { impBusy(false); impSet((r && r.reason) || '시작하지 못했습니다'); }
+                })
+                .catch(function (e) { impBusy(false); impSet('오류: ' + e); });
+        });
+    }
+
+    function num(n) { return Number(n || 0).toLocaleString('ko-KR'); }
+    // ZIP 안 항목은 'zip!member' 라서 두 구분자를 다 본다.
+    function baseName(p) {
+        var s2 = String(p || '');
+        var i = Math.max(s2.lastIndexOf('/'), s2.lastIndexOf('!'), s2.lastIndexOf('\\'));
+        return i >= 0 ? s2.slice(i + 1) : s2;
+    }
+
+    function renderImport(ev) {
+        var box = $('hl-imp-report');
+        if (!box) return;
+        var phase = (ev && ev.phase) || '';
+        if (phase === 'scan' || phase === 'import') {
+            impBusy(true, phase);
+            var bar = $('hl-imp-prog');
+            if (bar && bar.firstElementChild && ev.total) {
+                bar.firstElementChild.style.width =
+                    Math.max(0, Math.min(100, (ev.done / ev.total) * 100)) + '%';
+            }
+            impSet(PHASE_TEXT[phase] + (ev.file ? ' — ' + ev.file : ''));
+            return;
+        }
+        impBusy(false, phase);
+        var rep = ev && ev.report;
+        if (!rep) return;
+        if (rep.ok === false) {
+            var h = '<p class="hl-imp-bad">' + esc(rep.reason || '읽지 못했습니다') + '</p>';
+            if (rep.needs_password) {
+                h += '<div class="tts-row"><input id="hl-imp-pw" type="password" ' +
+                     'placeholder="ZIP 비밀번호" /><button id="hl-imp-pwgo" class="toolbar-btn" ' +
+                     'type="button">다시 시도</button></div>';
+            }
+            box.innerHTML = h;
+            var go = $('hl-imp-pwgo');
+            if (go) go.addEventListener('click', function () {
+                var pw = $('hl-imp-pw');
+                startImport(true, pw ? pw.value : '');
+            });
+            return;
+        }
+        box.innerHTML = reportHtml(rep, phase);
+        var run = $('hl-imp-run');
+        if (run) run.addEventListener('click', function () { startImport(false); });
+        if (phase === 'done' && typeof window.MivisHealthRefresh === 'function') {
+            window.MivisHealthRefresh();
+        }
+    }
+
+    function reportHtml(rep, phase) {
+        var ready = (rep.plan || []).filter(function (x) { return x.status === 'ready'; });
+        var failed = (rep.plan || []).filter(function (x) { return x.status !== 'ready'; });
+        var res = rep.result;
+        var h = '';
+
+        (rep.warnings || []).forEach(function (w) {
+            h += '<p class="hl-imp-bad">' + esc(w) + '</p>';
+        });
+
+        // ① 가져올 것 / 가져온 것
+        if (res) {
+            h += '<div class="hl-imp-sum"><b>가져오기 ' +
+                 (phase === 'cancelled' ? '중단됨' : '완료') + '</b> — 새로 ' +
+                 num(res.added) + '건, 이미 있던 것 ' + num(res.duplicated) +
+                 '건, 제외 ' + num(res.rejected) + '건</div>';
+            var rs = res.reasons || {};
+            var why = Object.keys(rs).map(function (k) {
+                return '<li>' + esc(REASON_TEXT[k] || k) + ' <b class="mono">' + num(rs[k]) + '</b></li>';
+            }).join('');
+            if (why) h += '<ul class="hl-imp-why">' + why + '</ul>';
+            (res.samples || []).slice(0, 6).forEach(function (s) {
+                h += '<div class="hl-imp-eg mono">' + esc(REASON_TEXT[s.reason] || s.reason) +
+                     ' · ' + esc(s.detail || JSON.stringify(s.row || {})) + '</div>';
+            });
+            (res.files || []).forEach(function (f) {
+                if (f.skipped) h += '<div class="hl-imp-bad">' + esc(f.file) + ' — ' +
+                                    esc(f.skipped) + '</div>';
+            });
+        } else {
+            h += '<div class="hl-imp-sum"><b>분석 결과</b> — 아직 아무것도 저장하지 않았습니다. ' +
+                 '아래를 확인하고 가져오세요.</div>';
+        }
+
+        // 파일별 매핑 — 무엇을 어떻게 읽었는지 전부 보여 준다
+        ready.forEach(function (it) {
+            h += '<div class="hl-imp-file"><div class="hl-imp-h"><b>' +
+                 esc(KINDS[it.kind] ? KINDS[it.kind].label : it.kind) + '</b> ← ' +
+                 esc(baseName(it.file)) + ' <span class="mono">약 ' + num(it.rows_estimate) +
+                 '건</span></div>';
+            // 긴 폴더 경로가 리포트를 잡아먹는다. 파일명은 위에 굵게, 전체 경로는 아래 작게.
+            if (it.file.indexOf('/') >= 0) {
+                h += '<div class="hl-imp-meta mono" title="' + esc(it.file) + '">' +
+                     esc(it.file) + '</div>';
+            }
+            h += '<div class="hl-imp-meta">' + esc(it.preamble_why) + ' · ' + esc(it.encoding) + '</div>';
+            if (it.note) h += '<div class="hl-imp-bad">' + esc(it.note) + '</div>';
+            if ((it.dup_columns || []).length) {
+                h += '<div class="hl-imp-bad">같은 이름 컬럼이 둘 이상입니다: ' +
+                     esc(it.dup_columns.join(', ')) + ' — 값이 든 쪽을 골랐습니다</div>';
+            }
+            var mk = Object.keys(it.mapping || {});
+            h += '<div class="hl-imp-map">' + mk.map(function (k) {
+                return '<span>' + esc(FIELD_TEXT[k] || k) + ' ← <b class="mono">' +
+                       esc(it.mapping[k]) + '</b></span>';
+            }).join('') + '</div>';
+            if ((it.missing || []).length) {
+                h += '<div class="hl-imp-meta">못 찾은 칸: ' +
+                     esc(it.missing.map(function (k) { return FIELD_TEXT[k] || k; }).join(', ')) + '</div>';
+            }
+            if (it.unused_n) {
+                h += '<div class="hl-imp-meta">안 쓴 컬럼 ' + num(it.unused_n) + '개: ' +
+                     esc((it.unused || []).slice(0, 8).join(', ')) + (it.unused_n > 8 ? ' …' : '') + '</div>';
+            }
+            h += '</div>';
+        });
+
+        failed.forEach(function (it) {
+            h += '<div class="hl-imp-file hl-imp-bad"><b>' + esc(it.file) + '</b> — ' +
+                 esc(it.why || '읽지 못했습니다') + '</div>';
+        });
+
+        // 참고표 — 기록이 아니라서 안 넣은 것. '실패' 로 보이면 안 된다.
+        if ((rep.lookups || []).length) {
+            h += '<div class="hl-imp-h">참고표라 넣지 않은 것 ' + rep.lookups.length + '개</div>';
+            rep.lookups.forEach(function (u) {
+                h += '<div class="hl-imp-file"><b>' + esc(u.label) + '</b> <span class="mono">' +
+                     esc(baseName(u.file)) + '</span></div>';
+            });
+        }
+
+        // ② 못 담는 것 — "0건" 과 다른 말이다
+        if ((rep.unsupported || []).length) {
+            h += '<div class="hl-imp-h">담을 곳이 없는 것 ' + rep.unsupported.length + '개</div>';
+            h += '<div class="hl-imp-meta">Health 앱은 운동·식단·체중·수면·물만 기록합니다. ' +
+                 '아래는 알아봤지만 넣을 칸이 없습니다.</div>';
+            rep.unsupported.forEach(function (u) {
+                h += '<div class="hl-imp-file"><b>' + esc(u.label) + '</b> <span class="mono">' +
+                     esc(baseName(u.file)) + '</span></div>';
+            });
+        }
+
+        // ③ 못 알아본 것 — 컬럼까지 보여 준다. 이 목록이 곧 다음 판의 매핑표다.
+        if ((rep.unknown || []).length) {
+            h += '<div class="hl-imp-h">못 알아본 것 ' + rep.unknown.length + '개</div>';
+            rep.unknown.forEach(function (u) {
+                h += '<div class="hl-imp-file"><b class="mono">' + esc(baseName(u.file)) + '</b>' +
+                     '<div class="hl-imp-meta">' + esc(u.why) + '</div>' +
+                     ((u.columns || []).length
+                        ? '<div class="hl-imp-meta mono">컬럼: ' + esc(u.columns.join(', ')) + '</div>'
+                        : '') + '</div>';
+            });
+        }
+
+        // ④ 안 읽은 것
+        var ig = rep.ignored || {};
+        var igk = Object.keys(ig);
+        if (igk.length) {
+            h += '<div class="hl-imp-meta">안 읽은 파일: ' + igk.map(function (k) {
+                return esc(k) + ' ' + num(ig[k]) + '개';
+            }).join(' · ') + '</div>';
+        }
+
+        if (!res && ready.length) {
+            h += '<div class="tts-row"><button id="hl-imp-run" class="toolbar-btn" type="button">' +
+                 '이대로 가져오기 (' + ready.length + '개 파일)</button></div>';
+        }
+        return h;
+    }
+
+    var REASON_TEXT = {
+        bad_time: '시각을 못 읽어 제외', out_of_range: '값이 허용 범위 밖이라 제외',
+        no_ext_id: '중복 방지 id 를 만들 수 없어 제외', unknown_kind: '알 수 없는 종류라 제외',
+        no_amount: '수량 없이 저장(합계에는 안 들어갑니다)', kcal_dropped: '칼로리만 버리고 기록은 저장',
+        read_failed: '파일을 읽지 못함', db_error: '저장 중 오류', cancelled: '사용자가 중단',
+    };
+    var FIELD_TEXT = { start: '시각', end: '끝 시각', amount: '수량', kcal: '칼로리',
+                       title: '이름', ext: '중복방지 id', offset: '시간대' };
+
+    // 스크립트 로드 시점에 무조건 정의한다. Health 탭은 지연 생성이라 pane 이 없을 때도
+    // 푸시가 올 수 있는데, 그때 삼켜 버리면 진행이 통째로 사라진다.
+    window.healthImport = function (ev) {
+        try { renderImport(ev); } catch (e) {
+            if (window.console) console.warn('[health] 가져오기 표시 실패:', e);
+        }
+    };
+
     // --shot 검증 스크립트가 화면을 다시 그리게 하는 훅.
     window.MivisHealthRefresh = function () { if (_day) load(_day); };
 
@@ -618,6 +858,12 @@
         if (save_) save_.addEventListener('click', save);
         var gs = $('hl-goals-save');
         if (gs) gs.addEventListener('click', saveGoals);
+        var pd = $('hl-imp-dir'), pf = $('hl-imp-file'), pc = $('hl-imp-cancel');
+        if (pd) pd.addEventListener('click', function () { pickPath('dir'); });
+        if (pf) pf.addEventListener('click', function () { pickPath('file'); });
+        if (pc) pc.addEventListener('click', function () {
+            whenApiMethodReady('health_import_cancel', function (a) { a.health_import_cancel(''); });
+        });
         // ⚠ `.fseg` 선택자를 문서 전역으로 쓰면 집중 모드 컨트롤까지 잡는다. pane 안으로 좁힌다.
         var kindSeg = $('hl-kind');
         if (kindSeg) {

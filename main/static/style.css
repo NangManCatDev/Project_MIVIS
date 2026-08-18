@@ -476,6 +476,25 @@ body[data-rw="l"] { --readw: min(1456px, 92vw); }
 .hl-trend-v { flex: 0 0 auto; font-size: 0.8rem; color: var(--tx2); }
 .hl-trend-empty { flex: 1 1 auto; margin: 0; font-size: 0.74rem; }
 
+/* 워치·폰 가져오기 리포트. 여기 색은 전부 상태를 **거드는** 역할이고, 상태 자체는
+   글자로 적혀 있다(팔레트 P-3 — 색만으로 뜻을 나르지 않는다). */
+.hl-prog { height: 4px; border-radius: 2px; background: var(--bg3); overflow: hidden;
+           margin: 0.5rem 0; }
+.hl-prog > i { display: block; height: 100%; width: 0; background: var(--acc);
+               transition: width 0.2s linear; }
+.hl-imp-sum { margin: 0.6rem 0 0.4rem; font-size: 0.82rem; color: var(--tx2); }
+.hl-imp-h { margin: 0.8rem 0 0.3rem; font-size: 0.78rem; color: var(--tx3); }
+.hl-imp-file { padding: 0.45rem 0.6rem; margin-bottom: 0.35rem; border-radius: 6px;
+               background: var(--bg2); border: 1px solid var(--bd); font-size: 0.78rem; }
+.hl-imp-meta { margin-top: 0.2rem; font-size: 0.72rem; color: var(--tx3);
+               word-break: break-all; }
+.hl-imp-map { display: flex; flex-wrap: wrap; gap: 0.25rem 0.7rem; margin-top: 0.3rem;
+              font-size: 0.73rem; color: var(--tx2); }
+.hl-imp-why { margin: 0.2rem 0 0.4rem; padding-left: 1.1rem; font-size: 0.75rem;
+              color: var(--tx3); }
+.hl-imp-eg { font-size: 0.71rem; color: var(--tx3); padding: 0.15rem 0; }
+.hl-imp-bad { color: var(--warn); font-size: 0.78rem; margin: 0.3rem 0; }
+
 /* 집중 모드는 대화 화면 전용이다 — 웹뷰·설정·터미널 탭에서 켜면 그 pane 이 창을
    통째로 덮는다(그리드가 1열로 접히므로). focus_mode.js 가 클래스를 안 붙이도록
    막지만, **누를 수 없는 버튼을 보여 주는 것도 고장으로 보인다.** 같이 숨긴다. */
