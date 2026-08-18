@@ -31,6 +31,9 @@ import json
 import logging
 import os
 import re
+import shutil
+import sqlite3
+import tempfile
 import threading
 import zipfile
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -91,6 +94,16 @@ FRAGMENT_COLS = ("sleep_id", "exercise_id", "parent_id", "stage")
 # 음식 사전이었다. 이름으로 판정했다가 멀쩡한 기록 14건을 통째로 버릴 뻔했다.
 # → 시각 칸이 아예 없으면 그건 로그가 아니다.
 
+# Health Connect 가 자기 살림에 쓰는 표. **실물 내보내기에서 직접 확인한 이름만** 적었다.
+# 이걸 안 걸러내면 매일 '못 알아본 것' 에 6~9줄이 뜨고, 사용자는 그 칸을 무시하게 된다 —
+# 정작 진짜 문제가 그 칸에 뜨는 날 못 알아본다. 그래서 조용히 세되 숨기지는 않는다.
+HC_INTERNAL = (
+    "application_info_table", "device_info_table", "preference_table",
+    "change_log_request_table", "change_logs_table", "activity_date_table",
+    "health_data_category_priority_table", "device_data_sources_table",
+    "device_data_provider_metadata_table", "android_metadata",
+)
+
 # 알아보되 담을 곳이 없는 것들. **일부러** 인식한다 — "못 담는다"와 "못 알아봤다"는 다른 말이고,
 # 둘 다 "0건"과 다른 말이다.
 UNSUPPORTED_SIGNS = {
@@ -104,38 +117,42 @@ UNSUPPORTED_SIGNS = {
 # 못 찾으면 그 사실이 리포트에 올라간다 — 빈칸으로 조용히 넘어가지 않는다.
 FIELD_CANDIDATES: Dict[str, Dict[str, List[str]]] = {
     "exercise": {
-        "start":  ["start_time", "create_time", "day_time", "start_date"],
+        "start":  ["start_time", "create_time", "day_time", "start_date", "time"],
         "end":    ["end_time", "finish_time"],
         "amount": ["duration", "exercise_duration", "elapsed_time", "active_time"],
-        "kcal":   ["calorie", "calories", "total_calorie"],
-        "title":  ["exercise_custom_type", "exercise_type", "workout_type", "name"],
+        "kcal":   ["calorie", "calories", "total_calorie", "energy"],
+        "title":  ["exercise_custom_type", "title", "exercise_type", "workout_type", "name"],
         "ext":    ["datauuid", "data_uuid", "uuid"],
-        "offset": ["time_offset", "start_time_offset", "timezone"],
+        "offset": ["time_offset", "start_time_offset", "start_zone_offset", "zone_offset",
+                   "timezone"],
     },
     "sleep": {
-        "start":  ["start_time", "bedtime", "create_time"],
+        "start":  ["start_time", "bedtime", "create_time", "time"],
         "end":    ["end_time", "wakeup_time"],
         "amount": ["sleep_duration", "duration", "total_sleep_time"],
-        "title":  ["name"],
+        "title":  ["title", "name"],
         "ext":    ["datauuid", "data_uuid", "uuid"],
-        "offset": ["time_offset", "start_time_offset", "timezone"],
+        "offset": ["time_offset", "start_time_offset", "start_zone_offset", "zone_offset",
+                   "timezone"],
     },
     "body": {
-        "start":  ["start_time", "create_time", "day_time", "measure_time"],
+        "start":  ["start_time", "create_time", "day_time", "measure_time", "time"],
         "amount": ["weight", "body_weight"],
         "unit":   ["unit", "weight_unit", "amount_unit"],
         "title":  ["comment", "name"],
         "ext":    ["datauuid", "data_uuid", "uuid"],
-        "offset": ["time_offset", "start_time_offset", "timezone"],
+        "offset": ["time_offset", "start_time_offset", "zone_offset", "start_zone_offset",
+                   "timezone"],
     },
     "meal": {
-        "start":  ["start_time", "create_time", "day_time"],
+        "start":  ["start_time", "create_time", "day_time", "time"],
         "amount": ["amount", "serving", "quantity"],
         "unit":   ["unit", "amount_unit", "serving_unit"],
-        "kcal":   ["calorie", "calories"],
-        "title":  ["name", "food_name", "title", "comment"],
+        "kcal":   ["calorie", "calories", "energy"],
+        "title":  ["meal_name", "name", "food_name", "title", "comment"],
         "ext":    ["datauuid", "data_uuid", "uuid"],
-        "offset": ["time_offset", "start_time_offset", "timezone"],
+        "offset": ["time_offset", "start_time_offset", "start_zone_offset", "zone_offset",
+                   "timezone"],
     },
     "water": {
         "start":  ["start_time", "create_time", "day_time"],
@@ -147,8 +164,11 @@ FIELD_CANDIDATES: Dict[str, Dict[str, List[str]]] = {
     },
 }
 # 이 필드가 없으면 그 파일은 통째로 mapping_failed 다.
-REQUIRED = {"exercise": ("start", "amount"), "sleep": ("start",), "body": ("start", "amount"),
-            "meal": ("start",), "water": ("start", "amount")}
+# 튜플 안의 튜플은 "이 중 아무거나". 운동 길이는 duration 컬럼이 없어도 시작·끝으로 낼 수
+# 있다 — Health Connect 가 정확히 그 모양이라, 이게 없으면 운동 표 전체가 반려된다.
+REQUIRED = {"exercise": ("start", ("amount", "end")), "sleep": ("start",),
+            "body": ("start", "amount"), "meal": ("start",),
+            "water": ("start", "amount")}
 
 # `detail` 에 담을 때 자리가 모자라면 뒤쪽부터 버린다.
 DETAIL_PRIORITY = ("src", "serving", "raw_duration_ms", "exercise_type", "distance", "body_fat",
@@ -232,13 +252,18 @@ def _fmt_int(n) -> str:
 class Entry(object):
     """읽을 수 있는 파일 하나. 실제 바이트는 `open()` 을 부를 때만 읽는다."""
 
-    __slots__ = ("name", "path", "size", "_opener")
+    __slots__ = ("name", "path", "size", "_opener", "tabular")
 
-    def __init__(self, name: str, path: str, size: int, opener: Callable[[], io.IOBase]):
-        self.name = name        # 표시용 상대 경로
+    def __init__(self, name: str, path: str, size: int, opener: Callable[[], io.IOBase],
+                 tabular: Optional[bool] = None):
+        self.name = name        # 표시용 상대 경로 (sqlite 는 표 이름)
         self.path = path        # 원본 위치 (리포트용)
         self.size = int(size or 0)
         self._opener = opener
+        # '표 형태 데이터인가'. CSV 파일과 sqlite 표는 코어 입장에서 같은 것이라,
+        # 확장자가 아니라 이 값으로 고른다.
+        self.tabular = (os.path.splitext(name)[1].lower() in CSV_EXT
+                        if tabular is None else bool(tabular))
 
     def open(self) -> io.IOBase:
         return self._opener()
@@ -341,11 +366,13 @@ def resolve_container(path: str, password: Optional[str] = None) -> Dict[str, An
     if ext == ".zip":
         return _open_zip(path, password)
     if ext in SQLITE_EXT:
-        # Health Connect 백업으로 보인다. 추측 스키마로 파서를 쓰지 않는다 —
-        # "알아봤지만 아직 못 읽는다" 가 정직한 답이다.
-        return {"ok": True, "container": Container(
-            "sqlite", path, [],
-            "Health Connect 백업(SQLite)으로 보입니다. 이 형식은 아직 읽지 않습니다.")}
+        # Health Connect 예약 내보내기. 스키마를 모르므로 표 이름과 컬럼을 관측해
+        # 코어에 그대로 넘긴다 — 종류 추론·매핑·중복 방지가 CSV 와 같은 길을 탄다.
+        ents, notes = sqlite_entries(path)
+        con = Container("sqlite", path, ents,
+                        "SQLite (%s개 표에 데이터)" % _fmt_int(len(ents)))
+        con.warnings.extend(notes)
+        return {"ok": True, "container": con}
     if ext in CSV_EXT:
         size = os.path.getsize(path)
         return {"ok": True, "container": Container(
@@ -438,8 +465,40 @@ def _open_zip(path: str, password: Optional[str]) -> Dict[str, Any]:
     entries = [Entry(_member_name(i), "%s!%s" % (os.path.basename(path), _member_name(i)),
                      i.file_size, lambda z=zf, n=i.filename: z.open(n))
                for i in infos]
-    return {"ok": True, "container": Container(
-        "zip", path, entries, "ZIP (%s개 파일)" % _fmt_int(len(entries)), closer=zf.close)}
+
+    # Health Connect 예약 내보내기는 zip 안에 sqlite 하나다. sqlite 는 임의 접근이
+    # 필요해서 압축 안에서 바로 못 읽는다 — 임시 폴더에 풀고 끝나면 지운다.
+    # **원본 zip 은 건드리지 않는다.** 쓰기는 임시 폴더와 state.db 뿐이다.
+    notes: List[str] = []
+    tmpdir = None
+    for i in infos:
+        nm = _member_name(i)
+        if os.path.splitext(nm)[1].lower() not in SQLITE_EXT:
+            continue
+        if tmpdir is None:
+            tmpdir = tempfile.mkdtemp(prefix="mivis_hc_")
+        dst = os.path.join(tmpdir, os.path.basename(nm))
+        try:
+            with zf.open(i.filename) as src, open(dst, "wb") as out:
+                shutil.copyfileobj(src, out, 1 << 20)
+        except Exception as e:
+            notes.append("%s 를 풀지 못했습니다: %s" % (nm, e))
+            continue
+        ents, ns = sqlite_entries(dst)
+        entries = [x for x in entries if x.name != nm] + ents
+        notes.extend(ns)
+
+    def _close(z=zf, d=tmpdir):
+        try:
+            z.close()
+        finally:
+            if d:
+                shutil.rmtree(d, ignore_errors=True)   # 임시 사본은 반드시 지운다
+
+    con = Container("zip", path, entries, "ZIP (%s개 항목)" % _fmt_int(len(entries)),
+                    closer=_close)
+    con.warnings.extend(notes)
+    return {"ok": True, "container": con}
 
 
 # ═══ 관측 — 파일마다 지문을 뜬다 ══════════════════════════════════════════════
@@ -622,6 +681,10 @@ def infer_kind(name: str, columns: List[str]) -> Dict[str, Any]:
                 .rsplit("!", 1)[-1].rsplit("/", 1)[-1])
     colset = set(columns or [])
 
+    if low_name in HC_INTERNAL:
+        return {"kind": None, "status": "internal", "label": "Health Connect 내부 표",
+                "why": "앱이 살림에 쓰는 표라 건강 기록이 아닙니다"}
+
     for sign, label in UNSUPPORTED_SIGNS.items():
         if sign in low_name:
             return {"kind": None, "status": "unsupported", "label": label,
@@ -702,7 +765,11 @@ def map_fields(kind: str, columns: List[str], raw_columns: List[str],
     used = set(picked.values())
     unused = [raw_columns[i] if i < len(raw_columns) else columns[i]
               for i in range(len(columns)) if i not in used]
-    need = [f for f in REQUIRED.get(kind, ()) if f not in picked]
+    need = []
+    for req in REQUIRED.get(kind, ()):
+        alts = req if isinstance(req, tuple) else (req,)
+        if not any(a in picked for a in alts):
+            need.append(" 또는 ".join(alts))
     return {"picked": picked, "shown": shown, "missing": missing,
             "unused": unused, "required_missing": need, "dup_columns": dup_names}
 
@@ -732,13 +799,18 @@ def parse_offset(v) -> Optional[datetime.timedelta]:
     n = _num(s)
     if n is None:
         return None
+    # 단위가 셋이다. 실물로 확인된 것만 적는다:
+    #   시간  — 삼성헬스 CSV 의 일부 판
+    #   초    — **Health Connect 내보내기의 start_zone_offset (실물 확인: 32400 = +09:00)**
+    #   밀리초 — 삼성헬스 CSV 의 정수 오프셋 (32400000)
+    # 유효 범위(±14시간)가 셋을 겹치지 않게 갈라 준다.
     try:
-        if abs(n) > 100000:                   # 밀리초로 본다
-            td = datetime.timedelta(milliseconds=n)
-        elif abs(n) <= 14:                    # 시간 단위
+        if abs(n) <= 14:                      # 시간
             td = datetime.timedelta(hours=n)
-        else:
-            return None
+        elif abs(n) <= 50400:                 # 초 (±14h = 50,400초)
+            td = datetime.timedelta(seconds=n)
+        else:                                 # 밀리초
+            td = datetime.timedelta(milliseconds=n)
     except (OverflowError, ValueError):
         return None                           # 1e30 같은 쓰레기 — 행 하나만 버린다
     # 지구상 시간대는 ±14시간을 넘지 않는다. 그 밖은 오프셋이 아니라 오염된 값이다.
@@ -994,13 +1066,14 @@ def build_plan(container: Container, emit: Optional[Callable] = None,
     plan: List[Dict[str, Any]] = []
     unsupported: List[Dict[str, Any]] = []
     lookups: List[Dict[str, Any]] = []
+    internals: List[str] = []
     unknown: List[Dict[str, Any]] = []
     ignored: Dict[str, int] = {}
     warnings: List[str] = []
 
-    csvs = [e for e in container.entries if e.ext in CSV_EXT]
+    csvs = [e for e in container.entries if e.tabular]
     for e in container.entries:
-        if e.ext not in CSV_EXT:
+        if not e.tabular:
             ignored[e.ext or "(확장자 없음)"] = ignored.get(e.ext or "(확장자 없음)", 0) + 1
 
     for i, e in enumerate(csvs):
@@ -1014,6 +1087,9 @@ def build_plan(container: Container, emit: Optional[Callable] = None,
             unknown.append({"file": e.name, "columns": [], "why": fp.error})
             continue
         guess = infer_kind(e.name, fp.columns)
+        if guess["status"] == "internal":
+            internals.append(e.name)
+            continue
         if guess["status"] == "lookup":
             lookups.append({"file": e.name, "label": guess["label"],
                             "why": guess["why"], "columns": fp.raw_columns[:24]})
@@ -1037,11 +1113,21 @@ def build_plan(container: Container, emit: Optional[Callable] = None,
                 "columns": fp.raw_columns, "sample": fp.sample,
                 "dup_columns": mp["dup_columns"],
                 "rows_estimate": _estimate_rows(e, fp)}
-        if "start" in mp["required_missing"] and "start" not in mp["picked"]:
-            # 시각 칸이 아예 없다 = 로그가 아니라 참고표(음식 사전 등)다.
-            # 이걸 '꼭 필요한 칸을 못 찾았습니다' 로 쓰면 우리 잘못처럼 보이는데 그건 거짓이다.
+        if "start" not in mp["picked"]:
+            # 여기서 둘을 **갈라야** 한다. 시각 칸이 하나도 없으면 그건 로그가 아니라
+            # 참고표(음식 사전 등)다 — 우리 잘못이 아니다. 그런데 시각처럼 생긴 칸이
+            # 있는데 우리가 그 이름을 모르는 것뿐이라면, '참고표' 라고 부르는 건 **거짓말**이다.
+            # 후자는 이름을 알려 줘야 다음 판에 후보 목록을 채울 수 있다.
+            timeish = [c for c in fp.raw_columns if any(
+                w in _suffix(c) for w in ("time", "date", "epoch", "millis", "시각", "일시"))]
+            if timeish:
+                item["status"] = "mapping_failed"
+                item["why"] = ("시각으로 쓸 칸을 못 찾았습니다. 시각처럼 보이는 칸은 있는데 "
+                               "아는 이름이 아닙니다: %s" % ", ".join(timeish[:6]))
+                plan.append(item)
+                continue
             lookups.append({"file": e.name, "label": "%s 참고표" % kind,
-                            "why": "시각 칸이 없어 기록이 아니라 참고표로 봤습니다",
+                            "why": "시각 칸이 하나도 없어 기록이 아니라 참고표로 봤습니다",
                             "columns": fp.raw_columns[:24]})
             continue
         if mp["required_missing"]:
@@ -1057,13 +1143,14 @@ def build_plan(container: Container, emit: Optional[Callable] = None,
         plan.append(item)
 
     warnings.extend(container.warnings)
-    if container.kind == "sqlite":
-        warnings.append(container.note)
     if not csvs and container.kind != "sqlite":
-        warnings.append("CSV 파일이 하나도 없습니다. 폴더를 잘못 고르셨을 수 있습니다.")
+        warnings.append("읽을 수 있는 표가 하나도 없습니다. 폴더를 잘못 고르셨을 수 있습니다.")
 
+    if internals:
+        warnings.append("Health Connect 내부 관리 표 %d개는 건너뛰었습니다(건강 기록이 "
+                        "아닙니다)." % len(internals))
     return {"plan": plan, "unsupported": unsupported, "lookups": lookups,
-            "unknown": unknown,
+            "unknown": unknown, "internals": internals,
             "ignored": ignored, "warnings": warnings,
             "container": {"kind": container.kind, "path": container.path,
                           "note": container.note, "files": len(container.entries)}}
@@ -1141,11 +1228,15 @@ def convert_file(entry: Entry, item: Dict[str, Any],
             amount, unote = _to_amount(kind, cell(r, "amount"), cell(r, "unit"))
         if unote and not unit_note:
             unit_note = unote
-        # 수면은 시작·끝이 있으면 그걸로 길이를 낸다 — duration 컬럼이 없는 export 가 있다.
-        if kind == "sleep" and amount is None:
+        # 시작·끝만 있고 길이 컬럼이 없는 export 가 있다(Health Connect 가 그렇다).
+        # 그때는 끝 시각으로 길이를 낸다. 수면은 시간, 운동은 분.
+        if amount is None and kind in ("sleep", "exercise"):
             end, _ = parse_time(cell(r, "end"), off)
             if end and end > when:
-                amount = round((end - when).total_seconds() / 3600.0, 2)
+                span = (end - when).total_seconds()
+                amount = round(span / 3600.0, 2) if kind == "sleep" else round(span / 60.0, 1)
+                if not unit_note:
+                    unit_note = "시작·끝으로 계산"
         if amount is not None:
             amounts.append(amount)          # 판정용 모집단 — 여기엔 이상치도 들어간다
 
@@ -1377,3 +1468,114 @@ class HealthImportJob(object):
         self.report = plan
         self.state = "cancelled" if self.cancel.is_set() else "done"
         self._emit({"phase": self.state, "report": plan})
+
+
+# ═══ SQLite 어댑터 — Health Connect 예약 내보내기 ═══════════════════════════
+#
+# **스키마를 모른다.** 구글은 이 내보내기 sqlite 의 표·컬럼을 공식 문서화한 적이 없다.
+# 그래서 CSV 때와 똑같이 간다 — 표 이름과 컬럼을 *관측*해서 리포트에 싣고, 종류 추론과
+# 컬럼 매핑은 이미 있는 코어(SIGNS / FIELD_CANDIDATES)가 그대로 처리한다.
+# 여기서 하는 일은 하나뿐이다: **표 하나를 CSV 한 장처럼 보이게 만드는 것.**
+#
+# 그래서 sleep_stage 조각 걸러내기, 담을 곳 없는 타입 보고, 단위 중앙값 검증, ext_id
+# 중복 방지가 전부 공짜로 따라온다. 코어에 sqlite 를 아는 코드가 한 줄도 없다.
+
+SQL_MAX_TABLES = 500            # 표가 이보다 많으면 우리가 아는 형식이 아니다
+SQL_PREVIEW_ROWS = 3
+
+
+def _blob_hex(v: bytes) -> str:
+    h = v.hex()
+    return h if len(h) <= 32 else (h[:32] + "…")
+
+
+class _TableStream(io.RawIOBase):
+    """sqlite 표 하나를 **CSV 바이트 스트림처럼** 읽게 해 주는 껍데기.
+
+    표를 통째로 메모리에 올리지 않는다 — 커서에서 필요한 만큼만 꺼내 인코딩한다.
+    이러면 `iter_rows` 가 파일과 표를 구분하지 않아도 된다.
+    """
+
+    def __init__(self, db_path: str, table: str):
+        super().__init__()
+        self._conn = sqlite3.connect("file:%s?mode=ro" % db_path.replace("\\", "/"), uri=True)
+        self._cur = self._conn.execute('SELECT * FROM "%s"' % table.replace('"', '""'))
+        cols = [d[0] for d in (self._cur.description or [])]
+        self._buf = self._encode([cols])
+        self._done = False
+
+    @staticmethod
+    def _encode(rows) -> bytes:
+        out = io.StringIO()
+        wr = csv.writer(out, lineterminator="\n")
+        for r in rows:
+            # BLOB 은 16진수로. uuid(16바이트)는 32자에 딱 맞아 **그대로 살아남는다** —
+            # 그게 중복 방지 재료가 되므로 잘리면 안 된다. 진짜로 잘렸을 때만 표시한다.
+            wr.writerow(["" if v is None else
+                         (_blob_hex(v) if isinstance(v, (bytes, bytearray)) else v)
+                         for v in r])
+        return out.getvalue().encode("utf-8")
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> int:
+        want = len(b)
+        while len(self._buf) < want and not self._done:
+            chunk = self._cur.fetchmany(256)
+            if not chunk:
+                self._done = True
+                break
+            self._buf += self._encode(chunk)
+        n = min(want, len(self._buf))
+        b[:n] = self._buf[:n]
+        self._buf = self._buf[n:]
+        return n
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+        super().close()
+
+
+def sqlite_entries(db_path: str) -> Tuple[List[Entry], List[str]]:
+    """sqlite 파일 하나 → 표마다 Entry. 두 번째 값은 사람에게 할 말이다.
+
+    **빈 표는 만들지 않는다.** HC 내보내기는 표가 70개쯤 되는데 대부분 비어 있어서,
+    다 만들면 리포트가 '못 알아본 것' 60줄로 뒤덮여 정작 볼 것을 못 본다.
+    다만 몇 개를 건너뛰었는지는 말한다 — 조용히 지우는 것과 다르다.
+    """
+    notes: List[str] = []
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db_path.replace("\\", "/"), uri=True)
+    except Exception as e:
+        return [], ["SQLite 파일을 열지 못했습니다: %s" % e]
+    try:
+        names = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+    except Exception as e:
+        conn.close()
+        return [], ["SQLite 파일이 손상된 것 같습니다: %s" % e]
+    if len(names) > SQL_MAX_TABLES:
+        conn.close()
+        return [], ["표가 %d개나 됩니다 — 우리가 아는 형식이 아닙니다." % len(names)]
+
+    entries, empty = [], 0
+    for t in sorted(names):
+        try:
+            n = conn.execute('SELECT COUNT(*) FROM "%s"' % t.replace('"', '""')).fetchone()[0]
+        except Exception:
+            n = 0
+        if not n:
+            empty += 1
+            continue
+        entries.append(Entry(t, "%s#%s" % (os.path.basename(db_path), t), int(n),
+                             lambda p=db_path, tb=t: _TableStream(p, tb), tabular=True))
+    conn.close()
+    if empty:
+        notes.append("빈 표 %d개는 건너뛰었습니다(내보내기에 항상 들어 있는 자리입니다)." % empty)
+    if not entries:
+        notes.append("표는 있는데 행이 하나도 없습니다 — 아직 동기화된 데이터가 없을 수 있습니다.")
+    return entries, notes
