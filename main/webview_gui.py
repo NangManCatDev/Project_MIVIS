@@ -349,6 +349,9 @@ class JsApi:
     def health_import_cancel(self, job_id: str = "") -> dict:
         return self._health_call("health_import_cancel", job_id)
 
+    def health_watch(self, fields: dict = None) -> dict:
+        return self._health_call("health_watch", fields)
+
     def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> dict:
         """BDI 탭에서 메모리(belief) 카드를 편집/추가/삭제한 결과를 저장(요청-응답).
         facts = [{text, category, source}] 전체 목록."""

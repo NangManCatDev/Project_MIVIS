@@ -530,6 +530,9 @@ class MivisApp:
             "health": {
                 # 음식 칼로리·영양소를 LLM 에게 추정시킬지. 끄면 사용자가 적은 값만 저장.
                 "nutrition_estimate": True,
+                # Health Connect 예약 내보내기 자동 가져오기. 폴더에 새 zip 이 생기면
+                # 임포터를 돌린다. **기본은 꺼짐** — 사용자가 폴더를 정해야 의미가 있다.
+                "auto_import": {"enabled": False, "folder": "", "interval_min": 30},
             },
             "agent_fs": {
                 # AI 가 읽도록 허용된 폴더 화이트리스트(절대경로 배열). 기본 작업폴더
@@ -678,6 +681,7 @@ class MivisApp:
             self.gui.register_callback("health_import_start", self._health_import_start)
             self.gui.register_callback("health_import_status", self._health_import_status)
             self.gui.register_callback("health_import_cancel", self._health_import_cancel)
+            self.gui.register_callback("health_watch", self._health_watch)
             return True
         except Exception as e:
             self.logger.error(f"GUI 초기화 실패: {e}")
@@ -4701,6 +4705,63 @@ class MivisApp:
             self.logger.warning("Health 저장소 초기화 실패(Health 탭만 비활성): %s", e,
                                 exc_info=True)
 
+    def _init_health_watch(self):
+        """폴더 감시기. **여기서 나는 예외도 앱을 세우지 못한다.**"""
+        self.health_watcher = None
+        try:
+            from .health_watch import HealthWatcher
+            cfg = (self.config.get("health", {}) or {}).get("auto_import", {}) or {}
+            w = HealthWatcher(os.path.dirname(self.state_db_path()),
+                              on_file=self._health_auto_import)
+            w.configure(enabled=cfg.get("enabled", False), folder=cfg.get("folder", ""),
+                        interval_min=cfg.get("interval_min", 30))
+            w.start()
+            self.health_watcher = w
+            if w.enabled and w.folder:
+                self.logger.info("Health 폴더 감시: %s (%d분마다)", w.folder, w.interval_min)
+        except Exception as e:
+            self.logger.warning("Health 폴더 감시 초기화 실패(수동 가져오기는 그대로): %s", e,
+                                exc_info=True)
+
+    def _health_auto_import(self, path: str) -> None:
+        """감시기가 새 파일을 찾았을 때. **여기서도 네 칸으로 말한다.**"""
+        bad = self._health_ready()
+        if bad:
+            raise RuntimeError(bad.get("reason", "저장소를 열지 못했습니다"))
+        from .health_import import HealthImportJob
+        job = HealthImportJob(path, {"dry_run": False}, store=self.health_store,
+                              emit=self._health_import_emit)
+        self._health_job = job
+        job.run()                       # 이미 감시 스레드 안이다 — 또 스레드를 만들지 않는다
+        rep = job.report or {}
+        res = rep.get("result") or {}
+        name = os.path.basename(path)
+        if job.state == "failed" or res.get("failed"):
+            msg = rep.get("reason") or "저장 중 오류가 나서 아무것도 저장되지 않았습니다."
+            self._health_notify("err", "가져오기 실패", "%s — %s" % (name, msg))
+        elif res.get("added"):
+            extra = ""
+            if rep.get("unsupported"):
+                extra = " · 담을 곳 없음 %d" % len(rep["unsupported"])
+            self._health_notify("ok", "건강 기록 가져옴",
+                                "%s — 새로 %d건, 이미 있던 것 %d건%s"
+                                % (name, res.get("added", 0), res.get("duplicated", 0), extra))
+        else:
+            # 새로 들어온 게 없다는 것도 사실이다. 다만 '실패' 처럼 보이지 않게 조용한 등급으로.
+            why = ("담을 수 있는 기록이 없습니다"
+                   if rep.get("unsupported") or rep.get("internals") else "새 기록이 없습니다")
+            self._health_notify("info", "건강 기록 확인", "%s — %s" % (name, why))
+        if self.health_watcher:
+            self.health_watcher.last_result = "%s: 새로 %d건" % (name, res.get("added", 0))
+
+    def _health_notify(self, level: str, title: str, body: str) -> None:
+        try:
+            fn = getattr(self.gui, "push_js", None)
+            if fn:
+                fn("mivisNotify", level, title, body)
+        except Exception:
+            pass
+
     # ── Health 브리지 ────────────────────────────────────────────────────────
     # ⚠ 새 반환-메서드는 **네 곳**에 함께 넣어야 한다 — 여기(+register_callback) ·
     #   webview_gui.JsApi · ws_gui._WS_RETURN · electron_poc/preload.js
@@ -4838,6 +4899,28 @@ class MivisApp:
                     "dry_run": bool((opts or {}).get("dry_run", True))}
         except Exception as e:
             self.logger.error("_health_import_start 오류: %s", e, exc_info=True)
+            return {"ok": False, "reason": str(e)}
+
+    def _health_watch(self, fields: dict = None) -> dict:
+        """감시 설정 읽기/쓰기. `fields` 가 없으면 읽기만 한다."""
+        w = getattr(self, "health_watcher", None)
+        if w is None:
+            self._init_health_watch()
+            w = getattr(self, "health_watcher", None)
+        if w is None:
+            return {"ok": False, "reason": "폴더 감시를 시작하지 못했습니다."}
+        try:
+            if isinstance(fields, dict) and fields:
+                st = w.configure(enabled=fields.get("enabled"), folder=fields.get("folder"),
+                                 interval_min=fields.get("interval_min"))
+                health = self.config.setdefault("health", {})
+                health["auto_import"] = {"enabled": st["enabled"], "folder": st["folder"],
+                                         "interval_min": st["interval_min"]}
+                self._write_config()
+                w.start()
+            return {"ok": True, "watch": w.status()}
+        except Exception as e:
+            self.logger.error("_health_watch 오류: %s", e, exc_info=True)
             return {"ok": False, "reason": str(e)}
 
     def _health_import_status(self, job_id: str = "") -> dict:
@@ -5236,6 +5319,7 @@ class MivisApp:
             # 사후 추출기는 store 가 없으면 예전처럼 tracker 가 KV 에 직접 쓴다.
             self._init_intention_store()
             self._init_health_store()
+            self._init_health_watch()   # 꺼져 있으면 스레드만 돌고 아무 일도 안 한다
 
             # 1b. 활성 대화(세션) 확정 — 가장 최근 활성 대화를 잇거나, 없으면 새로 만든다.
             convs = self.state_tracker.list_conversations(include_archived=False)

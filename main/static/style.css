@@ -3973,3 +3973,8 @@ body:not([data-live2d="on"]) .stbar { display: none; }
     transition: color .15s, border-color .15s;
 }
 .tk-donetoggle:hover { color: var(--tx2); border-color: var(--tx3); }
+
+/* 폴더 감시 — 가져오기 섹션 안. 켜져 있는지가 한눈에 보여야 한다. */
+.hl-watch { margin-top: 0.7rem; padding-top: 0.6rem; border-top: 1px solid var(--bd); }
+.hl-watch .tts-row { align-items: center; }
+#hl-watch-folder { word-break: break-all; }

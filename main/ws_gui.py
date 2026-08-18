@@ -73,6 +73,7 @@ _WS_RETURN = {
     "health_day", "health_add", "health_update", "health_delete",
     "health_range", "health_estimate", "health_set_goals",
     "health_import_start", "health_import_status", "health_import_cancel",
+    "health_watch",
     "bdi_cancel_run",        # 진행 중 백그라운드 작업 중단 (§13.2)
     "create_conversation", "list_conversations",
     "reopen_conversation", "delete_conversation", "rename_conversation",

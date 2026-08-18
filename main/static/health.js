@@ -851,6 +851,50 @@
     var FIELD_TEXT = { start: '시각', end: '끝 시각', amount: '수량', kcal: '칼로리',
                        title: '이름', ext: '중복방지 id', offset: '시간대' };
 
+    // ── 폴더 감시 ───────────────────────────────────────────────────────────
+    // Health Connect 예약 내보내기가 매일 떨어지는 폴더를 지켜본다.
+    // **파일 이름으로 찾지 않는다** — 기본 이름이 지역화되고("헬스 커넥트.zip"),
+    // 저장 위치를 다시 고르면 "Health Connect (1).zip" 처럼 번호가 붙는다.
+    function renderWatch(st) {
+        if (!st) return;
+        var on = $('hl-watch-on'), f = $('hl-watch-folder'), s = $('hl-watch-state');
+        if (on) on.checked = !!st.enabled;
+        if (f) f.textContent = st.folder || '지정 안 됨';
+        if (!s) return;
+        if (!st.folder) {
+            s.textContent = '폴더를 먼저 고르세요.';
+        } else if (st.last_error) {
+            s.textContent = '문제: ' + st.last_error;
+            s.className = 'settings-hint hl-imp-bad';
+            return;
+        } else if (!st.enabled) {
+            s.textContent = '꺼져 있습니다. ' + st.interval_min + '분마다 보게 하려면 켜세요.';
+        } else {
+            s.textContent = st.interval_min + '분마다 봅니다'
+                + (st.last_check ? ' · 마지막 확인 ' + new Date(st.last_check * 1000)
+                    .toLocaleString('ko-KR') : ' · 아직 확인 전')
+                + (st.last_result ? ' · ' + st.last_result : '');
+        }
+        s.className = 'settings-hint';
+    }
+
+    function loadWatch(fields) {
+        whenApiMethodReady('health_watch', function (a) {
+            Promise.resolve(a.health_watch(fields || null))
+                .then(function (r) {
+                    if (r && r.ok) renderWatch(r.watch);
+                    else if (r) { var s = $('hl-watch-state');
+                                  if (s) s.textContent = r.reason || '설정을 읽지 못했습니다'; }
+                })
+                .catch(function (e) {
+                    var s = $('hl-watch-state'); if (s) s.textContent = '오류: ' + e;
+                });
+        });
+    }
+
+    // --shot 검증이 화면을 다시 그리게 하는 훅.
+    window.MivisHealthWatchRefresh = function () { loadWatch(null); };
+
     // 스크립트 로드 시점에 무조건 정의한다. Health 탭은 지연 생성이라 pane 이 없을 때도
     // 푸시가 올 수 있는데, 그때 삼켜 버리면 진행이 통째로 사라진다.
     window.healthImport = function (ev) {
@@ -872,6 +916,17 @@
         if (save_) save_.addEventListener('click', save);
         var gs = $('hl-goals-save');
         if (gs) gs.addEventListener('click', saveGoals);
+        var wOn = $('hl-watch-on'), wPick = $('hl-watch-pick');
+        if (wOn) wOn.addEventListener('change', function () {
+            loadWatch({ enabled: wOn.checked });
+        });
+        if (wPick) wPick.addEventListener('click', function () {
+            var a = api();
+            if (!a || typeof a.pick_path !== 'function') return;
+            Promise.resolve(a.pick_path({ mode: 'dir', title: '감시할 폴더 선택' }))
+                .then(function (r) { if (r && r.ok && r.path) loadWatch({ folder: r.path }); });
+        });
+        loadWatch(null);
         var pd = $('hl-imp-dir'), pf = $('hl-imp-file'), pc = $('hl-imp-cancel');
         if (pd) pd.addEventListener('click', function () { pickPath('dir'); });
         if (pf) pf.addEventListener('click', function () { pickPath('file'); });
