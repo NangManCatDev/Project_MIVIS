@@ -50,6 +50,9 @@
         chip:    '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
         alert:   '<path d="M12 3 2 20h20L12 3Z"/><path d="M12 10v4M12 17h.01"/>',
         inbox:   '<path d="M3 12h5l2 3h4l2-3h5"/><path d="M5 5h14l2 7v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5Z"/>',
+        // 수화기 + 음파. 통화 탭 전용 — 제목에 이모지를 넣지 않고 여기서 뜻을 나른다.
+        phone:   '<path d="M6.6 3.5 9 3l2 4.4-1.9 1.5a12 12 0 0 0 5 5L15.6 12l4.4 2-.5 2.4a2 2 0 0 1-2.2 1.6'
+               + 'A14.5 14.5 0 0 1 4.4 5.7a2 2 0 0 1 2.2-2.2Z"/>',
         // 하트 + 맥박선. apps.js 의 빠른 도구 타일과 같은 도형이라 탭과 타일이 같아 보인다.
         heart:   '<path d="M12 20.3S4.3 15.5 4.3 10.4A4.1 4.1 0 0 1 12 8.2a4.1 4.1 0 0 1 7.7 2.2c0 5.1-7.7 9.9-7.7 9.9Z"/>'
                + '<path d="M5.2 12.6h2.9l1.4-2.5 2.1 4.4 1.5-2.8 1 .9h4.7"/>'
@@ -134,7 +137,9 @@
         if (!tab.querySelector('.tab-type')) {
             var ty = el('span', 'tab-type');
             ty.setAttribute('aria-hidden', 'true');
-            ty.innerHTML = svg(iconForPane(pid));
+            // 통화 탭은 pid 만으로 구분되지 않는다(둘 다 pane-chat-*) — 클래스를 본다.
+            ty.innerHTML = svg(tab.classList.contains('shell-tab-call')
+                ? ICON.phone : iconForPane(pid));
             tab.insertBefore(ty, tab.firstChild);
         }
         if (!tab.querySelector('.tab-dot')) {

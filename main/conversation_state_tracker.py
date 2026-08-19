@@ -27,6 +27,10 @@ class ConversationStateTracker:
         # 붙어 있으면 그쪽으로 위임하고, 없으면(초기화 실패·단독 테스트) 예전처럼
         # 여기서 직접 쓴다 — 저장소가 없다고 BDI 가 통째로 멈추면 안 된다.
         self._intention_store = None
+        # 기억을 남의 세션에서 빌려 오는 대화(전화 등). cid → 본체 cid.
+        # 이력은 자기 cid 로 쌓고 belief/desire/intention 만 본체를 본다(alias_memory 참조).
+        # 프로세스 수명 동안만 유지 — 통화 대화는 앱을 다시 켜면 그냥 지난 대화가 된다.
+        self._memory_alias: Dict[str, str] = {}
         self._initialize_database()
 
     def attach_intention_store(self, store) -> None:
@@ -481,6 +485,25 @@ class ConversationStateTracker:
         except Exception as e:
             logger.error(f"세션 시작 시간 설정 실패: {e}")
 
+    # ─── 기억을 공유하는 세션 (전화 등) ───────────────────────────────────────
+    # 통화는 대화 **이력**은 따로 가져야 하고(맥락 오염 방지) **기억**은 같이 써야 한다
+    # — 폰으로 건 MIVIS 가 나를 모르면 비서가 아니라 낯선 사람이다.
+    #
+    # 그래서 갈라지는 지점을 여기 한 곳으로 모은다: conversation_events(이력)는 진짜 cid 로
+    # 남고, belief/desire/intention 키만 별칭을 통해 본체 세션을 가리킨다. 이걸 app 쪽
+    # 호출부 15곳에 흩뿌리면 한 곳만 빠뜨려도 기억이 조용히 갈라진다.
+    def alias_memory(self, conversation_id: str, base_conversation_id: str):
+        """conversation_id 의 belief/desire/intention 을 base 세션 것으로 잇는다."""
+        if conversation_id and base_conversation_id and conversation_id != base_conversation_id:
+            self._memory_alias[conversation_id] = base_conversation_id
+
+    def unalias_memory(self, conversation_id: str):
+        self._memory_alias.pop(conversation_id, None)
+
+    def _mem_cid(self, conversation_id: str) -> str:
+        """belief/desire/intention 키에 쓸 세션 id — 별칭이 있으면 본체를 돌려준다."""
+        return self._memory_alias.get(conversation_id, conversation_id)
+
     # ─── Belief 영속 (BDI Belief 층, 세션별) ──────────────────────────────────
     # 'beliefs:<cid>' 네임스페이스 키로 세션별 저장 → A 세션 belief 가 B 로 새지 않음(격리).
     # 매 턴 system_suffix 로 다음 턴 프롬프트에 되먹임(app._format_belief_block).
@@ -489,7 +512,7 @@ class ConversationStateTracker:
         try:
             cursor = self.conn.cursor()
             cursor.execute("SELECT value FROM session_state WHERE key = ?",
-                           (f"beliefs:{conversation_id}",))
+                           (f"beliefs:{self._mem_cid(conversation_id)}",))
             row = cursor.fetchone()
             if row and row["value"]:
                 return json.loads(row["value"]) or {}
@@ -506,7 +529,7 @@ class ConversationStateTracker:
                 INSERT OR REPLACE INTO session_state (key, value, updated_at)
                 VALUES (?, ?, ?)
             """, (
-                f"beliefs:{conversation_id}",
+                f"beliefs:{self._mem_cid(conversation_id)}",
                 json.dumps(beliefs, ensure_ascii=False),
                 datetime.now().isoformat(),
             ))
@@ -541,14 +564,14 @@ class ConversationStateTracker:
 
     def get_desires(self, conversation_id: str) -> Dict[str, Any]:
         """해당 세션의 Desire(사용자가 이루려는 것) 반환. 없으면 {}."""
-        return self._get_json_state(f"desires:{conversation_id}")
+        return self._get_json_state(f"desires:{self._mem_cid(conversation_id)}")
 
     def set_desires(self, conversation_id: str, desires: Dict[str, Any]):
-        self._set_json_state(f"desires:{conversation_id}", desires)
+        self._set_json_state(f"desires:{self._mem_cid(conversation_id)}", desires)
 
     def get_intention(self, conversation_id: str) -> Dict[str, Any]:
         """해당 세션의 Intention(AI 가 다음에 할 행동) 반환. 없으면 {}."""
-        return self._get_json_state(f"intention:{conversation_id}")
+        return self._get_json_state(f"intention:{self._mem_cid(conversation_id)}")
 
     def set_intention(self, conversation_id: str, intention: Dict[str, Any]):
         """ORC-903 — Store 가 붙어 있으면 그쪽 연결·트랜잭션으로 쓴다.
@@ -557,9 +580,9 @@ class ConversationStateTracker:
         실패하는 일이 생긴다. 그러면 신 UI 와 구 UI 가 다른 말을 한다(ORC-902 플래핑).
         """
         if self._intention_store is not None:
-            self._intention_store.mirror_write(conversation_id, intention)
+            self._intention_store.mirror_write(self._mem_cid(conversation_id), intention)
             return
-        self._set_json_state(f"intention:{conversation_id}", intention)
+        self._set_json_state(f"intention:{self._mem_cid(conversation_id)}", intention)
 
     def summarize_conversation(self, conversation_id: str,
                                max_facts: int = 3, preview_len: int = 60) -> Dict[str, Any]:

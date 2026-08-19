@@ -10,6 +10,7 @@ import hashlib
 import math
 import time
 from typing import Optional, Dict, Any, Callable
+from collections import defaultdict
 from pathlib import Path
 import json
 from datetime import datetime, timedelta
@@ -366,8 +367,25 @@ class MivisApp:
         self.transport_service: Optional[Any] = None
         
         # TTS 세대(generation) — 새 메시지가 오면 +1 해서 이전 응답의 발화를 무효화(barge-in).
-        self._tts_gen = 0
+        #
+        # **세션(cid)별**이다. 예전엔 정수 하나라 어느 탭에서 보내든 전역으로 올랐고,
+        # 탭 A 가 말하는 중에 탭 B 로 메시지를 보내면 A 의 발화가 문장 중간에 끊겼다.
+        # 전화 채널이 붙으면 폰이 PC 스피커를 끊는 형태로 같은 버그가 드러난다.
+        # barge-in 은 "같은 대화에서 새 말이 들어왔다" 는 뜻이므로 대화 단위가 맞다.
+        self._tts_gen: Dict[str, int] = defaultdict(int)
         self._tts_gen_lock = threading.Lock()
+
+        # 통화 세션 출구 — cid → CallSink. 통화 중인 대화는 소리가 폰으로 나간다.
+        # 비어 있으면 모든 발화가 예전처럼 이 PC 스피커로 간다.
+        self._call_sinks: Dict[str, Any] = {}
+        # 대화 관찰자 — cid → callable(kind, data). 화면 밖에서도 응답을 받아 가야 하는
+        # 쪽(전화 게이트웨이)이 붙는다. 렌더러로 나가는 것과 **같은 지점**에서 뽑으므로
+        # 화면과 폰이 다른 말을 하지 않는다. 등록이 없으면 비용 0.
+        self._chat_taps: Dict[str, Callable] = {}
+        # 전화 채널. 설정(mobile.enabled + token)이 갖춰졌을 때만 실제로 뜬다 —
+        # 없으면 둘 다 None 이고 앱은 예전과 완전히 동일하게 돈다.
+        self.calls = None
+        self.mobile_gateway = None
 
         # 능동적 대화 컴포넌트
         self.state_tracker: Optional[ConversationStateTracker] = None
@@ -630,6 +648,9 @@ class MivisApp:
             self.gui.register_callback("peek_conversation", self._peek_conversation)
             self.gui.register_callback("delete_conversation", self._delete_conversation)
             self.gui.register_callback("rename_conversation", self._rename_conversation)
+            # 통화 탭 — 원본 음성 되짚기 / PC 에서 끊기
+            self.gui.register_callback("call_audio", self._call_audio)
+            self.gui.register_callback("call_hangup", self._call_hangup)
             self.gui.register_callback("request_exit", self._request_exit)
             # 로딩 화면 '다시 시도' — 해당 단계만 재실행 (설계서 §6.2)
             self.gui.register_callback("boot_retry", self._boot_retry)
@@ -929,6 +950,9 @@ class MivisApp:
             # 화면 캐릭터 프리셋 전달(준비 전이면 GUI 큐에 쌓였다 플러시됨)
             self._push_character_to_gui()
             self._push_user_to_gui()
+
+            # 전화 채널 — 맨 마지막. 여기서 무슨 일이 나도 앱은 이미 다 서 있다.
+            self._init_mobile_gateway()
 
             self.logger.info("서비스 초기화 완료")
         except Exception as e:
@@ -1986,11 +2010,13 @@ class MivisApp:
             self._trace(cid, "receive", "사용자 메시지 수신")
 
         with self._tts_gen_lock:
-            self._tts_gen += 1
-            my_gen = self._tts_gen
+            self._tts_gen[cid] += 1
+            my_gen = self._tts_gen[cid]
         if self.voice_synthesis:
             try:
-                self.voice_synthesis.interrupt()   # 진행 중 합성/재생 즉시 중단
+                # **이 대화의 출구만** 끊는다. 예전엔 인자 없는 전역 중단이라, 세대를
+                # 세션별로 나눠도 이 한 줄이 남아 다른 탭·통화의 발화를 함께 죽였다.
+                self.voice_synthesis.interrupt(self._sink_for(cid))
             except Exception:
                 pass
 
@@ -2041,6 +2067,12 @@ class MivisApp:
                     if cid and _llm_t0[0]:
                         self._trace(cid, "first_token", "첫 토큰까지 %dms"
                                     % int((time.monotonic() - _llm_t0[0]) * 1000))
+                if len(full_response[0]) == len(chunk):   # 첫 청크
+                    self._tap(cid, "answer_start")
+                # 감정 태그는 화면에 보일 것이 아니다. 데스크톱은 **렌더러**(chat.js)가
+                # 지우는데, 통화 스트림은 렌더러를 안 거치므로 여기서 지워야 한다 —
+                # 안 그러면 폰 말풍선에 [emotion:talk] 이 그대로 뜬다(실측).
+                self._tap(cid, "answer_delta", text=self._strip_emotion(chunk))
                 if self.gui:
                     if len(full_response[0]) == len(chunk):   # 첫 청크
                         self.gui.start_mivis_message_streaming(cid)
@@ -2165,6 +2197,10 @@ class MivisApp:
             #  _push_route_map 으로 렌더러에 직접 보낸다. 답변 텍스트와 무관하다.)
 
             # 스트리밍 완료 후 처리
+            # 전문으로 한 번 더 바로잡는다 — 태그가 청크 경계에 걸려 조각으로 흘렀어도
+            # 여기서 깨끗한 최종본이 화면을 덮는다.
+            self._tap(cid, "answer_end",
+                      text=self._strip_emotion(display_text or response or ""))
             if response and self.gui:
                 if streaming_started[0]:
                     self.gui.finish_last_message(cid)
@@ -2225,14 +2261,14 @@ class MivisApp:
                     # 음성 에이전트가 한국어 답변을 바탕으로 캐릭터 일본어 대사를 생성·발화
                     threading.Thread(
                         target=self._voice_agent_and_speak,
-                        args=(message, display_text, my_gen),
+                        args=(message, display_text, my_gen, cid),
                         daemon=True,
                     ).start()
                 elif self.voice_synthesis and self.tts_enabled:
                     # 레거시: 답변 텍스트를 그대로 낭독
                     threading.Thread(
                         target=self._speak_with_lipsync,
-                        args=(response, my_gen),
+                        args=(response, my_gen, cid),
                         daemon=True,
                     ).start()
             elif not response:
@@ -2241,17 +2277,25 @@ class MivisApp:
                     # 429(TPM 초과)를 '실패' 로 뭉뚱그리면 사용자는 앱이 고장난 줄 안다.
                     # 실측: 50초를 기다린 끝에 나온 게 "응답 생성에 실패했습니다" 한 줄이었고,
                     # 원인은 gpt-4o TPM 30,000 한도였다. 원인과 대처를 말해 준다.
+                    # cid 를 실어야 그 메시지가 속한 탭에 뜬다. 예전엔 생략돼 있어서
+                    # **활성 탭**에 붙었다 — 통화처럼 포그라운드가 아닌 대화의 오류가
+                    # 엉뚱한 탭에 나타난다.
                     if getattr(self.llm_client, "last_error", None) == "rate_limit":
-                        self.gui.add_mivis_message(
-                            "OpenAI 사용량 한도(분당 토큰)에 걸려 이번 답을 만들지 못했습니다. "
-                            "잠시 뒤 다시 물어봐 주세요.")
+                        _msg = ("OpenAI 사용량 한도(분당 토큰)에 걸려 이번 답을 만들지 못했습니다. "
+                                "잠시 뒤 다시 물어봐 주세요.")
                     else:
-                        self.gui.add_mivis_message("응답 생성에 실패했습니다.")
+                        _msg = "응답 생성에 실패했습니다."
+                    self.gui.add_mivis_message(_msg, conversation_id=cid)
+                    # 관찰자에게도 알린다 — 화면에는 오류가 떴는데 전화는 조용하면
+                    # 사용자는 통화가 끊긴 줄 안다(폰은 화면을 안 보고 있다).
+                    self._tap(cid, "error", text=_msg)
         except Exception as e:
             self.logger.error(f"LLM 통신 오류: {e}")
+            _msg = "응답 생성 중 오류가 발생했습니다."
+            self._tap(cid, "error", text=_msg)
             if self.gui:
                 self.gui.set_thinking(False)
-                self.gui.add_mivis_message("응답 생성 중 오류가 발생했습니다.")
+                self.gui.add_mivis_message(_msg, conversation_id=cid)
         finally:
             # start 를 발행했으면 반드시 end 를 균형있게 발행 (예외/실패 경로 포함).
             if streaming_started[0]:
@@ -4239,22 +4283,136 @@ class MivisApp:
             return sp.strip()
         return DEFAULT_TTS_SYSTEM_PROMPT
 
-    def _voice_agent_and_speak(self, user_message: str, answer: str, gen=None):
-        """음성 에이전트(스트리밍)와 GPT-SoVITS 를 파이프라인으로 돌린다(별도 스레드).
+    def _sink_for(self, conversation_id: str = None):
+        """이 대화의 소리가 나갈 출구.
+
+        통화 중인 대화면 그 통화의 CallSink(→ 폰), 아니면 이 PC 스피커.
+        None 을 돌려주지 않는다 — 호출자가 매번 분기하지 않게 기본 출구로 떨어진다.
+        """
+        vs = self.voice_synthesis
+        if vs is None:
+            return None
+        sink = self._call_sinks.get(conversation_id) if conversation_id else None
+        return sink or vs.local_sink
+
+    def _init_mobile_gateway(self):
+        """전화 채널을 세운다.
+
+        **여기서 나는 어떤 예외도 앱을 세우지 못한다** — 게이트웨이가 못 뜨면 폰으로
+        못 걸 뿐이고, 그것 때문에 데스크톱 MIVIS 가 죽으면 그게 더 큰 고장이다.
+        (health_store 와 같은 규칙.)
+        """
+        try:
+            from .call_session import CallSessionManager
+            from .mobile_gateway import MobileGateway
+            self.calls = CallSessionManager(self)
+            gw = MobileGateway(self, self.calls)
+            self.mobile_gateway = gw if gw.start() else None
+        except Exception as e:
+            self.logger.error("전화 채널 초기화 실패(무시하고 계속): %s", e, exc_info=True)
+            self.mobile_gateway = None
+
+    # ─── 통화 브리지 (화면 → Py) ─────────────────────────────────────────────
+    def _call_audio(self, conversation_id: str = "", turn_id: str = "") -> Dict[str, Any]:
+        """그 turn 에서 폰이 올려 보낸 **원본 음성**을 화면으로 돌려준다.
+
+        통화 말풍선의 글자는 내가 친 게 아니라 STT 가 받아적은 것이라 틀릴 수 있다.
+        "커피 사와"가 "코피 사와"로 적혔을 때 귀로 확인할 방법이 있어야 한다 —
+        그게 WAV 를 올려 보관하는 진짜 이유고, 이 메서드가 그 값을 치른다.
+
+        WAV 는 게이트웨이(다른 포트·다른 토큰) 뒤에 있어 렌더러가 직접 못 받는다.
+        그래서 여기서 읽어 data URL 로 넘긴다. 한 turn 은 PTT 한 번이라 작다.
+        """
+        if not self.calls:
+            return {"ok": False, "error": "통화 기능이 꺼져 있습니다"}
+        try:
+            path = self.calls.user_audio_path(conversation_id, turn_id)
+            if not path.exists():
+                return {"ok": False, "error": "원본 음성이 없습니다"}
+            import base64
+            return {"ok": True, "mime": "audio/wav",
+                    "b64": base64.b64encode(path.read_bytes()).decode("ascii")}
+        except Exception as e:
+            self.logger.error("통화 원본 음성 읽기 실패: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def _call_hangup(self, conversation_id: str = "") -> Dict[str, Any]:
+        """PC 화면에서 통화를 끊는다. 폰이 사라졌을 때(배터리·지하철) 정리하는 손잡이."""
+        if not self.calls:
+            return {"ok": False, "error": "통화 기능이 꺼져 있습니다"}
+        session = self.calls.get_by_cid(conversation_id)
+        if session is None:
+            return {"ok": False, "error": "진행 중인 통화가 아닙니다"}
+        return self.calls.end(session.call_id)
+
+    def _tap(self, conversation_id: str, kind: str, **data) -> None:
+        """이 대화를 지켜보는 관찰자에게 이벤트를 흘린다(등록돼 있을 때만).
+
+        **여기서 어떤 예외도 대화를 세우지 못한다** — 관찰자는 부가 기능이고,
+        관찰자가 죽었다고 사용자의 답변이 끊기면 그게 더 큰 고장이다.
+        """
+        if not conversation_id or not self._chat_taps:
+            return
+        cb = self._chat_taps.get(conversation_id)
+        if cb is None:
+            return
+        try:
+            cb(kind, data)
+        except Exception as e:
+            self.logger.debug("대화 관찰자 오류(무시, cid=%s, kind=%s): %s", conversation_id, kind, e)
+
+    def _forget_tts_session(self, conversation_id: str = None) -> None:
+        """대화가 사라질 때 그 대화의 TTS 흔적을 지운다.
+
+        세대 딕셔너리는 cid 마다 항목이 생기므로 치우지 않으면 대화를 열고 닫을수록 샌다.
+        통화 출구도 함께 뗀다(통화 대화를 그대로 삭제하는 경로가 있다).
+        """
+        if not conversation_id:
+            return
+        with self._tts_gen_lock:
+            self._tts_gen.pop(conversation_id, None)
+        self._chat_taps.pop(conversation_id, None)
+        sink = self._call_sinks.pop(conversation_id, None)
+        if sink is not None and self.voice_synthesis:
+            try:
+                sink.interrupt()
+                self.voice_synthesis.unregister_sink(sink.name)
+            except Exception:
+                pass
+
+    def _gen_alive(self, gen, conversation_id: str = None) -> bool:
+        """이 발화가 아직 유효한가 — 같은 대화에서 더 새로운 메시지가 오지 않았는가.
+
+        gen 이 None 이면(능동발화 등 세대를 만들지 않은 경로) 항상 유효로 본다.
+        """
+        if gen is None:
+            return True
+        return self._tts_gen.get(conversation_id, 0) == gen
+
+    def _voice_agent_and_speak(self, user_message: str, answer: str, gen=None,
+                               conversation_id: str = None):
+        """음성 에이전트(스트리밍)와 TTS 엔진을 파이프라인으로 돌린다(별도 스레드).
 
         생산자(이 스레드): 음성 에이전트를 스트리밍으로 돌려 일본어 '문장'이 완성될 때마다 큐에 넣는다.
         소비자(하위 스레드): 큐에서 문장을 꺼내(쌓인 건 배치로 묶어 문장 사이 공백 제거) 동기 발화한다.
         → LLM 이 뒷문장을 생성하는 동안 앞문장이 합성·재생되어 첫 발화까지 지연이 준다.
-        gen 세대가 바뀌면(새 메시지) 생산·소비 모두 즉시 멈춘다(barge-in)."""
-        if gen is not None and self._tts_gen != gen:
-            self.logger.info("음성 에이전트 진입 후 세대 무효(gen=%s, cur=%s) → 중단", gen, self._tts_gen)
+        gen 세대가 바뀌면(**같은 대화에** 새 메시지가 오면) 생산·소비 모두 즉시 멈춘다(barge-in).
+
+        conversation_id: 세대 비교의 기준이자 소리가 나갈 출구의 기준. 통화 대화면 폰으로 나간다.
+        """
+        cid = conversation_id
+        if not self._gen_alive(gen, cid):
+            self.logger.info("음성 에이전트 진입 후 세대 무효(gen=%s, cur=%s, cid=%s) → 중단",
+                             gen, self._tts_gen.get(cid), cid)
             return
         if not self.tts_enabled or not self.voice_synthesis or self.voice_agent is None:
             self.logger.warning(
                 "음성 에이전트 가드 탈출: tts_enabled=%s voice_synthesis=%s voice_agent=%s",
                 self.tts_enabled, self.voice_synthesis is not None, self.voice_agent is not None)
             return
-        self.logger.info("음성 에이전트 발화 시작 (gen=%s, answer_len=%d)", gen, len(answer or ""))
+        sink = self._sink_for(cid)
+        self.logger.info("음성 에이전트 발화 시작 (gen=%s, cid=%s, sink=%s, answer_len=%d)",
+                         gen, cid, getattr(sink, "name", "?"), len(answer or ""))
         # 감정은 한국어 'answer'의 [emotion:xxx] 에서 뽑는다(합성 text 는 태그 없는 일본어라 여기서 추출).
         emotion = self._extract_emotion(answer)
 
@@ -4267,7 +4425,7 @@ class MivisApp:
             stop = False
             try:
                 while not stop:
-                    if gen is not None and self._tts_gen != gen:   # 새 메시지 → 옛 응답 발화 중단
+                    if not self._gen_alive(gen, cid):   # 같은 대화에 새 메시지 → 옛 응답 발화 중단
                         break
                     first = jp_queue.get()             # 첫 문장 대기(블로킹)
                     if first is None:
@@ -4284,7 +4442,7 @@ class MivisApp:
                             stop = True
                             break
                         batch.append(nxt)
-                    if gen is not None and self._tts_gen != gen:
+                    if not self._gen_alive(gen, cid):
                         break
                     if not self.tts_enabled or not self.voice_synthesis:
                         continue
@@ -4293,7 +4451,8 @@ class MivisApp:
                         self._push_visualize("tts_playback", {"phase": "start", "text": text})
                         started = True
                     try:
-                        self.voice_synthesis.speak(text, async_mode=False, emotion=emotion)
+                        self.voice_synthesis.speak(text, async_mode=False, emotion=emotion,
+                                                   sink=sink)
                     except Exception as e:
                         self.logger.error(f"음성 에이전트 TTS 재생 오류: {e}")
             finally:
@@ -4304,7 +4463,7 @@ class MivisApp:
         t.start()
 
         def on_sentence(sentence: str):
-            if gen is not None and self._tts_gen != gen:   # 생성 도중 새 메시지면 버림
+            if not self._gen_alive(gen, cid):   # 생성 도중 같은 대화에 새 메시지면 버림
                 return
             _sentence_count[0] += 1
             jp_queue.put(sentence)
@@ -4317,14 +4476,17 @@ class MivisApp:
             self.logger.info("음성 에이전트 일본어 문장 생성 수=%d", _sentence_count[0])
             jp_queue.put(None)   # 소비자 종료 신호(정상/예외 모두) — 미전송 시 영구 대기
 
-    def _speak_with_lipsync(self, text: str, gen=None):
+    def _speak_with_lipsync(self, text: str, gen=None, conversation_id: str = None):
         """TTS 및 립싱크 처리 (별도 스레드에서 실행).
-        gen: TTS 세대. self._tts_gen 이 바뀌었으면(새 메시지) 발화하지 않는다(barge-in)."""
+
+        gen: TTS 세대. **그 대화의** 세대가 바뀌었으면(새 메시지) 발화하지 않는다(barge-in).
+        conversation_id: 세대 비교 기준 + 소리가 나갈 출구(통화면 폰).
+        """
         if not self.tts_enabled:
             return
         if not self.voice_synthesis:
             return
-        if gen is not None and self._tts_gen != gen:   # 이미 새 메시지로 대체됨 → 발화 스킵
+        if not self._gen_alive(gen, conversation_id):   # 이미 새 메시지로 대체됨 → 발화 스킵
             return
         # 감정 추출 후 태그는 제거해 낭독(태그를 소리내지 않게). emotion 으로 참조오디오 선택.
         emotion = self._extract_emotion(text)
@@ -4333,7 +4495,8 @@ class MivisApp:
         # TTS 재생이 끝난 정확한 시점에 "end" 이벤트를 발행할 수 있다.
         self._push_visualize("tts_playback", {"phase": "start", "text": clean})
         try:
-            self.voice_synthesis.speak(clean, async_mode=False, emotion=emotion)
+            self.voice_synthesis.speak(clean, async_mode=False, emotion=emotion,
+                                       sink=self._sink_for(conversation_id))
         except Exception as e:
             self.logger.error(f"TTS 재생 오류: {e}")
         finally:
@@ -5427,6 +5590,7 @@ class MivisApp:
         if self.state_tracker and conversation_id:
             self.state_tracker.set_archived(conversation_id, True)
         self._sessions.pop(conversation_id, None)
+        self._forget_tts_session(conversation_id)
         return {"ok": True}
 
     def _list_conversations(self, include_archived: bool = False):
@@ -5511,6 +5675,7 @@ class MivisApp:
             return {"ok": False, "error": "활성/기본 대화는 삭제할 수 없습니다"}
         self.state_tracker.delete_conversation(conversation_id)
         self._sessions.pop(conversation_id, None)
+        self._forget_tts_session(conversation_id)
         return {"ok": True, "id": conversation_id}
 
     def _rename_conversation(self, conversation_id: str, title: str):
@@ -5622,7 +5787,9 @@ class MivisApp:
             if self.voice_synthesis:
                 tts_thread = threading.Thread(
                     target=self._speak_with_lipsync,
-                    args=(final_message,),
+                    # 능동발화는 세대를 만들지 않는다(gen=None → 세대 검사 생략).
+                    # cid 는 넘겨야 이 대화의 출구로 나간다.
+                    args=(final_message, None, cid),
                     daemon=True
                 )
                 tts_thread.start()

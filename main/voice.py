@@ -235,6 +235,147 @@ class VoiceRecognition:
             return None
 
 
+class AudioSink:
+    """합성된 WAV 가 나갈 곳 — 발화의 '어디로' 를 '무엇을' 에서 떼어낸다.
+
+    왜 필요한가
+    ----------
+    예전엔 VoiceSynthesis 가 합성과 재생을 한 몸으로 했고, 재생은 언제나 이 PC 의
+    pygame 이었다. 전화 채널이 붙으면 **같은 합성 결과가 폰으로** 나가야 한다.
+
+    락이 여기 있는 이유
+    -------------------
+    직렬화 락을 VoiceSynthesis 인스턴스에 두면(예전 `_tts_lock`), 통화 발화가 데스크톱
+    발화가 끝나길 기다리며 줄을 선다 — **서로 다른 장치인데도**. 락은 "같은 스피커에
+    두 소리가 겹치지 않게" 하려는 것이므로 스피커(=sink)가 소유해야 맞다.
+    """
+
+    def __init__(self, name: str = "sink"):
+        self.name = name
+        self.lock = threading.Lock()          # 이 출구에 한 번에 하나만
+        self._interrupt = threading.Event()   # set 되면 진행 중 재생 중단 (barge-in)
+
+    def interrupt(self):
+        """이 출구의 진행 중 재생을 중단(barge-in)."""
+        self._interrupt.set()
+
+    def begin(self):
+        """새 발화 시작 — 이전 중단 신호를 지운다. `_speak_sync` 가 락 안에서 부른다."""
+        self._interrupt.clear()
+
+    def aborted(self) -> bool:
+        return self._interrupt.is_set()
+
+    def play(self, wav: bytes) -> bool:
+        raise NotImplementedError
+
+    def stop(self):
+        """자원 정리(종료 시)."""
+
+
+class LocalSpeakerSink(AudioSink):
+    """이 PC 스피커. 예전 `_speak_engine` 의 재생부를 그대로 옮겨 왔다."""
+
+    def __init__(self, name: str = "local"):
+        super().__init__(name)
+
+    def play(self, wav: bytes) -> bool:
+        import os
+        import tempfile
+
+        try:
+            import pygame
+            pygame_available = True
+        except ImportError:
+            pygame_available = False
+            logger.warning("pygame이 설치되지 않았습니다. Windows 기본 오디오를 사용합니다.")
+
+        if self.aborted():
+            return False
+
+        # 임시 파일로 저장
+        with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp_file:
+            tmp_file.write(wav)
+            tmp_path = tmp_file.name
+
+        logger.debug("오디오 파일 저장 완료: %s (%d bytes)", tmp_path, len(wav))
+
+        try:
+            if pygame_available:
+                pygame.mixer.init()
+                pygame.mixer.music.load(tmp_path)
+                pygame.mixer.music.play()
+                # 예전엔 get_busy() 만 봤다. interrupt() 가 mixer.music.stop() 을 불러
+                # 루프가 풀리긴 했지만, 중단 신호(Event) 자체는 아무도 읽지 않는
+                # 죽은 값이었다. 여기서 함께 본다 — stop() 이 실패해도 빠져나온다.
+                while pygame.mixer.music.get_busy():
+                    if self.aborted():
+                        try:
+                            pygame.mixer.music.stop()
+                        except Exception:
+                            pass
+                        break
+                    pygame.time.wait(100)
+                pygame.mixer.quit()
+            else:
+                import platform
+                import subprocess
+                if platform.system() == "Windows":
+                    import winsound
+                    winsound.PlaySound(tmp_path, winsound.SND_FILENAME)
+                else:
+                    subprocess.run(["aplay", tmp_path], check=False)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+        return not self.aborted()
+
+    def interrupt(self):
+        super().interrupt()
+        # 재생 루프가 다음 틱에 깨는 것보다 먼저 소리를 끊는다(체감 지연 제거).
+        try:
+            import pygame
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()
+        except Exception:
+            pass
+
+    def stop(self):
+        try:
+            import pygame
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()
+                pygame.mixer.quit()
+        except Exception:
+            pass
+
+
+class CallSink(AudioSink):
+    """통화 레그 — 재생하지 않고 WAV 조각을 콜백으로 넘긴다.
+
+    이 PC 에서는 **소리가 나지 않는다**. 게이트웨이가 콜백으로 받은 조각을 순서 번호와
+    함께 스트림으로 내보내고, 폰이 이어 붙여 재생한다.
+    """
+
+    def __init__(self, name: str, on_chunk):
+        super().__init__(name)
+        self._on_chunk = on_chunk
+        self._seq = 0
+
+    def play(self, wav: bytes) -> bool:
+        if self.aborted():
+            return False
+        self._seq += 1
+        try:
+            self._on_chunk(self._seq, wav)
+        except Exception as e:
+            logger.error("통화 오디오 전달 실패(%s, seq=%d): %s", self.name, self._seq, e)
+            return False
+        return True
+
+
 class VoiceSynthesis:
     """음성 합성 (Text-to-Speech)"""
     
@@ -264,8 +405,11 @@ class VoiceSynthesis:
         self._level_cb = None
         self._level_last = -1.0
         self._level_at = 0.0
-        self._tts_lock = threading.Lock()    # 합성/재생 직렬화 — 동시 발화 시 음성 섞임 방지
-        self._interrupt = threading.Event()  # set 되면 진행 중 합성/재생 중단 (barge-in)
+        # 재생 출구. 기본은 이 PC 스피커 — sink 를 넘기지 않는 호출자는 예전과 똑같이 동작한다.
+        # 직렬화 락과 중단 신호는 **sink 가** 들고 있다(AudioSink 주석 참조): 인스턴스에 두면
+        # 통화 발화가 데스크톱 발화 뒤에 줄을 선다.
+        self.local_sink = LocalSpeakerSink("local")
+        self._sinks = {"local": self.local_sink}   # interrupt_all 용 등록부
         # lazy/백그라운드 initialize 지원: speak() 가 이 이벤트로 완료 대기
         self._ready_event = threading.Event()
         self._ready_result: Optional[bool] = None
@@ -434,8 +578,23 @@ class VoiceSynthesis:
         except Exception:
             return None
 
-    def speak(self, text: str, async_mode: bool = True, emotion: Optional[str] = None):
-        """텍스트를 음성으로 변환하여 재생. emotion: 한국어 답변의 [emotion:xxx] 값(참조오디오 선택용)."""
+    # ─── 출구(sink) 등록 ────────────────────────────────────────────────────
+    def register_sink(self, sink: AudioSink) -> AudioSink:
+        """통화 등 새 출구를 등록. 같은 이름이면 덮어쓴다."""
+        self._sinks[sink.name] = sink
+        return sink
+
+    def unregister_sink(self, name: str):
+        """통화 종료 등으로 출구를 뗀다. 기본 스피커는 떼지 않는다."""
+        if name and name != "local":
+            self._sinks.pop(name, None)
+
+    def speak(self, text: str, async_mode: bool = True, emotion: Optional[str] = None,
+              sink: Optional[AudioSink] = None):
+        """텍스트를 음성으로 변환하여 재생. emotion: 한국어 답변의 [emotion:xxx] 값(참조오디오 선택용).
+
+        sink: 합성 결과가 나갈 출구. 생략하면 이 PC 스피커 — **예전 호출자는 그대로 동작한다**.
+        """
         # 백그라운드에서 initialize 가 진행 중이면 완료 대기 (lazy loading 호환)
         if self._init_started and not self._ready_event.is_set():
             logger.info("TTS 초기화 완료 대기 중...")
@@ -446,47 +605,69 @@ class VoiceSynthesis:
             if not self.initialize():
                 return False
 
+        target = sink or self.local_sink
+
         if async_mode:
             # 비동기로 재생
-            thread = threading.Thread(target=self._speak_sync, args=(text, emotion), daemon=True)
+            thread = threading.Thread(target=self._speak_sync, args=(text, emotion, target),
+                                      daemon=True)
             thread.start()
         else:
-            self._speak_sync(text, emotion)
+            self._speak_sync(text, emotion, target)
 
         return True
-    
-    def interrupt(self):
-        """진행 중인 합성/재생을 즉시 중단(barge-in). 새 발화가 끼어들 때 호출."""
-        self._interrupt.set()
-        try:
-            import pygame
-            if pygame.mixer.get_init():
-                pygame.mixer.music.stop()
-        except Exception:
-            pass
 
-    def _speak_sync(self, text: str, emotion: Optional[str] = None):
-        """동기 음성 재생 — lock 으로 직렬화(동시 발화 음성 섞임 방지)."""
+    def interrupt(self, sink: Optional[AudioSink] = None):
+        """진행 중인 재생을 즉시 중단(barge-in). 새 발화가 끼어들 때 호출.
+
+        sink 생략 시 이 PC 스피커만 — 통화 중에 데스크톱에서 말을 걸어도 통화가 끊기지
+        않는다(예전엔 전역이라 서로를 끊었다). 전부 멈추려면 `interrupt_all()`.
+        """
+        (sink or self.local_sink).interrupt()
+
+    def interrupt_all(self):
+        """등록된 모든 출구를 중단(앱 종료·전면 중단용)."""
+        for s in list(self._sinks.values()):
+            try:
+                s.interrupt()
+            except Exception:
+                pass
+
+    def _speak_sync(self, text: str, emotion: Optional[str] = None,
+                    sink: Optional[AudioSink] = None):
+        """동기 음성 재생 — **출구별** lock 으로 직렬화(같은 스피커에 두 소리 겹침 방지)."""
+        target = sink or self.local_sink
         try:
             self.is_speaking = True
-            logger.info(f"음성 재생: {text}")
+            logger.info("음성 재생[%s]: %s", target.name, text)
 
-            with self._tts_lock:          # 한 번에 하나만 합성/재생
-                self._interrupt.clear()   # 이 발화가 현재 활성 발화
-                self._speak_engine(text, emotion)
+            with target.lock:        # 이 출구에 한 번에 하나만
+                target.begin()       # 이 발화가 이 출구의 현재 활성 발화
+                wav = self.synthesize(text, emotion)
+                if wav and not target.aborted():
+                    target.play(wav)
 
             self.is_speaking = False
         except Exception as e:
             logger.error(f"음성 재생 오류: {e}")
             self.is_speaking = False
 
-    def _speak_engine(self, text: str, emotion: Optional[str] = None):
-        """엔진 서버로 합성해 재생한다.
+    def synthesize(self, text: str, emotion: Optional[str] = None) -> Optional[bytes]:
+        """엔진 서버로 합성해 **WAV 바이트를 돌려준다**(재생하지 않는다).
+
+        재생과 갈라 둔 이유: 같은 합성 결과가 이 PC 스피커로도, 통화 레그로도 나가야
+        한다. 어디로 보낼지는 호출자가 sink 로 정한다(AudioSink 참조).
+
+        여기엔 락이 없다 — HTTP 요청은 동시에 여러 개가 나가도 안전하고, 직렬화가
+        필요한 건 재생 쪽뿐이다. 락을 여기 두면 통화 합성이 데스크톱 합성 뒤에 줄 선다.
 
         합성은 전부 HTTP 다. `emotion` 은 지금 쓰지 않는다 — 예전 엔진은 감정마다 참조
         오디오를 바꿔 끼웠지만, 지금 엔진(Style-Bert-VITS2)은 감정을 **모델의 스타일**로
         갖는다. 스타일은 서버가 들고 있으므로 발화마다 보낼 것이 없다.
         (모델이 여러 스타일을 가지면 여기서 스타일을 실어 보내도록 넓힐 수 있다.)
+
+        Returns:
+            WAV 바이트. 합성 실패·무음 사유 발생 시 None.
         """
         try:
             if self._use_api_server:
@@ -499,21 +680,6 @@ class VoiceSynthesis:
                     self._silent("requests 모듈이 없어 음성 서버를 부를 수 없습니다")
                     return
 
-                try:
-                    import tempfile
-                    import os
-                except ImportError:
-                    logger.error("필수 모듈을 import할 수 없습니다.")
-                    self._silent("필수 모듈을 불러오지 못했습니다")
-                    return
-                
-                try:
-                    import pygame
-                    pygame_available = True
-                except ImportError:
-                    pygame_available = False
-                    logger.warning("pygame이 설치되지 않았습니다. Windows 기본 오디오를 사용합니다.")
-                
                 # API 서버에 요청
                 try:
                     # GPT-SoVITS API 형식에 맞게 요청
@@ -548,36 +714,8 @@ class VoiceSynthesis:
                             self._silent("음성 서버가 빈 오디오를 돌려줬습니다")
                             return
                         
-                        # 임시 파일로 저장
-                        with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp_file:
-                            tmp_file.write(audio_data)
-                            tmp_path = tmp_file.name
-                        
-                        logger.debug(f"오디오 파일 저장 완료: {tmp_path} ({len(audio_data)} bytes)")
-                        
-                        # pygame으로 재생
-                        if pygame_available:
-                            pygame.mixer.init()
-                            pygame.mixer.music.load(tmp_path)
-                            pygame.mixer.music.play()
-                            while pygame.mixer.music.get_busy():
-                                pygame.time.wait(100)
-                            pygame.mixer.quit()
-                        else:
-                            # pygame이 없으면 다른 방법 시도
-                            import subprocess
-                            import platform
-                            if platform.system() == "Windows":
-                                import winsound
-                                winsound.PlaySound(tmp_path, winsound.SND_FILENAME)
-                            else:
-                                subprocess.run(["aplay", tmp_path], check=False)
-                        
-                        # 임시 파일 삭제
-                        try:
-                            os.unlink(tmp_path)
-                        except:
-                            pass
+                        # 재생하지 않는다 — 어디로 보낼지는 호출자(sink)가 정한다.
+                        return audio_data
                     else:
                         logger.error(f"GPT-SoVITS API 오류: {response.status_code} - {response.text}")
                         self._silent(f"음성 서버가 오류를 돌려줬습니다 ({response.status_code})")
@@ -600,21 +738,20 @@ class VoiceSynthesis:
                 self._silent("TTS 서버 위임이 꺼져 있습니다 (tts.use_api_server)")
 
         except Exception as e:
-            logger.error(f"음성 재생 오류: {e}")
+            logger.error(f"음성 합성 오류: {e}")
             import traceback
             traceback.print_exc()
-            self._silent("음성 재생 중 오류가 발생했습니다")
-    
+            self._silent("음성 합성 중 오류가 발생했습니다")
+
+        return None
+
     def stop(self):
-        """음성 재생 중지"""
-        # pygame 재생 중지
-        try:
-            import pygame
-            if pygame.mixer.get_init():
-                pygame.mixer.music.stop()
-                pygame.mixer.quit()
-        except:
-            pass
+        """음성 재생 중지 — 등록된 모든 출구를 정리한다."""
+        for s in list(self._sinks.values()):
+            try:
+                s.stop()
+            except Exception:
+                pass
         self.is_speaking = False
 
 

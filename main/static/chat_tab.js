@@ -50,23 +50,35 @@
     // 대화 탭 열기(없으면 생성). 이미 있으면 그냥 활성화.
     // 반환: 새 pane 을 만들었으면 true, 기존 것을 재사용했으면 false
     // (보관소 복원이 새 pane 에만 버블을 그리도록 신호로 사용).
-    window.openChatTab = function (cid, title) {
+    // kind: 생략하면 보통 대화 탭(예전 그대로). 'call' 이면 통화 탭 —
+    //   ① 통화 전용 스타일(shell-tab-call / pane-call)
+    //   ② **포커스를 뺏지 않는다**. 전화는 내가 PC 앞에 없을 때 오는 것이고, 마침 앞에
+    //      있었다면 보던 화면이 튀는 게 더 나쁘다. 탭과 미읽음 배지로만 알린다.
+    window.openChatTab = function (cid, title, kind) {
         if (!cid) return false;
+        var isCall = (kind === 'call');
         var pid = 'pane-chat-' + cid;
-        if ($(pid)) { if (window.activatePane) window.activatePane(pid); return false; }
+        if ($(pid)) {
+            if (!isCall && window.activatePane) window.activatePane(pid);
+            return false;
+        }
 
         var panes = $('panes'), tabbar = $('shell-tabs');
         if (!panes || !tabbar) return;
 
         // pane
         var pane = buildChatPane(pid);
+        if (isCall) {
+            pane.classList.add('pane-call');
+            buildCallHeader(pane, cid, title);
+        }
         panes.appendChild(pane);
         // chat.js 세션 레코드에 pane 연결(버블이 자기 pane 에 머물도록)
         if (window._registerChatPane) window._registerChatPane(cid, pane);
 
         // shell-tab + 닫기(×)
         var tab = document.createElement('button');
-        tab.className = 'shell-tab';
+        tab.className = isCall ? 'shell-tab shell-tab-call calling' : 'shell-tab';
         tab.setAttribute('role', 'tab');
         tab.dataset.pane = pid;
         var label = document.createElement('span');
@@ -91,8 +103,129 @@
             closeChatTab(cid, pid, tab, pane);
         });
 
-        if (window.activatePane) window.activatePane(pid);
+        // 통화 탭은 활성화하지 않는다(위 주석). 대신 미읽음 배지를 미리 켜 눈에 띄게 한다 —
+        // chat.js 의 tabUnread 는 답변이 도착해야 켜지는데, 전화가 왔다는 사실 자체가
+        // 이미 알림 가치가 있다.
+        if (isCall) {
+            tab.classList.add('unread');
+        } else if (window.activatePane) {
+            window.activatePane(pid);
+        }
         return true;   // 새 pane 생성됨
+    };
+
+    // ─── 통화 탭 전용 ────────────────────────────────────────────────────────
+
+    function fmtElapsed(sec) {
+        var m = Math.floor(sec / 60), s = sec % 60;
+        return m + ':' + (s < 10 ? '0' : '') + s;
+    }
+
+    // 통화 pane 머리 — 시작 시각 / 경과 / 끊기.
+    // 경과 시계는 pane 에 붙여 두고 통화가 끝나면 멈춘다. 끊기는 폰이 사라졌을 때
+    // (배터리·지하철) PC 에서 정리하는 손잡이다.
+    function buildCallHeader(pane, cid, title) {
+        var h = document.createElement('div');
+        h.className = 'call-header';
+
+        var when = document.createElement('span');
+        when.className = 'call-when';
+        when.textContent = title || '통화';
+
+        var el = document.createElement('span');
+        el.className = 'call-elapsed';
+        el.textContent = '0:00';
+
+        var hang = document.createElement('button');
+        hang.className = 'call-hangup';
+        hang.type = 'button';
+        hang.textContent = '끊기';
+        hang.title = '이 통화를 끝낸다(대화는 남는다)';
+        hang.addEventListener('click', function () {
+            var a = api();
+            if (!a || !a.call_hangup) return;
+            hang.disabled = true;
+            try { a.call_hangup(cid); } catch (e) { hang.disabled = false; }
+        });
+
+        h.appendChild(when);
+        h.appendChild(el);
+        h.appendChild(hang);
+        pane.insertBefore(h, pane.firstChild);
+
+        var t0 = Date.now();
+        var timer = setInterval(function () {
+            if (!document.body.contains(el)) { clearInterval(timer); return; }
+            if (pane.classList.contains('call-ended')) { clearInterval(timer); return; }
+            el.textContent = fmtElapsed(Math.floor((Date.now() - t0) / 1000));
+        }, 1000);
+        pane._callTimer = timer;
+    }
+
+    // 재생 삼각형 — 이모지 대신 라인아트(NFR-VIS-03). 셸 탭 아이콘과 같은 계열.
+    var PLAY_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        + 'stroke-width="1.7" stroke-linejoin="round"><path d="M8 5.5v13l11-6.5-11-6.5Z"/></svg>';
+
+    // 방금 만든 사용자 말풍선에 turn 을 달고 '원본 듣기'를 붙인다.
+    //
+    // 통화 말풍선의 글자는 내가 친 게 아니라 STT 가 받아적은 것이다. 틀렸을 때
+    // 귀로 확인할 수 있어야 하고, 그게 폰이 원본 WAV 를 함께 올리는 이유다.
+    window.tagCallTurn = function (cid, turnId) {
+        var pane = $('pane-chat-' + cid);
+        if (!pane || !turnId) return;
+        var rows = pane.querySelectorAll('.chat-area .user-row');
+        var row = rows[rows.length - 1];
+        if (!row || row.dataset.turn) return;
+        row.dataset.turn = turnId;
+
+        var btn = document.createElement('button');
+        btn.className = 'call-play';
+        btn.type = 'button';
+        btn.innerHTML = PLAY_SVG;
+        btn.title = '받아적기 전 원본 듣기';
+        btn.setAttribute('aria-label', '원본 음성 듣기');
+        btn.addEventListener('click', function () {
+            var a = api();
+            if (!a || !a.call_audio) return;
+            btn.classList.add('busy');
+            Promise.resolve(a.call_audio(cid, turnId)).then(function (r) {
+                btn.classList.remove('busy');
+                if (!r || !r.ok) {
+                    // 업로드가 아직 안 끝났거나 실패했다. 조용히 알리고 버튼은 남긴다.
+                    btn.classList.add('missing');
+                    btn.title = (r && r.error) || '원본 음성이 없습니다';
+                    return;
+                }
+                btn.classList.remove('missing');
+                new Audio('data:' + (r.mime || 'audio/wav') + ';base64,' + r.b64).play();
+            }).catch(function () {
+                btn.classList.remove('busy');
+                btn.classList.add('missing');
+            });
+        });
+        var wrap = row.querySelector('.bubble-wrap') || row;
+        wrap.appendChild(btn);
+    };
+
+    // 통화 탭 상태 — 'ended' 면 맥동을 멈추고 통화 길이를 라벨에 남긴다.
+    // (Python 쪽 CallSessionManager._push_tab_state 가 부른다.)
+    window.setCallTabState = function (cid, state, seconds) {
+        var tab = document.querySelector('.shell-tab[data-pane="pane-chat-' + cid + '"]');
+        if (!tab) return;
+        if (state === 'ended') {
+            tab.classList.remove('calling');
+            tab.classList.add('call-ended');
+            var lbl = tab.querySelector('.tab-label');
+            if (lbl && seconds > 0 && lbl.textContent.indexOf('·') < 0) {
+                var m = Math.floor(seconds / 60), s = seconds % 60;
+                lbl.textContent += ' · ' + (m ? m + '분 ' : '') + s + '초';
+            }
+        } else {
+            tab.classList.add('calling');
+            tab.classList.remove('call-ended');
+        }
+        var pane = document.getElementById('pane-chat-' + cid);
+        if (pane) pane.classList.toggle('call-ended', state === 'ended');
     };
 
     // 탭 닫기 = 보관(archive). 삭제 아님 — 대화/belief 는 DB 에 남고 보관소에서 다시 열 수 있다.

@@ -362,6 +362,25 @@ class JsApi:
             logger.error("bdi_save_beliefs 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
+    # ─── 통화 브리지 ─────────────────────────────────────────────────────────
+    def call_audio(self, conversation_id: str = "", turn_id: str = "") -> dict:
+        """통화 말풍선의 원본 음성(STT 가 받아적기 전) → {ok, mime, b64}."""
+        try:
+            cb = self._gui.callbacks.get("call_audio")
+            return cb(conversation_id, turn_id) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("call_audio 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def call_hangup(self, conversation_id: str = "") -> dict:
+        """PC 화면에서 통화 끊기 → {ok}."""
+        try:
+            cb = self._gui.callbacks.get("call_hangup")
+            return cb(conversation_id) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("call_hangup 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     # ─── 멀티세션 대화 브리지 ─────────────────────────────────────────────────
     def create_conversation(self, title: str = None) -> dict:
         """새 대화 생성 → {ok, id, title}. 새 탭이 이 id 로 세션을 연다."""

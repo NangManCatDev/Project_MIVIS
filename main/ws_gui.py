@@ -77,6 +77,8 @@ _WS_RETURN = {
     "bdi_cancel_run",        # 진행 중 백그라운드 작업 중단 (§13.2)
     "create_conversation", "list_conversations",
     "reopen_conversation", "delete_conversation", "rename_conversation",
+    # 통화 탭 — 원본 음성 되짚기 / PC 에서 끊기
+    "call_audio", "call_hangup",
     # 기록 오버레이 전문 미리보기 — 읽기 전용(보관 해제 부작용 없음).
     "peek_conversation",
     # 세컨드 스크린 장치 어댑터 seam(§3.1~3.3). 어댑터 미등록이면 {ok:False} 를 돌려주고
