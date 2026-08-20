@@ -207,11 +207,26 @@ class ConversationStateTracker:
             logger.error(f"사용자 메시지 추적 실패: {e}")
 
     def track_ai_message(self, conversation_id: str, message: str,
-                         timestamp: Optional[datetime] = None):
-        """AI 메시지 추적(세션별)"""
+                         timestamp: Optional[datetime] = None,
+                         metadata: Optional[Dict[str, Any]] = None) -> Optional[int]:
+        """AI 메시지 추적(세션별). 방금 넣은 행 id 를 돌려준다(실패하면 None).
+
+        metadata: **선택**. 이 메서드는 원래 metadata 를 자기가 만들어 넣었고(length),
+            호출자가 끼워 넣을 자리가 없었다. 지금은 호출자가 주면 그 위에 얹는다 —
+            기존 호출자(2인자)는 그대로 두고, 아는 것이 더 있는 호출자만 실으면 된다.
+            ⚠ length 는 항상 여기서 계산한다. 호출자가 length 를 덮어쓰면 저장본 길이와
+              메타가 어긋나므로 그럴 값은 주지 마라.
+
+        행 id 를 돌려주는 이유: 발화된 일본어 원문(F-7 'TTS 원문')처럼 **이 행을 넣은
+        뒤에야 알게 되는 값**이 있다. 그때 attach_event_metadata(id, ...) 로 그 행을
+        정확히 집어 붙인다 — '이 대화의 마지막 ai_message' 로 찾으면 그 사이에 다음
+        턴이 끼어들었을 때 엉뚱한 답변에 붙는다.
+        """
         if timestamp is None:
             timestamp = datetime.now()
         try:
+            meta: Dict[str, Any] = dict(metadata or {})
+            meta["length"] = len(message)
             cursor = self.conn.cursor()
             cursor.execute("""
                 INSERT INTO conversation_events (conversation_id, event_type, content, timestamp, metadata)
@@ -221,13 +236,49 @@ class ConversationStateTracker:
                 "ai_message",
                 message,
                 timestamp.isoformat(),
-                json.dumps({"length": len(message)}, ensure_ascii=False)
+                json.dumps(meta, ensure_ascii=False)
             ))
             self.conn.commit()
+            row_id = cursor.lastrowid
             self.touch_conversation(conversation_id)
             logger.debug(f"AI 메시지 추적[{conversation_id}]: {message[:50]}...")
+            return int(row_id) if row_id else None
         except Exception as e:
             logger.error(f"AI 메시지 추적 실패: {e}")
+            return None
+
+    def attach_event_metadata(self, event_id: int, extra: Dict[str, Any]) -> bool:
+        """이미 넣은 이벤트 행의 metadata 에 값을 **얹는다**(덮어쓰지 않고 병합).
+
+        나중에야 알게 되는 값을 위한 문이다. 대표적인 것이 통화의 '발화된 일본어 원문' —
+        답변 행은 한국어가 끝나는 순간 저장되는데, 실제로 발화되는 일본어는 그 뒤에
+        음성 에이전트가 LLM 을 한 번 더 돌려야 나온다.
+
+        ⚠ 병합이지 치환이 아니다. 통째로 쓰면 length 같은 원래 값이 사라지고, 그러면
+          이 표를 읽는 다른 곳이 조용히 KeyError 대신 '없음'을 보게 된다.
+        """
+        if not event_id or not extra:
+            return False
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "SELECT metadata FROM conversation_events WHERE id = ?", (int(event_id),))
+            row = cursor.fetchone()
+            if row is None:
+                logger.debug("metadata 를 붙일 이벤트가 없다(id=%s)", event_id)
+                return False
+            try:
+                meta = json.loads(row["metadata"] or "{}") or {}
+            except Exception:
+                meta = {}                      # 깨진 메타는 버린다 — 새 값이 더 정확하다
+            meta.update(extra)
+            cursor.execute("UPDATE conversation_events SET metadata = ? WHERE id = ?",
+                           (json.dumps(meta, ensure_ascii=False), int(event_id)))
+            self.conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"이벤트 metadata 갱신 실패(id={event_id}): {e}")
+            return False
 
     def track_user_activity(self, activity_type: str, metadata: Optional[Dict[str, Any]] = None):
         """사용자 활동 추적 (GUI 상호작용, 음성 인식 활성화 등)"""

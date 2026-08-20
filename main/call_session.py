@@ -49,6 +49,9 @@ class CallSession:
         self.ended_at: Optional[datetime] = None
         self.sink: Optional[CallSink] = None
         self.turn = 0
+        # 이 통화의 음성 형식 — 폰이 시작할 때 말한 것과 PC 가 할 수 있는 것의 교집합.
+        # `wav` 가 기본이다(모르는 상대에게 새 형식을 밀어 넣지 않는다).
+        self.fmt = "wav"
         # 게이트웨이(SSE)가 꺼내 갈 이벤트. 폰이 아직 안 붙었어도 여기 쌓였다가 흘러간다.
         self.events: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         self._dropped = 0
@@ -124,9 +127,22 @@ class CallSessionManager:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def tts_path(self, cid: str, seq: int) -> Path:
+    def tts_path(self, cid: str, seq: int, fmt: str = "wav") -> Path:
         """MIVIS 가 통화로 내보낸 음성 조각이 놓이는 곳."""
-        return self.audio_dir(cid) / ("out_%04d.wav" % int(seq))
+        return self.audio_dir(cid) / ("out_%04d.%s" % (int(seq), fmt))
+
+    def find_tts(self, cid: str, seq: int) -> Optional[Path]:
+        """그 번호의 조각을 형식과 상관없이 찾는다.
+
+        ⚠ 서빙부가 확장자를 단정하면 안 된다. 통화 중간에 형식이 바뀔 수 있고
+          (Opus 인코딩이 한 조각에서만 실패해 WAV 로 떨어지는 경우가 실제로 있다),
+          그때 조각 하나가 404 로 사라지면 **말 한 토막이 통째로 빠진다**.
+        """
+        for fmt in ("opus", "wav"):
+            p = self.tts_path(cid, seq, fmt)
+            if p.exists():
+                return p
+        return None
 
     def _on_tts_chunk(self, session: CallSession, seq: int, wav: bytes):
         """합성 조각 하나가 통화 출구로 나왔다 — 파일로 두고 '가져가라'고 알린다.
@@ -134,18 +150,34 @@ class CallSessionManager:
         스트림에 바이트를 그대로 싣지 않는 이유: 폰은 지하철에서 끊긴다. 파일로 두면
         조각마다 따로 받아 가고 실패한 것만 다시 받을 수 있다. 덤으로 통화 녹음이 남는다.
         """
+        data, fmt = wav, "wav"
+        if session.fmt == "opus":
+            # 실측: 32kHz WAV 1,533KB → Ogg/Opus 24kHz 102KB (15배). 인코딩은 실시간의 1%.
+            # 실패하면 None 이 오고 그대로 WAV 로 간다 — 소리가 안 나는 것보다 큰 게 낫다.
+            from .audio_codec import wav_to_opus
+            enc = wav_to_opus(wav)
+            if enc is not None:
+                data, fmt = enc, "opus"
         try:
-            path = self.tts_path(session.cid, seq)
-            path.write_bytes(wav)
+            path = self.tts_path(session.cid, seq, fmt)
+            path.write_bytes(data)
         except Exception as e:
             logger.error("통화 음성 조각 저장 실패(call=%s seq=%d): %s", session.call_id, seq, e)
             return
-        session.emit("audio", seq=seq, bytes=len(wav),
+        # ⚠ fmt 를 반드시 실어 보낸다. 폰이 확장자를 보고 짐작하게 두면, 인코딩이
+        #   한 조각에서만 실패해 WAV 로 떨어졌을 때 폰이 Opus 로 알고 디코드하다 조용히
+        #   무음이 된다.
+        session.emit("audio", seq=seq, bytes=len(data), fmt=fmt,
                      url="/v1/call/%s/audio/%d" % (session.call_id, seq))
 
     # ─── 생명주기 ────────────────────────────────────────────────────────────
-    def start(self, title: Optional[str] = None) -> Dict[str, Any]:
-        """통화 시작 — 새 대화를 만들고, 출구를 붙이고, 화면에 탭을 띄운다."""
+    def start(self, title: Optional[str] = None, accept=None) -> Dict[str, Any]:
+        """통화 시작 — 새 대화를 만들고, 출구를 붙이고, 화면에 탭을 띄운다.
+
+        @param accept 폰이 재생할 수 있는 음성 형식 목록(예 `["opus","wav"]`).
+            안 주면 WAV 다 — Ogg/Opus 추출은 안드로이드 10 부터라 그 아래 기기에서는
+            **소리가 조용히 안 난다**. 모르는 상대에게 새 형식을 밀어 넣지 않는다.
+        """
         app = self.app
         now = datetime.now()
         # 제목에 이모지를 넣지 않는다(NFR-VIS-03: 아이콘은 라인아트 단일 계열).
@@ -159,6 +191,9 @@ class CallSessionManager:
 
         call_id = uuid.uuid4().hex[:12]
         session = CallSession(call_id, cid, title)
+        from .audio_codec import negotiate
+        session.fmt = negotiate(accept, getattr(app, "config", None))
+        logger.info("통화 음성 형식: %s (폰 요청 %s)", session.fmt, accept)
 
         # 기억은 본체 세션 것을 쓴다(이력만 나뉜다).
         tracker = getattr(app, "state_tracker", None)
@@ -194,7 +229,7 @@ class CallSessionManager:
 
         logger.info("통화 시작: call=%s cid=%s", call_id, cid)
         session.emit("call_started", call_id=call_id, cid=cid, title=title)
-        return {"ok": True, **session.info()}
+        return {"ok": True, "audio_format": session.fmt, **session.info()}
 
     def say(self, call_id: str, text: str, turn_id: Optional[str] = None) -> Dict[str, Any]:
         """통화 중 한 마디 — 폰이 받아적어 보낸 텍스트를 대화에 넣는다."""

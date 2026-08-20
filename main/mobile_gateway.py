@@ -24,6 +24,8 @@ import json
 import logging
 import queue
 import threading
+import time
+from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
 # ⚠ 모듈 최상단에서 가져와야 한다. 이 파일은 `from __future__ import annotations` 라
@@ -40,9 +42,28 @@ DEFAULT_PORT = 8138
 MIN_TOKEN_LEN = 24
 # 업로드 상한 — 통화 한 turn 의 음성. 이보다 크면 PTT 가 아니라 뭔가 잘못된 것이다.
 MAX_AUDIO_BYTES = 8 * 1024 * 1024
+# 16kHz 16-bit 모노 기준 100ms. 이보다 짧으면 버튼이 스친 것이지 발화가 아니다.
+MIN_LISTEN_BYTES = 16000 * 2 // 10
 # SSE 가 조용할 때 주석 한 줄을 보내는 간격(초). 중간 프록시·모바일 NAT 가 유휴 연결을
 # 끊는 걸 막는다.
 SSE_KEEPALIVE_SEC = 15.0
+
+
+def _wav(pcm: bytes, sample_rate: int) -> bytes:
+    """원본 PCM 에 WAV 머리를 씌운다.
+
+    저장본을 헤더 없는 PCM 으로 두면 나중에 아무 재생기도 못 연다 — 통화 말풍선의
+    '원본 듣기' 가 그 순간 쓸모없어진다. 44바이트 값을 치르고 어디서든 열리게 둔다.
+    """
+    import io as _io
+    import wave as _wave
+    buf = _io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(int(sample_rate))
+        w.writeframes(pcm)
+    return buf.getvalue()
 
 
 def _cfg(app) -> Dict[str, Any]:
@@ -54,7 +75,10 @@ def _cfg(app) -> Dict[str, Any]:
 
 def build_app(mivis_app, calls, token: str):
     """FastAPI 인스턴스를 만든다. 테스트가 서버 없이 이걸 직접 쓸 수 있게 분리했다."""
-    api = FastAPI(title="MIVIS mobile gateway", docs_url=None, redoc_url=None)
+    # ⚠ openapi_url 도 끈다. docs 만 끄면 `/openapi.json` 이 **인증 없이** 남아
+    #   경로·스키마 전체를 광고한다. 토큰 뒤에 있어야 할 입구에서 지도를 나눠 주는 셈이다.
+    api = FastAPI(title="MIVIS mobile gateway",
+                  docs_url=None, redoc_url=None, openapi_url=None)
 
     def _auth(request: Request):
         """Bearer 토큰 검사. 실패는 전부 401 로 같게 답한다(어디서 틀렸는지 안 알려준다)."""
@@ -100,7 +124,19 @@ def build_app(mivis_app, calls, token: str):
     @api.post("/v1/call/start")
     async def call_start(request: Request):
         _auth(request)
-        res = calls.start()
+        # 폰이 재생할 수 있는 음성 형식을 말할 수 있다(선택). 안 말하면 WAV 다 —
+        # Ogg/Opus 추출은 안드로이드 10 부터라, 모르는 상대에게 밀어 넣으면
+        # 그 기기에서 **소리가 조용히 안 난다**.
+        accept = None
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                a = body.get("accept")
+                if isinstance(a, (list, tuple)):
+                    accept = list(a)
+        except Exception:
+            pass          # 몸통이 없는 것은 정상이다(예전 앱은 안 보낸다)
+        res = calls.start(accept=accept)
         if not res.get("ok"):
             raise HTTPException(status_code=503, detail=res.get("error") or "cannot start")
         return {**res, "character": _character_name()}
@@ -108,16 +144,161 @@ def build_app(mivis_app, calls, token: str):
     @api.post("/v1/call/{call_id}/say")
     async def call_say(call_id: str, request: Request):
         _auth(request)
-        _call_or_404(call_id)
+        session = _call_or_404(call_id)
         try:
             body = await request.json()
         except Exception:
             raise HTTPException(status_code=400, detail="bad json")
-        res = calls.say(call_id, (body or {}).get("text") or "",
-                        (body or {}).get("turn_id"))
+        body = body or {}
+        res = calls.say(call_id, body.get("text") or "", body.get("turn_id"))
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("error") or "cannot say")
+        _begin_budget(session.cid, res.get("turn_id"), body.get("sent_at_ms"))
         return res
+
+    def _begin_budget(cid: str, turn_id, sent_at_ms):
+        """턴 예산(설계서 §8.1)의 tx 구간을 연다 — 폰이 발신 시각을 보냈을 때만.
+
+        tx(폰→PC 전송)는 서버 혼자서는 잴 수 없다. `/say` 계약에 발신 시각이 없어서
+        `mobile_metrics` 의 tx 는 지금까지 **항상 null** 이었다. 그래서 선택 필드
+        `sent_at_ms`(폰의 epoch ms)를 받는다.
+
+        ⚠ 기기 시계가 어긋나면 음수나 거대한 값이 나온다. 그 판정은 **여기서 하지
+          않는다** — TurnBudget._set_tx 한 곳에서만 거른다(같은 규칙이 두 군데 있으면
+          언젠가 갈라진다). 거기서 음수·10초 초과·숫자 아님을 전부 null 로 떨어뜨린다.
+        ⚠ 안 보내면 아무 턴도 열지 않는다. 열어 두면 tx 만 null 인 빈 예산이 매 턴
+          쌓이는데, 그건 계측이 아니라 잡음이다(§1.2 — 못 잰 것은 없다고 말한다).
+        ⚠ say 는 202 성격이라 여기까지 밀리초 안에 온다(calls.say 는 LLM 스레드를
+          띄우고 곧바로 반환한다). 그래서 이 시점을 '접수 시각'으로 써도 된다.
+        registry 는 호출 시점에 꺼낸다 — 등록 순서에 기대지 않기 위해서다.
+        """
+        if sent_at_ms is None:
+            return
+        store = deps.registry.get("metrics")
+        if store is None:
+            return
+        try:
+            store.begin_turn(cid, turn_id or "", sent_at_ms=sent_at_ms)
+        except Exception as e:
+            # 계측이 통화를 막지 않는다 — 이 실패로 사용자의 말이 사라지면 본말전도다.
+            logger.debug("턴 예산 시작 실패(무시, cid=%s): %s", cid, e)
+
+    @api.post("/v1/call/{call_id}/listen")
+    async def call_listen(call_id: str, request: Request,
+                          turn_id: str = "", sr: int = 16000, duplex: int = 0):
+        """PTT 를 누르고 있는 **동안** 올라오는 원본 음성 → PC 에서 받아적어 대화에 넣는다.
+
+        왜 스트리밍인가 (설계서 §2.3 · §8.1)
+        ------------------------------------
+        말이 끝난 **뒤에** 통째로 올리면 그 업로드 시간이 고스란히 지연이 된다. 몸통을
+        흘려 보내면 손가락을 떼는 순간 오디오는 이미 PC 에 있고, tx 구간이 사실상 0 이
+        된다. 요청 하나로 끝나므로 조각 번호를 맞출 일도 없다 — 연결이 끊기면 그 턴만
+        실패하고, 그건 정직한 결과다.
+
+        왜 Opus 가 아니라 원본 PCM 인가
+        -------------------------------
+        설계서 §10 이 스스로 적어 뒀다 — 하드웨어 AEC/NS 를 주는 `VOICE_COMMUNICATION`
+        소스는 **16kHz 모노 고정**이고, Whisper 도 16k 로 리샘플한다. 그 사이에 코덱을
+        끼우면 얻는 것 없이 지연과 네이티브 의존성만 는다. 16k 모노는 32 kB/s 라
+        WireGuard 위에서 무시할 양이다. (Opus 는 **내려보내는** TTS 에서 값을 한다.)
+
+        ⚠ 받아적기가 **빈 문자열이면 대화에 넣지 않는다.** 사용자가 눌렀다 아무 말도
+          안 한 것이고, 그때 LLM 을 깨우면 MIVIS 가 허공에 답한다.
+        """
+        _auth(request)
+        session = _call_or_404(call_id)
+        engine = getattr(mivis_app, "stt_engine", None)
+        if engine is None or not engine.available:
+            # 폰이 폴백할 수 있게 **왜** 안 되는지 알려 준다.
+            raise HTTPException(status_code=503, detail="PC 에 로컬 음성 인식이 없습니다")
+
+        # 몸통을 흘리며 받는다. 상한을 넘으면 그 자리에서 끊는다 — 다 받아 놓고
+        # 버리면 그동안 메모리와 시간을 쓴 셈이다.
+        # 전이중 바지인 — 말하는 도중에 끼어들면 **조각이 도착하는 그 순간** 알아챈다.
+        # EOF 까지 기다렸다 판정하면 이미 MIVIS 가 할 말을 다 한 뒤다.
+        gate = None
+        if duplex:
+            from .mobile_vad import SpeechGate
+            b = ((_cfg(mivis_app).get("barge") or {}) if isinstance(_cfg(mivis_app), dict) else {})
+            gate = SpeechGate(rms=float(b.get("rms") or 0.01),
+                              frames=int(b.get("frames") or 2))
+
+        buf = bytearray()
+        t_first = None
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if t_first is None:
+                t_first = time.time()
+            buf.extend(chunk)
+            if gate is not None and gate.feed(chunk):
+                _barge_in(session)
+            if len(buf) > MAX_AUDIO_BYTES:
+                raise HTTPException(status_code=413, detail="audio too large")
+
+        seconds = len(buf) / float(max(sr, 1) * 2)
+        if len(buf) < MIN_LISTEN_BYTES:
+            # 100ms 도 안 되는 건 발화가 아니다. 400 으로 답해 폰이 "다시 말해 주세요"
+            # 를 띄우게 한다 — 조용히 성공으로 처리하면 버튼이 고장 난 것처럼 보인다.
+            raise HTTPException(status_code=400, detail="너무 짧습니다")
+
+        t0 = time.time()
+        res = engine.transcribe(bytes(buf), sample_rate=sr)
+        stt_ms = int((time.time() - t0) * 1000)
+        if not res.get("ok"):
+            raise HTTPException(status_code=503, detail=res.get("error") or "인식 실패")
+
+        text = (res.get("text") or "").strip()
+        tid = turn_id or ("v%d" % int(time.time() * 1000))
+
+        # 원본은 남긴다. 받아적은 글자가 틀렸을 때 귀로 확인할 방법이 있어야 한다 —
+        # 폰 STT 시절 따로 올리던 '보험'이 여기서는 공짜다(이미 PC 에 있다).
+        try:
+            calls.save_audio(call_id, tid, _wav(bytes(buf), sr))
+        except Exception as e:
+            logger.debug("통화 원본 음성 저장 실패(무시): %s", e)
+
+        if not text:
+            return {"ok": True, "text": "", "turn_id": tid, "stt_ms": stt_ms,
+                    "seconds": round(seconds, 2), "spoke": False}
+
+        said = calls.say(call_id, text, tid)
+        if not said.get("ok"):
+            raise HTTPException(status_code=400, detail=said.get("error") or "cannot say")
+
+        # 계측: tx 는 말하는 동안 이미 올라갔으므로 첫 바이트~끝을 tx 로 세지 않는다
+        # (그건 발화 길이지 전송 시간이 아니다). stt 만 실측으로 남긴다.
+        store = deps.registry.get("metrics")
+        if store is not None:
+            try:
+                store.begin_turn(session.cid, said.get("turn_id") or tid)
+                store.mark(session.cid, "stt", stt_ms)
+            except Exception as e:
+                logger.debug("턴 예산 기록 실패(무시): %s", e)
+
+        return {"ok": True, "text": text, "turn_id": said.get("turn_id") or tid,
+                "turn": said.get("turn"), "stt_ms": stt_ms,
+                "seconds": round(seconds, 2), "spoke": True,
+                "model": res.get("model")}
+
+    def _barge_in(session):
+        """사용자가 끼어들었다 — 지금 나가는 말을 **양쪽에서** 끊는다.
+
+        한쪽만 끊으면 안 된다:
+        · 서버만 끊으면 폰은 이미 받아 둔 조각을 계속 재생한다(몇 초 더 말한다).
+        · 폰만 끊으면 서버가 남은 문장을 계속 합성해 다음 조각을 밀어 넣는다.
+        그래서 출구(sink)를 끊고 `flush` 를 함께 보낸다.
+        """
+        try:
+            sink = (getattr(mivis_app, "_call_sinks", None) or {}).get(session.cid)
+            if sink is not None:
+                sink.interrupt()
+        except Exception as e:
+            logger.debug("통화 출구 중단 실패(무시): %s", e)
+        try:
+            session.emit("flush")
+        except Exception:
+            pass
 
     @api.post("/v1/call/{call_id}/audio")
     async def call_audio(call_id: str, request: Request,
@@ -143,10 +324,11 @@ def build_app(mivis_app, calls, token: str):
         """MIVIS 가 내보낸 음성 조각 하나. 스트림이 알려준 url 로 받아 간다."""
         _auth(request)
         session = _call_or_404(call_id)
-        path = calls.tts_path(session.cid, seq)
-        if not path.exists():
+        path = calls.find_tts(session.cid, seq)
+        if path is None:
             raise HTTPException(status_code=404, detail="no such chunk")
-        return FileResponse(str(path), media_type="audio/wav")
+        mt = "audio/ogg" if path.suffix == ".opus" else "audio/wav"
+        return FileResponse(str(path), media_type=mt)
 
     @api.get("/v1/call/{call_id}/stream")
     async def call_stream(call_id: str, request: Request):
@@ -183,6 +365,57 @@ def build_app(mivis_app, calls, token: str):
         _auth(request)
         _call_or_404(call_id)
         return calls.end(call_id)
+
+    # ─── 확장 모듈 ───────────────────────────────────────────────────────────
+    #
+    # 설계서(MIVIS_Mobile_설계서.md) §6·§7 의 계약은 통화보다 훨씬 넓다 — 활동 이벤트,
+    # 작업 결과 뷰 모델, 링크 상태, 세션 복원, 계측, 푸시. 그걸 전부 이 파일에 넣으면
+    # 한 파일이 3천 줄이 되고, 무엇보다 **한 기능이 죽으면 입구 전체가 안 뜬다.**
+    #
+    # 그래서 모듈마다 `register(api, deps)` 하나만 노출하게 하고, 여기서 하나씩 붙인다.
+    # 붙이다 실패하면 **그 모듈만 빠지고 나머지는 산다** — 통화는 되는데 피드만 안 되는
+    # 상태가, 폰이 아예 안 붙는 것보다 낫다.
+    def _state_dir():
+        from . import state_paths
+        return state_paths.state_dir()
+
+    deps = SimpleNamespace(
+        auth=_auth,
+        app=mivis_app,
+        calls=calls,
+        state_dir=_state_dir,
+        character=_character_name,
+        # 모듈끼리 서로를 찾는 자리. ⚠ 등록 순서에 기대지 말고 **호출 시점에** 꺼내라
+        # (푸시가 이벤트 저장소를 찾는 것이 대표적이다).
+        registry={},
+    )
+
+    # ⚠ 본체가 이미 연 이벤트 저장소가 있으면 **그걸 쓴다.** 같은 DB 파일을 두 인스턴스가
+    #   열면 파일은 견디지만 subscribe 목록이 갈려 푸시가 절반만 나간다.
+    existing = getattr(mivis_app, "mobile_events", None)
+    if existing is not None:
+        deps.registry["events"] = existing
+
+    from . import (
+        mobile_events, mobile_jobs, mobile_link,
+        mobile_metrics, mobile_push, mobile_session,
+    )
+    for name, mod in (
+        ("events", mobile_events),
+        ("jobs", mobile_jobs),
+        ("link", mobile_link),
+        ("metrics", mobile_metrics),
+        ("session", mobile_session),
+        ("push", mobile_push),          # 이벤트 저장소를 구독하므로 마지막에
+    ):
+        try:
+            store = mod.register(api, deps)
+            if store is not None:
+                deps.registry[name] = store
+        except Exception as e:
+            logger.error("모바일 모듈 '%s' 등록 실패 — 그 기능만 빠진다: %s", name, e, exc_info=True)
+
+    api.state.mobile = deps.registry
 
     @api.exception_handler(HTTPException)
     async def _err(request, exc):        # noqa: ANN001

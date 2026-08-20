@@ -430,6 +430,29 @@ class MivisApp:
                 "enabled": True,
                 "language": "ko-KR"
             },
+            # 로컬 음성 인식(faster-whisper). 폰이 올려 보내는 음성은 여기서 글자가 된다.
+            # 실측 근거와 모델 선택 이유는 main/stt_engine.py 의 docstring 에 있다.
+            "stt": {
+                "enabled": True,
+                # medium 이 기본이다. small 은 47% 빠르지만 **숫자를 틀린다**(실측).
+                "model": "medium",
+                "device": "auto",            # auto | cuda | cpu
+                "compute_type": "",          # 비우면 기기에 맞게 고른다
+                "language": "ko",
+                # ⚠ 반드시 켜 둔다. 끄면 무음에 프롬프트가 그대로 받아적혀
+                #   **하지도 않은 명령**이 들어간다(실측).
+                "vad_filter": True,
+                # 0 이면 상주. 같은 GPU 의 다른 작업(음성 엔진 서버 등)과 다툴 때만 양수로.
+                "unload_after_sec": 0,
+                # 모델이 못 들어본 말을 미리 알려 준다. **모델을 키우는 것보다 효과가 크다** —
+                # 이 목록 하나로 '엔브렘' 이 'NVRAM' 이 됐다. 쓰던 말을 계속 보태라.
+                "vocabulary": [
+                    "NVRAM", "파라미터 테이블", "레지스터",
+                    "LCL 필터", "공진 주파수", "PSIM", "GSC 개루프",
+                    "웨어 레벨링", "냉각 펌프", "헬스체크",
+                    "MIVIS", "일레이나",
+                ],
+            },
             "tts": {
                 # 합성은 **외부 엔진 서버**가 한다(Style-Bert-VITS2). 서버가 없으면
                 # 음성만 나가지 않고 화면은 정상 동작한다 — 폴백 기계음은 두지 않는다.
@@ -941,6 +964,8 @@ class MivisApp:
             self._push_user_to_gui()
 
             # 전화 채널 — 맨 마지막. 여기서 무슨 일이 나도 앱은 이미 다 서 있다.
+            self._init_stt_engine()
+            self._init_mobile_events()
             self._init_mobile_gateway()
 
             self.logger.info("서비스 초기화 완료")
@@ -2175,12 +2200,28 @@ class MivisApp:
             # 스트리밍 완료 후 처리
             # 전문으로 한 번 더 바로잡는다 — 태그가 청크 경계에 걸려 조각으로 흘렀어도
             # 여기서 깨끗한 최종본이 화면을 덮는다.
-            self._tap(cid, "answer_end",
-                      text=self._strip_emotion(display_text or response or ""))
+            _final_text = self._strip_emotion(display_text or response or "")
+            # ⚠ 이 시점에는 **발화된 일본어 원문**(설계서 F-7 'TTS 원문')이 아직 없다.
+            #   일본어는 아래에서 출발하는 음성 에이전트 스레드가 LLM 을 한 번 더 돌려야
+            #   나온다. 그래서 음성 에이전트가 도는 턴에서는 answer_end 를 여기서 보내지
+            #   않고 **그 스레드가** jp 와 함께 보낸다(_voice_agent_and_speak 의 finally).
+            #   ⚠ answer_end 를 두 번 보내면 안 된다. 폰(CallViewModel.finishLast)은
+            #     '마지막 pending 말풍선'을 찾아 마감하는데, 첫 번째가 이미 pending 을
+            #     풀어 버려 두 번째는 **새 말풍선**으로 붙는다(같은 답이 두 번 뜬다).
+            _jp_by_agent = bool(voice_agent_on and response and self.gui
+                                and self.voice_agent is not None)
+            if not _jp_by_agent:
+                # 일본어를 만들 사람이 없는 턴 — jp 는 **null 이다.** 키를 빼지 않고
+                # 명시적으로 null 을 보낸다(폰이 '아직 안 왔다'와 '없다'를 헷갈리지 않게).
+                self._tap(cid, "answer_end", text=_final_text, jp=None)
             if response and self.gui:
                 if streaming_started[0]:
                     self.gui.finish_last_message(cid)
                 self.gui.set_thinking(False)
+                # 방금 저장한 답변 행. 발화된 일본어는 이 행이 들어간 **뒤에** 나오므로
+                # 그 값을 붙일 자리를 id 로 들고 간다(마지막 행으로 찾으면 다음 턴이
+                # 끼어들었을 때 엉뚱한 답변에 붙는다).
+                _ai_row = None
 
                 if display_text:
                     # 상태 추적기에 AI 메시지 추적(세션별)
@@ -2191,7 +2232,7 @@ class MivisApp:
                     #   위해서다 — 복원은 DB 의 본문을 그대로 재생하므로, 본문에 열쇠가
                     #   없으면 지도가 영영 사라진다.
                     if self.state_tracker and cid:
-                        self.state_tracker.track_ai_message(
+                        _ai_row = self.state_tracker.track_ai_message(
                             cid, self._with_route_keys(display_text))
                     if cid:
                         self._trace(cid, "state_update_ai", "AI 메시지 상태 기록")
@@ -2235,11 +2276,23 @@ class MivisApp:
                 )
                 if voice_agent_on:
                     # 음성 에이전트가 한국어 답변을 바탕으로 캐릭터 일본어 대사를 생성·발화
-                    threading.Thread(
+                    # answer_end_text 를 실어 보내면 **그 스레드가** 통화 스트림의
+                    # answer_end 를 (발화된 일본어와 함께) 보낸다. 위 _jp_by_agent 참조.
+                    _t = threading.Thread(
                         target=self._voice_agent_and_speak,
                         args=(message, display_text, my_gen, cid),
+                        kwargs={"answer_end_text": _final_text if _jp_by_agent else None,
+                                "ai_row_id": _ai_row},
                         daemon=True,
-                    ).start()
+                    )
+                    try:
+                        _t.start()
+                    except Exception as _e:
+                        # 스레드가 못 뜨면 answer_end 도 영영 안 나가 폰 말풍선이
+                        # 'pending' 인 채로 굳는다 — 여기서라도 마감한다(jp 는 없다).
+                        self.logger.error("음성 에이전트 스레드 기동 실패: %s", _e)
+                        if _jp_by_agent:
+                            self._tap(cid, "answer_end", text=_final_text, jp=None)
                 elif self.voice_synthesis and self.tts_enabled:
                     # 레거시: 답변 텍스트를 그대로 낭독
                     threading.Thread(
@@ -4269,6 +4322,73 @@ class MivisApp:
         sink = self._call_sinks.get(conversation_id) if conversation_id else None
         return sink or vs.local_sink
 
+    def _init_stt_engine(self):
+        """로컬 STT 를 준비한다(설계서 §2.3).
+
+        데스크톱 STT(`voice.py` 의 speech_recognition)는 **건드리지 않는다.** 그건 지금
+        동작하고 있고, 새 엔진을 그 자리에 바로 끼우면 무엇이 깨졌는지 가려진다.
+        먼저 폰 경로에서 실전으로 쓰면서 실제 목소리에 대한 정확도를 확인한 뒤에
+        옮길지 정한다.
+
+        모델 로드가 3초쯤 걸리므로 **미리 올린다** — 첫 발화가 그만큼 늦는 걸 막는다.
+        실패해도 앱은 산다(폰이 폰 STT 로 폴백한다).
+        """
+        self.stt_engine = None
+        try:
+            from .stt_engine import SttEngine
+            eng = SttEngine(lambda: self.config)
+            if not eng.available:
+                self.logger.info("로컬 STT 를 쓰지 않는다 — 폰이 자기 인식기를 쓴다.")
+                return
+            self.stt_engine = eng
+            threading.Thread(target=self._warm_stt, name="stt-warm", daemon=True).start()
+        except Exception as e:
+            self.logger.error("로컬 STT 초기화 실패(무시하고 계속): %s", e, exc_info=True)
+
+    def _warm_stt(self):
+        try:
+            t0 = time.time()
+            if self.stt_engine and self.stt_engine.warm():
+                self.logger.info("로컬 STT 준비 완료(%.1f초)", time.time() - t0)
+        except Exception as e:
+            self.logger.warning("로컬 STT 예열 실패(그래도 첫 발화 때 다시 시도한다): %s", e)
+
+    def _init_mobile_events(self):
+        """활동 이벤트 저장소를 **게이트웨이보다 먼저** 연다 (설계서 F-4).
+
+        왜 여기서 따로 여는가
+        ---------------------
+        저장소를 게이트웨이 안에서만 만들면, 폰 입구가 꺼져 있는 동안 생긴 일이 통째로
+        사라진다. 그런데 이 피드의 존재 이유가 바로 **"내가 안 보는 동안 무슨 일이
+        있었나"** 다 — 폰을 나중에 켜도 어제 끝난 작업이 거기 있어야 한다.
+
+        ⚠ 같은 파일을 두 인스턴스가 열면 DB 는 견디지만 **구독자 목록이 갈려** 푸시가
+          절반만 나간다. 그래서 여기서 만든 것을 게이트웨이가 재사용하게 넘긴다
+          (`mobile_gateway` 가 `deps.registry["events"]` 를 먼저 채운다).
+        """
+        self.mobile_events = None
+        try:
+            from . import state_paths
+            from .mobile_events import MobileEventStore
+            self.mobile_events = MobileEventStore(state_paths.state_dir() / "mobile_events.db")
+        except Exception as e:
+            self.logger.error("활동 이벤트 저장소 초기화 실패(무시하고 계속): %s", e, exc_info=True)
+
+    def publish_mobile_event(self, cat: str, title: str, sub: str = "", acts=None):
+        """폰 활동 피드에 한 줄 (설계서 §7.2).
+
+        **절대 예외를 올리지 않는다.** 이걸 부르는 자리는 전부 다른 일을 하던 중이고,
+        알림 하나 때문에 그 일이 실패하면 안 된다.
+        """
+        store = getattr(self, "mobile_events", None)
+        if store is None:
+            return None
+        try:
+            return store.publish(cat, title, sub, acts=acts)
+        except Exception as e:
+            self.logger.debug("활동 이벤트 발행 실패(무시): %s", e)
+            return None
+
     def _init_mobile_gateway(self):
         """전화 채널을 세운다.
 
@@ -4364,7 +4484,56 @@ class MivisApp:
         return self._tts_gen.get(conversation_id, 0) == gen
 
     def _voice_agent_and_speak(self, user_message: str, answer: str, gen=None,
-                               conversation_id: str = None):
+                               conversation_id: str = None,
+                               answer_end_text: str = None, ai_row_id=None):
+        """음성 에이전트를 돌리고 **실제로 발화된 일본어 원문**을 남긴다(설계서 F-7).
+
+        무엇이 잘못돼 있었나
+        --------------------
+        예전엔 이 함수가 voice_agent.generate_stream() 을 부르고 **반환값을 버렸다.**
+        그 값이 곧 생성된 일본어 전문인데, 아무도 받지 않으니 폰 통화 화면의 'TTS 원문'
+        칸과 복원(mobile_session.restore)의 `jp` 가 언제나 비어 있었다.
+
+        왜 감쌌나
+        ---------
+        answer_end_text 가 있으면 이 턴의 통화 `answer_end` 는 **여기서** 나간다
+        (일본어를 확보한 뒤라야 jp 를 실을 수 있다. 호출자 _llm_chat_thread 는 그
+        턴의 answer_end 를 보내지 않는다 — 거기 _jp_by_agent 주석 참조).
+        어느 경로로 빠져나가든 **반드시 한 번은** 나가야 하므로 finally 에 둔다.
+        안 나가면 폰 말풍선이 영영 'pending' 으로 굳는다.
+
+        ⚠ 저장하는 것은 반환값이 아니라 **TTS 큐로 실제 넘어간 문장**이다:
+          · 반환값은 _strip_unspeakable 이전의 원문이라 실제 발화와 글자가 다르다.
+          · 스트리밍이 중간에 터지면 앞 문장을 이미 말했는데도 ""(빈 문자열)이 온다.
+          · barge-in 으로 끊긴 턴은 '거기까지 말했다'가 정직한 답이다.
+        """
+        jp_spoken = []                     # 실제로 발화(TTS 큐 투입)된 일본어 문장들
+        try:
+            self._voice_agent_stream(user_message, answer, gen, conversation_id, jp_spoken)
+        finally:
+            if answer_end_text is not None:
+                self._finish_call_answer(conversation_id, answer_end_text,
+                                         jp_spoken, ai_row_id)
+
+    def _finish_call_answer(self, cid: str, text: str, jp_sentences, ai_row_id=None):
+        """통화 스트림 `answer_end` + 저장본 metadata 에 발화된 일본어를 남긴다.
+
+        ⚠ 일본어를 **한 문장도 말하지 않은 턴**(일본어 모드 꺼짐·에이전트 실패·시작하자마자
+          barge-in)에는 jp 를 **null 로 둔다.** 빈 문자열이나 한국어를 대신 넣지 마라 —
+          폰은 값이 있으면 "이게 발화된 문장"이라고 믿고 일본어 폰트로 그대로 그린다.
+        문장 사이를 공백으로 잇는 것은 소비자(consumer)가 배치를 합성할 때 쓰는 구분자와
+        같다 — 화면의 원문과 실제로 합성된 문자열이 어긋나지 않게.
+        """
+        jp = " ".join(s for s in (jp_sentences or []) if s).strip() or None
+        self._tap(cid, "answer_end", text=text, jp=jp)
+        if jp and ai_row_id and self.state_tracker:
+            try:
+                self.state_tracker.attach_event_metadata(ai_row_id, {"speech_jp": jp})
+            except Exception as e:
+                self.logger.debug("발화 원문 저장 실패(무시, cid=%s): %s", cid, e)
+
+    def _voice_agent_stream(self, user_message: str, answer: str, gen=None,
+                            conversation_id: str = None, jp_spoken=None):
         """음성 에이전트(스트리밍)와 TTS 엔진을 파이프라인으로 돌린다(별도 스레드).
 
         생산자(이 스레드): 음성 에이전트를 스트리밍으로 돌려 일본어 '문장'이 완성될 때마다 큐에 넣는다.
@@ -4373,6 +4542,10 @@ class MivisApp:
         gen 세대가 바뀌면(**같은 대화에** 새 메시지가 오면) 생산·소비 모두 즉시 멈춘다(barge-in).
 
         conversation_id: 세대 비교의 기준이자 소리가 나갈 출구의 기준. 통화 대화면 폰으로 나간다.
+        jp_spoken: 넘기면 **실제로 발화한 일본어 문장**을 여기에 담아 준다(설계서 F-7).
+            리스트로 받는 이유: 이 함수는 중간에 어디로든 return 할 수 있고 예외로도
+            끝날 수 있는데, 그때까지 말한 것은 감싼 쪽(_voice_agent_and_speak)이
+            그대로 알아야 하기 때문이다(반환값으로는 예외 경로에서 못 받는다).
         """
         cid = conversation_id
         if not self._gen_alive(gen, cid):
@@ -4440,14 +4613,23 @@ class MivisApp:
             if not self._gen_alive(gen, cid):   # 생성 도중 같은 대화에 새 메시지면 버림
                 return
             _sentence_count[0] += 1
+            # 발화 원문(F-7) — **큐에 넣은 것만** 모은다. 위 세대 검사에 걸려 버려진
+            # 문장은 소리가 나지 않았으므로 원문에도 없어야 한다.
+            if jp_spoken is not None:
+                jp_spoken.append(sentence)
             jp_queue.put(sentence)
 
+        _jp_full = ""
         try:
-            self.voice_agent.generate_stream(user_message, answer, on_sentence=on_sentence)
+            # 반환값 = 모델이 생성한 일본어 전문. 정제(_strip_unspeakable) 전 원문이라
+            # 화면에 실을 '발화 원문'으로는 쓰지 않고(위 jp_spoken 이 그 역할) 진단에만 쓴다.
+            _jp_full = self.voice_agent.generate_stream(
+                user_message, answer, on_sentence=on_sentence) or ""
         except Exception as e:
             self.logger.error(f"음성 에이전트 생성 오류: {e}", exc_info=True)
         finally:
-            self.logger.info("음성 에이전트 일본어 문장 생성 수=%d", _sentence_count[0])
+            self.logger.info("음성 에이전트 일본어 문장 생성 수=%d (전문 %d자)",
+                             _sentence_count[0], len(_jp_full))
             jp_queue.put(None)   # 소비자 종료 신호(정상/예외 모두) — 미전송 시 영구 대기
 
     def _speak_with_lipsync(self, text: str, gen=None, conversation_id: str = None):
@@ -4921,6 +5103,13 @@ class MivisApp:
                 fn("MivisNotify", level, title, body)
         except Exception:
             pass
+        # 폰 활동 피드에도 같은 사실을 남긴다 (설계서 F-4).
+        # 이건 화면 앞에 사람이 없을 때를 위한 것이라 **PC 알림과 같은 값이 아니다** —
+        # PC 토스트는 지나가면 끝이지만 피드는 나중에 폰을 켰을 때 남아 있어야 한다.
+        # 실패(err)는 '시스템'이다. 사용자가 손을 대야 풀리는 종류이기 때문이다.
+        self.publish_mobile_event(
+            "시스템" if level == "err" else "작업", title, body,
+        )
 
     # ── Health 브리지 ────────────────────────────────────────────────────────
     # ⚠ 새 반환-메서드는 **네 곳**에 함께 넣어야 한다 — 여기(+register_callback) ·
@@ -5756,6 +5945,19 @@ class MivisApp:
                 )
                 tts_thread.start()
 
+            # 폰에 알린다 — MIVIS 가 **먼저** 말을 걸었다는 것이 이 분류의 뜻이다(F-4 '대화').
+            # 액션의 id 는 대화 id 다. 폰이 그 통화를 열면 세션 복원(§6.5)이 방금 한 말을
+            # 실어 오므로, F-6 이 요구한 "빈 세션을 열지 않는다"가 지켜진다.
+            self.publish_mobile_event(
+                "대화",
+                "%s가 먼저 말을 걸었음" % (
+                    (self.config.get("ui") or {}).get("character") or "MIVIS"),
+                final_message,
+                acts=[
+                    {"label": "통화 시작", "kind": "prim", "action": "call:%s" % cid},
+                    {"label": "텍스트로 답", "kind": "", "action": "text"},
+                ],
+            )
             self.logger.info(f"능동 발화 완료: {request.dedupe_key}")
         except Exception as e:
             self.logger.error(f"발화 요청 처리 오류: {e}", exc_info=True)
