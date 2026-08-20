@@ -34,11 +34,6 @@ from .usage_tracker import UsageTracker
 from . import state_paths
 from .memory_graph import build_graph as _build_memory_graph
 
-# (구) 고품질 음성 팩 폴더 이름 — 팩 개념은 제거됐고 아래 레거시 DB 경로 탐색에만 남는다.
-# 배포본이다. 팩은 수 GB 라 다시 받게 할 수 없어 계속 인식한다.
-# electron_poc/main.js 의 PACK_NAMES 와 반드시 같은 순서로 유지할 것.
-PACK_NAMES = ("MivisTTS", "JavisTTS")
-
 # "인자를 안 줬다" 와 "None 을 줬다" 를 구분하는 표지. payload_probe 의 tool_exclude 는
 # None 이 **유효한 값**(=아무 것도 빼지 않음)이라 기본값으로 쓸 수 없다.
 _UNSET = object()
@@ -318,7 +313,7 @@ class MivisApp:
                 self.config_path = Path(__file__).parent.parent / config_path
         else:
             self.config_path = p
-        # config.json 을 쓰는 경로가 넷이고(설정 저장·TTS 팩 등록·캐릭터 활성화·학습 적용)
+        # config.json 을 쓰는 경로가 여럿이고(설정 저장·캐릭터 활성화·음성 모델 전환)
         # 설정 저장은 매번 새 스레드에서 돈다 — 락 없이는 서로를 덮어쓴다.
         self._config_write_lock = threading.Lock()
         self.config = self._load_config()
@@ -2543,10 +2538,9 @@ class MivisApp:
         """앱 상태 SQLite 의 절대경로. 모든 추적기가 이걸 쓴다.
 
         **사용자 데이터 폴더 고정**이다(Windows: %APPDATA%/MIVIS/state.db).
-        config.json 옆에 두면 실행 형태(팩 설치/미설치/배포 exe)마다 위치가 바뀌어 같은
-        사람의 기록이 갈라지고, 팩 폴더는 재빌드 때 통째로 지워진다.
-        상대경로는 더 위험하다 — GPT-SoVITS 초기화가 cwd 를 바꿔서 DB 가 GPT-SoVITS/ 아래에
-        생긴 적이 있다. 자세한 근거는 main/state_paths.py.
+        config.json 옆에 두면 실행 형태(배포 exe 등)마다 위치가 바뀌어 같은 사람의
+        기록이 갈라진다. 상대경로는 더 위험했다 — 옛 TTS 엔진이 프로세스 cwd 를 자기
+        폴더로 바꿔서 DB 가 거기 생긴 적이 있다. 자세한 근거는 main/state_paths.py.
 
         첫 호출 때 옛 위치에 기록이 있으면 한 번 복사해 온다(원본은 남긴다).
         """
@@ -2570,7 +2564,6 @@ class MivisApp:
         try:
             base = Path(self.config_path).resolve().parent
             out.append(base / "jarvis_state.db")
-            out.append(base / "GPT-SoVITS" / "jarvis_state.db")
         except Exception:
             pass
         try:
@@ -2610,8 +2603,8 @@ class MivisApp:
         """상대 경로를 앱 데이터 기준으로 푼다(credentials.json 등).
 
         **여러 곳을 찾는다.** 실행 형태에 따라 config.json 옆이 정답이 아니기 때문이다 —
-        고품질 음성 팩이 설치돼 있으면 백엔드는 팩 안에서 돌고, 그 폴더에는 config.json 사본만
-        있지 credentials.json(비밀)은 없다. 게다가 팩 폴더는 재빌드 때 통째로 지워진다.
+        예전엔 백엔드가 별도 배포 폴더 안에서 돌았고, 그 폴더에는 config.json 사본만
+        있지 credentials.json(비밀)은 없었다. 배포 exe 도 같은 문제를 갖는다.
 
         찾는 순서:
           1. 절대경로면 그대로
@@ -4582,18 +4575,6 @@ class MivisApp:
 
 
 
-    # ─── 고품질 음성(GPT-SoVITS) 설치 상태 ─────────────────────────────────────
-    @staticmethod
-    def _is_valid_tts_pack(d) -> bool:
-        """폴더 d 가 유효한 TTS 팩(MivisTTS)인지 — python(venv)·backend.py·GPT-SoVITS 가
-        있어야 main.js 가 그 python 으로 backend 를 띄울 수 있다.
-        venv python 은 python/Scripts/python.exe(표준), 루트도 폴백 허용."""
-        try:
-            d = Path(d)
-        except Exception:
-            return False
-        py = (d / "python" / "Scripts" / "python.exe").exists() or (d / "python" / "python.exe").exists()
-        return py and (d / "backend.py").exists() and (d / "GPT-SoVITS").exists()
 
 
 

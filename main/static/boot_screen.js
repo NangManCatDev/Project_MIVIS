@@ -36,7 +36,7 @@
        critical: 실패 시 '시작하기' 를 숨기는가
        BDI_edu(학습 서버)는 **일부러 없다** — 외부 프로젝트이고 배포판에서 격리된다. */
     var STEPS = [
-        { k: 'boot', n: '기동 준비',    d: '모니터 배치 · 음성 팩 확인',  critical: true,  gate: true },
+        { k: 'boot', n: '기동 준비',    d: '모니터 배치 · 백엔드 기동',  critical: true,  gate: true },
         { k: 'cfg',  n: '설정 · 캐릭터', d: '설정 파일과 활성 캐릭터',    critical: true,  gate: true },
         { k: 'db',   n: '로컬 저장소',   d: '대화·사용 기록 DB',          critical: true,  gate: true },
         { k: 'ui',   n: '화면',          d: '스크립트 · 폰트 · 스타일',   critical: true,  gate: true },

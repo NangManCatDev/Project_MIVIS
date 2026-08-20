@@ -293,7 +293,7 @@ IPC_METHODS.forEach(function (m) {
 });
 window.pywebview = { api: api };
 
-// 부팅 단계 — Electron 메인이 자기가 관측한 것(모니터·음성 팩)을 보낸다.
+// 부팅 단계 — Electron 메인이 자기가 관측한 것(모니터 구성)을 보낸다.
 // 백엔드가 보내는 단계는 WS 로 {fn:'bootStep'} 이 와서 위 onmessage 가 window.bootStep 을
 // 부르므로 여기서 다룰 필요가 없다. (MIVIS_로딩화면_요구사항설계서_v2.md §4)
 ipcRenderer.on('boot:step', function (e, step) {

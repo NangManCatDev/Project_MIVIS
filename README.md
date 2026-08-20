@@ -179,17 +179,23 @@ python build_exe.py
         "language": "ko-KR"
     },
     "tts": {
-        "type": "gpt-sovits",        // 유일한 엔진. 팩이 없으면 음성 없이 동작한다
-        "model_path": "TTS_Models/모델명",
-        "api_url": "http://localhost:9880/tts"
+        "enabled": true,
+        "api_url": "http://localhost:9880",   // 외부 엔진 서버. 없으면 음성 없이 동작한다
+        "use_api_server": true,
+        "api_autostart": true,                // run.py 가 아래 명령으로 서버를 띄운다
+        "api_server_cmd": ["<엔진 venv 의 python>", "-m", "elaina_tts.server"],
+        "api_server_cwd": "<엔진 프로젝트 폴더>"
     }
 }
 ```
 
-GPT-SoVITS TTS를 사용하려면:
-1. `GPT-SoVITS/` 폴더의 서버를 별도로 실행
-2. `tts.type`을 `"gpt-sovits"`로 변경
-3. `TTS_Models/` 폴더에 학습된 모델 배치
+음성을 쓰려면:
+
+1. 외부 TTS 엔진 서버(Style-Bert-VITS2)를 준비한다 — 이 저장소에는 엔진이 들어 있지 않다.
+2. `tts.api_server_cmd` / `api_server_cwd` 를 그 서버의 기동 명령으로 채운다.
+   `api_autostart` 가 켜져 있으면 `run.py` 가 알아서 띄운다(이미 떠 있으면 건드리지 않는다).
+3. 목소리(모델)는 설정 → 음성/TTS 에서 **서버가 알려 주는 목록**에서 고른다.
+   로컬 모델 폴더를 뒤지지 않으므로 서버가 다른 기계에 있어도 된다.
 
 ### 능동적 대화 설정
 
@@ -326,8 +332,6 @@ Project_Javis/
 │   ├── default.txt                 # 기본/이름기반 폴백
 │   └── bdi_template.txt            # BDI 래핑 템플릿
 │
-├── GPT-SoVITS/                     # GPT-SoVITS TTS 서버
-├── TTS_Models/                     # TTS 모델 파일 (직접 배치)
 └── requirements.txt
 ```
 
@@ -431,13 +435,11 @@ Linux   : $XDG_DATA_HOME/MIVIS/state.db   (기본 ~/.local/share/MIVIS)
 결정 로직은 `main/state_paths.py`, 앱에서의 진입점은 `MivisApp.state_db_path()` 다.
 
 **왜 고정 위치인가.** 예전엔 `config.json` 옆이었는데, 그러면 실행 형태마다 위치가 달라진다
-(팩 미설치=레포 루트 / 팩 설치=`dist_tts/JavisTTS/` / 배포 exe=exe 폴더). 같은 사람이 팩을
-깔고 빼는 것만으로 대화 기록이 갈라졌다. 게다가 팩 폴더는 `build_tts_pack.py` 가 통째로
-지우고 다시 만드는 곳이다.
+(레포 루트 / 옛 배포 팩 폴더 / 배포 exe=exe 폴더). 실행 형태를 바꾸는 것만으로 같은 사람의
+대화 기록이 갈라졌다. 게다가 그 팩 폴더는 빌드 스크립트가 통째로 지우고 다시 만드는 곳이었다.
 
-그 전에는 아예 **상대경로**였는데 더 위험했다 — GPT-SoVITS 초기화가 프로세스 cwd 를 자기
-폴더로 바꾸기 때문에, 그 뒤에 열리는 DB 가 `GPT-SoVITS/` 아래에 생겼다. 실제로 대화 기록이
-거기 쌓이고 있었다.
+그 전에는 아예 **상대경로**였는데 더 위험했다 — 옛 TTS 엔진이 프로세스 cwd 를 자기 폴더로
+바꾸기 때문에, 그 뒤에 열리는 DB 가 그 아래에 생겼다. 실제로 대화 기록이 거기 쌓이고 있었다.
 
 **이전은 자동이다.** 고정 위치가 비어 있고 옛 위치에 기록이 있으면 첫 실행 때 한 번
 복사해 온다(대화가 가장 많은 후보 선택, **원본은 남긴다**). `ConversationStateTracker` ·
@@ -638,7 +640,7 @@ cp -r visualize_screen/models/live2d/huohuo main/static/live2d/
 
 > **텍스처 크기 주의.** huohuo 원본은 8192×8192 텍스처 4장(디스크 46MB, GPU 메모리 약 1GB)인데
 > 실제 렌더는 828×875 라 380배 오버샘플링이다. 2048 로 줄이면 화질 차이 없이 디스크 4MB /
-> GPU 64MB 가 된다. 같은 GPU 에서 GPT-SoVITS 를 돌린다면 VRAM 확보에 의미가 크다.
+> GPU 64MB 가 된다. 같은 GPU 에서 음성 엔진 서버와 STT 를 함께 돌린다면 VRAM 확보에 의미가 크다.
 > (CPU 사용량은 텍스처와 무관했다 — 아래 참조)
 >
 > ```bash

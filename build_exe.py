@@ -60,7 +60,6 @@ def _add_data(src: str, dst: str) -> str:
 # (합성은 전부 외부 서버 HTTP) 빼도 채팅·BDI 등 핵심 동작엔 영향 없다.
 _EXCLUDE_TTS = [
     "torch", "torchaudio", "torchvision",
-    "GPT_SoVITS", "GPT-SoVITS",
     "librosa", "numba", "llvmlite",
     "transformers", "onnxruntime",
     "matplotlib", "tensorboard", "scipy",
