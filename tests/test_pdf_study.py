@@ -272,6 +272,9 @@ check("**번역 탭을 떠나면 번역이 꺼진다**(안 보이는 번역이 �
       "st.trOn = (name === 'tr')" in js)
 check("도구 3탭(대화·퀴즈·번역)이 한 칼럼에 있다",
       "'chat', '💬 대화'" in js and "'quiz', '📝 퀴즈'" in js and "'tr', '🌐 번역'" in js)
+check("**EDU 모드의 교재 PDF 학습과 라벨이 갈려 있다**(둘은 다른 도구다)",
+      "handleEduPdf()" in html and "교재 PDF 학습" in html
+      and html.count('aria-label="PDF 학습"') == 0)
 check("정오답을 색만으로 말하지 않는다(기호를 함께 붙인다)",
       ".choice.correct::after" in css and ".choice.wrong::after" in css)
 

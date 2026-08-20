@@ -215,7 +215,13 @@
                 <button class="wb" onclick="handleEduTutor()" title="튜터 채팅" aria-label="튜터 채팅">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-5.6A8 8 0 0 1 13 4a8 8 0 0 1 8 8Z"/></svg>
                 </button>
-                <button class="wb" onclick="handleEduPdf()" title="PDF 학습" aria-label="PDF 학습">
+                <!-- ⚠ 메인 모드의 PDF 학습 탭(pdf_study.js)과 **다른 도구**다. 이쪽은 문서를
+                     BDI_edu 계정에 업로드해 학습 기록에 남기고(_save_conversation) 학습자
+                     맥락을 답변에 주입한다. 저쪽은 디스크의 파일을 그 자리에서 읽을 뿐이다.
+                     둘 다 'PDF 학습' 이면 어느 쪽인지 알 수 없어 라벨을 갈랐다. -->
+                <button class="wb" onclick="handleEduPdf()"
+                        title="교재 PDF 학습 — BDI_edu 계정에 업로드되고 학습 기록에 남습니다"
+                        aria-label="교재 PDF 학습">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></svg>
                 </button>
                 <button class="wb" onclick="handleEduHistory()" title="학습 기록" aria-label="학습 기록">
