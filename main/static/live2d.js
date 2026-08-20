@@ -19,7 +19,7 @@
  *
  * 모델:
  *   main/static/live2d/<이름>/<이름>.model3.json
- *   visualize_screen/models/live2d/ 에서 복사해 쓴다(.gitignore 됨).
+ *   backup/visualize_screen_assets/models/live2d/ 에서 복사해 쓴다(.gitignore 됨).
  */
 'use strict';
 

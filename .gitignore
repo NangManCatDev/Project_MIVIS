@@ -63,9 +63,10 @@ backup
 GPT-SoVITS/
 TTS_Models/
 # 구 PyQt5 보조 UI — 세컨드 스크린이 Electron 창(main/static/second.html)으로
-# 옮겨간 뒤로 이 저장소에서 기동하지 않는다. 자체 원격을 가진 별도 저장소라
-# gitlink 를 걷어냈다: github.com/NangManCatDev/Jarvis_UI
-# (Live2D/VRM 모델 원본은 여기 models/ 에 있고 backup/visualize_screen_assets/ 에 사본)
+# 옮겨간 뒤 이 작업트리에서 삭제했다. 자체 원격을 가진 별도 저장소이고 마지막
+# 커밋까지 올라가 있다: github.com/NangManCatDev/Jarvis_UI
+# 다시 클론해 두더라도 여기서 추적하지 않는다. 안에 있던 Live2D/VRM 모델
+# 원본(git 밖 대용량)은 backup/visualize_screen_assets/ 에 사본이 있다.
 visualize_screen/
 TTS_Model_Generator/dataset/
 TTS_Model_Generator/extracted_audio/
@@ -158,7 +159,7 @@ token.json.disabled-leak
 
 # ── Live2D (재배포 불가 / 대용량) ────────────────────────────────────
 # 모델: 팬제작 VTube 모델(게임 캐릭터)이라 공개 저장소에 올리지 않는다.
-#   visualize_screen/models/live2d/<모델>/ 를 여기로 복사해서 쓴다.
+#   backup/visualize_screen_assets/models/live2d/<모델>/ 를 여기로 복사해서 쓴다.
 main/static/live2d/
 # Cubism Core for Web: Live2D 사 독점 라이선스라 재배포 불가.
 #   live2d.com 의 "Cubism SDK for Web" → Core/live2dcubismcore.min.js 를 여기에 둔다.
