@@ -1,0 +1,813 @@
+<title>MIVIS 처리 워크플로 — 한 턴에 무슨 일이 일어나는가</title>
+<style>
+/* ══ MIVIS 처리 워크플로 ══════════════════════════════════════════════════════
+   팔레트는 앱의 정본(main/static/tokens.css)에서 그대로 가져왔다 — 따뜻한 자줏빛
+   심야 + 파스텔. 문서가 앱과 같은 세계에 있어야 "이 화면 얘기구나" 가 즉시 붙는다.
+   레인 3색(mint/lav/butter)은 장식이 아니라 **동시성 레인**을 가리킨다.        */
+
+:root {
+    color-scheme: light dark;
+
+    /* 밝은 테마 — 중성색을 자줏빛으로 살짝 기울였다(순회색은 '고르지 않은' 티가 난다) */
+    --bg:      #F5F2FA;
+    --s0:      #FFFFFF;
+    --s1:      #EFEAF7;
+    --line:    #DED6EC;
+    --line2:   #C9BEE0;
+    --tx:      #191227;
+    --tx2:     #453A5C;
+    --tx3:     #6B5E85;
+
+    /* 레인색 — 밝은 바닥에서 대비가 서도록 어둡게 잡은 대응값 */
+    --sync:    #0C7A63;   /* 동기: 사용자가 기다리는 경로 */
+    --post:    #5936CE;   /* 사후: 데몬 */
+    --back:    #8A5300;   /* 배경: Agent run */
+    --bad:     #B5322B;
+    --ok:      #1E7A46;
+
+    --sync-soft: rgba(12,122,99,.10);
+    --post-soft: rgba(89,54,206,.10);
+    --back-soft: rgba(138,83,0,.10);
+    --bad-soft:  rgba(181,50,43,.10);
+
+    /* 다이어그램 인셋은 **테마와 무관하게 항상 앱의 어두운 면**이다.
+       앱 화면을 그대로 들여다보는 창처럼 다루기 위한 의도적 선택. */
+    --ink-bg:   #15111F;
+    --ink-s0:   #1D1830;
+    --ink-s1:   #251F3C;
+    --ink-line: #342C52;
+    --ink-tx:   #FBFAFF;
+    --ink-tx2:  #C7C3D5;
+    --ink-tx3:  #A49EB7;
+    --ink-sync: #7FE7D0;
+    --ink-post: #B9A9FA;
+    --ink-back: #FFD68B;
+    --ink-bad:  #FF9B9B;
+
+    --font-body: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont,
+                 "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "Cascadia Mono",
+                 Consolas, "D2Coding", monospace;
+
+    --measure: 68ch;
+    --pad: clamp(1.1rem, 4vw, 2.6rem);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+        --bg:    #15111F;
+        --s0:    #1D1830;
+        --s1:    #251F3C;
+        --line:  #2B2444;
+        --line2: #3B3260;
+        --tx:    #FBFAFF;
+        --tx2:   #C7C3D5;
+        --tx3:   #A49EB7;
+        --sync:  #7FE7D0;
+        --post:  #B9A9FA;
+        --back:  #FFD68B;
+        --bad:   #FF9B9B;
+        --ok:    #8FE3AE;
+        --sync-soft: rgba(127,231,208,.12);
+        --post-soft: rgba(185,169,250,.12);
+        --back-soft: rgba(255,214,139,.12);
+        --bad-soft:  rgba(255,155,155,.12);
+    }
+}
+:root[data-theme="dark"] {
+    --bg:    #15111F;
+    --s0:    #1D1830;
+    --s1:    #251F3C;
+    --line:  #2B2444;
+    --line2: #3B3260;
+    --tx:    #FBFAFF;
+    --tx2:   #C7C3D5;
+    --tx3:   #A49EB7;
+    --sync:  #7FE7D0;
+    --post:  #B9A9FA;
+    --back:  #FFD68B;
+    --bad:   #FF9B9B;
+    --ok:    #8FE3AE;
+    --sync-soft: rgba(127,231,208,.12);
+    --post-soft: rgba(185,169,250,.12);
+    --back-soft: rgba(255,214,139,.12);
+    --bad-soft:  rgba(255,155,155,.12);
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--tx);
+    font-family: var(--font-body);
+    font-size: 16px;
+    line-height: 1.72;
+    -webkit-font-smoothing: antialiased;
+}
+
+.wrap {
+    max-width: 62rem;
+    margin: 0 auto;
+    padding: var(--pad);
+    display: flex;
+    flex-direction: column;
+    gap: 3.2rem;
+}
+
+/* ── 머리말 ────────────────────────────────────────────────────────────── */
+header { display: flex; flex-direction: column; gap: .9rem; }
+.eyebrow {
+    font-family: var(--font-mono);
+    font-size: .7rem;
+    letter-spacing: .16em;
+    text-transform: uppercase;
+    color: var(--tx3);
+}
+h1 {
+    margin: 0;
+    font-size: clamp(1.7rem, 4.6vw, 2.6rem);
+    line-height: 1.2;
+    font-weight: 680;
+    letter-spacing: -.022em;
+    text-wrap: balance;
+}
+.lede {
+    margin: 0;
+    max-width: var(--measure);
+    color: var(--tx2);
+    font-size: 1.03rem;
+}
+.stamp {
+    display: flex; flex-wrap: wrap; gap: .5rem .9rem;
+    font-family: var(--font-mono);
+    font-size: .74rem;
+    color: var(--tx3);
+    padding-top: .4rem;
+    border-top: 1px solid var(--line);
+}
+.stamp b { color: var(--tx2); font-weight: 500; }
+
+/* ── 절 ────────────────────────────────────────────────────────────────── */
+section { display: flex; flex-direction: column; gap: 1.15rem; }
+h2 {
+    margin: 0;
+    font-size: 1.34rem;
+    font-weight: 640;
+    letter-spacing: -.014em;
+    text-wrap: balance;
+    display: flex; align-items: baseline; gap: .7rem;
+}
+h2 .num {
+    font-family: var(--font-mono);
+    font-size: .78rem;
+    font-weight: 500;
+    color: var(--tx3);
+}
+h3 {
+    margin: .4rem 0 0;
+    font-size: .96rem;
+    font-weight: 620;
+    letter-spacing: -.005em;
+}
+p { margin: 0; max-width: var(--measure); color: var(--tx2); }
+p strong, li strong { color: var(--tx); font-weight: 620; }
+code {
+    font-family: var(--font-mono);
+    font-size: .855em;
+    background: var(--s1);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: .06em .34em;
+    overflow-wrap: anywhere;
+}
+ul { margin: 0; padding-left: 1.15rem; max-width: var(--measure); color: var(--tx2); }
+li { margin-bottom: .35rem; }
+li::marker { color: var(--tx3); }
+
+/* ── 레인 범례 ─────────────────────────────────────────────────────────── */
+.lanes { display: flex; flex-wrap: wrap; gap: .55rem; }
+.lane-key {
+    display: inline-flex; align-items: center; gap: .5rem;
+    font-family: var(--font-mono); font-size: .74rem;
+    padding: .32rem .66rem;
+    border: 1px solid var(--line2);
+    border-radius: 100px;
+    color: var(--tx2);
+}
+.lane-key i {
+    width: .52rem; height: .52rem; border-radius: 50%;
+    background: currentColor; font-style: normal;
+}
+.k-sync { color: var(--sync); background: var(--sync-soft); border-color: transparent; }
+.k-post { color: var(--post); background: var(--post-soft); border-color: transparent; }
+.k-back { color: var(--back); background: var(--back-soft); border-color: transparent; }
+.lane-key span { color: var(--tx2); }
+
+/* ── 단계 시퀀스 ───────────────────────────────────────────────────────────
+   번호를 쓰는 이유: 이건 실제 순서다(app.py TRACE_STAGES). 장식이 아니다. */
+.stages { display: flex; flex-direction: column; gap: 0; }
+.stage {
+    display: grid;
+    grid-template-columns: 3.1rem 1fr;
+    gap: 0 1rem;
+    padding: .85rem 0 .85rem .9rem;
+    border-left: 2px solid var(--line2);
+    position: relative;
+}
+.stage::before {
+    content: ""; position: absolute; left: -5px; top: 1.35rem;
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--bg); border: 2px solid var(--line2);
+}
+.stage.sync { border-left-color: var(--sync); }
+.stage.sync::before { border-color: var(--sync); }
+.stage.post { border-left-color: var(--post); }
+.stage.post::before { border-color: var(--post); }
+.stage.back { border-left-color: var(--back); }
+.stage.back::before { border-color: var(--back); }
+.stage .n {
+    font-family: var(--font-mono);
+    font-size: .74rem;
+    color: var(--tx3);
+    padding-top: .18rem;
+    font-variant-numeric: tabular-nums;
+}
+.stage .body { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+.stage .name {
+    font-family: var(--font-mono);
+    font-size: .84rem;
+    font-weight: 600;
+    color: var(--tx);
+    overflow-wrap: anywhere;
+}
+.stage .what { font-size: .89rem; color: var(--tx2); }
+.stage .where {
+    font-family: var(--font-mono); font-size: .71rem; color: var(--tx3);
+    overflow-wrap: anywhere;
+}
+
+/* ── 다이어그램 인셋 (항상 어두운 면 = 앱을 들여다보는 창) ───────────────── */
+.ink {
+    background: var(--ink-bg);
+    border: 1px solid var(--ink-line);
+    border-radius: 10px;
+    padding: 1.25rem;
+    overflow-x: auto;
+}
+.ink-title {
+    font-family: var(--font-mono);
+    font-size: .7rem; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--ink-tx3);
+    margin-bottom: 1rem;
+}
+.flow { display: grid; gap: .5rem; min-width: 34rem; }
+.flow-row {
+    display: grid;
+    grid-template-columns: 7.5rem 1fr;
+    gap: .75rem;
+    align-items: stretch;
+}
+.flow-lane {
+    font-family: var(--font-mono); font-size: .68rem;
+    letter-spacing: .08em;
+    display: flex; align-items: center;
+    padding-right: .6rem;
+    border-right: 2px solid var(--ink-line);
+    justify-content: flex-end;
+    text-align: right;
+}
+.flow-row.l-sync .flow-lane { color: var(--ink-sync); border-right-color: var(--ink-sync); }
+.flow-row.l-post .flow-lane { color: var(--ink-post); border-right-color: var(--ink-post); }
+.flow-row.l-back .flow-lane { color: var(--ink-back); border-right-color: var(--ink-back); }
+.flow-steps { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.node {
+    font-family: var(--font-mono); font-size: .73rem;
+    padding: .34rem .6rem;
+    border-radius: 5px;
+    background: var(--ink-s1);
+    border: 1px solid var(--ink-line);
+    color: var(--ink-tx);
+    white-space: nowrap;
+}
+.node.hot { border-color: var(--ink-sync); color: var(--ink-sync); }
+.node.cool { border-color: var(--ink-post); color: var(--ink-post); }
+.node.warm { border-color: var(--ink-back); color: var(--ink-back); }
+.node.muted { color: var(--ink-tx3); }
+.arrow { color: var(--ink-tx3); font-family: var(--font-mono); font-size: .8rem; }
+.flow-note {
+    grid-column: 2;
+    font-family: var(--font-mono); font-size: .67rem;
+    color: var(--ink-tx3);
+    padding-bottom: .35rem;
+}
+
+/* ── 표 ────────────────────────────────────────────────────────────────── */
+.tw { overflow-x: auto; border: 1px solid var(--line); border-radius: 9px; }
+table { border-collapse: collapse; width: 100%; min-width: 33rem; background: var(--s0); }
+th, td {
+    text-align: left;
+    padding: .58rem .8rem;
+    border-bottom: 1px solid var(--line);
+    font-size: .855rem;
+    vertical-align: top;
+}
+th {
+    font-family: var(--font-mono);
+    font-size: .69rem; letter-spacing: .09em; text-transform: uppercase;
+    color: var(--tx3); font-weight: 500;
+    background: var(--s1);
+    white-space: nowrap;
+}
+tbody tr:last-child td { border-bottom: 0; }
+td.mono, th.mono { font-family: var(--font-mono); font-size: .78rem; white-space: nowrap; }
+td.num { font-variant-numeric: tabular-nums; text-align: right; }
+
+.pill {
+    display: inline-block;
+    font-family: var(--font-mono); font-size: .68rem;
+    padding: .1rem .45rem; border-radius: 4px;
+    white-space: nowrap;
+}
+.p-sync { color: var(--sync); background: var(--sync-soft); }
+.p-post { color: var(--post); background: var(--post-soft); }
+.p-back { color: var(--back); background: var(--back-soft); }
+.p-bad  { color: var(--bad);  background: var(--bad-soft); }
+
+/* ── 콜아웃 ────────────────────────────────────────────────────────────── */
+.note {
+    border-left: 3px solid var(--line2);
+    background: var(--s0);
+    padding: .9rem 1.1rem;
+    border-radius: 0 8px 8px 0;
+    display: flex; flex-direction: column; gap: .45rem;
+}
+.note.warn { border-left-color: var(--bad); }
+.note.warn .note-t { color: var(--bad); }
+.note-t {
+    font-family: var(--font-mono);
+    font-size: .69rem; letter-spacing: .11em; text-transform: uppercase;
+    color: var(--tx3);
+}
+.note p { font-size: .89rem; }
+
+/* ── 상태 전이 ─────────────────────────────────────────────────────────── */
+.states { display: flex; flex-direction: column; gap: .5rem; min-width: 30rem; }
+.srow { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+.st {
+    font-family: var(--font-mono); font-size: .74rem;
+    padding: .3rem .62rem; border-radius: 5px;
+    border: 1px solid var(--ink-line); background: var(--ink-s1); color: var(--ink-tx);
+    white-space: nowrap;
+}
+.st.open { border-color: var(--ink-sync); color: var(--ink-sync); }
+.st.held { border-color: var(--ink-post); color: var(--ink-post); }
+.st.done { border-color: var(--ink-tx3); color: var(--ink-tx3); }
+.st.fail { border-color: var(--ink-bad); color: var(--ink-bad); }
+.trig {
+    font-family: var(--font-mono); font-size: .66rem; color: var(--ink-tx3);
+    padding: 0 .15rem;
+}
+
+footer {
+    border-top: 1px solid var(--line);
+    padding-top: 1.1rem;
+    font-family: var(--font-mono);
+    font-size: .72rem;
+    color: var(--tx3);
+    display: flex; flex-direction: column; gap: .3rem;
+}
+
+a { color: var(--sync); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+a:focus-visible, :focus-visible { outline: 2px solid var(--sync); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+}
+@media (max-width: 34rem) {
+    .stage { grid-template-columns: 2.3rem 1fr; }
+    .flow-row { grid-template-columns: 5.5rem 1fr; }
+}
+</style>
+
+<div class="wrap">
+
+<header>
+    <div class="eyebrow">MIVIS · 처리 워크플로 · feat/bdi-phase0</div>
+    <h1>한 턴에 무슨 일이 일어나는가</h1>
+    <p class="lede">
+        사용자가 한 줄을 보내면 세 개의 레인이 동시에 돈다. 하나는 사용자가 눈으로 기다리는
+        경로고, 하나는 답이 끝난 뒤 조용히 도는 데몬이며, 나머지 하나는 며칠에 걸쳐 살아 있는
+        작업이다. 이 문서는 <strong>그 셋이 어디서 갈라지고 어디서 다시 만나는지</strong>를 코드
+        기준으로 적는다.
+    </p>
+    <div class="stamp">
+        <span><b>기준</b> 2026-08-10 · 커밋 2d2f79e</span>
+        <span><b>검증</b> 21개 스위트 636건</span>
+        <span><b>정본</b> MIVIS_BDI오케스트레이션_요구사항설계서_v2.md</span>
+    </div>
+</header>
+
+<section>
+    <h2><span class="num">01</span> 세 개의 레인</h2>
+    <p>
+        레인을 나누는 기준은 <strong>사용자가 기다리고 있는가</strong>다. 이것 하나가 지연 예산·
+        모델 선택·실패 처리를 전부 가른다.
+    </p>
+    <div class="lanes">
+        <span class="lane-key k-sync"><i></i>동기 — 사용자가 기다린다</span>
+        <span class="lane-key k-post"><i></i>사후 — 답이 끝난 뒤 데몬</span>
+        <span class="lane-key k-back"><i></i>배경 — 턴을 넘어 사는 작업</span>
+    </div>
+
+    <div class="ink">
+        <div class="ink-title">레인별 흐름</div>
+        <div class="flow">
+            <div class="flow-row l-sync">
+                <div class="flow-lane">동기</div>
+                <div class="flow-steps">
+                    <span class="node hot">입력</span><span class="arrow">→</span>
+                    <span class="node">belief·desire·intention 블록 조립</span><span class="arrow">→</span>
+                    <span class="node hot">chat_stream</span><span class="arrow">⇄</span>
+                    <span class="node">도구 루프 ×6</span><span class="arrow">→</span>
+                    <span class="node hot">스트리밍 출력</span>
+                </div>
+            </div>
+            <div class="flow-note">gpt-4o · 6라운드 · 500토큰 — 첫 토큰 지연이 제약이다</div>
+
+            <div class="flow-row l-post">
+                <div class="flow-lane">사후</div>
+                <div class="flow-steps">
+                    <span class="node cool">B→D→I 1콜 추출</span><span class="arrow">→</span>
+                    <span class="node">영속</span><span class="arrow">→</span>
+                    <span class="node cool">재숙고(규칙)</span><span class="arrow">→</span>
+                    <span class="node">선제발화 평가</span><span class="arrow">→</span>
+                    <span class="node muted">BDI 탭 푸시</span>
+                </div>
+            </div>
+            <div class="flow-note">gpt-4o-mini · 재숙고는 LLM 을 부르지 않는다</div>
+
+            <div class="flow-row l-back">
+                <div class="flow-lane">배경</div>
+                <div class="flow-steps">
+                    <span class="node warm">start_intention</span><span class="arrow">→</span>
+                    <span class="node">Registry 담당 결정</span><span class="arrow">→</span>
+                    <span class="node warm">Runner (스레드 1)</span><span class="arrow">→</span>
+                    <span class="node">Agent 12라운드</span><span class="arrow">→</span>
+                    <span class="node warm">전이 → 발화 요청</span>
+                </div>
+            </div>
+            <div class="flow-note">gpt-4o-mini · 1600토큰 · 앱을 껐다 켜도 의도는 남는다</div>
+        </div>
+    </div>
+</section>
+
+<section>
+    <h2><span class="num">02</span> 동기 레인 — 계측되는 13단계</h2>
+    <p>
+        아래 순서는 <code>app.py</code>의 <code>TRACE_STAGES</code> 그대로다. 각 단계의 소요는
+        60턴 링버퍼에 남고, BDI 탭에서 p95 를 볼 수 있다. 번호는 실제 실행 순서다.
+    </p>
+    <div class="stages">
+        <div class="stage sync"><span class="n">01</span><div class="body">
+            <span class="name">receive</span>
+            <span class="what">입력을 받고 세션(<code>conversation_id</code>)을 확정한다.</span>
+        </div></div>
+        <div class="stage sync"><span class="n">02</span><div class="body">
+            <span class="name">belief_load</span>
+            <span class="what">이 대화의 사실 목록을 KV 에서 읽어 블록으로 만든다.</span>
+            <span class="where">_format_belief_block · _format_desire_block</span>
+        </div></div>
+        <div class="stage sync"><span class="n">03</span><div class="body">
+            <span class="name">intention_load</span>
+            <span class="what"><strong>표에서 active 의도만</strong> 읽어 서술형으로 붙인다.
+                활성이 없으면 빈 문자열 — 그 턴의 BDI 기여분이 정확히 0 이 된다.</span>
+            <span class="where">_format_active_work_block · suspended 는 주입하지 않는다</span>
+        </div></div>
+        <div class="stage sync"><span class="n">04</span><div class="body">
+            <span class="name">llm_call</span>
+            <span class="what">활성 의도가 있을 때만 의도 도구 4개가 추가로 노출된다.</span>
+            <span class="where">tool_groups=intention_active</span>
+        </div></div>
+        <div class="stage sync"><span class="n">05</span><div class="body">
+            <span class="name">first_token</span>
+            <span class="what">여기까지가 사용자 체감 지연이다. BDI 코드는 이 앞에 5ms 예산만 쓴다.</span>
+        </div></div>
+        <div class="stage sync"><span class="n">06</span><div class="body">
+            <span class="name">stream</span>
+            <span class="what">토큰이 흐르는 동안 감정 태그를 떼어 TTS·표정으로 보낸다.</span>
+        </div></div>
+        <div class="stage sync"><span class="n">07</span><div class="body">
+            <span class="name">tools</span>
+            <span class="what">도구를 부르면 결과를 넣어 다시 호출한다. 매 라운드
+                <strong>지난 결과를 접어</strong> 재전송량을 묶는다.</span>
+            <span class="where">compact_tool_messages · 상한 20,000자 · 최신 결과는 제외</span>
+        </div></div>
+        <div class="stage sync"><span class="n">08</span><div class="body">
+            <span class="name">intention_advance</span>
+            <span class="what">모델이 <code>advance_intention</code>을 불렀으면 진척으로 기록한다.
+                <strong>안 불렀다는 사실 자체가</strong> "이번 턴은 그 작업이 아니었다"는 신호다.</span>
+        </div></div>
+        <div class="stage sync"><span class="n">09</span><div class="body">
+            <span class="name">state_update_ai</span>
+            <span class="what">답변을 대화 이벤트로 저장한다. 여기까지가 사용자가 기다린 구간이다.</span>
+        </div></div>
+        <div class="stage post"><span class="n">10</span><div class="body">
+            <span class="name">belief_extract</span>
+            <span class="what">Belief·Desire·Intention 을 <strong>한 번의 호출</strong>로 뽑는다.
+                예전 3콜이 분당 토큰 한도를 밀어냈다.</span>
+            <span class="where">BDI_ONESHOT_PROMPT · gpt-4o-mini · 실패 시 3콜 폴백</span>
+        </div></div>
+        <div class="stage post"><span class="n">11</span><div class="body">
+            <span class="name">belief_persist</span>
+            <span class="what">사람이 탭에서 고친 항목(<code>source=manual</code>)은 덮어쓰지 않는다.</span>
+        </div></div>
+        <div class="stage post"><span class="n">12</span><div class="body">
+            <span class="name">reconsider</span>
+            <span class="what">붙들 것인가를 판정한다. <strong>LLM 을 부르지 않는다</strong> —
+                중단어·전환어·어휘 겹침·목표 변화만 본다.</span>
+            <span class="where">bdi/policy.py · HI 0.20 / LO 0.10</span>
+        </div></div>
+        <div class="stage post"><span class="n">13</span><div class="body">
+            <span class="name">proactive_eval</span>
+            <span class="what">먼저 말을 걸지 결정한다. <strong>발화는 오직 여기서만</strong> 나간다 —
+                Runner 는 직접 말하지 않는다.</span>
+            <span class="where">UtteranceDecisionEngine · 침묵·쿨다운·중복·모드 6단 게이트</span>
+        </div></div>
+    </div>
+</section>
+
+<section>
+    <h2><span class="num">03</span> 의도의 일생</h2>
+    <p>
+        의도는 턴을 넘어 산다. 앱을 껐다 켜도 남고, 화제가 바뀌면 접혔다가 돌아오면 다시 선다.
+        <strong>닫힌 의도는 되살아나지 않는다</strong> — 되살리려면 <code>reopen</code>이라는
+        별도 경로를 쓴다.
+    </p>
+    <div class="ink">
+        <div class="ink-title">상태 전이 · 괄호는 트리거</div>
+        <div class="states">
+            <div class="srow">
+                <span class="st open">active</span><span class="trig">— 프롬프트에 주입된다</span>
+            </div>
+            <div class="srow">
+                <span class="st open">active</span><span class="arrow">→</span>
+                <span class="st held">suspended</span>
+                <span class="trig">(rule 화제 이탈 3턴 · system 앱 재시작 · 동시 한도 초과)</span>
+            </div>
+            <div class="srow">
+                <span class="st held">suspended</span><span class="arrow">→</span>
+                <span class="st open">active</span>
+                <span class="trig">(rule 주제 복귀 · tool resume_intention)</span>
+            </div>
+            <div class="srow">
+                <span class="st open">active</span><span class="arrow">→</span>
+                <span class="st done">completed</span>
+                <span class="trig">(tool finish_intention · agent 결과 · sweeper 배치)</span>
+            </div>
+            <div class="srow">
+                <span class="st open">active</span><span class="arrow">→</span>
+                <span class="st fail">failed</span>
+                <span class="trig">(tool fail_intention · agent 예산 소진·도구 미사용)</span>
+            </div>
+            <div class="srow">
+                <span class="st open">active</span><span class="arrow">→</span>
+                <span class="st done">dropped</span>
+                <span class="trig">(rule 사용자가 "그만")</span>
+            </div>
+            <div class="srow">
+                <span class="st held">suspended</span><span class="arrow">→</span>
+                <span class="st done">completed / failed / dropped</span>
+                <span class="trig">(같은 트리거들)</span>
+            </div>
+        </div>
+    </div>
+    <div class="note">
+        <span class="note-t">왜 규칙이 백스톱인가</span>
+        <p>
+            <code>start</code>는 "시작하겠다"는 발화가 방아쇠라 모델의 주의가 자연히 거기 있다.
+            그런데 <code>finish</code>는 아무 발화에서나 일어나고, 마무리라는 행위 자체가 주의
+            대상이 아니다. 게이트 비용은 같지만 <strong>호출 확률이 비대칭</strong>이라,
+            모델만 믿으면 유령 의도가 쌓인다. 그래서 규칙과 배치 sweeper 가 뒤를 받친다.
+        </p>
+    </div>
+</section>
+
+<section>
+    <h2><span class="num">04</span> 도구 — 능력은 프롬프트가 아니라 함수의 존재다</h2>
+    <p>
+        쓰기·삭제·셸 실행이 없는 이유는 "하지 마라"고 시켜서가 아니라
+        <strong>그런 함수를 등록하지 않았기 때문</strong>이다. 프롬프트로 푸는 제한은 프롬프트로
+        뚫리지만, 없는 함수는 부를 수 없다.
+    </p>
+    <div class="tw">
+        <table>
+            <thead><tr>
+                <th class="mono">그룹</th><th>도구</th><th>노출 조건</th>
+            </tr></thead>
+            <tbody>
+                <tr>
+                    <td class="mono">files</td>
+                    <td class="mono">list_directory · read_file · highlight_file_evidence</td>
+                    <td>항상 · 화이트리스트 루트 하위만 · 자격증명은 코드 고정 거부</td>
+                </tr>
+                <tr>
+                    <td class="mono">web</td>
+                    <td class="mono">web_search · open_web_page · navigate_web_page · read_web_page · highlight_evidence</td>
+                    <td>항상 · 격리 프로필 · 보기/읽기 전용</td>
+                </tr>
+                <tr>
+                    <td class="mono">calendar</td>
+                    <td class="mono">get_today_events 외 4</td>
+                    <td>구글 연동 시 · 조회만</td>
+                </tr>
+                <tr>
+                    <td class="mono">transport</td>
+                    <td class="mono">get_route_info</td>
+                    <td>카카오 키 있을 때</td>
+                </tr>
+                <tr>
+                    <td class="mono">media</td>
+                    <td class="mono">play_youtube</td>
+                    <td>항상</td>
+                </tr>
+                <tr>
+                    <td class="mono">intention</td>
+                    <td class="mono">start_intention · resume_intention</td>
+                    <td>항상 — 새 작업을 시작할 길은 늘 열려 있어야 한다</td>
+                </tr>
+                <tr>
+                    <td class="mono">intention_active</td>
+                    <td class="mono">advance · finish · fail · update_intention</td>
+                    <td><strong>활성 의도가 있을 때만</strong> — 없으면 tools= 가 평소와 동일하다</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+    <h3>웹 조사는 검색 결과에서 끝나지 않는다</h3>
+    <p>
+        <code>web_search</code>는 브라우저 DOM 에서 링크를 뽑아 <strong>제목과 실제 URL</strong>을
+        돌려준다. 검색엔진 HTTP 엔드포인트를 직접 긁는 방식은 실측에서 폐기했다 — 사람이 아닌
+        클라이언트에는 챌린지 페이지(HTTP 202)만 준다. 이어서
+        <code>read_web_page(url=…)</code>이 이동과 읽기를 한 라운드에 끝낸다. 페이지당 비용이
+        절반이 되어야 같은 예산에서 논문을 두 배로 읽는다.
+    </p>
+</section>
+
+<section>
+    <h2><span class="num">05</span> 모델 배정 — 듣는 말과 내부 처리를 가른다</h2>
+    <p>
+        경계는 하나다. <strong>사용자가 그 문장을 그대로 듣는가.</strong> 들으면 말투가 곧
+        품질이므로 본 모델을 쓰고, 안 들으면 결과만 맞으면 되므로 싼 모델로 내린다.
+    </p>
+    <div class="tw">
+        <table>
+            <thead><tr>
+                <th>경로</th><th class="mono">모델</th><th>근거</th>
+            </tr></thead>
+            <tbody>
+                <tr>
+                    <td>메인 대화 <span class="pill p-sync">동기</span></td>
+                    <td class="mono">gpt-4o</td><td>캐릭터 말투가 결과물 그 자체다</td>
+                </tr>
+                <tr>
+                    <td>선제 발화 문장 <span class="pill p-post">사후</span></td>
+                    <td class="mono">gpt-4o</td><td>먼저 거는 말도 사용자가 듣는다</td>
+                </tr>
+                <tr>
+                    <td>음성 에이전트 <span class="pill p-post">사후</span></td>
+                    <td class="mono">gpt-4o</td><td>TTS 로 나가는 대사</td>
+                </tr>
+                <tr>
+                    <td>B·D·I 추출 <span class="pill p-post">사후</span></td>
+                    <td class="mono">gpt-4o-mini</td><td>JSON 추출 · 매 턴 도는 상시 비용</td>
+                </tr>
+                <tr>
+                    <td>Sweeper 판정 <span class="pill p-post">사후</span></td>
+                    <td class="mono">gpt-4o-mini</td><td>끝난 의도 골라내기 · 말투 없음</td>
+                </tr>
+                <tr>
+                    <td>배경 Agent <span class="pill p-back">배경</span></td>
+                    <td class="mono">gpt-4o-mini</td><td>페르소나를 이미 교체함 · 12라운드로 최대 비용원</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+    <p>
+        <code>config.json</code> 의 <code>llm.aux_model</code> 로 덮어쓸 수 있고, 본 모델과 같게
+        두면 분리가 꺼진다. 모르는 모델명이면 임의로 <code>-mini</code> 를 붙이지 않고 본 모델을
+        그대로 쓴다.
+    </p>
+</section>
+
+<section>
+    <h2><span class="num">06</span> 토큰 회계 — 무엇이 예산을 먹는가</h2>
+    <p>
+        도구 루프는 <strong>매 라운드 대화 전체를 다시 보낸다.</strong> 이 사실 하나가 비용
+        구조를 지배한다. 20.7KB 파일을 한 번 읽으면 그 값이 라운드마다 다시 과금된다.
+    </p>
+    <div class="tw">
+        <table>
+            <thead><tr>
+                <th>항목</th><th class="mono">크기</th><th>어디서 묶는가</th>
+            </tr></thead>
+            <tbody>
+                <tr><td>캐릭터 시스템 프롬프트</td><td class="mono num">609</td><td>고정</td></tr>
+                <tr><td>도구 정의 15개</td><td class="mono num">2,796</td><td>고정 — 그룹 스코핑으로만 줄어든다</td></tr>
+                <tr><td>최근 대화</td><td class="mono num">≤6,000</td><td>토큰 예산 트림 · 의도 블록이 먹은 만큼 차감</td></tr>
+                <tr><td><code>read_file</code> 결과</td><td class="mono num">≤12,000자</td><td>긴 파일은 임베딩으로 관련 부분만</td></tr>
+                <tr><td><code>read_web_page</code> 결과</td><td class="mono num">≤6,000자</td><td>임베딩 검색 후 절단</td></tr>
+                <tr><td>지난 라운드 도구 결과</td><td class="mono num">≤20,000자</td><td>오래된 것부터 앞부분만 남기고 접는다</td></tr>
+            </tbody>
+        </table>
+    </div>
+    <div class="note warn">
+        <span class="note-t">이 층이 무너졌을 때</span>
+        <p>
+            <code>read_file</code> 만 상한이 없던 시절, README 20.7KB 가 6라운드를 돌아 한 요청이
+            14,032 토큰을 요구했다. gpt-4o 분당 한도 30,000 을 넘겨 <span class="pill p-bad">429</span>
+            로 죽었고, 화면에는 50초 뒤 "응답 생성에 실패했습니다" 한 줄만 떴다. 지금은
+            <strong>도구가 스스로 묶고</strong>(12,000/6,000자) <strong>루프가 지난 것을 접는다</strong>.
+            두 층이 같이 있어야 상한이 성립한다 — 접기만으로는 방금 부른 도구의 결과를 못 막는다.
+        </p>
+    </div>
+</section>
+
+<section>
+    <h2><span class="num">07</span> 화면에 무엇이 보이는가</h2>
+    <p>
+        보이지 않는 상태는 없는 상태와 같다. 실제로 이 프로젝트에서 가장 오래 숨어 있던 버그들은
+        전부 <strong>돌고는 있는데 화면에 안 뜨던 것</strong>이었다.
+    </p>
+    <div class="tw">
+        <table>
+            <thead><tr><th>표시</th><th>출처</th><th>무엇을 알 수 있나</th></tr></thead>
+            <tbody>
+                <tr>
+                    <td>채팅 안 타임라인</td>
+                    <td class="mono">on_tool_start / on_tool_call</td>
+                    <td>지금 어떤 도구를 어떤 인자로 부르는 중인지 · 걸린 시간 · 성공 여부</td>
+                </tr>
+                <tr>
+                    <td>AI 파일 읽기 탭</td>
+                    <td class="mono">agentFileRead</td>
+                    <td>읽은 파일 <strong>전문</strong>(LLM 이 받는 것은 잘려도 화면은 안 자른다)</td>
+                </tr>
+                <tr>
+                    <td>AI 브라우저 탭</td>
+                    <td class="mono">navigateAgentWebPage</td>
+                    <td>검색어와 실제로 연 페이지</td>
+                </tr>
+                <tr>
+                    <td>BDI 탭 · 의도 카드</td>
+                    <td class="mono">get_bdi_state.intentions[]</td>
+                    <td>표의 실제 의도 · 상태 · 완료조건 · 멈춘 사유 · 무엇을 했는지</td>
+                </tr>
+                <tr>
+                    <td>BDI 탭 · 게이트 집계</td>
+                    <td class="mono">proactive_stats</td>
+                    <td>선제발화 허용/거부/지연과 거부 사유 분포</td>
+                </tr>
+                <tr>
+                    <td>실행 중 패널</td>
+                    <td class="mono">bdiRun / bdiAct</td>
+                    <td>배경 run 의 진행과 경과 시간</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+    <div class="note warn">
+        <span class="note-t">최근 수정 · 2026-08-10</span>
+        <p>
+            BDI 탭은 사후 추출이 매 턴 덮어쓰는 KV 한 줄만 읽고 있었다. 프롬프트에 실제로 실리는
+            것은 표의 active 의도인데도. 그래서 화면에는 <em>"프로젝트의 다른 문서나 코드 파일을
+            확인해보도록 안내한다"</em> 가 떠 있고, 진짜 추적 중이던 <em>"논문 3개 찾기"</em>(breadcrumb
+            6건이 쌓여 있던 의도)는 <strong>어디에도 보이지 않았다.</strong> 이제 표의 목록을 카드로
+            그리고, 표가 비었을 때만 KV 로 대체한다.
+        </p>
+    </div>
+</section>
+
+<section>
+    <h2><span class="num">08</span> 되풀이해 배운 것</h2>
+    <ul>
+        <li><strong>합성 검사는 실제 결함을 놓친다.</strong> 543건이 통과하는 동안 실사용은 8개가
+            넘는 결함을 드러냈다. Stub 이 실제 인터페이스에서 벌어진 자리마다 그랬다 — 스텁이
+            belief/desire 를 빈 문자열로 돌려주니 그 축의 버그가 보일 리 없었다.</li>
+        <li><strong>도구 설명의 첫 문장이 호출률을 정한다.</strong> "절대 호출하지 마라"를 앞에 둔
+            버전은 <code>start_intention</code> 호출률이 0% 였다. 언제 쓰는지를 먼저 쓰자 돌기
+            시작했다.</li>
+        <li><strong>캐릭터 프롬프트에 작업 지시를 덧붙이면 캐릭터가 이긴다.</strong> 배경 Agent 의
+            "결과물"이 <em>"조금만 기다려 주세요.[emotion:calm]"</em> 였다. 감정 태그까지 붙은 걸
+            보면 그건 작업 기록이 아니라 대사였다. 이제 교체한다.</li>
+        <li><strong>실패를 뭉뚱그리면 원인이 사라진다.</strong> 한도 초과(429)와 고장을 같은 문구로
+            내보내면 사용자도, 다음에 이 코드를 읽는 사람도 원인을 못 찾는다.</li>
+    </ul>
+</section>
+
+<footer>
+    <span>MIVIS 처리 워크플로 · 2026-08-10 기준 · 브랜치 feat/bdi-phase0</span>
+    <span>팔레트는 main/static/tokens.css 정본을 따른다 · 전체 표는 PALETTE.md</span>
+</footer>
+
+</div>
