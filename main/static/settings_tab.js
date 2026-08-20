@@ -156,10 +156,10 @@
         var a = api();
         if (!a) { setStatus('설정 API 준비 중…', 'warn'); return; }
 
-        // TTS 모델 콤보는 config(model_path 선택용)와 모델 목록 둘 다 있어야 올바로 채워진다.
+        // TTS 모델 콤보는 config(현재 선택)와 엔진 서버의 모델 목록 둘 다 있어야 올바로 채워진다.
         // 두 비동기 호출은 순서 보장이 없으므로(풀스크린 등), 둘 다 도착했을 때만 채운다.
-        // 그러지 않으면 모델 목록이 먼저 오면 첫 모델로 잘못 선택되고 저장된 gpt/sovits 가
-        // 센티넬로 날아가, 그대로 저장 시 config 가 오염된다.
+        // 그러지 않으면 모델 목록이 먼저 오면 첫 모델로 잘못 선택되고 저장된
+        // 체크포인트·스타일 선택이 날아가, 그대로 저장 시 config 가 오염된다.
         var _gotConfig = false, _gotTtsModels = false;
         function _maybeFillTts() {
             if (_gotConfig && _gotTtsModels) fillTtsModelOptions(_fullConfig || {});
@@ -204,12 +204,6 @@
         // 4) 엔진 서버의 모델 목록. 채우기는 config 도착 후 _maybeFillTts 에서.
         loadTtsModels();
     }
-
-    // ─── 고품질 음성(GPT-SoVITS) 설치 상태 ────────────────────────────────────
-
-
-    // 설치 = 사용자가 받은 TTS 팩(MivisTTS) 폴더를 지정 → config 에 경로 기록(복사 안 함).
-
 
     function fillLlm(cfg) {
         var llm = cfg.llm || {};
@@ -353,7 +347,7 @@
         // 본문/TTS프롬프트)을 채우고 _charBaseline 을 시드한다. 이게 없으면 로드 직후 드롭다운을
         // 다시 안 누르고 편집·저장 시 collectCharFields 가 null 이라 preset 저장이 누락된다.
         // (1500ms 리로드 후에도 같은 경로를 타 baseline 이 디스크 기준으로 갱신된다.)
-        // onCharacterChange 가 아니라 helper 만 호출 → 로드 시 TTS gpt/sovits 가 리셋되지 않게.
+        // onCharacterChange 가 아니라 helper 만 호출 → 로드 시 TTS 체크포인트·스타일이 리셋되지 않게.
         fillCharMetaAndBaseline(_findPreset(sel.value));
     }
 
@@ -412,7 +406,6 @@
         // 모델·체크포인트·스타일 콤보는 서버 목록이 도착한 뒤 fillTtsModelOptions 가 채운다.
     }
 
-    // TTS 모델 콤보 채우기 → 선택값 결정 → gpt/sovits 파일 콤보 재구성(저장값 유지).
     // 엔진 서버가 알려 준 목록으로 모델·체크포인트·스타일 콤보를 채운다.
     // 로컬 폴더를 뒤지지 않는 이유: 서버가 다른 기계로 옮겨가면 로컬 경로는 의미가 없다.
     function fillTtsModelOptions(cfg) {
@@ -507,28 +500,6 @@
         });
     }
 
-
-
-    // "TTS_Models/Yuuka" | "TTS_Models\\Yuuka" | "Yuuka" → "Yuuka"
-    function _modelNameFromPath(p) {
-        if (!p) return '';
-        var parts = String(p).split(/[\\/]/).filter(Boolean);
-        return parts.length ? parts[parts.length - 1] : '';
-    }
-
-    // 선택 모델의 GPT/SoVITS 파일 목록을 백엔드에서 받아 두 콤보 재구성.
-    // keepCurrent=false 면 (모델/캐릭터 변경) gpt/sovits 를 센티넬(자동)로 리셋.
-
-
-    // 콤보를 [센티넬] + 목록 으로 채우고, 원하는 파일이 목록에 있으면 선택, 없으면 센티넬.
-
-
-
-    // 행 활성/비활성.
-    //   gpt-sovits   : 모델/GPT/SoVITS + 음성에이전트 전부 활성
-    //   sbv2-server  : 합성을 외부 서버가 하므로 모델/GPT/SoVITS 는 **쓰이지 않는다** → 비활성.
-    //                  음성에이전트(한국어→일본어 대사)는 서버와 무관하므로 활성 유지.
-    // (pyttsx3 는 제거됐다 — 합성이 불가능하면 폴백 없이 무음이다.)
 
 
     function fillCalendar(cfg) {
@@ -733,7 +704,7 @@
     }
 
     // 현재 선택 캐릭터의 편집칸(표시이름/역할/본문/TTS프롬프트)을 채우고 _charBaseline 시드.
-    // TTS 모델 콤보/파일 리셋은 건드리지 않는다 → 로드 시 호출해도 저장된 gpt/sovits 선택이 안전.
+    // TTS 모델 콤보/파일 리셋은 건드리지 않는다 → 로드 시 호출해도 저장된 체크포인트·스타일 선택이 안전.
     function fillCharMetaAndBaseline(preset) {
         if (!preset) return;
         if ($('set-char-displayname')) $('set-char-displayname').value = preset.displayName || '';
@@ -777,7 +748,7 @@
         // 편집칸 채우기 + baseline 시드(로드/선택 공통).
         fillCharMetaAndBaseline(preset);
         // 사용자가 '직접 캐릭터를 바꿨을 때'만: TTS 모델을 그 캐릭터 것으로 맞추고
-        // gpt/sovits 를 자동(센티넬)으로 리셋(폴더가 바뀌었으니 파일 선택 초기화).
+        // 체크포인트·스타일을 그 모델 것으로 다시 채운다(모델이 바뀌었으니).
         var mSel = $('set-tts-model');
         if (preset.ttsModel && mSel) {
             var has = false;
@@ -966,7 +937,7 @@
         mergeAdvanced(next);
 
         // ── Option A: 현재 캐릭터 프리셋을 편집했으면 본문을 config 에 직접 반영 ──────
-        // character_applied 를 비워 재적용시키면 TTS gpt/sovits 수동 선택까지 리셋되므로,
+        // character_applied 를 비워 재적용시키면 TTS 체크포인트·스타일 수동 선택까지 리셋되므로,
         // 대신 편집한 시스템 프롬프트 본문을 곧장 llm.system_prompt_text 로 써서 이번 저장의
         // _initialize_llm 에 바로 먹게 한다(=즉시 적용). preset.json 영속은 아래에서 따로 한다.
         if (charEdit && charEdit.changed) {

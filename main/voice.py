@@ -665,8 +665,8 @@ class VoiceSynthesis:
 
                 # API 서버에 요청
                 try:
-                    # GPT-SoVITS API 형식에 맞게 요청
-                    # 엔드포인트는 루트(/)이고, refer_wav_path를 사용
+                    # 이 엔진 서버의 계약: 엔드포인트는 **루트(/)** 다.
+                    # api_url 이 '/tts' 로 끝나면 떼어 낸다 — 옛 설정값 호환.
                     api_endpoint = self._api_url.rstrip('/tts') if self._api_url.endswith('/tts') else self._api_url.rstrip('/')
                     if not api_endpoint.endswith('/'):
                         api_endpoint += '/'
@@ -693,28 +693,28 @@ class VoiceSynthesis:
                         audio_data = response.content
                         
                         if not audio_data or len(audio_data) < 100:
-                            logger.error(f"GPT-SoVITS API 응답이 비어있거나 너무 짧습니다: {len(audio_data) if audio_data else 0} bytes")
+                            logger.error(f"TTS 엔진 서버 응답이 비어있거나 너무 짧습니다: {len(audio_data) if audio_data else 0} bytes")
                             self._silent("음성 서버가 빈 오디오를 돌려줬습니다")
                             return
                         
                         # 재생하지 않는다 — 어디로 보낼지는 호출자(sink)가 정한다.
                         return audio_data
                     else:
-                        logger.error(f"GPT-SoVITS API 오류: {response.status_code} - {response.text}")
+                        logger.error(f"TTS 엔진 서버 오류: {response.status_code} - {response.text}")
                         self._silent(f"음성 서버가 오류를 돌려줬습니다 ({response.status_code})")
 
                 except requests.exceptions.ConnectionError as e:
-                    logger.error(f"GPT-SoVITS API 서버에 연결할 수 없습니다: {e}")
+                    logger.error(f"TTS 엔진 서버에 연결할 수 없습니다({self._api_url}): {e}")
                     self._silent("음성 서버에 연결하지 못했습니다")
                 except requests.exceptions.Timeout as e:
-                    logger.error(f"GPT-SoVITS API 서버 응답 시간 초과 (60초): {e}")
+                    logger.error(f"TTS 엔진 서버 응답 시간 초과 60초({self._api_url}): {e}")
                     logger.warning("서버가 모델을 로드하는 중일 수 있습니다. 잠시 후 다시 시도하세요.")
                     self._silent("음성 서버 응답이 없습니다(모델 로딩 중일 수 있음)")
                 except requests.exceptions.ChunkedEncodingError as e:
-                    logger.error(f"GPT-SoVITS API 응답 수신 중 오류: {e}")
+                    logger.error(f"TTS 엔진 서버 응답 수신 중 오류: {e}")
                     self._silent("음성 데이터를 받는 중 끊겼습니다")
                 except requests.exceptions.RequestException as e:
-                    logger.error(f"GPT-SoVITS API 서버 오류: {e}")
+                    logger.error(f"TTS 엔진 서버 요청 오류: {e}")
                     self._silent("음성 서버 요청이 실패했습니다")
 
             else:

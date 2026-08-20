@@ -2,9 +2,9 @@
 
 **이 모듈이 지켜야 하는 것 네 가지.** 전부 "나중에 조용히 깨지는" 종류라 앞에 적는다.
 
-1. **ORC-901 — 옛 UI 계약은 영원하다.** 저장소에 `bdi_tab.js` 사본이 `dist/`,
-   `dist_electron/win-unpacked/`, `dist_tts/` 에 3벌 더 있고 패키징된 앱은 그중 아무
-   것이나 돌 수 있다. 그것들은 `state.intention.action` 단수 하나만 읽는다.
+1. **ORC-901 — 옛 UI 계약은 영원하다.** 저장소에 `bdi_tab.js` 사본이 `dist/` 와
+   `dist_electron/win-unpacked/` 에 2벌 더 있고(`dist_tts/` 사본은 팩과 함께 삭제됨)
+   패키징된 앱은 그중 아무 것이나 돌 수 있다. 그것들은 `state.intention.action` 단수 하나만 읽는다.
    그래서 새 테이블을 만들더라도 **`session_state` 의 `intention:{cid}` KV 를 계속
    써 준다**(미러). 신 UI 는 표를 읽고 구 UI 는 KV 를 읽어 **버전 협상 없이 둘 다 산다.**
 

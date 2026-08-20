@@ -5,11 +5,11 @@
 상태 DB(대화 기록·세션·사용 기록)를 config.json 옆에 두면 실행 형태에 따라 위치가 바뀐다:
 
     개발(팩 없음)  → <레포>/jarvis_state.db
-    개발(팩 설치)  → dist_tts/JavisTTS/jarvis_state.db
+    개발(팩 설치)  → dist_tts/JavisTTS/jarvis_state.db   ← 팩 개념은 폐기됨(과거 사례)
     배포 exe       → exe 폴더
 
-같은 사람이 같은 대화를 이어서 하는데 팩을 깔고 빼는 것만으로 기록이 갈라진다. 게다가 팩
-폴더는 `build_tts_pack.py` 가 통째로 지우고 다시 만드는 곳이라 위험하다. 그래서 실행 형태와
+같은 사람이 같은 대화를 이어서 하는데 팩을 깔고 빼는 것만으로 기록이 갈라졌다. 게다가 팩
+폴더는 빌드 스크립트가 통째로 지우고 다시 만드는 곳이었다. 그래서 실행 형태와
 무관한 **사용자 데이터 폴더** 한 곳으로 못박는다.
 
     Windows : %APPDATA%\\MIVIS\\state.db
@@ -65,7 +65,7 @@ def state_db_path() -> Path:
 
 def user_dir() -> Path:
     """사용자 개인 자료(아바타 등). 상태 폴더와 같은 이유로 여기다 —
-    팩 폴더에 두면 build_tts_pack.py 전체 재빌드가 통째로 지우고,
+    팩 폴더에 두면 그 빌드 스크립트의 전체 재빌드가 통째로 지웠고,
     레포 안에 두면 개인 사진이 git status 에 뜬다."""
     d = state_dir() / "user"
     try:

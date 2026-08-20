@@ -179,7 +179,7 @@
         { k: 'term_exec',        n: '터미널',        d: 'PowerShell 세션' },
         { k: 'browser_navigate', n: '인앱 브라우저', d: 'Electron webview' },
         { k: 'on_send_message',  n: '대화 전송',     d: 'LLM 백엔드' },
-        { k: 'tts_install_status', n: '고품질 음성', d: 'GPT-SoVITS 팩' },
+        { k: 'tts_models',       n: 'TTS 모델 전환', d: '엔진 서버 모델 목록 브리지' },
         { k: 'usage_list',       n: '사용 기록',     d: 'SQLite frecency' },
         { k: 'get_config',       n: '설정',          d: 'config.json' }
     ];

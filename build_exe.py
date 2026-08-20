@@ -56,8 +56,8 @@ def _add_data(src: str, dst: str) -> str:
     return f"--add-data={src}{sep}{dst}"
 
 
-# TTS/ML 무거운 의존성 — 배포에서 제외(나중 설치). voice.py 가 런타임에 try/except 로
-# 폴백하므로 빌드에서 빼도 채팅·BDI 등 핵심 동작엔 영향 없다.
+# TTS/ML 무거운 의존성 — 배포에서 제외. voice.py 는 엔진 라이브러리를 import 하지 않으므로
+# (합성은 전부 외부 서버 HTTP) 빼도 채팅·BDI 등 핵심 동작엔 영향 없다.
 _EXCLUDE_TTS = [
     "torch", "torchaudio", "torchvision",
     "GPT_SoVITS", "GPT-SoVITS",
@@ -87,7 +87,7 @@ def build_backend(exe_name: str = "MivisBackend", console_mode: bool = True):
         print(f"오류: {script_path} 를 찾을 수 없습니다.")
         sys.exit(1)
 
-    # --- 데이터 파일(코드 자원만 — TTS 모델/GPT-SoVITS 는 동봉 안 함) ---
+    # --- 데이터 파일(코드 자원만 — TTS 모델·엔진은 동봉 안 함) ---
     data_options = []
     if (root / "config.json").exists():
         data_options.append(_add_data("config.json", "."))
@@ -134,7 +134,7 @@ def build_backend(exe_name: str = "MivisBackend", console_mode: bool = True):
         "--hidden-import=main.followup_analyzer",
         "--hidden-import=main.user_mode",
         "--hidden-import=main.character_manager",
-        # STT — 가벼움, 유지. (TTS 는 GPT-SoVITS 팩 전용이라 여기 동봉하지 않는다.)
+        # STT — 가벼움, 유지. (TTS 는 외부 엔진 서버가 HTTP 로 하므로 동봉할 것이 없다.)
         "--hidden-import=speech_recognition",
         # LLM
         "--hidden-import=openai",

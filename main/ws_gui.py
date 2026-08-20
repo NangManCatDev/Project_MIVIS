@@ -60,7 +60,6 @@ _WS_RETURN = {
     "pick_folder",
     # 사용자 아바타 저장/삭제/조회. 파일 선택은 렌더러가 하고 여기는 바이트만 받는다.
     "user_avatar",
-    # TTS 학습 탭(요청-응답). 진행은 push(_send)라 여기 없음.
     # 엔진 서버(Style-Bert-VITS2)의 모델 목록/전환
     "tts_models", "tts_set_model",
 

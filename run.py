@@ -38,8 +38,6 @@ ROOT          = Path(__file__).resolve().parent
 BDI_EDU_DIR   = ROOT / "BDI_edu"
 ELECTRON_DIR  = ROOT / "electron_poc"
 
-# 고품질 음성 팩 폴더 이름(앞이 우선). electron_poc/main.js 의 PACK_NAMES 와 같아야 한다.
-
 
 def _effective_config_path() -> Path:
     """백엔드가 실제로 읽고 쓰는 config.json — 이제 **레포 루트 하나뿐**이다.
@@ -395,7 +393,7 @@ def _start_tts_server() -> "subprocess.Popen | None":
     """
     cfg = _tts_cfg()
     if not cfg.get("use_api_server"):
-        return None                      # 직접 라이브러리 모드 — 서버 불필요
+        return None                      # 합성 위임을 껐다(=무음). 띄울 서버가 없다.
     if not cfg.get("api_autostart", True):
         return None
     cmd = cfg.get("api_server_cmd")
@@ -404,7 +402,7 @@ def _start_tts_server() -> "subprocess.Popen | None":
         return None
 
     # 이미 떠 있으면 두 번 띄우지 않는다. 포트를 남이 쓰고 있어도 죽이지 않는다 —
-    # 9880 은 GPT-SoVITS api.py 의 기본 포트이기도 해서, 남의 서버를 정리하면 안 된다.
+    # 9880 을 이미 물고 있는 프로세스가 우리 것이라는 보장이 없다 — 포트 주인은 절대 죽이지 않는다.
     if _tts_server_alive(cfg):
         log.info("TTS 서버가 이미 응답함 — 자동 기동 생략 (%s)", cfg.get("api_url"))
         return None

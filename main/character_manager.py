@@ -11,7 +11,7 @@ preset.json 예:
   "role": "OPERATOR",
   "systemPrompt": "너는 ...",   # 인라인 시스템 프롬프트 본문(있으면 prompt 이름보다 우선)
   "prompt": "yuuka",            # system_prompt/<prompt>.txt (systemPrompt 없을 때 폴백)
-  "ttsModel": "Yuuka",          # TTS_Models/<ttsModel>/
+  "ttsModel": "Yuuka",          # 엔진 서버가 들고 있는 모델 이름(로컬 폴더 아님)
   "ttsSystemPrompt": "...",     # 음성 에이전트용 TTS 시스템 프롬프트(본문 텍스트)
   "emotions": ["neutral", ...], # 보유 표정(파일명 = static/characters/<name>/<emotion>.png)
   "default": "neutral"
@@ -140,7 +140,7 @@ class CharacterManager:
             "prompt": meta.get("prompt") or "",             # system_prompt/<prompt>.txt (인라인 본문 없을 때 폴백)
             # 인라인 시스템 프롬프트 본문. 있으면 prompt 이름보다 우선(파일 의존 제거).
             "systemPrompt": meta.get("systemPrompt") or "",
-            "ttsModel": meta.get("ttsModel") or "",         # TTS_Models/<ttsModel>/
+            "ttsModel": meta.get("ttsModel") or "",         # 엔진 서버가 들고 있는 모델 이름(로컬 폴더 아님)
             # 음성 에이전트(캐릭터 일본어 대사)용 TTS 시스템 프롬프트. 비면 config 기본값/DEFAULT 폴백.
             "ttsSystemPrompt": meta.get("ttsSystemPrompt") or "",
             "emotions": present,
@@ -247,7 +247,7 @@ class CharacterManager:
                 data[k] = fields[k]
         data.setdefault("displayName", name.upper())
         data.setdefault("role", "OPERATOR")
-        # export 접두사·TTS_Models 폴더가 char==ttsModel 을 가정하므로 미지정 시 이름으로.
+        # 미지정이면 캐릭터 이름을 그대로 쓴다 — 엔진 서버도 모델을 캐릭터 이름으로 관리한다(현재 규약).
         data.setdefault("ttsModel", name)
         data["emotions"] = emos
         data["default"] = default

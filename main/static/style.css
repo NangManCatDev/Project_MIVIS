@@ -3103,7 +3103,7 @@ button:active { transform: scale(.92); }
     accent-color: var(--teal);
     cursor: pointer;
 }
-/* gpt-sovits 전용 행 비활성화(외부 서버 모드 등 해당 없는 엔진일 때) */
+/* 종속으로 비활성된 설정 행 흐리기(프롬프트 게이트·길찾기 게이트). 클래스 이름은 옛 잔재. */
 .settings-field.gsv-disabled { opacity: 0.45; }
 .settings-input:disabled,
 .settings-check:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -3277,10 +3277,6 @@ input.cc-locked { opacity: 0.7; cursor: not-allowed; }
 .toolbar-btn.exit-btn:hover { background: rgba(var(--dang-rgb), .12); border-color: var(--dang); color: var(--dang); }
 
 #status-dot.dot-online { background: var(--ok); }
-
-/* TTS 엔진이 gpt-sovits 일 때만 보이는 설정 행 — settings_tab.js 가 style 로 토글하며,
-   초기 상태는 여기서 숨겨 잘못된 필드가 잠깐 비치는 것을 막는다. */
-.gsv-only[hidden] { display: none !important; }
 
 /* 탭 인라인 이름 변경 (FR-SES-03) */
 .tab-rename {
