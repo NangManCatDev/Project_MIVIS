@@ -27,7 +27,7 @@
 ```json
 "mobile": {
   "enabled": true,
-  "bind": "100.x.x.x",
+  "bind": "tailscale",
   "port": 8138,
   "token": "<32자 이상 랜덤 문자열>"
 }
@@ -36,7 +36,8 @@
 | 키 | 뜻 |
 |---|---|
 | `enabled` | 꺼져 있으면 아무 문도 열리지 않는다 |
-| `bind` | **Tailscale 주소**를 넣는다. `127.0.0.1`(기본)이면 폰에서 못 닿는다. `0.0.0.0` 은 권하지 않는다 |
+| `bind` | `"tailscale"` 이면 이 PC 의 tailnet IPv4 를 기동 때 **스스로 찾아** 쓴다(재인증으로 IP 가 바뀌어도 따라간다). `100.x.x.x` 를 직접 적어도 된다. `127.0.0.1`(기본)이면 폰에서 못 닿는다. `0.0.0.0` 은 권하지 않는다 |
+| `tailscale_exe` | `tailscale.exe` 를 자동으로 못 찾을 때만 지정 |
 | `port` | 기본 8138. 렌더러용 8137 과 **다른 포트여야 한다** |
 | `token` | 24자 미만이면 게이트웨이가 기동을 거부한다 |
 
@@ -44,6 +45,34 @@
 > (= 평문 LLM API 키)를 돌려준다. 이 게이트웨이는 그 목록을 한 줄도 재사용하지 않는다.
 
 토큰 만들기: `python -c "import secrets;print(secrets.token_urlsafe(32))"`
+
+### 폰에서 안 닿을 때 — 막히는 곳은 둘뿐이다
+
+1. **게이트웨이가 loopback 만 듣고 있다.** `netstat -ano | findstr 8138` 이
+   `127.0.0.1:8138` 이면 이것이다. USB(`adb reverse`)로는 되는데 tailnet 으로는
+   안 되는 증상이 정확히 이 모양이다. `bind` 를 `"tailscale"` 로 두고 MIVIS 를 다시 켠다.
+   기동 로그에 어떤 주소로 열었는지, 못 열었으면 왜인지 한 줄로 적힌다.
+2. **Windows 방화벽.** Tailscale 어댑터는 보통 **개인(Private)** 프로필이다. 방화벽
+   팝업에서 한 번 '취소'를 누르면 그 python 실행 파일에 대한 Block 규칙이 생기고,
+   Block 은 Allow 보다 우선해서 이후 무엇을 허용해도 소용이 없다. 확인·해제:
+
+   ```powershell
+   # 팝업에서 '차단'을 눌러 생긴 규칙이 있는지
+   Get-NetFirewallRule -Enabled True -Direction Inbound -Action Block |
+     Where-Object DisplayName -eq 'python.exe'
+
+   # 최소 범위로 열기 — Tailscale 어댑터 + tailnet 대역 + 8138 만
+   New-NetFirewallRule -DisplayName "MIVIS mobile gateway (Tailscale 8138)" `
+     -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8138 `
+     -Program "<백엔드 python.exe 경로>" -InterfaceAlias "Tailscale" `
+     -RemoteAddress 100.64.0.0/10 -Profile Private
+   ```
+
+   실행 파일 경로는 실제로 듣고 있는 프로세스의 것이어야 한다 —
+   개발 실행은 시스템 python, 배포본은 `MivisBackend.exe` 다.
+
+확인: 폰 브라우저로 `http://<PC tailnet IP>:8138/v1/health` 를 연다. **401 이 뜨면 성공**이다
+(길은 뚫렸고 토큰만 없는 것). 연결 거부·시간 초과면 위 둘 중 하나가 아직 남아 있다.
 
 ## 2. 인증
 

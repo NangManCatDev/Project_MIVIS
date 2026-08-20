@@ -110,6 +110,68 @@ def _is_tailnet_ip(raw: str) -> bool:
     return ip in _TAILNET4 if ip.version == 4 else ip in _TAILNET6
 
 
+def find_exe(override: str = "") -> str:
+    """tailscale 실행 파일 경로. 못 찾으면 빈 문자열.
+
+    게이트웨이(mobile_gateway)가 기동 때 **자기 tailnet 주소**를 알아내는 데도 같은
+    탐색이 필요해서 모듈 함수로 뺐다. MobileLink.exe() 는 여기에 캐시만 씌운다 —
+    탐색 규칙이 두 벌이 되면 한쪽만 고쳐지고 "왜 저기선 찾는데 여기선 못 찾나"가 된다.
+    """
+    override = (override or "").strip()
+    if override:
+        # 설정이 있으면 그것만 본다 — 사용자가 지정한 게 없는데 다른 걸 쓰면
+        # "왜 딴 게 도나"를 추적할 수 없다.
+        return override if os.path.isfile(override) else (shutil.which(override) or "")
+    found = shutil.which("tailscale") or ""
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles") or r"C:\Program Files",
+                 os.environ.get("ProgramFiles(x86)") or ""):
+        if not base:
+            continue
+        cand = os.path.join(base, "Tailscale", "tailscale.exe")
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def self_ipv4(override: str = "", timeout: float = 5.0) -> Tuple[str, str]:
+    """이 PC 의 tailnet IPv4. `(ip, reason)` — 못 구하면 ip 는 빈 문자열.
+
+    reason 은 실패 사유 토큰이다(`missing`/`timeout`/`failed`/`stopped`/`no-ip`).
+    **왜 못 구했는지를 같이 돌려주는 게 핵심**이다 — 게이트웨이는 이걸 로그에 적어야
+    사용자가 "폰에서 안 닿는다" 를 만났을 때 Tailscale 이 꺼진 건지, 안 깔린 건지,
+    로그인이 안 된 건지 구분할 수 있다.
+
+    IPv6 는 일부러 안 쓴다. uvicorn 에 IPv6 를 주려면 대괄호 표기와 폰 쪽 URL 조립이
+    같이 얽히는데, tailnet 은 노드마다 IPv4 를 항상 주므로 얻을 게 없다.
+    """
+    exe = find_exe(override)
+    if not exe:
+        return "", "missing"
+    try:
+        proc = subprocess.run(
+            [exe, "status", "--json"], capture_output=True, timeout=timeout,
+            # ⚠ 없으면 기동할 때마다 검은 콘솔이 깜빡인다.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return "", "timeout"
+    except Exception as e:
+        logger.debug("tailscale status 실행 실패: %s", e)
+        return "", "failed"
+    try:
+        data = json.loads((proc.stdout or b"").decode("utf-8", "replace"))
+    except Exception:
+        return "", "failed"
+    if str(data.get("BackendState") or "") != "Running":
+        return "", "stopped"
+    for raw in (data.get("Self") or {}).get("TailscaleIPs") or []:
+        if _is_tailnet_ip(raw) and ":" not in str(raw):
+            return str(raw), ""
+    return "", "no-ip"
+
+
 def _short_name(peer: Dict[str, Any]) -> str:
     """폰에 보여줄 노드 이름. HostName 이 없으면 DNSName 첫 라벨."""
     name = str(peer.get("HostName") or "").strip()
@@ -242,24 +304,7 @@ class LinkStore:
         if self._exe_seen and (now - self._exe_mono) < EXE_RECHECK_SEC:
             return self._exe or ""
 
-        override = str(self._cfg().get("tailscale_exe") or "").strip()
-        found = ""
-        if override:
-            # 설정이 있으면 그것만 본다 — 사용자가 지정한 게 없는데 다른 걸 쓰면
-            # "왜 딴 게 도나"를 추적할 수 없다.
-            found = override if os.path.isfile(override) else (shutil.which(override) or "")
-        else:
-            found = shutil.which("tailscale") or ""
-            if not found:
-                for base in (os.environ.get("ProgramFiles") or r"C:\Program Files",
-                             os.environ.get("ProgramFiles(x86)") or ""):
-                    if not base:
-                        continue
-                    cand = os.path.join(base, "Tailscale", "tailscale.exe")
-                    if os.path.isfile(cand):
-                        found = cand
-                        break
-
+        found = find_exe(str(self._cfg().get("tailscale_exe") or ""))
         self._exe, self._exe_mono, self._exe_seen = found, now, True
         return found
 

@@ -393,6 +393,75 @@ check("시계 오차 판정을 게이트웨이가 따로 하지 않는다(규칙
       "MAX_TX_MS" not in gwsrc2)
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# bind 해석 — 폰에서 안 닿는 가장 흔한 이유가 여기였다
+#
+# USB(adb reverse)로는 되는데 tailnet 으로는 안 되던 증상의 원인은 하나였다:
+# 게이트웨이가 127.0.0.1 만 듣고 있었다. 사용자가 100.x 주소를 어디서 봐야 하는지
+# 모르는 것이 그 설정이 기본값으로 남아 있던 이유다 — 그래서 스스로 찾게 했다.
+# ═══════════════════════════════════════════════════════════════════════════
+print("\n[bind] tailnet 주소 자동 해석")
+_gw = MobileGateway.__new__(MobileGateway)      # __init__ 은 앱을 요구한다
+
+
+def _bind(cfg, ip="100.111.107.68", reason=""):
+    """self_ipv4 를 갈아끼우고 _resolve_bind 를 부른다."""
+    import main.mobile_link as ML
+    orig = ML.self_ipv4
+    ML.self_ipv4 = lambda override="", timeout=5.0: (ip, reason)
+    try:
+        return _gw._resolve_bind(cfg)
+    finally:
+        ML.self_ipv4 = orig
+
+
+check("'tailscale' 이면 tailnet IPv4 로 편다", _bind({"bind": "tailscale"}) == "100.111.107.68")
+check("'auto' 도 같은 뜻", _bind({"bind": "auto"}) == "100.111.107.68")
+check("대소문자를 가리지 않는다", _bind({"bind": "Tailscale"}) == "100.111.107.68")
+check("직접 적은 주소는 그대로 둔다", _bind({"bind": "100.9.9.9"}) == "100.9.9.9")
+check("사설망 주소도 그대로 둔다(사용자 판단을 덮지 않는다)",
+      _bind({"bind": "192.168.0.5"}) == "192.168.0.5")
+check("기본은 여전히 loopback", _bind({}) == "127.0.0.1")
+
+# ⚠ 여기가 이 함수에서 제일 중요한 줄이다.
+for why in ("missing", "stopped", "timeout", "no-ip", "무슨소린지모를값"):
+    got = _bind({"bind": "tailscale"}, ip="", reason=why)
+    check("Tailscale 을 못 구하면(%s) loopback 으로 물러난다 — **0.0.0.0 이 아니라**" % why,
+          got == "127.0.0.1", got)
+
+_src = io.open("main/mobile_gateway.py", encoding="utf-8").read()
+# 문자열 검색으로는 못 잡는다 — docstring 이 0.0.0.0 을 **경고하려고** 언급한다.
+# 보고 싶은 것은 "코드가 그 값을 쓰는가" 이므로 docstring 을 뺀 상수만 본다.
+import ast as _ast
+
+
+def _code_strings(src):
+    tree = _ast.parse(src)
+    docs = set()
+    for node in _ast.walk(tree):
+        if isinstance(node, (_ast.Module, _ast.ClassDef,
+                             _ast.FunctionDef, _ast.AsyncFunctionDef)):
+            body = getattr(node, "body", None) or []
+            if body and isinstance(body[0], _ast.Expr) and isinstance(body[0].value, _ast.Constant)                     and isinstance(body[0].value.value, str):
+                docs.add(id(body[0].value))
+    return [n.value for n in _ast.walk(tree)
+            if isinstance(n, _ast.Constant) and isinstance(n.value, str) and id(n) not in docs]
+
+
+check("**코드가 0.0.0.0 을 값으로 쓰지 않는다**(카페 와이파이에서 그건 사고다)",
+      "0.0.0.0" not in _code_strings(_src),
+      [v for v in _code_strings(_src) if "0.0.0.0" in v])
+check("어떤 주소로 열었는지 기동 로그에 남긴다",
+      "tailnet 주소 %s 로 해석" in _src)
+check("못 열었으면 **왜인지** 남긴다(설치 안 됨/꺼짐/응답없음을 구분한다)",
+      all(k in _src for k in ('"missing"', '"stopped"', '"timeout"', '"no-ip"')))
+
+_lnk = io.open("main/mobile_link.py", encoding="utf-8").read()
+check("tailscale.exe 탐색 규칙이 한 벌뿐이다(두 벌이면 한쪽만 고쳐진다)",
+      _lnk.count('os.path.join(base, "Tailscale", "tailscale.exe")') == 1
+      and "found = find_exe(" in _lnk)
+
+
 print()
 print("결과:", "전부 통과" if ok else "*** 실패 있음 ***")
 sys.exit(0 if ok else 1)

@@ -450,6 +450,36 @@ class MobileGateway:
                     % (len(token), MIN_TOKEN_LEN))
         return None
 
+    def _resolve_bind(self, cfg: Dict[str, Any]) -> str:
+        """`mobile.bind` 를 실제로 귀를 열 주소로 옮긴다.
+
+        `"tailscale"`(또는 `"auto"`) 이면 이 PC 의 tailnet IPv4 를 찾아 쓴다. 손으로
+        `100.x.y.z` 를 적어 넣는 것과 결과는 같지만, 그 주소를 **어디서 봐야 하는지
+        모르는 것**이 이 기능이 안 되는 가장 흔한 이유였다. 재인증으로 노드 IP 가
+        바뀌어도 따라간다.
+
+        ⚠ 못 찾으면 loopback 으로 물러난다. **0.0.0.0 으로는 절대 안 간다** —
+        폰이 안 되는 것은 불편이지만, 카페 와이파이에서 0.0.0.0 은 사고다.
+        """
+        raw = str(cfg.get("bind") or "127.0.0.1").strip() or "127.0.0.1"
+        if raw.lower() not in ("tailscale", "auto", "ts"):
+            return raw
+        from .mobile_link import self_ipv4
+        ip, reason = self_ipv4(str(cfg.get("tailscale_exe") or ""))
+        if ip:
+            logger.info("모바일 bind=%s → tailnet 주소 %s 로 해석", raw, ip)
+            return ip
+        logger.warning(
+            "모바일 bind=%s 인데 tailnet 주소를 못 구했다(%s) — loopback 으로 물러난다. "
+            "폰에서 닿지 않는다. %s", raw, reason,
+            {"missing": "Tailscale 이 설치돼 있지 않거나 경로를 못 찾음 "
+                        "(mobile.tailscale_exe 로 지정 가능)",
+             "stopped": "Tailscale 이 꺼져 있거나 로그인 전이다",
+             "timeout": "tailscale status 가 응답하지 않는다",
+             "no-ip": "이 노드에 tailnet IPv4 가 없다",
+             }.get(reason, "원인 불명"))
+        return "127.0.0.1"
+
     def start(self) -> bool:
         cfg = _cfg(self.app)
         reason = self._reject_reason(cfg)
@@ -457,7 +487,7 @@ class MobileGateway:
             logger.info("모바일 게이트웨이 미기동 — %s", reason)
             return False
 
-        self.bind = str(cfg.get("bind") or "127.0.0.1").strip() or "127.0.0.1"
+        self.bind = self._resolve_bind(cfg)
         try:
             self.port = int(cfg.get("port") or DEFAULT_PORT)
         except Exception:
