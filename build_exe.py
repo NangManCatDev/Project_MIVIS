@@ -20,6 +20,7 @@ extraResources 로 동봉해 배포 폴더(Mivis/)에 넣는다.
 """
 import PyInstaller.__main__
 import sys
+import json
 import importlib.util
 from pathlib import Path
 
@@ -56,6 +57,52 @@ def _add_data(src: str, dst: str) -> str:
     return f"--add-data={src}{sep}{dst}"
 
 
+# 빌드에 동봉할 config 에서 반드시 비워야 하는 자리 — (최상위, 하위) 경로.
+# 값이 **비밀**인 것만 넣는다. calendar 의 credentials_file/token_file 은 파일 '이름'
+# 이라 비밀이 아니다(실제 비밀은 %APPDATA%/MIVIS 에 있고 동봉되지 않는다).
+_SECRET_KEYS = [
+    ("llm", "api_key"),
+    ("kakao", "rest_api_key"),
+    ("mobile", "token"),
+]
+
+
+def _sanitized_config(root: Path, out_dir: Path) -> "Path | None":
+    """개발자 config.json 에서 비밀만 비운 사본을 만들어 그 경로를 돌려준다.
+
+    ⚠ 이게 없으면 **개발자의 살아 있는 API 키가 배포본에 그대로 실린다.**
+    실제로 그랬다 — 2026-06-23 빌드가 만든 Javis-v1.0.0-win-x64.zip 안
+    resources/backend/JarvisBackend/_internal/config.json 에 그때 쓰던 OpenAI 키·
+    카카오 REST 키·폰 페어링 토큰이 평문으로 들어 있었다. zip 은 남에게 건네라고
+    만드는 물건이라 그대로 두면 그게 곧 유출이다.
+
+    비우기만 하고 키 자체는 지우지 않는다 — 앱이 키의 **존재**를 보고 UI 를 그리는
+    자리가 있어서, 키를 통째로 없애면 설정 화면이 달라진다. 빈 문자열이면
+    "아직 안 넣었다" 와 같은 상태가 된다.
+    """
+    src = root / "config.json"
+    if not src.exists():
+        return None
+    try:
+        cfg = json.loads(src.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"⚠ config.json 을 읽지 못했습니다({e}) — 동봉하지 않습니다.")
+        return None
+
+    wiped = []
+    for top, key in _SECRET_KEYS:
+        sec = cfg.get(top)
+        if isinstance(sec, dict) and sec.get(key):
+            sec[key] = ""
+            wiped.append(f"{top}.{key}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / "config.json"
+    dst.write_text(json.dumps(cfg, ensure_ascii=False, indent=4), encoding="utf-8")
+    print("  config.json 동봉 — 비운 비밀: " + (", ".join(wiped) if wiped else "(없음)"))
+    return dst
+
+
 # TTS/ML 무거운 의존성 — 배포에서 제외. voice.py 는 엔진 라이브러리를 import 하지 않으므로
 # (합성은 전부 외부 서버 HTTP) 빼도 채팅·BDI 등 핵심 동작엔 영향 없다.
 _EXCLUDE_TTS = [
@@ -88,8 +135,9 @@ def build_backend(exe_name: str = "MivisBackend", console_mode: bool = True):
 
     # --- 데이터 파일(코드 자원만 — TTS 모델·엔진은 동봉 안 함) ---
     data_options = []
-    if (root / "config.json").exists():
-        data_options.append(_add_data("config.json", "."))
+    _clean_cfg = _sanitized_config(root, root / "build" / "_sanitized")
+    if _clean_cfg is not None:
+        data_options.append(_add_data(str(_clean_cfg), "."))
     if (root / "main" / "static").exists():
         # 백엔드는 정적파일을 직접 서빙하진 않지만(Electron 이 로드), 일부 경로 참조 대비 동봉.
         data_options.append(_add_data("main/static", "main/static"))
