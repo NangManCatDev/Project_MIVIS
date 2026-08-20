@@ -667,9 +667,12 @@ class VoiceSynthesis:
                 try:
                     # 이 엔진 서버의 계약: 엔드포인트는 **루트(/)** 다.
                     # api_url 이 '/tts' 로 끝나면 떼어 낸다 — 옛 설정값 호환.
-                    api_endpoint = self._api_url.rstrip('/tts') if self._api_url.endswith('/tts') else self._api_url.rstrip('/')
-                    if not api_endpoint.endswith('/'):
-                        api_endpoint += '/'
+                    #
+                    # ⚠ 여기 rstrip('/tts') 를 쓰면 안 된다. rstrip 은 접미사가 아니라
+                    #   **문자 집합**을 깎아서 'http://host/tts' 가 'http://ho' 가 된다
+                    #   (호스트나 경로가 t·s 로 끝나면 조용히 망가진다). 실제로 그 코드가
+                    #   있었고, 지금 설정값이 우연히 숫자로 끝나 티가 안 났을 뿐이다.
+                    api_endpoint = self._api_url.rstrip('/').removesuffix('/tts').rstrip('/') + '/'
                     
                     # 요청 본문은 이 엔진 서버의 계약이다. 예전 엔진이 쓰던
                     # refer_wav_path / prompt_text / text_language 는 **보내지 않는다** —
