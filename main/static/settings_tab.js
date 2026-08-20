@@ -597,9 +597,7 @@
     function fillUi(cfg) {
         var u = cfg.ui || {};
         var main = (u.main_display != null) ? u.main_display : 0;
-        // second_display 가 정본, visualize_display 는 구 PyQt5 시절 값 이관용 폴백(run.py 와 동일 규칙).
-        var vis = (u.second_display != null) ? u.second_display
-                : ((u.visualize_display != null) ? u.visualize_display : 1);
+        var vis = (u.second_display != null) ? u.second_display : 1;
         fillDisplayOptions(main, vis);
     }
 
@@ -876,14 +874,10 @@
         var _md = $('set-ui-main-display') ? _value('set-ui-main-display') : null;
         if (_md !== null && _md !== '') next.ui.main_display = _num(_md, 0);
         if ($('set-ui-vis-display')) {
-            // run.py 는 ui.second_display 를 정본으로 읽고 visualize_display 는 구 PyQt5
-            // 시절 값 이관용 폴백이다. 폴백 키만 쓰면 정본이 생기는 순간 이 드롭다운이
-            // 영구 무효가 되므로 **둘 다** 쓴다.
+            // run.py 는 ui.second_display 를 정본으로 읽는다.
             var _raw = _value('set-ui-vis-display');
             if (_raw !== '' && _raw != null) {
-                var _vd = _num(_raw, 1);
-                next.ui.second_display = _vd;
-                next.ui.visualize_display = _vd;
+                next.ui.second_display = _num(_raw, 1);
             }
         }
 

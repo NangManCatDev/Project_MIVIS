@@ -287,16 +287,10 @@ _AGENT_READING_INSTRUCTION = """
 class MivisApp:
     """MIVIS 메인 애플리케이션"""
     
-    def __init__(self, config_path: str = "config.json", ipc_queue=None,
-                 single_mode: bool = False, to_vs_queue=None):
-        # ipc_queue: 구 PyQt5 visualize_screen 서브프로세스로 LLM/TTS 이벤트를 보내던
-        # multiprocessing.Queue. 세컨드 스크린이 Electron 창으로 바뀌어 run.py 는 더 이상
-        # 주입하지 않는다(= None → no-op). _push_visualize 는 이제 WS 경로를 함께 쓴다.
-        self._vs_queue = ipc_queue
+    def __init__(self, config_path: str = "config.json",
+                 single_mode: bool = False):
         # 싱글모니터(토글) 모드 — Main UI / Second UI 를 한 화면에서 번갈아 표시.
-        #   _to_vs_queue: 대시보드에 "show"/"hide" 명령 전달용 큐.
         self._single_mode = single_mode
-        self._to_vs_queue = to_vs_queue
         # 세컨드 스크린에서 올라온 최근 기기 이벤트 (IPC-03). 다음 턴 system_suffix 로
         # 주입해 "방금 세컨드에서 뭘 했는지"를 대화가 알게 한다. 최근 N건만 보관.
         self._second_events: list[dict] = []
@@ -1959,28 +1953,15 @@ class MivisApp:
     def _push_visualize(self, msg_type: str, data: dict | None = None) -> None:
         """세컨드 스크린으로 캐릭터/상태 이벤트를 전송 (IPC-02).
 
-        보내는 곳이 둘이다:
-          1) gui.push_js("secondEvent", …) — Electron 세컨드 창(현행).
-             메인 창 preload 가 받아 main.js 를 거쳐 세컨드 렌더러로 중계한다.
-             (ws_gui 가 WS 연결을 하나만 보관해서 세컨드가 직접 붙을 수 없다.)
-          2) self._vs_queue — 구 PyQt5 visualize_screen 서브프로세스 큐.
-             run.py 가 더 이상 그 프로세스를 띄우지 않아 보통 None 이지만,
-             큐를 주입해 쓰는 호출자를 위해 남겨 둔다.
+        gui.push_js("secondEvent", …) 로 Electron 세컨드 창에 보낸다. 메인 창
+        preload 가 받아 main.js 를 거쳐 세컨드 렌더러로 중계한다.
+        (ws_gui 가 WS 연결을 하나만 보관해서 세컨드가 직접 붙을 수 없다.)
 
-        어느 쪽이든 실패는 조용히 무시 — Main UI 동작에 영향 없음.
+        실패는 조용히 무시 — Main UI 동작에 영향 없음.
         """
-        payload = dict(data or {})
         try:
             if self.gui is not None:
-                self.gui.push_js("secondEvent", msg_type, payload)
-        except Exception:
-            pass
-
-        q = self._vs_queue
-        if q is None:
-            return
-        try:
-            q.put_nowait({"type": msg_type, "data": payload})
+                self.gui.push_js("secondEvent", msg_type, dict(data or {}))
         except Exception:
             pass
 
@@ -5816,15 +5797,11 @@ class MivisApp:
 
         세컨드 창(Electron BrowserWindow)을 앞으로 내보내고 Main UI 는 최소화한다.
         세컨드의 종료/설정 버튼이 반대 방향을 처리한다.
-        (구 PyQt5 대시보드 큐 경로는 _to_vs_queue 가 주입된 경우에만 함께 동작.)
         """
         self.logger.info("채팅 → 세컨드 스크린 전환 요청")
         try:
             if self.gui:
                 self.gui.push_js("secondShow")
-            if self._to_vs_queue is not None:
-                self._to_vs_queue.put_nowait("show")
-            if self.gui:
                 self.gui.hide_main()
         except Exception as e:
             self.logger.error(f"세컨드 스크린 전환 처리 오류: {e}")

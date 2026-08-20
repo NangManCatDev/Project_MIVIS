@@ -9,8 +9,8 @@ extraResources 로 동봉해 배포 폴더(Mivis/)에 넣는다.
 
 설계 메모:
   · 진입점은 run.py(개발용 Electron 런처)가 아니라 backend.py(WS 백엔드).
-    run.py 가 띄우던 Second UI(visualize_screen)·BDI_edu 는 backend.py 경로에 없어
-    배포에서 자동 제외된다(정책: 배포 시 비활성).
+    run.py 가 띄우던 BDI_edu 는 backend.py 경로에 없어 배포에서 자동 제외된다
+    (정책: 배포 시 비활성).
   · TTS(GPT-SoVITS)는 동봉하지 않는다 — torch+CUDA+pretrained 가 35GB 라 첫 설치 부담.
     원하는 사용자만 앱 내 'TTS 설치'로 따로 받는다. voice.py 는 torch/GPT_SoVITS import 를
     함수 내부 try/except 로 감싸므로 --exclude-module 해도 안전하다.

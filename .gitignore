@@ -62,6 +62,11 @@ backup
 # ============================
 GPT-SoVITS/
 TTS_Models/
+# 구 PyQt5 보조 UI — 세컨드 스크린이 Electron 창(main/static/second.html)으로
+# 옮겨간 뒤로 이 저장소에서 기동하지 않는다. 자체 원격을 가진 별도 저장소라
+# gitlink 를 걷어냈다: github.com/NangManCatDev/Jarvis_UI
+# (Live2D/VRM 모델 원본은 여기 models/ 에 있고 backup/visualize_screen_assets/ 에 사본)
+visualize_screen/
 TTS_Model_Generator/dataset/
 TTS_Model_Generator/extracted_audio/
 TTS_Model_Generator/raw/

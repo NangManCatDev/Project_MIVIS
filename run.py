@@ -13,9 +13,7 @@ BDI_edu 는 자체 이벤트 루프를 가지므로 격리된 프로세스로 �
 Electron 이 종료되면(또는 EXIT) 함께 정리한다.
 
 (과거 pywebview 를 이 프로세스에서 직접 기동하던 경로는 Electron 이식 후 제거됨 — git 이력 참조.
- 별도였던 run_electron.py 가 이 파일로 통합되었다.
- 구 PyQt5 보조 UI(visualize_screen) 기동 경로는 세컨드 스크린을 Electron 창으로 옮기면서
- 제거됐다 — MIVIS_세컨드스크린_요구사항설계서.md 참조. 디렉터리는 별도 저장소라 남아 있다.)
+ 별도였던 run_electron.py 가 이 파일로 통합되었다.)
 
 실행:  python run.py
 """
@@ -81,14 +79,13 @@ def _load_display_indices() -> tuple[int, int]:
                 cfg = json.load(f)
             ui = cfg.get("ui", {}) if isinstance(cfg, dict) else {}
             main_idx = int(ui.get("main_display", main_idx))
-            # visualize_display 는 구 PyQt5 보조 UI 시절 키 — 값 이관용 폴백으로만 읽는다.
-            second_idx = int(ui.get("second_display", ui.get("visualize_display", second_idx)))
+            second_idx = int(ui.get("second_display", second_idx))
     except Exception as e:
         log.debug("config.json 디스플레이 설정 읽기 실패 — 기본값 사용: %s", e)
 
     # 환경변수 오버라이드 (개발자/테스트용)
     env_main = os.environ.get("MIVIS_MAIN_DISPLAY")
-    env_second = os.environ.get("MIVIS_SECOND_DISPLAY") or os.environ.get("MIVIS_VS_DISPLAY")
+    env_second = os.environ.get("MIVIS_SECOND_DISPLAY")
     if env_main is not None:
         try: main_idx = int(env_main)
         except ValueError: pass
@@ -178,12 +175,10 @@ log.info("Display 모드 — %s", DISPLAY_MODE)
 
 
 # ── 세컨드 스크린 ───────────────────────────────────────────────
-# 세컨드 UI 는 더 이상 별도 프로세스가 아니다. Electron(main.js)이 메인 창과 함께
+# 세컨드 UI 는 별도 프로세스가 아니다. Electron(main.js)이 메인 창과 함께
 # 세컨드 BrowserWindow(main/static/second.html)를 직접 띄운다.
 #   · 설계서: MIVIS_세컨드스크린_요구사항설계서.md
 #   · 배치 모니터: 위 MIVIS_SECOND_DISPLAY 환경변수를 main.js 가 읽는다.
-#   · 구 PyQt5 보조 UI(visualize_screen)를 기동하던 코드는 제거됐다.
-#     visualize_screen/ 디렉터리 자체는 별도 저장소라 그대로 남겨 둔다(기동만 안 함).
 
 
 # ── BDI_edu (uvicorn) ────────────────────────────────────────────────────────

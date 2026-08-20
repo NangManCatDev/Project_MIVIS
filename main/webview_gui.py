@@ -1182,7 +1182,7 @@ class MivisWebGUI:
         self._eval_js("hideLoadingScreen()")
 
     def close(self):
-        """GUI 종료 — EXIT 버튼 / visualize_screen EXIT 신호 정상 흐름.
+        """GUI 종료 — EXIT 버튼 정상 흐름.
 
         _exit_requested 를 True 로 설정해야 closing 이벤트 차단 로직이 통과한다.
         """
