@@ -439,8 +439,10 @@ check("pick_path — preload IPC 목록", "'pick_path'" in pl)
 check("dialog 를 import 했다", "dialog } = require('electron')" in mjs or ", dialog }" in mjs)
 check("**부모 창을 준다**(키오스크 풀스크린 위에 모달로 떠야 한다)", "showOpenDialog(parent" in mjs)
 check("취소를 오류로 만들지 않는다", "r.canceled" in mjs and "ok: true, path: ''" in mjs)
-check("브리지는 즉시 반환한다(LONG_METHODS 에 안 넣었다)",
-      "health_import" not in pl.split("LONG_METHODS")[1][:200])
+# 타임아웃 예외 표는 2026-08-21 LONG_METHODS(불리언) → METHOD_TIMEOUT(ms) 로 바뀌었다.
+# 지키려는 것은 이름이 아니라 "가져오기는 즉시 반환하므로 예외가 필요 없다"는 사실이다.
+check("브리지는 즉시 반환한다(METHOD_TIMEOUT 에 안 넣었다)",
+      "METHOD_TIMEOUT" in pl and "health_import" not in pl.split("METHOD_TIMEOUT")[1][:300])
 js = io.open("main/static/health.js", encoding="utf-8").read()
 check("푸시 수신기를 로드 시점에 정의한다(탭이 없을 때 와도 잃지 않게)",
       "window.healthImport = function" in js)

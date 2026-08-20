@@ -252,7 +252,13 @@
         if (window.mivisNoteUsage) window.mivisNoteUsage('file', path, name);
         var kind = mediaKind(name);
         if (kind) { openMediaTab(path, name, kind); return; }   // 미디어 → 전용 뷰어/플레이어 탭
-        if (isPdf(name)) { openPdfTab(path, name); return; }    // PDF → Chromium 뷰어 탭
+        // PDF → 학습 탭(뷰어 + Q&A·퀴즈·번역·OCR). pdf_study.js 가 로드되지 않았거나
+        // Py 브리지가 없는 실행에서는 예전처럼 Chromium 내장 뷰어로 물러난다.
+        if (isPdf(name)) {
+            if (window.MivisPdfStudy) window.MivisPdfStudy.open(path, name);
+            else openPdfTab(path, name);
+            return;
+        }
         if (tabs[path]) { activatePane(tabs[path].id); return; }   // 이미 열림 → 활성화
         var a = api();
         if (!a || !a.fs_read) return;

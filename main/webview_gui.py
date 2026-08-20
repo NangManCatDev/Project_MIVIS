@@ -352,6 +352,39 @@ class JsApi:
     def health_watch(self, fields: dict = None) -> dict:
         return self._health_call("health_watch", fields)
 
+    # ─── PDF 학습 도구 (main/pdf_study.py) ───────────────────────────────────
+    # 파일 탐색기에서 PDF 를 열면 뷰어 옆(Live2D 가 서 있던 칼럼)에 붙는 도구 넷.
+    # ⚠ Health 와 같은 규칙 — ws_gui._WS_RETURN 과 preload.js WS_RETURN_METHODS 에도
+    #   같은 이름이 있어야 Electron 경로에서 보인다.
+    def _pdf_call(self, name: str, *args) -> dict:
+        try:
+            cb = self._gui.callbacks.get(name)
+            return cb(*args) if cb else {"ok": False, "error": "콜백 없음: %s" % name}
+        except Exception as e:
+            logger.error("%s 오류: %s", name, e)
+            return {"ok": False, "error": str(e)}
+
+    def pdf_study_open(self, path: str = "") -> dict:
+        return self._pdf_call("pdf_study_open", path)
+
+    def pdf_study_page(self, doc_id: str = "", page: int = 1,
+                       zoom: float = 1.5, dpr: float = 1.0) -> dict:
+        return self._pdf_call("pdf_study_page", doc_id, page, zoom, dpr)
+
+    def pdf_study_ask(self, doc_id: str = "", question: str = "") -> dict:
+        return self._pdf_call("pdf_study_ask", doc_id, question)
+
+    def pdf_study_quiz(self, doc_id: str = "", num_questions: int = 5,
+                       difficulty: str = "easy") -> dict:
+        return self._pdf_call("pdf_study_quiz", doc_id, num_questions, difficulty)
+
+    def pdf_study_translate(self, doc_id: str = "", page: int = 1, force: bool = False) -> dict:
+        return self._pdf_call("pdf_study_translate", doc_id, page, force)
+
+    def pdf_study_ocr(self, doc_id: str = "") -> dict:
+        """**즉시 반환**한다 — 진행/결말은 `pdfStudyOcr` 푸시로 온다."""
+        return self._pdf_call("pdf_study_ocr", doc_id)
+
     def bdi_save_beliefs(self, conversation_id: str = None, facts=None) -> dict:
         """BDI 탭에서 메모리(belief) 카드를 편집/추가/삭제한 결과를 저장(요청-응답).
         facts = [{text, category, source}] 전체 목록."""

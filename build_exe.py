@@ -181,6 +181,14 @@ def build_backend(exe_name: str = "MivisBackend", console_mode: bool = True):
         "--hidden-import=main.followup_analyzer",
         "--hidden-import=main.user_mode",
         "--hidden-import=main.character_manager",
+        # PDF 학습 도구. 엔진은 함수 안에서 늦게 import 되므로(PDF 를 안 열면 로드조차
+        # 안 한다) 여기 이름을 적지 않으면 정적 분석이 놓칠 수 있다.
+        "--hidden-import=main.pdf_study",
+        # PyMuPDF 는 순수 파이썬이 아니라 mupdf 네이티브 바이너리를 함께 들고 다닌다 —
+        # hidden-import 만으로는 .pyd/.dll 이 안 따라와서 collect-all 이 필요하다.
+        "--collect-all=pymupdf",
+        "--hidden-import=fitz",
+        "--hidden-import=pypdf",
         # STT — 가벼움, 유지. (TTS 는 외부 엔진 서버가 HTTP 로 하므로 동봉할 것이 없다.)
         "--hidden-import=speech_recognition",
         # LLM

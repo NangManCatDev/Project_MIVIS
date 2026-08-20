@@ -73,6 +73,10 @@ _WS_RETURN = {
     "health_range", "health_estimate", "health_set_goals",
     "health_import_start", "health_import_status", "health_import_cancel",
     "health_watch",
+    # PDF 학습 도구 — pdf_study.py · app.py `_pdf_study_*` · webview_gui.JsApi ·
+    # preload.js WS_RETURN_METHODS 와 같은 이름. ocr 은 즉시 반환하고 진행은 푸시로 온다.
+    "pdf_study_open", "pdf_study_page", "pdf_study_ask",
+    "pdf_study_quiz", "pdf_study_translate", "pdf_study_ocr",
     "bdi_cancel_run",        # 진행 중 백그라운드 작업 중단 (§13.2)
     "create_conversation", "list_conversations",
     "reopen_conversation", "delete_conversation", "rename_conversation",

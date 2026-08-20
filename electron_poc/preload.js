@@ -27,6 +27,10 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'health_range', 'health_estimate', 'health_set_goals',
   'health_import_start', 'health_import_status', 'health_import_cancel',
   'health_watch',
+  // PDF 학습 도구 — 파일 탐색기에서 PDF 를 열면 뷰어 옆 칼럼에 붙는 Q&A·퀴즈·번역·OCR.
+  // ocr 은 즉시 반환하고 진행/결말은 pdfStudyOcr 푸시로 온다.
+  'pdf_study_open', 'pdf_study_page', 'pdf_study_ask',
+  'pdf_study_quiz', 'pdf_study_translate', 'pdf_study_ocr',
   'bdi_cancel_run',   // 진행 중 백그라운드 작업 중단(§13.2)
   'user_avatar',
   'create_conversation', 'list_conversations',
@@ -58,7 +62,16 @@ var JS_REQ_TIMEOUT = 15000;
 // 최대 5분을 기다린다(webview_gui). 짧게 끊으면 Promise 만 먼저 죽고 사용자가 고른 경로는
 // 버려진다. 메서드별 예외를 둔다.
 var JS_REQ_TIMEOUT_LONG = 300000;
-var LONG_METHODS = { pick_folder: 1 };
+// 메서드별 타임아웃(ms). 없으면 JS_REQ_TIMEOUT.
+//   pick_folder      — 사람이 다이얼로그를 붙잡고 있는다
+//   pdf_study_ask/quiz — 첫 호출에서 벡터스토어(임베딩)까지 만들 수 있어 가장 길다
+//   pdf_study_translate — 페이지 문장 전체를 한 번에 번역한다
+var METHOD_TIMEOUT = {
+  pick_folder: JS_REQ_TIMEOUT_LONG,
+  pdf_study_ask: 180000,
+  pdf_study_quiz: 180000,
+  pdf_study_translate: 120000,
+};
 function connectWS() {
   try {
     // 토큰은 메인 프로세스가 이 실행에서 만들어 env 로 물려준다(main.js WS_TOKEN).
@@ -133,7 +146,7 @@ function wsRequest(method, args) {
         delete jsPending[reqId];
         reject(new Error(method + ' 응답 시간 초과'));
       }
-    }, LONG_METHODS[method] ? JS_REQ_TIMEOUT_LONG : JS_REQ_TIMEOUT);
+    }, METHOD_TIMEOUT[method] || JS_REQ_TIMEOUT);
     jsPending[reqId] = { resolve: resolve, reject: reject, timer: timer };
     var m = JSON.stringify({ method: method, args: args, reqId: reqId });
     if (wsReady && ws) ws.send(m); else sendQueue.push(m);
