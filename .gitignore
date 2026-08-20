@@ -60,7 +60,12 @@ backup
 # ============================
 # 대용량 / 외부 에셋 (별도 배포)
 # ============================
+# TTS 엔진은 Style-Bert-VITS2 로 대체됐다(합성은 전부 외부 서버가 HTTP 로 한다).
+# 구 GPT-SoVITS 클론 — 상류 RVC-Boss/GPT-SoVITS + 직접 학습한 v2Pro 가중치 — 은
+# 2026-08-20 에 C:/vscode_prj/MIVIS/GPT-SoVITS 로 옮겼다. 다시 여기 두더라도 추적 안 함.
 GPT-SoVITS/
+# GPT-SoVITS 학습 워크스페이스(전처리 산출물). 지금 엔진은 이 폴더를 읽지 않는다 —
+# 모델 목록은 엔진 서버가 알려 준다(webview_gui.py 의 tts_models 참조).
 TTS_Models/
 # 구 PyQt5 보조 UI — 세컨드 스크린이 Electron 창(main/static/second.html)으로
 # 옮겨간 뒤 이 작업트리에서 삭제했다. 자체 원격을 가진 별도 저장소이고 마지막

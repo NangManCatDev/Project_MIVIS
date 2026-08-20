@@ -11,10 +11,10 @@ extraResources 로 동봉해 배포 폴더(Mivis/)에 넣는다.
   · 진입점은 run.py(개발용 Electron 런처)가 아니라 backend.py(WS 백엔드).
     run.py 가 띄우던 BDI_edu 는 backend.py 경로에 없어 배포에서 자동 제외된다
     (정책: 배포 시 비활성).
-  · TTS(GPT-SoVITS)는 동봉하지 않는다 — torch+CUDA+pretrained 가 35GB 라 첫 설치 부담.
-    원하는 사용자만 앱 내 'TTS 설치'로 따로 받는다. voice.py 는 torch/GPT_SoVITS import 를
-    함수 내부 try/except 로 감싸므로 --exclude-module 해도 안전하다.
-    **팩이 없으면 음성이 나가지 않는다**(화면 답변은 정상). 예전엔 pyttsx3 로 폴백했지만
+  · TTS 엔진은 동봉하지 않는다 — 합성은 전부 외부 엔진 서버가 HTTP 로 한다
+    (현재 Style-Bert-VITS2, config.json 의 tts.api_server_cmd 가 가리키는 곳).
+    voice.py 는 torch 도 엔진 라이브러리도 import 하지 않으므로 --exclude-module 해도 안전하다.
+    **엔진이 안 떠 있으면 음성이 나가지 않는다**(화면 답변은 정상). 예전엔 pyttsx3 로 폴백했지만
     기계음이 캐릭터 목소리를 대신하는 데다 고품질 음성 미기동을 가려 버려서 제거했다.
   · 결과 백엔드는 수백MB 수준(torch 없음).
 """
@@ -178,8 +178,8 @@ def _print_guide():
     print("  npm install            # 최초 1회 (electron-builder 포함)")
     print("  npm run dist           # Mivis 배포 폴더 생성(backend 동봉)")
     print("")
-    print("TTS(GPT-SoVITS)는 이 백엔드에 포함되지 않습니다.")
-    print("음성은 GPT-SoVITS 팩 전용 — 앱 내 설정에서 별도 설치(없으면 무음).")
+    print("TTS 엔진은 이 백엔드에 포함되지 않습니다.")
+    print("음성은 외부 엔진 서버(Style-Bert-VITS2) 담당 — 안 떠 있으면 무음.")
     print("=" * 50)
 
 

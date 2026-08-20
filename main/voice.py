@@ -1,33 +1,16 @@
 """
 음성 인식 및 음성 합성 모듈
 """
-import sys
 import threading
 import time
 from typing import Callable, List, Optional
 import logging
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 # 립싱크 엔벨로프 창 길이(ms). 엔벨로프 생성과 재생 위치 인덱싱이
 # **같은 값**을 써야 입이 어긋나지 않는다.
 WIN_MS = 25
-
-
-def _app_root() -> Path:
-    """GPT-SoVITS / TTS_Models 등 '동봉 데이터'의 기준 루트.
-
-    - 개발(스크립트) 실행: 프로젝트 루트(= main/ 의 부모).
-    - frozen(PyInstaller): 번들 데이터가 풀리는 위치. PyInstaller 는 --add-data 를
-      sys._MEIPASS 아래 둔다(onedir 는 exe 옆 _internal/, onefile 은 임시 추출 폴더).
-      따라서 _MEIPASS 를 기준으로 잡아야 동봉한 GPT-SoVITS·TTS_Models 를 찾는다.
-      (_MEIPASS 가 없을 때만 exe 폴더로 폴백 — 사용자가 데이터를 exe 옆에 직접 둔 경우.)
-    """
-    if getattr(sys, "frozen", False):
-        meipass = getattr(sys, "_MEIPASS", None)
-        return Path(meipass) if meipass else Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
 
 
 def _detect_lang(s: str) -> str:
