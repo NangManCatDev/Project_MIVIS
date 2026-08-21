@@ -718,6 +718,8 @@ class MivisApp:
 
             # PDF 학습 도구 — 파일 탐색기에서 PDF 를 열면 붙는 Q&A·퀴즈·번역·OCR.
             # ⚠ 위 Health 와 같은 규칙: 이름이 네 곳에서 일치해야 한다.
+            self.gui.register_callback("mobile_status", self._mobile_status)
+            self.gui.register_callback("mobile_pair_qr", self._mobile_pair_qr)
             self.gui.register_callback("pdf_study_open", self._pdf_study_open)
             self.gui.register_callback("pdf_study_page", self._pdf_study_page)
             self.gui.register_callback("pdf_study_ask", self._pdf_study_ask)
@@ -4410,7 +4412,11 @@ class MivisApp:
             from .mobile_gateway import MobileGateway
             self.calls = CallSessionManager(self)
             gw = MobileGateway(self, self.calls)
-            self.mobile_gateway = gw if gw.start() else None
+            gw.start()
+            # ⚠ **못 떠도 객체를 버리지 않는다.** 예전에는 start() 실패 시 None 을 넣었는데,
+            #   진단(gw.diagnose)이 가장 필요한 순간이 바로 그때다. 가동 여부는 객체 유무가
+            #   아니라 diagnose() 의 running 이 말한다.
+            self.mobile_gateway = gw
         except Exception as e:
             self.logger.error("전화 채널 초기화 실패(무시하고 계속): %s", e, exc_info=True)
             self.mobile_gateway = None
@@ -5339,6 +5345,48 @@ class MivisApp:
         except Exception as e:
             self.logger.warning("_health_estimate 실패: %s", e)
             return {"ok": False, "reason": "칼로리를 추정하지 못했습니다."}
+
+    def _mobile_status(self) -> dict:
+        """설정 탭 '폰 연결' 카드가 쓰는 자가진단.
+
+        폰이 "PC 에 닿지 않음" 한 줄만 보여 줄 때, **PC 에서는** 무엇이 막고 있는지
+        볼 수 있다. 게이트웨이의 /v1/preflight 는 이미 닿을 수 있을 때만 도는 진단이라
+        정작 못 닿는 원인은 못 짚는다.
+        """
+        gw = getattr(self, "mobile_gateway", None)
+        if gw is None:
+            return {"ok": True, "enabled": False, "running": False,
+                    "reason": "전화 채널이 초기화되지 않았습니다(로그 확인).",
+                    "tailnet_ip": "", "phone_url": "", "loopback_only": True,
+                    "firewall": {"state": "unknown", "detail": ""}}
+        try:
+            st = gw.diagnose()
+        except Exception as e:
+            self.logger.error("_mobile_status 오류: %s", e, exc_info=True)
+            return {"ok": False, "error": str(e)}
+        # 폰이 마지막으로 실제로 붙은 시각 — 설정이 맞는지 사람 대신 증언한다.
+        try:
+            store = getattr(self, "mobile_events", None)
+            st["last_seen"] = store.last_seen() if hasattr(store, "last_seen") else None
+        except Exception:
+            st["last_seen"] = None
+        return st
+
+    def _mobile_pair_qr(self) -> dict:
+        """폰 페어링 QR — 주소와 토큰을 담은 딥링크를 그림으로.
+
+        **토큰이 담긴 그림이다.** 그래서 설정 화면이 누를 때만 부르고, 파일로 떨어뜨리지
+        않는다(데이터 URI 로 화면에 바로 간다).
+        """
+        try:
+            from .mobile_pair import build
+            gw = getattr(self, "mobile_gateway", None)
+            st = gw.diagnose() if gw else {}
+            cfg = (self.config.get("mobile") or {})
+            return build(st.get("phone_url") or "", str(cfg.get("token") or ""))
+        except Exception as e:
+            self.logger.error("_mobile_pair_qr 오류: %s", e, exc_info=True)
+            return {"ok": False, "error": str(e)}
 
     # ─── PDF 학습 도구 (main/pdf_study.py) ──────────────────────────────────
     # 파일 탐색기에서 PDF 를 열면 뷰어 옆 칼럼에 붙는 Q&A·퀴즈·번역·OCR.

@@ -27,6 +27,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'health_range', 'health_estimate', 'health_set_goals',
   'health_import_start', 'health_import_status', 'health_import_cancel',
   'health_watch',
+  'mobile_status', 'mobile_pair_qr',   // 설정 탭 '폰 연결' — 자가진단 + 페어링 QR
   // PDF 학습 도구 — 파일 탐색기에서 PDF 를 열면 뷰어 옆 칼럼에 붙는 Q&A·퀴즈·번역·OCR.
   // ocr 은 즉시 반환하고 진행/결말은 pdfStudyOcr 푸시로 온다.
   'pdf_study_open', 'pdf_study_page', 'pdf_study_ask',

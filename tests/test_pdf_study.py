@@ -134,6 +134,39 @@ else:
     check("청크마다 페이지를 붙인다(근거를 페이지로 되짚기 위해)",
           all("page" in c for c in store["chunks"]))
 
+    # ── 임베딩을 JSON 이 아니라 float32 이진으로 둔다 ──
+    # 1536차원 하나가 JSON 으로는 26KB(실측). 상한 4000청크면 vec.json 만 105MB 가 되고
+    # 질문할 때마다 그걸 통째로 파싱한다. 같은 값이 float32 로는 6KB 다.
+    check("**벡터를 JSON 에 적지 않는다**", "vectors" not in store, list(store.keys()))
+    check("float32 파일로 따로 둔다", eng._vec_bin(doc).exists())
+    check("차원을 메타에 적어 둔다(파일 길이만으로 형태를 되찾지 않게)",
+          store.get("dim", 0) > 0, store.get("dim"))
+    _j, _b = eng._vec_path(doc).stat().st_size, eng._vec_bin(doc).stat().st_size
+    _n = len(store["chunks"])
+    check("옛 JSON 형식보다 작다", (_j + _b) < _n * 26 * 1024, "%dKB vs %dKB" % ((_j + _b) // 1024, _n * 26))
+
+    # ── 옛 캐시 이전 — **다시 임베딩하지 않는다**(돈이 든다) ──
+    _emb_before = len(fake.embed_batches)
+    _old = dict(store)
+    _old["vectors"] = [[0.5] * store["dim"] for _ in range(_n)]
+    _old.pop("dim", None)
+    eng._vec_path(doc).write_text(json.dumps(_old), encoding="utf-8")
+    eng._vec_bin(doc).unlink()
+    _st2 = eng._store(doc)
+    check("옛 형식(JSON 안 vectors)을 float32 로 옮긴다", eng._vec_bin(doc).exists())
+    check("옮긴 뒤 JSON 에서 vectors 를 뺀다", "vectors" not in _st2)
+    check("**이전에 재임베딩하지 않는다**(값은 이미 있고 재임베딩은 요금이다)",
+          len(fake.embed_batches) == _emb_before, len(fake.embed_batches) - _emb_before)
+
+    # ── 이진 파일이 깨졌을 때 ──
+    eng._vec_bin(doc).write_bytes(bytes(7))          # 청크 수의 배수가 아닌 길이
+    _hits, _emb = eng._search(doc, "아무 질의")
+    check("**깨진 임베딩 파일은 키워드 검색으로 물러난다**(예외로 죽지 않는다)",
+          _emb is False and isinstance(_hits, list))
+    eng._vec_path(doc).unlink(missing_ok=True)
+    eng._vec_bin(doc).unlink(missing_ok=True)
+    eng._store(doc)                                      # 다음 검사를 위해 되살린다
+
     print("=== ④ 근거 — 두 관문을 다 통과한 것만 남는다 ===")
     r = eng.ask(doc, "역사란 무엇인가")
     check("[[USED: none]] 이면 근거를 달지 않는다",

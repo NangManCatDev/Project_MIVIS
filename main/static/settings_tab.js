@@ -1095,5 +1095,191 @@
         }
         // 서버 목록 다시 받기
         if ($('tts-srv-refresh')) $('tts-srv-refresh').addEventListener('click', loadTtsModels);
+
+        initPhoneCard();
     });
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // 폰 연결 카드 — 폰 없이 '지금 폰이 닿을 수 있는가'를 본다
+    //
+    // 게이트웨이의 /v1/preflight 는 훌륭하지만 **게이트웨이가 서빙한다** — 이미 닿을 수
+    // 있을 때만 도는 진단이라, 정작 사람을 막는 것들(loopback 바인딩·방화벽·주소 오기)은
+    // 못 짚는다. 그 판정은 PC 에서만 할 수 있고, 그래서 여기 있다.
+    // ═══════════════════════════════════════════════════════════════════════
+    function initPhoneCard() {
+        var head = document.querySelector('.settings-acc-head[data-acc="acc-phone"]');
+        if (!head) return;
+        // 펼칠 때 한 번 조회한다. 설정 탭을 열 때마다 방화벽 조회(PowerShell, 약 1초)를
+        // 돌리면 탭을 여는 것 자체가 느려진다.
+        head.addEventListener('click', function () {
+            if (this.getAttribute('aria-expanded') === 'true') loadPhone();
+        });
+        if ($('mob-recheck')) $('mob-recheck').addEventListener('click', loadPhone);
+        if ($('mob-copy')) $('mob-copy').addEventListener('click', function () {
+            var el = $('mob-url');
+            if (!el || !el.value) return;
+            el.select();
+            try { document.execCommand('copy'); } catch (e) { /* noop */ }
+            var b = this;
+            b.textContent = '복사됨';
+            setTimeout(function () { b.textContent = '복사'; }, 1200);
+        });
+        if ($('mob-qr-show')) $('mob-qr-show').addEventListener('click', showPairQr);
+    }
+
+    /** 한 줄짜리 점검 결과. tone: ok | warn | bad */
+    function checkRow(tone, label, detail) {
+        var d = document.createElement('div');
+        d.className = 'mob-check ' + tone;
+        // 색만으로 말하지 않는다(P-3) — 기호가 상태를 같이 적는다.
+        var mark = document.createElement('span');
+        mark.className = 'mob-mark';
+        mark.textContent = tone === 'ok' ? '✓' : (tone === 'warn' ? '!' : '✕');
+        var body = document.createElement('div');
+        var t = document.createElement('div');
+        t.className = 'mob-check-t';
+        t.textContent = label;
+        body.appendChild(t);
+        if (detail) {
+            var sub = document.createElement('div');
+            sub.className = 'mob-check-d';
+            sub.textContent = detail;
+            body.appendChild(sub);
+        }
+        d.appendChild(mark);
+        d.appendChild(body);
+        return d;
+    }
+
+    function loadPhone() {
+        var box = $('mob-checks');
+        if (!box) return;
+        box.innerHTML = '';
+        box.appendChild(checkRow('warn', '확인 중…', ''));
+        whenApiMethodReady('mobile_status', function (a) {
+            if (!a) {
+                box.innerHTML = '';
+                box.appendChild(checkRow('bad', '브리지 없음', 'mobile_status 를 부를 수 없습니다.'));
+                return;
+            }
+            a.mobile_status().then(renderPhone).catch(function (e) {
+                box.innerHTML = '';
+                box.appendChild(checkRow('bad', '조회 실패', String((e && e.message) || e)));
+            });
+        });
+    }
+
+    function renderPhone(st) {
+        var box = $('mob-checks');
+        st = st || {};
+        box.innerHTML = '';
+
+        if (!st.enabled) {
+            box.appendChild(checkRow('bad', '전화 채널이 꺼져 있습니다',
+                'config.json 의 mobile.enabled 를 true 로 두어야 입구가 열립니다.'));
+        } else if (st.reason) {
+            box.appendChild(checkRow('bad', '게이트웨이가 뜨지 않았습니다', st.reason));
+        } else if (!st.running) {
+            box.appendChild(checkRow('bad', '게이트웨이가 돌고 있지 않습니다', 'MIVIS 를 다시 켜면 뜹니다.'));
+        } else {
+            box.appendChild(checkRow('ok', '게이트웨이 가동 중', st.bind + ':' + st.port + ' 에서 듣는 중'));
+        }
+
+        // ① 바인딩 — 실제로 막았던 첫 번째 원인
+        if (st.loopback_only) {
+            box.appendChild(checkRow('bad', '이 PC 안에서만 열려 있습니다',
+                'bind 가 ' + (st.bind || '127.0.0.1') + ' 라 폰에서는 어떤 주소를 넣어도 닿지 않습니다. '
+                + 'config.json 의 mobile.bind 를 "tailscale" 로 두면 알아서 찾습니다.'));
+        } else {
+            box.appendChild(checkRow('ok', '바깥에서 닿는 주소로 열려 있습니다', st.bind));
+        }
+
+        // ② tailnet
+        if (st.tailnet_ip) {
+            box.appendChild(checkRow('ok', 'Tailscale 연결됨', '이 PC: ' + st.tailnet_ip));
+        } else {
+            var why = {
+                'missing': 'Tailscale 이 설치돼 있지 않거나 경로를 못 찾았습니다.',
+                'stopped': 'Tailscale 이 꺼져 있거나 로그인 전입니다.',
+                'timeout': 'tailscale status 가 응답하지 않습니다.',
+                'no-ip': '이 노드에 tailnet IPv4 가 없습니다.'
+            }[st.tailnet_reason] || ('사유: ' + (st.tailnet_reason || '알 수 없음'));
+            box.appendChild(checkRow('bad', 'Tailscale 주소를 못 구했습니다', why));
+        }
+
+        // ③ 방화벽 — 두 번째 원인. 모르면 모른다고 적는다(확인 못 한 것을 '괜찮음'으로
+        //    적으면 진짜 원인을 가린다).
+        var fw = st.firewall || {};
+        var tone = fw.state === 'allowed' ? 'ok' : (fw.state === 'blocked' ? 'bad' : 'warn');
+        var label = fw.state === 'allowed' ? 'Windows 방화벽 통과'
+            : (fw.state === 'blocked' ? 'Windows 방화벽이 막고 있습니다'
+                : '방화벽 상태를 확인하지 못했습니다');
+        box.appendChild(checkRow(tone, label, fw.detail || ''));
+
+        if ($('mob-url')) $('mob-url').value = st.phone_url || '';
+
+        var bad = box.querySelectorAll('.mob-check.bad').length;
+        var badge = $('mob-badge');
+        if (badge) {
+            badge.textContent = bad ? (bad + '건 막힘') : '연결 준비됨';
+            badge.className = 'settings-adv' + (bad ? ' err' : '');
+        }
+        var hint = $('mob-hint');
+        if (hint) {
+            hint.textContent = bad
+                ? '위 ✕ 를 먼저 풀어야 폰이 닿습니다. 폰 화면의 "PC 에 닿지 않음" 은 이 넷을 구분하지 못합니다.'
+                : '폰 앱 설정 → 주소·토큰 변경에 아래 주소를 넣거나, QR 로 한 번에 넣으세요.';
+        }
+    }
+
+    // QR 은 **토큰을 담은 그림**이다. 기본으로 띄우지 않고 누를 때만 만든다 —
+    // 설정 탭을 열어 둔 채 화면을 공유하는 일이 있다.
+    function showPairQr() {
+        var wrap = $('mob-qr');
+        if (!wrap) return;
+        wrap.innerHTML = '';
+        var busy = document.createElement('p');
+        busy.className = 'settings-hint';
+        busy.textContent = '만드는 중…';
+        wrap.appendChild(busy);
+
+        whenApiMethodReady('mobile_pair_qr', function (a) {
+            if (!a) { qrError(wrap, '브리지 없음'); return; }
+            a.mobile_pair_qr().then(function (r) {
+                if (!r || !r.ok) { qrError(wrap, (r && r.error) || 'QR 을 만들지 못했습니다.'); return; }
+                wrap.innerHTML = '';
+                var img = document.createElement('img');
+                img.className = 'mob-qr-img';
+                img.alt = '페어링 QR';
+                img.src = r.data_url;
+                wrap.appendChild(img);
+                wrap.appendChild(qrToggle('QR 숨기기', function () { resetQr(wrap); }));
+            }).catch(function (e) { qrError(wrap, String((e && e.message) || e)); });
+        });
+    }
+
+    function qrToggle(label, fn) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'toolbar-btn';
+        b.textContent = label;
+        b.addEventListener('click', fn);
+        return b;
+    }
+
+    function resetQr(wrap) {
+        wrap.innerHTML = '';
+        var again = qrToggle('QR 보이기', showPairQr);
+        again.id = 'mob-qr-show';
+        wrap.appendChild(again);
+    }
+
+    function qrError(wrap, msg) {
+        wrap.innerHTML = '';
+        var p = document.createElement('p');
+        p.className = 'settings-hint err';
+        p.textContent = msg;
+        wrap.appendChild(p);
+        wrap.appendChild(qrToggle('다시 시도', showPairQr));
+    }
 })();

@@ -653,6 +653,34 @@
                             </div>
                         </section>
 
+                        <!-- 폰 연결 (전화 채널) — 폰 없이 하는 자가진단 + 페어링 QR.
+                             게이트웨이의 /v1/preflight 는 **이미 닿을 수 있을 때만** 도는
+                             진단이라, 정작 사람을 막는 것들(loopback 바인딩·방화벽·주소
+                             오기)은 못 짚는다. 그건 여기서 본다. -->
+                        <section class="settings-section settings-acc">
+                            <button type="button" class="settings-acc-head" data-acc="acc-phone" aria-expanded="false">
+                                <span class="settings-acc-caret">▶</span>
+                                <span class="settings-section-title">폰 연결<span class="settings-adv" id="mob-badge"></span></span>
+                            </button>
+                            <div id="acc-phone" class="settings-acc-body" hidden>
+                                <div id="mob-checks" class="mob-checks"></div>
+                                <p class="settings-hint" id="mob-hint"></p>
+
+                                <div class="settings-subtitle">폰에 넣을 주소</div>
+                                <div class="tts-row">
+                                    <input id="mob-url" class="settings-input mono" type="text" readonly>
+                                    <button id="mob-copy" class="toolbar-btn" type="button">복사</button>
+                                    <button id="mob-recheck" class="toolbar-btn" type="button">다시 확인</button>
+                                </div>
+
+                                <div class="settings-subtitle">QR 로 한 번에</div>
+                                <p class="settings-hint">폰 카메라로 찍으면 주소와 토큰이 함께 들어갑니다 — 43자 토큰을 손으로 옮겨 적다 틀리는 일이 없습니다. <b>이 QR 은 토큰을 담고 있으니 화면을 공유하거나 사진을 남기지 마세요.</b></p>
+                                <div class="mob-qr" id="mob-qr">
+                                    <button id="mob-qr-show" class="toolbar-btn" type="button">QR 보이기</button>
+                                </div>
+                            </div>
+                        </section>
+
                         <!-- 위치 · 길찾기 -->
                         <section class="settings-section settings-acc">
                             <button type="button" class="settings-acc-head" data-acc="acc-loc" aria-expanded="false">

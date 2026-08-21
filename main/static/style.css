@@ -2609,6 +2609,35 @@ button:active { transform: scale(.92); }
     background: #fff;
 }
 
+/* ─── 폰 연결 카드 (설정 탭) — 자가진단 + 페어링 QR ─── */
+.mob-checks { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.mob-check {
+    display: flex; gap: 9px; align-items: flex-start;
+    padding: 8px 10px; border-radius: var(--radius-sm);
+    background: var(--s1); border: 1px solid var(--line);
+}
+/* 색 단독으로 말하지 않는다(P-3) — 왼쪽 기호가 상태를 같이 적는다. */
+.mob-check .mob-mark { flex: none; width: 1.1rem; text-align: center; font-weight: 700; }
+.mob-check.ok   { border-color: rgba(var(--ok-rgb), .35); }
+.mob-check.ok   .mob-mark { color: var(--ok); }
+.mob-check.warn { border-color: rgba(var(--warn-rgb), .35); }
+.mob-check.warn .mob-mark { color: var(--warn); }
+.mob-check.bad  { border-color: rgba(var(--dang-rgb), .40); background: rgba(var(--dang-rgb), .07); }
+.mob-check.bad  .mob-mark { color: var(--dang); }
+.mob-check-t { color: var(--tx); font-size: var(--fs-2); font-weight: 600; }
+.mob-check-d { color: var(--tx3); font-size: var(--fs-1); margin-top: 2px; line-height: 1.5; }
+
+.mob-qr { display: flex; flex-direction: column; align-items: flex-start; gap: 9px; }
+/* ⚠ 흰 테두리는 **CSS 로** 준다. PNG 에 구우면 cv2 디텍터가 오히려 못 찾는다
+   (인코더 출력에 이미 규격 여백 4모듈이 들어 있다 — main/mobile_pair.py 참조).
+   실제 폰 스캐너는 어두운 패널 위보다 흰 바탕에서 훨씬 잘 잡는다. */
+.mob-qr-img {
+    width: 220px; height: 220px; image-rendering: pixelated;
+    background: #fff; padding: 10px; border-radius: 8px;
+}
+.settings-adv.err { color: var(--dang); }
+.settings-hint.err { color: var(--dang); }
+
 /* ════════════════════ PDF 학습 탭 (pdf_study.js) ════════════════════
    왼쪽 뷰어(1fr) + 오른쪽 학습 도구(--char-w). 도구는 대화·퀴즈·번역 3탭이다.
 

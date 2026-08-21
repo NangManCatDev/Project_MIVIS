@@ -352,6 +352,24 @@ class JsApi:
     def health_watch(self, fields: dict = None) -> dict:
         return self._health_call("health_watch", fields)
 
+    def mobile_status(self) -> dict:
+        """설정 탭 '폰 연결' 카드 — 폰 없이 하는 자가진단(바인딩·tailnet·방화벽)."""
+        try:
+            cb = self._gui.callbacks.get("mobile_status")
+            return cb() if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("mobile_status 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    def mobile_pair_qr(self) -> dict:
+        """페어링 QR(주소+토큰 딥링크). **토큰이 담긴 그림**이라 누를 때만 부른다."""
+        try:
+            cb = self._gui.callbacks.get("mobile_pair_qr")
+            return cb() if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("mobile_pair_qr 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     # ─── PDF 학습 도구 (main/pdf_study.py) ───────────────────────────────────
     # 파일 탐색기에서 PDF 를 열면 뷰어 옆(Live2D 가 서 있던 칼럼)에 붙는 도구 넷.
     # ⚠ Health 와 같은 규칙 — ws_gui._WS_RETURN 과 preload.js WS_RETURN_METHODS 에도

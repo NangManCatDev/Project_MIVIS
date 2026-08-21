@@ -22,7 +22,11 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import os
 import queue
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -71,6 +75,69 @@ def _cfg(app) -> Dict[str, Any]:
         return dict((app.config or {}).get("mobile") or {})
     except Exception:
         return {}
+
+
+def _firewall_state(port: int) -> Dict[str, Any]:
+    """Windows 방화벽이 이 포트로 들어오는 것을 막고 있는가.
+
+    실제로 몇 시간을 먹은 함정이다. Tailscale 어댑터는 보통 **개인(Private)** 프로필인데,
+    방화벽 팝업에서 한 번 '차단'을 누르면 그 실행 파일에 Query User Block 규칙이 남는다.
+    Block 은 Allow 보다 우선해서, 그 뒤로 무엇을 허용해도 폰은 계속 "PC 에 닿지 않음"만
+    본다. 규칙은 방화벽 창을 열어야 보이고, 사람은 거기를 안 본다.
+
+    `state`: allowed / blocked / unknown.
+    **모르면 unknown 이다** — 확인 못 한 것을 '괜찮음'으로 적으면 진짜 원인을 가린다.
+    """
+    out: Dict[str, Any] = {"state": "unknown", "detail": "", "blocked_rules": 0}
+    if os.name != "nt":
+        out["detail"] = "Windows 가 아니라 확인하지 않음"
+        return out
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps:
+        out["detail"] = "powershell 을 찾지 못함"
+        return out
+    exe = os.path.abspath(sys.executable)
+    # 지금 이 프로세스의 실행 파일에 대한 인바운드 규칙만 본다 — 방화벽은 이미지 경로로
+    # 매칭하므로, venv python 과 시스템 python 은 서로 **다른 프로그램**이다.
+    # ⚠ **프로그램으로 먼저 거른다.** 전체 규칙을 훑고 각각에 Get-NetFirewallApplicationFilter
+    #   를 거는 형태는 이 PC 에서 8초를 넘겨 타임아웃이었다. 아래는 1.2초다(실측).
+    script = (
+        "$e='%s';"
+        "$r=Get-NetFirewallApplicationFilter -Program $e -ErrorAction SilentlyContinue|"
+        "Get-NetFirewallRule -ErrorAction SilentlyContinue|"
+        "Where-Object{$_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound'};"
+        "$b=@($r|Where-Object Action -eq 'Block').Count;"
+        "$a=@($r|Where-Object Action -eq 'Allow').Count;"
+        "Write-Output \"$b|$a\""
+    ) % exe.replace("'", "''")
+    try:
+        proc = subprocess.run(
+            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = (proc.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+        blocked, allowed = (raw[-1] if raw else "").split("|")
+        out["blocked_rules"] = int(blocked)
+        if int(blocked) > 0:
+            out["state"] = "blocked"
+            out["detail"] = ("이 python 에 인바운드 차단 규칙이 %s개 있습니다 — "
+                             "방화벽 팝업에서 '차단'을 누르면 생깁니다. "
+                             "Block 은 Allow 보다 우선해서, 이게 있으면 폰은 못 닿습니다."
+                             % blocked)
+        elif int(allowed) > 0:
+            out["state"] = "allowed"
+            out["detail"] = "인바운드 허용 규칙 %s개" % allowed
+        else:
+            # 규칙이 아예 없으면 기본 동작(차단)이다. '모름'이 아니라 '막힘'에 가깝다.
+            out["state"] = "blocked"
+            out["detail"] = ("이 python 에 인바운드 허용 규칙이 없습니다 — "
+                             "Windows 기본값은 차단이라 폰이 못 닿습니다.")
+    except Exception as e:
+        out["detail"] = "확인 실패: %s" % e
+    out["program"] = exe
+    out["port"] = int(port)
+    return out
 
 
 def build_app(mivis_app, calls, token: str):
@@ -433,6 +500,42 @@ class MobileGateway:
         self.thread: Optional[threading.Thread] = None
         self.bind = "127.0.0.1"
         self.port = DEFAULT_PORT
+
+    def diagnose(self) -> Dict[str, Any]:
+        """**폰 없이** '지금 폰이 닿을 수 있는가'를 판정한다.
+
+        게이트웨이의 `/v1/preflight` 는 훌륭하지만 게이트웨이가 서빙한다 — 즉 이미
+        닿을 수 있을 때만 돈다. 정작 사람을 막는 것들(loopback 바인딩, 방화벽 차단,
+        Tailscale 꺼짐)은 전부 거기 닿기 **전**에 일어나고, 그때 폰 화면에는
+        "PC 에 닿지 않음" 한 줄만 뜬다. 원인 넷이 같은 문장으로 뭉개진다.
+
+        그래서 판정을 PC 로 가져온다. 여기서는 실제로 무엇이 열려 있는지 볼 수 있다.
+        """
+        cfg = _cfg(self.app)
+        out: Dict[str, Any] = {
+            "ok": True,
+            "enabled": bool(cfg.get("enabled")),
+            "running": bool(self.thread and self.thread.is_alive()),
+            "bind": self.bind,
+            "port": self.port,
+            "bind_setting": str(cfg.get("bind") or ""),
+            "reason": self._reject_reason(cfg),
+        }
+        # 이 PC 의 tailnet 주소 — 폰에 넣어야 할 바로 그 값이다.
+        try:
+            from .mobile_link import self_ipv4
+            ip, why = self_ipv4(str(cfg.get("tailscale_exe") or ""))
+        except Exception as e:
+            logger.debug("tailnet 주소 조회 실패: %s", e)
+            ip, why = "", "failed"
+        out["tailnet_ip"] = ip
+        out["tailnet_reason"] = why
+        out["phone_url"] = ("http://%s:%d" % (ip, self.port)) if ip else ""
+
+        # 실제로 귀를 연 주소가 loopback 이면 폰에서는 무슨 짓을 해도 안 닿는다.
+        out["loopback_only"] = self.bind in ("127.0.0.1", "localhost", "::1")
+        out["firewall"] = _firewall_state(self.port)
+        return out
 
     def _reject_reason(self, cfg: Dict[str, Any]) -> Optional[str]:
         """띄우면 안 되는 이유. None 이면 띄워도 된다.

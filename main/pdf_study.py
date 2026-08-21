@@ -18,6 +18,7 @@ BDI_edu 와 다른 점 둘.
 """
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import logging
@@ -313,6 +314,39 @@ def _cosine(a: List[float], b: List[float]) -> float:
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     return 0.0 if (na == 0 or nb == 0) else s / (na * nb)
+
+
+def _cosine_many(raw: bytes, dim: int, query: List[float]) -> Optional[List[float]]:
+    """float32 행렬(raw) 전체와 query 의 코사인 유사도. 실패하면 None.
+
+    numpy 가 있으면 행렬 한 번으로 끝낸다. 파이썬 루프로 하면 4000청크 × 1536차원이
+    질문 한 번에 600만 번 곱셈이라 눈에 띄게 느리다. 없으면 array 로 같은 계산을 한다 —
+    numpy 는 requirements 에 있지만 이 모듈 하나 때문에 필수로 만들 이유는 없다.
+    """
+    if dim <= 0 or not query:
+        return None
+    try:
+        import numpy as np
+        m = np.frombuffer(raw, dtype=np.float32).reshape(-1, dim)
+        q = np.asarray(query, dtype=np.float32)
+        qn = float(np.linalg.norm(q))
+        mn = np.linalg.norm(m, axis=1)
+        if qn == 0:
+            return None
+        mn[mn == 0] = 1.0                       # 0 벡터는 0 점 — 나눗셈만 막는다
+        return ((m @ q) / (mn * qn)).tolist()
+    except ImportError:
+        pass
+    except Exception as e:
+        logger.warning("[pdf] 유사도 계산 실패: %s", e)
+        return None
+    try:
+        a = array.array("f")
+        a.frombytes(raw)
+        return [_cosine(a[i:i + dim].tolist(), query) for i in range(0, len(a), dim)]
+    except Exception as e:
+        logger.warning("[pdf] 유사도 계산 실패(폴백): %s", e)
+        return None
 
 
 def _keyword_score(query: str, text: str) -> float:
@@ -648,6 +682,47 @@ class PdfStudy:
     def _vec_path(self, doc_id: str) -> Path:
         return self._dir(doc_id) / "vec.json"
 
+    def _vec_bin(self, doc_id: str) -> Path:
+        """임베딩 본체. JSON 옆에 float32 이진으로 따로 둔다.
+
+        JSON 에 실수를 그대로 적으면 1536차원 하나가 26KB 다(실측). 상한인 4000청크
+        문서면 vec.json 만 105MB 가 되고, 질문할 때마다 그걸 통째로 파싱한다.
+        같은 값이 float32 이진으로는 6KB — 76% 가 소수점 표기였던 셈이다.
+        """
+        return self._dir(doc_id) / "vec.f32"
+
+    @staticmethod
+    def _pack(vectors: List[List[float]]) -> bytes:
+        a = array.array("f")
+        for v in vectors:
+            a.extend(v)
+        return a.tobytes()
+
+    def _write_vectors(self, doc_id: str, vectors: List[List[float]]) -> None:
+        try:
+            self._vec_bin(doc_id).write_bytes(self._pack(vectors))
+        except Exception as e:
+            logger.warning("[pdf] 임베딩 저장 실패: %s", e)
+
+    def _read_vectors(self, doc_id: str, count: int) -> Optional[Tuple[bytes, int]]:
+        """`(raw, dim)` — 없거나 청크 수와 안 맞으면 None.
+
+        차원을 파일에 적지 않는다. 청크 수는 vec.json 이 알고, 길이가 그 배수가
+        아니면 어차피 못 믿을 파일이라 헤더를 둬도 할 일이 같다.
+        """
+        p = self._vec_bin(doc_id)
+        if count <= 0 or not p.exists():
+            return None
+        try:
+            raw = p.read_bytes()
+        except Exception:
+            return None
+        n_floats = len(raw) // 4
+        if not n_floats or n_floats % count:
+            logger.warning("[pdf] 임베딩 파일이 청크 수와 안 맞는다(무시): doc=%s", doc_id)
+            return None
+        return raw, n_floats // count
+
     def _build_store(self, doc_id: str) -> Dict[str, Any]:
         chunks = _build_chunks(self._text(doc_id))
         vectors = self._embed([c["text"] for c in chunks]) if chunks else []
@@ -657,9 +732,11 @@ class PdfStudy:
             "model": EMBED_MODEL if has_emb else "keyword",
             "has_embeddings": has_emb,
             "chunks": chunks,
-            "vectors": vectors if has_emb else [],
+            "dim": (len(vectors[0]) if has_emb and vectors else 0),
             "built_at": datetime.now(timezone.utc).isoformat(),
         }
+        if has_emb and vectors:
+            self._write_vectors(doc_id, vectors)
         try:
             self._vec_path(doc_id).write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
         except Exception as e:
@@ -668,17 +745,35 @@ class PdfStudy:
                     doc_id, len(chunks), "on" if has_emb else "off(keyword)")
         return store
 
+    def _migrate_inline(self, doc_id: str, store: Dict[str, Any]) -> Dict[str, Any]:
+        """옛 형식(vec.json 안에 vectors) → float32 파일로 옮긴다.
+
+        **다시 임베딩하지 않는다.** 값은 이미 여기 있고, 재임베딩은 돈이 든다.
+        """
+        vectors = store.pop("vectors", None)
+        if not vectors:
+            return store
+        store["dim"] = len(vectors[0])
+        self._write_vectors(doc_id, vectors)
+        try:
+            self._vec_path(doc_id).write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+            logger.info("[pdf] 옛 벡터스토어를 float32 로 옮김: doc=%s chunks=%d",
+                        doc_id, len(vectors))
+        except Exception as e:
+            logger.warning("[pdf] 벡터스토어 이전 저장 실패: %s", e)
+        return store
+
     def _store(self, doc_id: str) -> Dict[str, Any]:
         p = self._vec_path(doc_id)
         if p.exists():
             try:
-                return json.loads(p.read_text(encoding="utf-8"))
+                return self._migrate_inline(doc_id, json.loads(p.read_text(encoding="utf-8")))
             except Exception as e:
                 logger.warning("[pdf] 벡터스토어 로드 실패(재빌드): %s", e)
         with self._lock(doc_id):
             if p.exists():          # 기다리는 동안 다른 스레드가 만들어 뒀을 수 있다
                 try:
-                    return json.loads(p.read_text(encoding="utf-8"))
+                    return self._migrate_inline(doc_id, json.loads(p.read_text(encoding="utf-8")))
                 except Exception:
                     pass
             return self._build_store(doc_id)
@@ -694,13 +789,15 @@ class PdfStudy:
         scored: List[Tuple[float, Dict[str, Any]]] = []
         embedded = False
         if store.get("has_embeddings"):
-            qv = self._embed([query])
-            if qv:
-                qvec = qv[0]
-                scored = [(_cosine(qvec, v), ch) for ch, v in zip(chunks, store["vectors"])]
-                embedded = True
-            else:
-                logger.warning("[pdf] 질의 임베딩 실패 → 키워드 폴백")
+            packed = self._read_vectors(doc_id, len(chunks))
+            qv = self._embed([query]) if packed else None
+            if packed and qv:
+                sims = _cosine_many(packed[0], packed[1], qv[0])
+                if sims is not None:
+                    scored = list(zip(sims, chunks))
+                    embedded = True
+            if not embedded:
+                logger.warning("[pdf] 임베딩 검색 불가(파일 없음/질의 실패) → 키워드 폴백")
         if not scored:
             scored = [(_keyword_score(query, ch["text"]), ch) for ch in chunks]
         scored.sort(key=lambda x: x[0], reverse=True)
