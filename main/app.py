@@ -756,6 +756,8 @@ class MivisApp:
             # PDF 학습 도구 — 파일 탐색기에서 PDF 를 열면 붙는 Q&A·퀴즈·번역·OCR.
             # ⚠ 위 Health 와 같은 규칙: 이름이 네 곳에서 일치해야 한다.
             self.gui.register_callback("mobile_status", self._mobile_status)
+            # 시작 점검(설정 → 상태 점검 '다시 점검'). 이름은 webview_gui·ws_gui·preload 와 같다.
+            self.gui.register_callback("service_check", self._service_check)
             self.gui.register_callback("mobile_pair_qr", self._mobile_pair_qr)
             self.gui.register_callback("pdf_study_open", self._pdf_study_open)
             self.gui.register_callback("pdf_study_page", self._pdf_study_page)
@@ -1015,6 +1017,9 @@ class MivisApp:
             self._init_stt_engine()
             self._init_mobile_events()
             self._init_mobile_gateway()
+
+            # 시작 점검 — 뒤에서. 안 되는 바깥 서비스가 있으면 대화창에 한 번 알린다.
+            threading.Thread(target=self._startup_service_check, name="service-check", daemon=True).start()
 
             self.logger.info("서비스 초기화 완료")
         except Exception as e:
@@ -1312,6 +1317,20 @@ class MivisApp:
             self.logger.error(f"캘린더 서비스 초기화 오류: {e}")
             self.calendar_service = None
     
+    def _reattach_calendar(self):
+        """캘린더를 다시 붙이고, 옛 객체를 쥐고 있던 곳(LLM 도구·일정 알림 트리거)에도 새 것을 넘긴다.
+
+        예전엔 트리거가 기동 때 받은 객체를 끝까지 썼다 — 설정을 저장하거나 구글을 다시 연결해도
+        일정 알림은 죽은(또는 None) 캘린더를 보고 있었다.
+        """
+        if self.calendar_service:
+            self.calendar_service.stop_auto_update()
+        self._initialize_calendar()
+        if self.llm_client:
+            self._register_calendar_functions()
+        if getattr(self, "event_trigger", None) is not None:
+            self.event_trigger.calendar_service = self.calendar_service
+
     def _calendar_block_reason(self) -> Optional[str]:
         """캘린더를 못 읽고 있으면 그 사유. 정상이면 None.
 
@@ -1986,6 +2005,7 @@ class MivisApp:
                 self._register_intention_tools()
                 # 예약 도구 — 같은 사정(스케줄러는 선제 발화 엔진 뒤에 켜지며 그때 다시 부른다).
                 self._register_schedule_tools()
+                self._register_service_check_tool()
                 self.logger.info(f"LLM 클라이언트 초기화 완료 (프롬프트: {prompt_name})")
             else:
                 self.logger.warning("LLM 클라이언트 초기화 실패")
@@ -2814,6 +2834,20 @@ class MivisApp:
         """동의 화면을 연다(시스템 브라우저). 즉시 반환하고 끝나면 렌더러에 알린다."""
         try:
             def done(st):
+                # 연결됐으면 캘린더를 지금 붙인다. 예전엔 할 일만 살고 캘린더는 재시작까지 비어 있었다.
+                # 사용자가 화면에서 캘린더를 직접 끈 경우(enabled=False + enabled_by_user)는 존중한다.
+                try:
+                    if (st or {}).get("connected") and CALENDAR_AVAILABLE:
+                        cal = self.config.setdefault("calendar", {})
+                        if not (cal.get("enabled") is False and cal.get("enabled_by_user") is True):
+                            if not cal.get("enabled"):
+                                cal["enabled"] = True
+                                self._write_config()
+                            self._reattach_calendar()
+                    from . import service_check
+                    service_check._cache["result"] = None      # 다음 점검은 새로
+                except Exception as e:
+                    self.logger.warning("구글 연결 후 캘린더 붙이기 실패: %s", e)
                 try:
                     self.gui.push_js("mivisGoogleAuthDone", st)
                 except Exception:
@@ -5196,9 +5230,12 @@ class MivisApp:
             self._push_user_to_gui()
 
             # LLM 클라이언트 재초기화
+            # ⚠ 게이트는 _initialize_llm 의 needs_key 와 **같아야** 한다. 예전엔 provider 와
+            #   상관없이 api_key 만 봐서, claude_code(구독 — 키가 없다)로 쓰다 설정을 저장하면
+            #   LLM 이 꺼지고 "API 키가 설정되지 않았습니다" 가 떴다.
             llm_config = self.config.get("llm", {})
             api_key = llm_config.get("api_key", "")
-            if api_key:
+            if api_key or llm_config.get("provider", "openai") == "claude_code":
                 prompt_name = llm_config.get("system_prompt", "default")
                 # _initialize_llm 내부에서 이미 initialize()를 호출함
                 self._initialize_llm(show_message=False)
@@ -5271,18 +5308,14 @@ class MivisApp:
             if CALENDAR_AVAILABLE:
                 calendar_config = new_config.get("calendar", {})
                 if calendar_config.get("enabled", False):
-                    # 캘린더 재초기화
-                    if self.calendar_service:
-                        self.calendar_service.stop_auto_update()
-                    self._initialize_calendar()
-                    # LLM에 함수 재등록
-                    if self.llm_client:
-                        self._register_calendar_functions()
+                    self._reattach_calendar()
                 else:
                     # 캘린더 비활성화
                     if self.calendar_service:
                         self.calendar_service.stop_auto_update()
                     self.calendar_service = None
+                    if self.event_trigger is not None:
+                        self.event_trigger.calendar_service = None
             
             # 교통 정보 서비스 설정 업데이트
             if TRANSPORT_AVAILABLE:
@@ -5692,6 +5725,74 @@ class MivisApp:
         except Exception as e:
             self.logger.warning("_health_estimate 실패: %s", e)
             return {"ok": False, "reason": "칼로리를 추정하지 못했습니다."}
+
+    # ─── 시작 점검 (service_check) ─────────────────────────────────────────
+    SERVICE_CHECK_NOTICE = "service_check_notice.json"
+    SERVICE_CHECK_DELAY = 3.0       # 기동 직후 숨 고르기(게이트웨이·스케줄러가 마저 선다)
+
+    def _service_check(self, fresh: bool = True) -> dict:
+        """설정 화면 '다시 점검'·AI 도구가 부른다. 비밀 값은 결과에 없다."""
+        try:
+            from . import service_check
+            return dict(service_check.run_checks(self, use_cache=not fresh), ok=True)
+        except Exception as e:
+            self.logger.error("service_check 오류: %s", e, exc_info=True)
+            return {"ok": False, "error": str(e), "items": []}
+
+    def _startup_service_check(self):
+        """기동 직후 한 번. **같은 문제는 한 번만** 알린다 — 일부러 비워 둔 OpenAI 크레딧 같은 것을
+        켤 때마다 듣게 하면 결국 알림 자체를 안 읽게 된다. 문제가 바뀌거나 새로 생기면 다시 알린다."""
+        try:
+            vs = getattr(self, "voice_synthesis", None)
+            ev = getattr(vs, "_ready_event", None)
+            if ev is not None:
+                ev.wait(90)              # TTS 서버가 아직 뜨는 중이면 '응답 없음' 으로 잘못 알린다
+            time.sleep(self.SERVICE_CHECK_DELAY)
+            from . import service_check
+            res = service_check.run_checks(self, use_cache=False)
+            sig = service_check.problem_signature(res)
+            path = state_paths.state_dir() / self.SERVICE_CHECK_NOTICE
+            last = ""
+            try:
+                last = json.loads(path.read_text(encoding="utf-8")).get("signature", "")
+            except Exception:
+                pass
+            if sig != last:
+                try:
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps({"signature": sig, "at": res["at"]}, ensure_ascii=False),
+                                   encoding="utf-8")
+                    os.replace(tmp, path)
+                except Exception as e:
+                    self.logger.debug("점검 알림 기록 실패: %s", e)
+                if res["problems"] and self.gui:
+                    self.gui.add_mivis_message(
+                        "🩺 시작 점검 — %d곳에 문제가 있습니다.\n%s\n(설정 → 상태 점검에서 다시 확인할 수 있어요. "
+                        "같은 문제는 다시 알리지 않습니다.)" % (res["problems"], service_check.summary_text(res)))
+        except Exception as e:
+            self.logger.warning("시작 점검 실패: %s", e, exc_info=True)
+
+    def _register_service_check_tool(self):
+        if not self.llm_client:
+            return
+        from . import service_check
+
+        def check_services() -> str:
+            res = service_check.run_checks(self, use_cache=True)
+            head = ("문제 없음 — 바깥 서비스가 모두 정상입니다." if not res["problems"]
+                    else "문제 %d곳:" % res["problems"])
+            return "%s (점검 %s)\n%s\n\n전체:\n%s" % (
+                head, res["at"], service_check.summary_text(res, only_problems=True),
+                service_check.summary_text(res, only_problems=False))
+
+        self.llm_client.register_function(
+            name="check_services",
+            description=("MIVIS 가 기대는 바깥 서비스(대화 AI 구독·OpenAI·구글 캘린더·TTS 서버·음성 인식·날씨·"
+                         "카카오 길찾기·폰 푸시·예약 작업)가 지금 되는지 점검한다. 사용자가 '뭐가 안 돼?', "
+                         "'왜 일정이 안 떠?', '왜 소리가 안 나?' 처럼 묻거나 기능이 이상하다고 하면 먼저 부른다. "
+                         "읽기만 한다(고치지 않는다) — 결과의 → 안내를 사용자에게 전한다."),
+            parameters={"type": "object", "properties": {}, "required": []},
+            func=check_services, group="core")
 
     def _mobile_status(self) -> dict:
         """설정 탭 '폰 연결' 카드가 쓰는 자가진단.

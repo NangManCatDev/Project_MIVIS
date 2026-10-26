@@ -271,6 +271,8 @@
 
     /** 인증이 끝나면 백엔드가 알려 준다(Py→JS 푸시). */
     window.mivisGoogleAuthDone = function (st) {
+        // 설정 '상태 점검'이 열려 있으면 다시 보게 알린다(settings_tab.js).
+        try { window.dispatchEvent(new CustomEvent('mivis-google-auth-done', { detail: st || {} })); } catch (e) { /* noop */ }
         if (st && st.connected) {
             if (window.MivisNotify) window.MivisNotify('ok', 'Google 연결됨', '할 일·일정을 동기화합니다');
             loadTasks(true);

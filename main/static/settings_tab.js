@@ -631,6 +631,83 @@
         }).catch(fallback);
     }
 
+    // ─── 상태 점검(service_check.py) — 펼치면 한 번, '다시 점검'으로 또 ────────────────
+    var _checkRunning = false, _checkLoaded = false;
+    var CHECK_MARK = { ok: '✅', warn: '⚠️', err: '❌', off: '⏸' };
+
+    function runServiceCheck() {
+        var api = window.pywebview && window.pywebview.api;
+        var box = $('set-check-list'), at = $('set-check-at'), btn = $('set-check-run');
+        if (!box || _checkRunning) return;
+        if (!api || typeof api.service_check !== 'function') {
+            box.textContent = '이 환경에서는 점검할 수 없습니다(백엔드 미연결)';
+            return;
+        }
+        _checkRunning = true;
+        if (btn) btn.disabled = true;
+        if (at) at.textContent = '점검 중… (최대 30초)';
+        Promise.resolve(api.service_check()).then(function (r) {
+            _checkLoaded = true;
+            renderServiceCheck(r || {});
+        }).catch(function (e) {
+            if (at) at.textContent = '점검 실패: ' + e;
+        }).then(function () {
+            _checkRunning = false;
+            if (btn) btn.disabled = false;
+        });
+    }
+
+    function renderServiceCheck(r) {
+        var box = $('set-check-list'), at = $('set-check-at');
+        if (!box) return;
+        box.innerHTML = '';
+        if (!r.ok && r.error) {
+            box.textContent = '점검하지 못했습니다: ' + r.error;
+            return;
+        }
+        (r.items || []).forEach(function (it) {
+            var row = document.createElement('div');
+            row.className = 'check-row check-' + it.state;
+            var head = document.createElement('div');
+            head.className = 'check-head';
+            var name = document.createElement('b');
+            name.textContent = (CHECK_MARK[it.state] || '•') + ' ' + it.label;
+            var detail = document.createElement('span');
+            detail.className = 'check-detail';
+            detail.textContent = it.detail || '';
+            head.appendChild(name);
+            head.appendChild(detail);
+            row.appendChild(head);
+            if (it.fix) {
+                var fix = document.createElement('div');
+                fix.className = 'check-fix';
+                fix.textContent = '→ ' + it.fix;
+                row.appendChild(fix);
+            }
+            if (it.action === 'google_connect') {
+                var b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'toolbar-btn check-act';
+                b.textContent = 'Google 연결';
+                b.addEventListener('click', function () {
+                    var api = window.pywebview && window.pywebview.api;
+                    if (!api || typeof api.google_connect !== 'function') return;
+                    b.disabled = true;
+                    b.textContent = '브라우저에서 로그인하세요…';
+                    Promise.resolve(api.google_connect()).then(function (res) {
+                        if (res && res.ok === false) { b.disabled = false; b.textContent = '실패: ' + (res.reason || ''); }
+                    });
+                });
+                row.appendChild(b);
+            }
+            box.appendChild(row);
+        });
+        if (at) at.textContent = (r.problems ? '문제 ' + r.problems + '곳' : '모두 정상') + ' · ' + (r.at || '');
+    }
+
+    // 구글 연결이 끝나면(panels.js mivisGoogleAuthDone) 점검이 열려 있던 경우 다시 본다.
+    window.addEventListener('mivis-google-auth-done', function () { if (_checkLoaded) runServiceCheck(); });
+
     // ─── AI 웹 작업(로그인 유지) — agent_tools 원칙 3-d ─────────────────────────
     // ⚠ fill 과 collect 는 짝이다. 기본이 켜짐이라 값이 없으면(옛 config) 켜진 것으로 보인다.
     function fillAgentWeb(cfg) {
@@ -1128,6 +1205,7 @@
         if ($('set-prompt')) $('set-prompt').addEventListener('change', refreshPromptPreview);
         if ($('set-agentfs-add')) $('set-agentfs-add').addEventListener('click', addAgentRoot);
         if ($('set-agentweb-clear')) $('set-agentweb-clear').addEventListener('click', clearAgentLogin);
+        if ($('set-check-run')) $('set-check-run').addEventListener('click', runServiceCheck);
         // 길찾기를 켜고 끄면 종속 필드(키·위치)를 즉시 흐리게/되살린다.
         if ($('set-kakao-enabled')) $('set-kakao-enabled').addEventListener('change', applyKakaoGate);
         // 본문을 지우거나 채우면 프롬프트 콤보의 유효/무효가 즉시 바뀐다.
@@ -1142,6 +1220,8 @@
                 this.setAttribute('aria-expanded', open ? 'false' : 'true');
                 var body = $(this.dataset.acc);
                 if (body) body.hidden = open;
+                // 상태 점검은 처음 펼칠 때 한 번 돌린다(바깥을 두드리므로 탭을 열 때마다 하지 않는다).
+                if (!open && this.dataset.acc === 'acc-check' && !_checkLoaded) runServiceCheck();
                 // 펼칠 때만 화면에 들인다. 접을 때 스크롤을 건드리면 보던 자리가 튄다.
                 if (!open && body) revealAcc(this, body);
             });

@@ -160,9 +160,15 @@ class GoogleAuth:
                     from google.auth.transport.requests import Request
                     creds.refresh(Request())
                     self._save(creds)
+                    self._last_error = ""
                     logger.info("Google 토큰 갱신 완료")
                 except Exception as e:
                     logger.warning("토큰 갱신 실패 — 다시 로그인이 필요합니다: %s", e)
+                    # 화면·시작 점검이 이유를 말할 수 있게 남긴다. 예전엔 로그만 남아 status() 의
+                    # error 가 비어 있었다 — '연결 안 됨'만 보이고 왜인지(만료·취소)는 안 보였다.
+                    code = "invalid_grant" if "invalid_grant" in str(e) else type(e).__name__
+                    self._last_error = ("Google 로그인이 만료되었거나 취소되었습니다(%s) — 다시 연결해야 합니다"
+                                        % code)
                     creds = None
 
             if (not creds or not creds.valid) and interactive:

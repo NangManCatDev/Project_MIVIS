@@ -110,6 +110,7 @@ class _Session:
         self.turn_q: Optional[queue.Queue] = None
         self.lock = threading.Lock()
         self.used_at = time.monotonic()
+        self.subscription = ""            # 연결 때 확인한 구독 종류(pro/max …) — 식별 정보는 담지 않는다
 
 
 class ClaudeCodeLLMClient(LLMClient):
@@ -247,6 +248,23 @@ class ClaudeCodeLLMClient(LLMClient):
         finally:
             self._disconnect(sess)
 
+    def account_status(self) -> Dict[str, Any]:
+        """구독 로그인을 **대화 없이** 확인한다(시작 점검). 도구 없는 세션을 열어 계정 정보만 보고
+        닫는다 — 모델을 부르지 않으니 사용량을 쓰지 않는다. 이메일 같은 식별 정보는 돌려주지 않는다."""
+        if not self._sdk:
+            return {"ok": False, "error": "Claude Code 클라이언트가 초기화되지 않았습니다"}
+        sess = _Session(None)
+        try:
+            self._connect(sess, "", self.model, max_turns=1, partial=False, with_tools=False)
+            return {"ok": True, "subscription": sess.subscription}
+        except ClaudeAuthError as e:
+            return {"ok": False, "auth": True, "error": str(e)}
+        except Exception as e:
+            tail = " / ".join(list(self._stderr)[-2:])
+            return {"ok": False, "error": (str(e) or type(e).__name__) + ((" — " + tail) if tail else "")}
+        finally:
+            self._disconnect(sess)
+
     def reset_conversation(self):
         """전역 history 를 비운다 — 거기 묶인 세션도 버린다(새 리스트 = 새 세션)."""
         old = self.conversation_history
@@ -372,6 +390,7 @@ class ClaudeCodeLLMClient(LLMClient):
                                           % acct.get("apiKeySource"))
                 if not acct.get("subscriptionType"):
                     raise ClaudeAuthError("Claude 구독 로그인이 확인되지 않습니다")
+                sess.subscription = str(acct.get("subscriptionType") or "")
             except BaseException:
                 await client.disconnect()
                 raise

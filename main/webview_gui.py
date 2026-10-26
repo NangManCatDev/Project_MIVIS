@@ -358,6 +358,15 @@ class JsApi:
     def health_watch(self, fields: dict = None) -> dict:
         return self._health_call("health_watch", fields)
 
+    def service_check(self) -> dict:
+        """설정 탭 '상태 점검' — 바깥 서비스가 지금 되는가(service_check.py). 최대 수십 초."""
+        try:
+            cb = self._gui.callbacks.get("service_check")
+            return cb() if cb else {"ok": False, "error": "콜백 없음", "items": []}
+        except Exception as e:
+            logger.error("service_check 오류: %s", e)
+            return {"ok": False, "error": str(e), "items": []}
+
     def mobile_status(self) -> dict:
         """설정 탭 '폰 연결' 카드 — 폰 없이 하는 자가진단(바인딩·tailnet·방화벽)."""
         try:

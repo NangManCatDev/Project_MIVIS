@@ -3243,6 +3243,17 @@ button:active { transform: scale(.92); }
 .settings-acc-body[hidden] { display: none; }
 
 /* ── AI 파일 접근(읽기 화이트리스트) 폴더 목록 ── */
+/* 설정 '상태 점검'(settings_tab.js renderServiceCheck). 문제 줄만 색으로 끈다. */
+.check-list { margin: 0.4rem 0; display: flex; flex-direction: column; gap: 0.35rem; }
+.check-row { padding: 0.4rem 0.55rem; border: 1px solid var(--glass-bdr); border-radius: var(--radius-sm); font-size: 0.8rem; }
+.check-row.check-err { border-color: rgba(var(--coral-rgb), .6); }
+.check-row.check-warn { border-color: rgba(var(--coral-rgb), .3); }
+.check-row.check-off { opacity: 0.6; }
+.check-head { display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; }
+.check-head b { font-weight: 600; white-space: nowrap; }
+.check-detail { color: var(--text-dim); word-break: break-all; }
+.check-fix { margin-top: 0.2rem; color: var(--text-h1); }
+.check-act { margin-top: 0.3rem; }
 .agentfs-list { margin: 0.4rem 0; display: flex; flex-direction: column; gap: 0.35rem; }
 .agentfs-row {
     display: flex;

@@ -636,6 +636,22 @@
                         </section>
 
                         <!-- 캘린더 -->
+                        <!-- 상태 점검 (service_check.py) — 바깥 서비스가 지금 되는가. 펼치면 점검한다. -->
+                        <section class="settings-section settings-acc">
+                            <button type="button" class="settings-acc-head" data-acc="acc-check" aria-expanded="false">
+                                <span class="settings-acc-caret">▶</span>
+                                <span class="settings-section-title">상태 점검</span>
+                            </button>
+                            <div id="acc-check" class="settings-acc-body" hidden>
+                                <p class="settings-hint">MIVIS 가 기대는 바깥 서비스(대화 AI·구글·TTS 서버·카카오·폰 푸시 …)가 지금 되는지 확인합니다. 읽기만 하고 아무것도 바꾸지 않습니다. 켤 때도 한 번 점검해, 문제가 새로 생기면 대화창에 알립니다.</p>
+                                <div id="set-check-list" class="check-list"></div>
+                                <div class="settings-field">
+                                    <button type="button" id="set-check-run" class="toolbar-btn">다시 점검</button>
+                                    <span id="set-check-at" class="settings-hint"></span>
+                                </div>
+                            </div>
+                        </section>
+
                         <section class="settings-section settings-acc">
                             <button type="button" class="settings-acc-head" data-acc="acc-cal" aria-expanded="false">
                                 <span class="settings-acc-caret">▶</span>

@@ -75,6 +75,8 @@ _WS_RETURN = {
     "health_watch",
     # 설정 탭 '폰 연결' 카드 — 폰 없이 '지금 폰이 닿을 수 있는가'를 판정한다.
     "mobile_status", "mobile_pair_qr",
+    # 설정 탭 '상태 점검' — 바깥 서비스 점검(service_check.py). app._service_check.
+    "service_check",
     # PDF 학습 도구 — pdf_study.py · app.py `_pdf_study_*` · webview_gui.JsApi ·
     # preload.js WS_RETURN_METHODS 와 같은 이름. ocr 은 즉시 반환하고 진행은 푸시로 온다.
     "pdf_study_open", "pdf_study_page", "pdf_study_ask",
