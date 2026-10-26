@@ -41,7 +41,7 @@ import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from .llm_client import LLMClient, _history_budget, _recent_within_budget
+from .llm_client import LLMClient, ToolImage, _history_budget, _recent_within_budget
 
 logger = logging.getLogger(__name__)
 
@@ -429,7 +429,11 @@ class ClaudeCodeLLMClient(LLMClient):
                 cf = concurrent.futures.Future()
                 q.put(("tool", name, dict(args or {}), cf))
                 text = await asyncio.wrap_future(cf)
-            return {"content": [{"type": "text", "text": text}]}
+            content = [{"type": "text", "text": str(text)}]
+            # 화면 이미지(browser_screenshot) — Claude 는 이미지 블록으로 **직접 본다**.
+            if isinstance(text, ToolImage) and getattr(text, "image_b64", ""):
+                content.insert(0, {"type": "image", "data": text.image_b64, "mimeType": text.mime})
+            return {"content": content}
 
         return self._sdk.tool(name, d.get("description", ""), schema)(handler)
 

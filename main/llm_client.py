@@ -81,6 +81,30 @@ def compact_tool_messages(messages, budget: int = _TOOL_CTX_CHARS) -> int:
     return trimmed
 
 
+class ToolImage(str):
+    """도구 결과에 **화면 이미지**를 함께 싣는다(browser_screenshot).
+
+    str 을 상속한 이유: 도구 결과는 문자열이라는 계약에 호출부가 여럿 기대고 있다(대화 기록·
+    타임라인·breadcrumb·도구 결과 압축). 그대로 글로 다뤄지고, 이미지를 볼 수 있는 엔진(claude_code)
+    만 image_b64 를 꺼내 이미지 블록으로 보낸다. 못 보는 엔진(OpenAI 경로)에는 tool_result_text 가
+    "이미지를 받지 못했다" 를 덧붙인다 — 봤다고 착각해 지어내지 않게.
+    """
+
+    def __new__(cls, text: str, image_b64: str, mime: str = "image/jpeg"):
+        obj = str.__new__(cls, text)
+        obj.image_b64 = image_b64
+        obj.mime = mime
+        return obj
+
+
+def tool_result_text(result) -> str:
+    """이미지를 못 보는 엔진에 넘길 도구 결과 글."""
+    if isinstance(result, ToolImage):
+        return (str(result) + "\n(⚠ 이 엔진은 화면 이미지를 받지 못한다 — 이미지를 본 것처럼 말하지 말고 "
+                "browser_snapshot 의 번호로 조작하라.)")
+    return result
+
+
 class ToolFailure(Exception):
     """도구가 **자기 실패를 스스로 알리는** 수단.
 
@@ -698,7 +722,7 @@ class OpenAILLMClient(LLMClient):
                         except Exception as _e:
                             logger.debug("on_tool_call 훅 오류(무시): %s", _e)
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
-                                     "name": function_name, "content": function_result})
+                                     "name": function_name, "content": tool_result_text(function_result)})
             else:
                 # 최대 라운드 도달. 마지막 라운드까지 도구만 부르고 텍스트가 없으면, 도구 없이
                 # 한 번 더 호출해 '최종 답변'을 강제로 받아낸다(빈 응답='실패' 방지).

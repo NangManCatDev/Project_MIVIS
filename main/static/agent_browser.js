@@ -661,6 +661,55 @@
         }).catch(function () { return null; });
     };
 
+    // ── 화면을 보고 판단(스크린샷) ─────────────────────────────────────────
+    // 지도·차트·캔버스·글자 없는 아이콘 버튼처럼 '구조'로 안 잡히는 화면용. 백엔드가 이미지를 Claude 에게
+    // 그대로 보여 주고, Claude 는 이미지 좌표로 browser_click_xy 한다. 좌표 → CSS 좌표 환산은 백엔드가
+    // 이 응답의 cssW/w 로 한다. JPEG 변환·축소는 캔버스로(렌더러엔 Node Buffer 가 없다).
+    window.agentBrowserScreenshot = function (maxW) {
+        var wv = agentWv();
+        if (!wv) return Promise.resolve(null);
+        maxW = maxW || 1280;
+        return waitIdle(wv, 8000).then(function () {
+            return Promise.all([wv.capturePage(), pageState(wv),
+                wv.executeJavaScript('JSON.stringify({w: innerWidth, h: innerHeight})', false)]);
+        }).then(function (r) {
+            var vp = JSON.parse(r[2]), st = r[1];
+            return new Promise(function (resolve) {
+                var im = new Image();
+                im.onload = function () {
+                    var k = Math.min(1, maxW / im.width);
+                    var c = document.createElement('canvas');
+                    c.width = Math.round(im.width * k);
+                    c.height = Math.round(im.height * k);
+                    c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+                    addStep('📸', '화면 보기 (' + c.width + '×' + c.height + ')');
+                    resolve(JSON.stringify({ data: c.toDataURL('image/jpeg', 0.72).split(',')[1], mime: 'image/jpeg',
+                        w: c.width, h: c.height, cssW: vp.w, cssH: vp.h, url: st.url, title: st.title }));
+                };
+                im.onerror = function () { resolve(null); };
+                im.src = r[0].toDataURL();
+            });
+        }).catch(function () { return null; });
+    };
+
+    /** CSS 좌표(x,y)에 있는 요소가 무엇인지(JSON) — 좌표 클릭도 같은 위험 판정을 받게 한다.
+     *  누를 자리에 잠깐 점을 찍어 사람이 본다. */
+    window.agentBrowserInspectAt = function (x, y) {
+        var wv = agentWv();
+        if (!wv) return Promise.resolve(null);
+        return wv.executeJavaScript('(function(x,y){var raw=document.elementFromPoint(x,y);if(!raw)return JSON.stringify({missing:true});' +
+            'var el=raw.closest("a,button,input,textarea,select,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[onclick]")||raw;' +
+            'var f=el.form||(el.closest&&el.closest("form"));var tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")||"").toLowerCase();' +
+            'var dot=document.createElement("div");dot.style.cssText="position:fixed;z-index:2147483647;pointer-events:none;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;border:3px solid #FF7EB6;left:"+x+"px;top:"+y+"px";' +
+            'document.documentElement.appendChild(dot);setTimeout(function(){dot.remove()},900);' +
+            'return JSON.stringify({url:location.href,title:document.title,tag:tag,type:type,role:el.getAttribute("role")||"",' +
+            'text:(el.getAttribute("aria-label")||el.innerText||el.value||el.getAttribute("title")||"").replace(/\\s+/g," ").trim().slice(0,120),' +
+            'name:el.getAttribute("name")||"",id:el.id||"",autocomplete:(el.getAttribute("autocomplete")||"").toLowerCase(),href:el.href||"",' +
+            'inForm:!!f,formMethod:f?String(f.getAttribute("method")||"get").toLowerCase():"",' +
+            'isSubmit:(tag==="button"&&(type===""||type==="submit")&&!!f)||(tag==="input"&&(type==="submit"||type==="image"))});})(' +
+            Number(x) + ',' + Number(y) + ')', false).catch(function () { return null; });
+    };
+
     /** 지금 키보드 포커스가 있는 요소(JSON). Enter·Space 로 양식이 제출되는 길을 막으려고 백엔드가 본다. */
     window.agentBrowserFocused = function () {
         var wv = agentWv();
@@ -683,7 +732,7 @@
             .catch(function () { return null; });
     };
 
-    /** 실제 조작. op: click | type | select | scroll | key | back | forward. 결과 JSON 문자열. */
+    /** 실제 조작. op: click | type | select | clickxy | typefocused | scroll | key | back | forward. 결과 JSON 문자열. */
     window.agentBrowserAct = function (op, ref, text, opts) {
         var wv = agentWv();
         if (!wv) return Promise.resolve(JSON.stringify({ ok: false, error: '에이전트 브라우저가 열려 있지 않습니다' }));
@@ -742,6 +791,21 @@
                             return done({ selected: r });
                         });
                 }).catch(function (e) { return fail(e.message); });
+            }
+            if (op === 'clickxy') {
+                // text = "x,y" (CSS 좌표 — 백엔드가 스크린샷 좌표에서 환산해 준다). 판정은 백엔드가 이미 했다.
+                var xy = String(text || '').split(',').map(Number);
+                if (xy.length !== 2 || !isFinite(xy[0]) || !isFinite(xy[1])) return Promise.resolve(fail('좌표가 이상하다: ' + text));
+                addStep('👆', '좌표 클릭: ' + Math.round(xy[0]) + ', ' + Math.round(xy[1]));
+                return pause(250).then(function () { clickAt(wv, Math.round(xy[0]), Math.round(xy[1])); return done({ clickedAt: xy }); });
+            }
+            if (op === 'typefocused') {
+                addStep('⌨', '입력(포커스된 곳) ← "' + String(text).slice(0, 40) + '"');
+                wv.insertText(String(text || ''));
+                return pause(120).then(function () {
+                    if (opts.submit) key(wv, 'Enter');
+                    return done({ typed: true, submitted: !!opts.submit });
+                });
             }
             if (op === 'scroll') {
                 var dir = String(text || 'down');

@@ -232,6 +232,17 @@ check("도구 결과가 SDK 로 되돌아간다",
 check("최종 답 = 마지막 도구 호출 **이후** 텍스트", out == "은하수고양이예요", out)
 
 # ═══ 6) 턴별 노출 범위 ═══════════════════════════════════════════════════
+from main.llm_client import ToolImage
+c.register_function("look", "화면", {"type": "object", "properties": {}},
+                    lambda: ToolImage("화면 이미지 640×400", "QUJD"), group="core")
+FakeClient.script = [[("tool", "look", {}), ("text", "봤어요")]]
+c.chat_stream("화면 봐", history=h)
+img_res = FakeClient.instances[-1].tool_results[-1]
+check("화면 이미지(ToolImage)는 claude_code 에 **이미지 블록**으로 간다",
+      img_res["content"][0] == {"type": "image", "data": "QUJD", "mimeType": "image/jpeg"}
+      and img_res["content"][1]["type"] == "text", img_res)
+fc = FakeClient.instances[-1]
+
 print("=== 6) 노출 범위 ===")
 fc.toggles.clear()
 c.chat_stream("잡담", history=h, tool_exclude=("intention_active",))

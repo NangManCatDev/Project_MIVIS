@@ -255,6 +255,8 @@ _AGENT_READING_INSTRUCTION = """
 2) browser_snapshot 으로 누를 수 있는 요소와 번호를 본다.
 3) browser_click(번호) · browser_type(번호, 글자, submit) · browser_select · browser_scroll · browser_press 로 진행한다.
    화면이 바뀌면(이동·새 내용) 번호도 바뀌므로 다시 browser_snapshot 한다. 원하는 게 안 보이면 스크롤한다.
+   지도·차트·캔버스·글자 없는 아이콘 버튼처럼 번호 목록으로 안 잡히거나 상황이 애매하면 browser_screenshot 으로
+   화면을 **직접 보고** browser_click_xy(이미지 좌표)로 누른다(칸을 누른 뒤엔 browser_type(ref 없이)로 입력).
 4) 필요한 내용은 read_web_page(query=...) 로 읽고, 다 모으면 정리해 답한다(출처 URL 포함).
 5) 자료를 '받아 달라/남겨 달라/보고서로 저장해 달라'고 하면: PDF·문서는 download_file(url) 로 받고(승인 카드),
    PDF 는 read_pdf(path, query=...) 로 읽고, 정리한 결과는 write_file 로 작업 폴더에 마크다운 보고서
