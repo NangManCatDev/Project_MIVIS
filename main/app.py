@@ -599,6 +599,13 @@ class MivisApp:
                 # 추가한 폴더만 들어간다. 읽기 전용 — 쓰기/실행 능력은 코드에 없다.
                 "allowed_roots": []
             },
+            "briefing": {
+                # 아침 브리핑(briefing.py) — 날씨·오늘 일정·할 일을 정한 시각에 말로.
+                # days: '매일' · '평일' · '주말' · '월,수,금'. 예약 작업 하나로 돈다(builtin=briefing).
+                "enabled": True,
+                "time": "08:00",
+                "days": "매일"
+            },
             "agent_web": {
                 # AI 브라우저가 로그인을 기억할지(agent_tools 원칙 3-d). 켜면 AI 전용 프로필
                 # (persist:mivis-agent)에 사용자가 직접 로그인한 사이트를 AI 가 계속 쓴다.
@@ -758,6 +765,7 @@ class MivisApp:
             self.gui.register_callback("mobile_status", self._mobile_status)
             # 시작 점검(설정 → 상태 점검 '다시 점검'). 이름은 webview_gui·ws_gui·preload 와 같다.
             self.gui.register_callback("service_check", self._service_check)
+            self.gui.register_callback("briefing_now", self._briefing_now)
             self.gui.register_callback("mobile_pair_qr", self._mobile_pair_qr)
             self.gui.register_callback("pdf_study_open", self._pdf_study_open)
             self.gui.register_callback("pdf_study_page", self._pdf_study_page)
@@ -2006,6 +2014,7 @@ class MivisApp:
                 # 예약 도구 — 같은 사정(스케줄러는 선제 발화 엔진 뒤에 켜지며 그때 다시 부른다).
                 self._register_schedule_tools()
                 self._register_service_check_tool()
+                self._register_daily_tools()
                 self.logger.info(f"LLM 클라이언트 초기화 완료 (프롬프트: {prompt_name})")
             else:
                 self.logger.warning("LLM 클라이언트 초기화 실패")
@@ -3133,8 +3142,11 @@ class MivisApp:
             if lat is None:
                 # 위치 서비스가 없거나 실패 — 설정의 기본 좌표로 폴백
                 loc_cfg = self.config.get("location", {}) or {}
-                lat = loc_cfg.get("default_lat")
-                lng = loc_cfg.get("default_lng")
+                # ⚠ 0 은 '안 정함'이다(설정 기본값이 0,0). 예전엔 0 을 좌표로 받아 적도 앞바다
+                #   (위도 0·경도 0) 날씨를 말했다 — 실측: 10월 새벽 서울에서 "지금 27도"(2026-10-27).
+                #   _initialize_transport 의 `or None` 과 같은 규칙.
+                lat = loc_cfg.get("default_lat") or None
+                lng = loc_cfg.get("default_lng") or None
                 place = loc_cfg.get("default_location") or ""
             if lat is None or lng is None:
                 return {"ok": False, "reason": "위치를 알 수 없습니다 — 설정에서 기본 위치를 지정하세요"}
@@ -4810,7 +4822,7 @@ class MivisApp:
             MivisApp._active_turns = max(0, MivisApp._active_turns + delta)
 
     # ─── 예약·반복 작업 ─────────────────────────────────────────────────────
-    _SCHEDULE_GROUPS = ["core", "web", "web_act", "files", "calendar", "health", "transport"]
+    _SCHEDULE_GROUPS = ["core", "daily", "web", "web_act", "files", "calendar", "health", "transport"]
     _SCHEDULE_SYSTEM = (
         "너는 MIVIS 의 예약 작업 실행기다. 사용자가 미리 맡겨 둔 일을 지금 백그라운드에서 한다.\n"
         "규칙:\n"
@@ -4831,6 +4843,7 @@ class MivisApp:
                 run_fn=self._run_scheduled_task,
                 is_busy=lambda: MivisApp._active_turns > 0)
             self.task_scheduler.start()
+            self._sync_briefing_task()
             self._register_schedule_tools()
         except Exception as e:
             self.task_scheduler = None
@@ -4838,6 +4851,9 @@ class MivisApp:
 
     def _run_scheduled_task(self, task: Dict[str, Any]):
         """스케줄러가 부른다(스케줄러 스레드) → (요약, 알렸는가)."""
+        if task.get("builtin") == "briefing":
+            # LLM 이 없어도 브리핑은 한다(틀로 말한다) — 그래서 아래 LLM 검사보다 먼저.
+            return self._run_briefing(task)
         if not self.llm_client:
             return "LLM 이 준비되지 않아 건너뜀", False
         cond = task.get("notify") == "when_condition"
@@ -4867,7 +4883,8 @@ class MivisApp:
             self._deliver_scheduled(task, text)
         return text, bool(notify and text)
 
-    def _deliver_scheduled(self, task: Dict[str, Any], text: str):
+    def _deliver_scheduled(self, task: Dict[str, Any], text: str, raw: bool = False,
+                           priority: Optional[str] = None):
         """선제 발화 엔진으로 보낸다 — 말풍선·대화 기록·음성·폰 알림이 한 길로 나간다.
         조건 알림은 high(조용히 모드에서도 알린다 — 사용자가 직접 걸어 둔 조건이다)."""
         cid = task.get("conversation_id")
@@ -4880,11 +4897,140 @@ class MivisApp:
             return
         self.utterance_engine.request_utterance(UtteranceRequest(
             trigger_type="event",
-            priority="high" if task.get("notify") == "when_condition" else "normal",
+            priority=priority or ("high" if task.get("notify") == "when_condition" else "normal"),
             dedupe_key="schedule:%s:%s" % (task.get("id"), datetime.now().strftime("%Y%m%d%H%M")),
             ttl_seconds=1800,
-            context={"message": "'%s' 확인했어요. %s" % (task.get("title"), text), "conversation_id": cid},
+            context={"message": text if raw else "'%s' 확인했어요. %s" % (task.get("title"), text),
+                     "conversation_id": cid},
         ))
+
+    # ─── 아침 브리핑 (briefing.py) ─────────────────────────────────────────
+    BRIEFING_TITLE = "아침 브리핑"
+
+    def _briefing_schedule(self) -> Dict[str, Any]:
+        from .scheduler import normalize_schedule
+        b = self.config.get("briefing") or {}
+        days = str(b.get("days") or "매일").strip()
+        kind = "daily" if days in ("", "매일", "daily") else "weekly"
+        return normalize_schedule(kind, str(b.get("time") or "08:00"), "" if kind == "daily" else days)
+
+    def _sync_briefing_task(self):
+        """config.briefing 과 예약 작업 하나를 맞춘다(기동·설정 저장·대화로 바꿀 때). 없으면 만들고,
+        시각이 다르면 옮기고, 꺼졌으면 지운다. 설정이 정본이다."""
+        sch = getattr(self, "task_scheduler", None)
+        if sch is None:
+            return
+        b = self.config.get("briefing") or {}
+        mine = [t for t in sch.list() if t.get("builtin") == "briefing"]
+        if not b.get("enabled"):
+            for t in mine:
+                sch.cancel(t["id"])
+            return
+        try:
+            sched = self._briefing_schedule()
+        except ValueError as e:
+            self.logger.warning("아침 브리핑 시각이 이상해 맞추지 못했습니다: %s", e)
+            return
+        for t in mine[1:]:
+            sch.cancel(t["id"])                      # 혹시 둘이면 하나만 남긴다
+        if not mine:
+            sch.add(self.BRIEFING_TITLE, "(MIVIS 내장 — 날씨·오늘 일정·할 일)", sched, builtin="briefing")
+            self.logger.info("아침 브리핑 예약: %s", sched)
+        elif mine[0].get("schedule") != sched:
+            sch.reschedule(mine[0]["id"], sched)
+            self.logger.info("아침 브리핑 시각 변경: %s", sched)
+
+    def _run_briefing(self, task: Optional[Dict[str, Any]] = None, deliver: bool = True):
+        """→ (말한 문장, 알렸는가). 예약 실행·'지금 들어 보기'·대화 도구가 함께 쓴다."""
+        from . import briefing
+        res = briefing.compose(self)
+        text = res["text"]
+        if deliver and text:
+            # high — 사용자가 직접 정한 시각의 알람 같은 것이라 '조용히' 모드에서도 말한다.
+            self._deliver_scheduled(task or {}, text, raw=True, priority="high")
+            trig = getattr(self, "event_trigger", None)
+            if trig is not None:
+                trig.briefed_on = datetime.now().strftime("%Y-%m-%d")
+        return text, bool(deliver and text)
+
+    def _briefing_now(self) -> dict:
+        """설정 화면 '지금 들어 보기'. 말투 입히기까지 수 초 — 브리지는 넉넉히 기다린다."""
+        try:
+            text, _ = self._run_briefing(None, deliver=True)
+            return {"ok": True, "text": text}
+        except Exception as e:
+            self.logger.error("briefing_now 오류: %s", e, exc_info=True)
+            return {"ok": False, "error": str(e)}
+
+    def _register_daily_tools(self):
+        """날씨·할 일 읽기 + 아침 브리핑 설정. 대화에서 '브리핑해 줘'·'오늘 비 와?'·'할 일 뭐 있어?'."""
+        if not self.llm_client:
+            return
+        from .llm_client import ToolFailure
+        reg = self.llm_client.register_function
+
+        def get_weather() -> str:
+            from . import briefing
+            w = self._weather() or {}
+            if not w.get("ok"):
+                raise ToolFailure("날씨를 가져오지 못했습니다 — %s" % w.get("reason", ""))
+            return briefing.weather_line(w)
+
+        def get_tasks() -> str:
+            t = self._tasks_list(False) or {}
+            if not t.get("connected"):
+                raise ToolFailure("할 일(Google Tasks)이 연결되지 않았습니다 — %s" % t.get("reason", ""))
+            if not t.get("ok"):
+                raise ToolFailure("할 일을 읽지 못했습니다 — %s" % t.get("reason", ""))
+            rows = [i for i in (t.get("items") or []) if not i.get("done")]
+            if not rows:
+                return "남은 할 일이 없습니다."
+            return "남은 할 일 %d개:\n%s" % (len(rows), "\n".join(
+                "- %s%s" % (i.get("title"), (" (마감 %s)" % str(i.get("due"))[:10]) if i.get("due") else "")
+                for i in rows[:20]))
+
+        def morning_briefing() -> str:
+            from . import briefing
+            res = briefing.compose(self)
+            return "아래를 그대로(또는 다듬어) 사용자에게 전하세요.\n\n" + res["text"]
+
+        def set_morning_briefing(enabled: bool = True, time: str = "", days: str = "") -> str:
+            b = dict(self.config.get("briefing") or {})
+            b["enabled"] = bool(enabled)
+            if time:
+                b["time"] = str(time).strip()
+            if days:
+                b["days"] = str(days).strip()
+            old = self.config.get("briefing")
+            self.config["briefing"] = b
+            try:
+                self._briefing_schedule()
+            except ValueError as e:
+                self.config["briefing"] = old
+                raise ToolFailure(str(e))
+            self._write_config()
+            self._sync_briefing_task()
+            if not b["enabled"]:
+                return "아침 브리핑을 껐습니다."
+            return "아침 브리핑: %s %s 에 합니다." % (b.get("days") or "매일", b.get("time") or "08:00")
+
+        reg(name="get_weather", description="지금 위치의 날씨(기온·체감·하루 최고/최저·강수확률·미세먼지)를 본다.",
+            parameters={"type": "object", "properties": {}, "required": []}, func=get_weather, group="daily")
+        reg(name="get_tasks", description="Google 할 일(Tasks)에서 안 끝난 할 일과 마감을 본다(읽기 전용).",
+            parameters={"type": "object", "properties": {}, "required": []}, func=get_tasks, group="daily")
+        reg(name="morning_briefing",
+            description=("사용자가 '브리핑해 줘'·'오늘 뭐 있어?'처럼 하루 요약을 원하면 부른다. 날씨·오늘 일정·할 일을 "
+                         "모아 말할 문장으로 돌려준다(못 본 항목은 못 봤다고 적혀 있다)."),
+            parameters={"type": "object", "properties": {}, "required": []}, func=morning_briefing, group="daily")
+        reg(name="set_morning_briefing",
+            description=("매일 아침 브리핑을 켜고 끄거나 시각·요일을 바꾼다. time 'HH:MM', days '매일'·'평일'·'주말'·"
+                         "'월,수,금'. 사용자가 '브리핑 7시로', '주말엔 브리핑 하지 마', '브리핑 꺼' 라고 하면 쓴다."),
+            parameters={"type": "object", "properties": {
+                "enabled": {"type": "boolean", "description": "켜기(true)/끄기(false)"},
+                "time": {"type": "string", "description": "HH:MM (비우면 그대로)"},
+                "days": {"type": "string", "description": "매일 · 평일 · 주말 · '월,수,금' (비우면 그대로)"}},
+                "required": ["enabled"]},
+            func=set_morning_briefing, group="daily")
 
     def _register_schedule_tools(self):
         """예약 도구 4개. LLM 클라이언트가 새로 만들어질 때(설정 저장)도 다시 불린다."""
@@ -4927,6 +5073,12 @@ class MivisApp:
             return "\n".join(rows)
 
         def cancel_scheduled_task(task_id: str) -> str:
+            t = sch.get(task_id)
+            if t and t.get("builtin") == "briefing":
+                self.config.setdefault("briefing", {})["enabled"] = False
+                self._write_config()
+                sch.cancel(task_id)
+                return "아침 브리핑을 껐습니다(설정 → 아침 브리핑에서 다시 켤 수 있습니다)."
             if not sch.cancel(task_id):
                 raise ToolFailure("그런 예약이 없습니다: %s — list_scheduled_tasks 로 번호를 확인하세요." % task_id)
             return "예약을 지웠습니다: %s" % task_id
@@ -5317,6 +5469,12 @@ class MivisApp:
                     if self.event_trigger is not None:
                         self.event_trigger.calendar_service = None
             
+            # 아침 브리핑 — 설정이 정본(시각·요일·켜기)
+            try:
+                self._sync_briefing_task()
+            except Exception as e:
+                self.logger.warning("아침 브리핑 맞추기 실패: %s", e)
+
             # 교통 정보 서비스 설정 업데이트
             if TRANSPORT_AVAILABLE:
                 # ⚠ 게이트를 _initialize_transport 와 **같은 조건**으로 둔다.

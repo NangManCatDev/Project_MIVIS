@@ -155,7 +155,8 @@ class TaskScheduler:
 
     # ── 목록 조작 ─────────────────────────────────────────────────────────
     def add(self, title: str, prompt: str, schedule: Dict[str, Any], notify: str = "always",
-            conversation_id: Optional[str] = None) -> Dict[str, Any]:
+            conversation_id: Optional[str] = None, builtin: str = "") -> Dict[str, Any]:
+        """builtin: MIVIS 가 직접 관리하는 작업의 종류(예: 'briefing'). 실행기는 프롬프트 대신 이 값을 본다."""
         with self._lock:
             if len(self.tasks) >= MAX_TASKS:
                 raise ValueError("예약 작업은 %d개까지입니다. 안 쓰는 것을 지우세요." % MAX_TASKS)
@@ -168,7 +169,23 @@ class TaskScheduler:
                  "conversation_id": conversation_id, "created_at": now.strftime("%Y-%m-%d %H:%M"),
                  "next_run": nxt.strftime("%Y-%m-%d %H:%M"), "last_run": None, "last_result": None,
                  "last_notified": None, "runs": 0, "enabled": True}
+            if builtin:
+                t["builtin"] = str(builtin)
             self.tasks.append(t)
+            self._save()
+            return dict(t)
+
+    def reschedule(self, task_id: str, schedule: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """일정만 바꾼다(설정에서 브리핑 시각을 고침). 다음 실행 시각을 새로 잡는다."""
+        with self._lock:
+            t = next((x for x in self.tasks if x["id"] == str(task_id)), None)
+            if t is None:
+                return None
+            nxt = next_run(schedule, self.now())
+            if nxt is None:
+                raise ValueError("그 시각은 이미 지났습니다.")
+            t["schedule"] = schedule
+            t["next_run"] = nxt.strftime("%Y-%m-%d %H:%M")
             self._save()
             return dict(t)
 

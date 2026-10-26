@@ -29,6 +29,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'health_watch',
   'mobile_status', 'mobile_pair_qr',   // 설정 탭 '폰 연결' — 자가진단 + 페어링 QR
   'service_check',                     // 설정 탭 '상태 점검' — 바깥 서비스가 지금 되는가
+  'briefing_now',                      // 설정 탭 '아침 브리핑 — 지금 들어 보기'
   // PDF 학습 도구 — 파일 탐색기에서 PDF 를 열면 뷰어 옆 칼럼에 붙는 Q&A·퀴즈·번역·OCR.
   // ocr 은 즉시 반환하고 진행/결말은 pdfStudyOcr 푸시로 온다.
   'pdf_study_open', 'pdf_study_page', 'pdf_study_ask',
@@ -77,6 +78,7 @@ var METHOD_TIMEOUT = {
   pdf_study_quiz: 180000,
   pdf_study_translate: 120000,
   service_check: 60000,          // 항목마다 바깥을 두드린다(Claude 세션 열기 포함) — 최대 ~25초
+  briefing_now: 120000,          // 날씨·일정·할 일을 모으고 말투를 입힌다(AI 1회)
 };
 function connectWS() {
   try {

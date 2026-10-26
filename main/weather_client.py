@@ -104,7 +104,8 @@ class WeatherClient:
             r = requests.get(FORECAST_URL, timeout=TIMEOUT, params={
                 "latitude": lat, "longitude": lng,
                 "current": "temperature_2m,relative_humidity_2m,weather_code,apparent_temperature",
-                "daily": "temperature_2m_max,temperature_2m_min",
+                # 강수확률·하루 날씨는 아침 브리핑의 '우산' 판단용(briefing.py).
+                "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
                 "timezone": "auto", "forecast_days": 1,
             })
             r.raise_for_status()
@@ -120,6 +121,8 @@ class WeatherClient:
                 "condition": WMO.get(code, "—" if code is None else f"코드 {code}"),
                 "tmax": (daily.get("temperature_2m_max") or [None])[0],
                 "tmin": (daily.get("temperature_2m_min") or [None])[0],
+                "rain_prob": (daily.get("precipitation_probability_max") or [None])[0],
+                "day_condition": WMO.get((daily.get("weather_code") or [None])[0], ""),
             })
         except Exception as e:
             logger.info("weather: 예보 조회 실패 — %s", e)

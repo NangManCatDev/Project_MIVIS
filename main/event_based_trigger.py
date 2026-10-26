@@ -34,6 +34,9 @@ class EventBasedTrigger:
         """
         self.config = config
         self.calendar_service = calendar_service
+        # 아침 브리핑을 한 날(YYYY-MM-DD). 그날 오전 인사는 건너뛴다 — 브리핑이 이미 인사다
+        # ('좋은 아침입니다' 가 브리핑 뒤에 또 나오면 같은 말을 두 번 하는 셈이다). app 이 넣는다.
+        self.briefed_on: Optional[str] = None
         self.decision_engine = decision_engine
         self.state_tracker = state_tracker
         
@@ -212,6 +215,9 @@ class EventBasedTrigger:
             
             # 이미 오늘 보낸 인사인지 확인
             if greeting_key in self.greeting_sent_today:
+                continue
+            if self.briefed_on == today_str and greeting_time_str < "12:00":
+                self.greeting_sent_today.add(greeting_key)
                 continue
             
             # 시간 확인 (정확히 맞추지 않고, 시간대 내에 있으면)

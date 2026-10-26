@@ -77,6 +77,8 @@ _WS_RETURN = {
     "mobile_status", "mobile_pair_qr",
     # 설정 탭 '상태 점검' — 바깥 서비스 점검(service_check.py). app._service_check.
     "service_check",
+    # 설정 탭 '아침 브리핑 — 지금 들어 보기'. app._briefing_now.
+    "briefing_now",
     # PDF 학습 도구 — pdf_study.py · app.py `_pdf_study_*` · webview_gui.JsApi ·
     # preload.js WS_RETURN_METHODS 와 같은 이름. ocr 은 즉시 반환하고 진행은 푸시로 온다.
     "pdf_study_open", "pdf_study_page", "pdf_study_ask",

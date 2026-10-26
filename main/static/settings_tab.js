@@ -177,6 +177,7 @@
             fillUi(_fullConfig);
             fillAgentFs(_fullConfig);
             fillAgentWeb(_fullConfig);
+            fillBriefing(_fullConfig);
             fillUserProfile(_fullConfig);
             applyKakaoGate();
             applyPromptGate();
@@ -708,6 +709,35 @@
     // 구글 연결이 끝나면(panels.js mivisGoogleAuthDone) 점검이 열려 있던 경우 다시 본다.
     window.addEventListener('mivis-google-auth-done', function () { if (_checkLoaded) runServiceCheck(); });
 
+    // ─── 아침 브리핑(briefing.py) — ⚠ fill 과 collect 는 짝이다 ─────────────────────
+    function fillBriefing(cfg) {
+        var b = cfg.briefing || {};
+        _setChecked('set-brief-enabled', b.enabled !== false);
+        if ($('set-brief-time')) $('set-brief-time').value = b.time || '08:00';
+        var d = $('set-brief-days');
+        if (d) {
+            var v = b.days || '매일';
+            // '월,수,금' 처럼 대화로 정한 값은 선택지에 없다 — 지우지 않게 그 값으로 한 칸 더 만든다.
+            if (!Array.prototype.some.call(d.options, function (o) { return o.value === v; })) {
+                var o = document.createElement('option');
+                o.value = v; o.textContent = v;
+                d.appendChild(o);
+            }
+            d.value = v;
+        }
+    }
+
+    function briefingNow() {
+        var api = window.pywebview && window.pywebview.api, st = $('set-brief-status'), btn = $('set-brief-now');
+        if (!api || typeof api.briefing_now !== 'function') { if (st) st.textContent = '백엔드 미연결'; return; }
+        if (btn) btn.disabled = true;
+        if (st) st.textContent = '모으는 중… (대화창으로 말합니다)';
+        Promise.resolve(api.briefing_now()).then(function (r) {
+            if (st) st.textContent = (r && r.ok) ? '대화창을 보세요' : '실패: ' + ((r && r.error) || '');
+        }).catch(function (e) { if (st) st.textContent = '실패: ' + e; })
+          .then(function () { if (btn) btn.disabled = false; });
+    }
+
     // ─── AI 웹 작업(로그인 유지) — agent_tools 원칙 3-d ─────────────────────────
     // ⚠ fill 과 collect 는 짝이다. 기본이 켜짐이라 값이 없으면(옛 config) 켜진 것으로 보인다.
     function fillAgentWeb(cfg) {
@@ -984,6 +1014,15 @@
         next.agent_fs = next.agent_fs || {};
         next.agent_fs.allowed_roots = _agentRoots.slice();
 
+        // briefing — fillBriefing 과 짝. 시각이 비면 그대로 둔다(빈 값을 저장하지 않는다).
+        if ($('set-brief-enabled')) {
+            next.briefing = next.briefing || {};
+            next.briefing.enabled = _checked('set-brief-enabled');
+            var _bt = $('set-brief-time') ? String($('set-brief-time').value || '').trim() : '';
+            if (_bt) next.briefing.time = _bt;
+            if ($('set-brief-days')) next.briefing.days = _value('set-brief-days') || '매일';
+        }
+
         // agent_web — 체크 상자가 있을 때만(fillAgentWeb 과 짝).
         if ($('set-agentweb-keep')) {
             next.agent_web = next.agent_web || {};
@@ -1206,6 +1245,7 @@
         if ($('set-agentfs-add')) $('set-agentfs-add').addEventListener('click', addAgentRoot);
         if ($('set-agentweb-clear')) $('set-agentweb-clear').addEventListener('click', clearAgentLogin);
         if ($('set-check-run')) $('set-check-run').addEventListener('click', runServiceCheck);
+        if ($('set-brief-now')) $('set-brief-now').addEventListener('click', briefingNow);
         // 길찾기를 켜고 끄면 종속 필드(키·위치)를 즉시 흐리게/되살린다.
         if ($('set-kakao-enabled')) $('set-kakao-enabled').addEventListener('change', applyKakaoGate);
         // 본문을 지우거나 채우면 프롬프트 콤보의 유효/무효가 즉시 바뀐다.

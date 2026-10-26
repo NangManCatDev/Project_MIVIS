@@ -636,6 +636,31 @@
                         </section>
 
                         <!-- 캘린더 -->
+                        <!-- 아침 브리핑 (briefing.py) — 날씨·오늘 일정·할 일을 정한 시각에 말로 -->
+                        <section class="settings-section settings-acc">
+                            <button type="button" class="settings-acc-head" data-acc="acc-briefing" aria-expanded="false">
+                                <span class="settings-acc-caret">▶</span>
+                                <span class="settings-section-title">아침 브리핑</span>
+                            </button>
+                            <div id="acc-briefing" class="settings-acc-body" hidden>
+                                <p class="settings-hint">정한 시각에 날씨·오늘 일정·할 일을 모아 캐릭터 말투로 말해 줍니다. 구글이 끊겨 있으면 그 부분만 "못 봤다"고 하고 나머지는 그대로 말합니다. 대화로도 바꿀 수 있습니다("브리핑 7시로", "브리핑 꺼").</p>
+                                <label class="settings-field"><span class="settings-label">켜기</span>
+                                    <input id="set-brief-enabled" class="settings-check" type="checkbox"></label>
+                                <label class="settings-field"><span class="settings-label">시각</span>
+                                    <input id="set-brief-time" class="settings-input" type="time" value="08:00"></label>
+                                <label class="settings-field"><span class="settings-label">요일</span>
+                                    <select id="set-brief-days" class="settings-input">
+                                        <option value="매일">매일</option>
+                                        <option value="평일">평일</option>
+                                        <option value="주말">주말</option>
+                                    </select></label>
+                                <div class="settings-field">
+                                    <button type="button" id="set-brief-now" class="toolbar-btn">지금 들어 보기</button>
+                                    <span id="set-brief-status" class="settings-hint"></span>
+                                </div>
+                            </div>
+                        </section>
+
                         <!-- 상태 점검 (service_check.py) — 바깥 서비스가 지금 되는가. 펼치면 점검한다. -->
                         <section class="settings-section settings-acc">
                             <button type="button" class="settings-acc-head" data-acc="acc-check" aria-expanded="false">
