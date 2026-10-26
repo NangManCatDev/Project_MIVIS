@@ -367,6 +367,15 @@ class JsApi:
             logger.error("briefing_now 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
+    def schedule_list(self) -> dict:
+        """빅픽처 홈의 '예약된 일' — 예약 작업 목록(읽기만)."""
+        try:
+            cb = self._gui.callbacks.get("schedule_list")
+            return cb() if cb else {"ok": False, "error": "콜백 없음", "tasks": []}
+        except Exception as e:
+            logger.error("schedule_list 오류: %s", e)
+            return {"ok": False, "error": str(e), "tasks": []}
+
     def service_check(self) -> dict:
         """설정 탭 '상태 점검' — 바깥 서비스가 지금 되는가(service_check.py). 최대 수십 초."""
         try:

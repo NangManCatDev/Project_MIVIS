@@ -30,6 +30,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'mobile_status', 'mobile_pair_qr',   // 설정 탭 '폰 연결' — 자가진단 + 페어링 QR
   'service_check',                     // 설정 탭 '상태 점검' — 바깥 서비스가 지금 되는가
   'briefing_now',                      // 설정 탭 '아침 브리핑 — 지금 들어 보기'
+  'schedule_list',                     // 빅픽처 홈 '예약된 일' 선반(읽기만)
   // PDF 학습 도구 — 파일 탐색기에서 PDF 를 열면 뷰어 옆 칼럼에 붙는 Q&A·퀴즈·번역·OCR.
   // ocr 은 즉시 반환하고 진행/결말은 pdfStudyOcr 푸시로 온다.
   'pdf_study_open', 'pdf_study_page', 'pdf_study_ask',

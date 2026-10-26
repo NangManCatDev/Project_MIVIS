@@ -9,6 +9,8 @@
     <link rel="stylesheet" href="style.css">
     <!-- 부팅 인트로 — 세컨드 화면(second.html)과 같이 쓴다 -->
     <link rel="stylesheet" href="intro.css">
+    <!-- 빅픽처 모드(body.bp) — style.css 뒤라야 같은 선택자를 이긴다 -->
+    <link rel="stylesheet" href="bigpicture.css">
     <link rel="stylesheet" href="leaflet.css">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
 </head>
@@ -272,6 +274,10 @@
 
             <span class="bar-div" aria-hidden="true"></span>
 
+            <!-- 빅픽처 모드 — 같은 화면을 큰 탭·홈 선반으로 보인다(bigpicture.js). 끄는 단추는 그 모드 상단바에 있다. -->
+            <button class="wb" id="btn-bp" type="button" title="빅픽처 모드" aria-label="빅픽처 모드">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="m8 3 4 4 4-4"/></svg>
+            </button>
             <button class="wb" id="btn-history" title="대화 기록 (H)" aria-label="대화 기록">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 12a9 9 0 1 0 2.6-6.4"/><path d="M3 4.5V10h5.5"/><path d="M12 8v4.5l3 1.8"/></svg>
             </button>
@@ -1251,6 +1257,8 @@
     <!-- shell.js 뒤: __onPaneChange 래핑 체인의 마지막 고리이고, #session-list 를 관측한다 -->
     <script src="chat_views.js"></script>
     <script src="focus_mode.js"></script>
+    <!-- 빅픽처 모드 — 집중 모드 뒤(켤 때 집중 모드를 끈다) -->
+    <script src="bigpicture.js"></script>
     <!-- Health 빠른 도구 — 지금은 버튼 동작(준비 중 알림)만 있다 -->
     <script src="health.js"></script>
     <!-- 작업 과정 타임라인. chat.js 전역(finishStreaming/addUserMessage)을 감싸고

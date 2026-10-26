@@ -773,6 +773,7 @@ class MivisApp:
             # 시작 점검(설정 → 상태 점검 '다시 점검'). 이름은 webview_gui·ws_gui·preload 와 같다.
             self.gui.register_callback("service_check", self._service_check)
             self.gui.register_callback("briefing_now", self._briefing_now)
+            self.gui.register_callback("schedule_list", self._schedule_list)
             self.gui.register_callback("mobile_pair_qr", self._mobile_pair_qr)
             self.gui.register_callback("pdf_study_open", self._pdf_study_open)
             self.gui.register_callback("pdf_study_page", self._pdf_study_page)
@@ -4975,6 +4976,25 @@ class MivisApp:
         except Exception as e:
             self.logger.error("briefing_now 오류: %s", e, exc_info=True)
             return {"ok": False, "error": str(e)}
+
+    def _schedule_list(self) -> dict:
+        """빅픽처 홈의 '예약된 일' 선반. 읽기만 — 만들기·지우기는 대화(schedule_task 도구)로 한다."""
+        sch = getattr(self, "task_scheduler", None)
+        if sch is None:
+            return {"ok": False, "error": "스케줄러 없음", "tasks": []}
+        from .scheduler import describe
+        out = []
+        for t in sch.list():
+            try:
+                when = describe(t.get("schedule") or {})
+            except Exception:
+                when = "?"
+            out.append({"id": t.get("id"), "title": t.get("title") or "", "when": when,
+                        "next_run": t.get("next_run"), "last_run": t.get("last_run"),
+                        "last_result": (t.get("last_result") or "")[:200],
+                        "enabled": bool(t.get("enabled")), "builtin": t.get("builtin") or ""})
+        out.sort(key=lambda x: (not x["enabled"], x["next_run"] or "9999"))
+        return {"ok": True, "tasks": out}
 
     def _register_daily_tools(self):
         """날씨·할 일 읽기 + 아침 브리핑 설정. 대화에서 '브리핑해 줘'·'오늘 비 와?'·'할 일 뭐 있어?'."""
