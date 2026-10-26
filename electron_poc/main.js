@@ -882,7 +882,33 @@ ipcMain.handle('api:list_displays', () => {
 ['on_ready', 'on_voice_toggle', 'on_reset', 'on_open_bdi_debug',
  'on_open_settings', 'on_exit', 'on_toggle_view'].forEach(m => ipcMain.handle('api:' + m, () => {}));
 ipcMain.handle('api:on_send_message', (e, text) => { console.log('send_chat_message:', text); });
-ipcMain.handle('api:open_app', () => ({ ok: true }));
+// 빠른 도구의 '외부 앱' 타일(apps.js 에서 type 이 없는 항목) — id → 후보 실행 경로(있는 첫 것).
+// ⚠ 렌더러는 **id 만** 보낸다. 경로를 렌더러에서 받으면 페이지 하나가 아무 exe 나 띄울 수 있다.
+// (pywebview 백엔드의 같은 표: main/webview_gui.py _APPS. 예전엔 여기가 빈 처리기라
+//  ok 만 돌려주고 아무것도 띄우지 않았다.)
+const EXTERNAL_APPS = {
+  vscode: [
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Microsoft VS Code', 'Code.exe'),
+    'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+  ],
+};
+ipcMain.handle('api:open_app', (e, id) => {
+  const cands = EXTERNAL_APPS[String(id || '')];
+  if (!cands) return { ok: false, error: '등록되지 않은 앱: ' + id };
+  // VS Code 도 Electron 앱이다. MIVIS 의 ELECTRON_* 환경을 물려주면 엉뚱하게 뜬다 —
+  // ELECTRON_RUN_AS_NODE 가 남아 있으면 Code.exe 가 창 없이 node 로 돈다.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('ELECTRON_')));
+  for (const p of cands) {
+    try {
+      if (p && fs.existsSync(p)) {
+        spawn(p, [], { detached: true, stdio: 'ignore', env }).unref();
+        return { ok: true, launched: p };
+      }
+    } catch (_) {}
+  }
+  return { ok: false, error: '실행 파일을 찾지 못했습니다: ' + id };
+});
 ipcMain.handle('api:open_url_external', (e, url) => {
   const u = String(url || '').trim();
   if (!u) return { ok: false, error: 'empty url' };

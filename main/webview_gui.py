@@ -3,6 +3,7 @@ MIVIS WebView GUI - 카카오톡 스타일 대화형 인터페이스
 pywebview 기반 HTML/CSS/JS 채팅 UI
 """
 import json
+import os
 import queue
 import subprocess
 import threading
@@ -36,7 +37,11 @@ _APPS = {
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     ],
-    # 예) "code": [r"C:\Users\1\AppData\Local\Programs\Microsoft VS Code\Code.exe"],
+    # ⚠ Electron 경로는 electron_poc/main.js 의 EXTERNAL_APPS 를 쓴다 — 같은 id 로 둘 다.
+    "vscode": [
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Microsoft VS Code", "Code.exe"),
+        r"C:\Program Files\Microsoft VS Code\Code.exe",
+    ],
 }
 
 

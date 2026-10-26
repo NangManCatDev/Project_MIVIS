@@ -3,7 +3,8 @@
  *
  * 버튼은 아래 MIVIS_APPS 배열로 관리됩니다. 앱을 추가하려면:
  *   1) 이 배열에 { id, label, icon, tone } 한 줄 추가 (icon 은 아래 APP_ICON 키)
- *   2) 외부 실행이라면 백엔드 main/webview_gui.py 의 _APPS 에 같은 id 로 실행 경로 추가
+ *   2) 외부 실행이라면 같은 id 로 실행 경로를 **두 곳에** 추가 —
+ *      electron_poc/main.js 의 EXTERNAL_APPS(지금 쓰는 경로) + main/webview_gui.py 의 _APPS(pywebview)
  *
  * 아이콘은 라인아트 SVG 로 통일 — 이모지/스큐어모픽 혼용 금지 (설계서 NFR-VIS-03, P-6).
  */
@@ -27,7 +28,10 @@ window.MIVIS_ICONS.apps = {
     // 건강 — 하트 실루엣 + 맥박선. 하트만 두면 '즐겨찾기' 로 읽히고, 맥박선만 두면
     // 작게 줄였을 때 term(터미널) 아이콘의 프롬프트 기호와 헷갈린다. 둘을 겹친다.
     heart:   '<path d="M12 20.3S4.3 15.5 4.3 10.4A4.1 4.1 0 0 1 12 8.2a4.1 4.1 0 0 1 7.7 2.2c0 5.1-7.7 9.9-7.7 9.9Z"/>'
-           + '<path d="M5.2 12.6h2.9l1.4-2.5 2.1 4.4 1.5-2.8 1 .9h4.7"/>'
+           + '<path d="M5.2 12.6h2.9l1.4-2.5 2.1 4.4 1.5-2.8 1 .9h4.7"/>',
+    // 코드 편집기 — 꺾쇠 + 사선(</>). 브랜드 로고를 베끼지 않는다. term 은 사각 화면 안의
+    // 프롬프트라 실루엣이 다르다.
+    code:    '<path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>'
 };
 
 // type:'browser' → 인앱 브라우저 탭(<webview>). type:'terminal' → 인앱 터미널 탭.
@@ -62,7 +66,9 @@ window.MIVIS_APPS = [
     // 에서 '실패·경보' 라 건강 도구에 쓰면 경고로 읽힌다).
     { id: 'health', label: 'Health', icon: 'heart', tone: 'rose',
       type: 'action', action: 'openHealth' },
-    // 예) { id: 'code', label: 'VS Code', icon: 'app', tone: 'sky' },   // 외부 실행
+    // VS Code — 외부 실행(type 없음 → open_app). 탭이 아니라 별도 창으로 뜬다.
+    // 설치돼 있지 않으면(예: 덱) 눌러도 아무 일 없이 콘솔에 경고만 남는다.
+    { id: 'vscode', label: 'VS Code', icon: 'code', tone: 'sky' },
 ];
 
 (function () {
