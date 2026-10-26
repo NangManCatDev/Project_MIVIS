@@ -1151,12 +1151,21 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
 
     _state = {"url": ""}      # 마지막으로 연 URL — RAG 캐시 키로 사용
 
+    def _go(gui, fn: str, url: str):
+        """페이지를 연다. 예약 작업(백그라운드) 중이면 탭을 앞으로 꺼내지 않는다 — 아침 8시 브리핑이
+        사용자가 보던 화면을 AI 브라우저로 빼앗으면 안 된다(app._turn_local.background)."""
+        tl = getattr(app, "_turn_local", None)
+        if tl is not None and getattr(tl, "background", False):
+            gui._send(fn, url, {"background": True})
+        else:
+            gui._send(fn, url)
+
     def open_web_page(url: str) -> str:
         gui = _gui()
         if gui is None or not hasattr(gui, "_send"):
             return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
         _state["url"] = str(url)
-        gui._send("openAgentWebPage", str(url))
+        _go(gui, "openAgentWebPage", str(url))
         return f"격리 프로필 브라우저 탭에서 열었습니다: {url}  (read_web_page 로 내용을 읽을 수 있음)"
 
     def web_search(query: str, site: str = "") -> str:
@@ -1182,7 +1191,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         _state["url"] = url
         # 화면에도 띄운다 — 사용자가 '검색하는 중' 을 눈으로 보게(부가, 실패해도 무시).
         try:
-            gui._send("navigateAgentWebPage", url)
+            _go(gui, "navigateAgentWebPage", url)
         except Exception:
             pass
 
@@ -1218,7 +1227,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         if gui is None or not hasattr(gui, "_send"):
             return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
         _state["url"] = str(url)
-        gui._send("navigateAgentWebPage", str(url))
+        _go(gui, "navigateAgentWebPage", str(url))
         return f"에이전트 브라우저를 이동했습니다: {url}"
 
     def read_web_page(query: str = "", url: str = "") -> str:
@@ -1234,7 +1243,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             if not hasattr(gui, "_send"):
                 return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
             _state["url"] = str(url)
-            gui._send("navigateAgentWebPage", str(url))
+            _go(gui, "navigateAgentWebPage", str(url))
             time.sleep(_NAV_SETTLE_SEC)          # 렌더러가 문서를 갈아끼울 시간
         text = gui.request("readAgentWebPage", timeout=15.0)
         if not text:

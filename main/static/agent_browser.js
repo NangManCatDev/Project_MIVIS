@@ -337,7 +337,8 @@
         if (kind !== 'user') addStep('🌐', '페이지 열기: ' + u);
         return true;
     };
-    window.navigateAgentWebPage = function (url) { return window.openAgentWebPage(url); };
+    // opts 는 openAgentWebPage 와 같다 — 예약 작업(백그라운드)은 {background:true} 로 탭을 앞으로 꺼내지 않는다.
+    window.navigateAgentWebPage = function (url, opts) { return window.openAgentWebPage(url, opts); };
 
     function _ytDirect(q) {   // 이미 유튜브 URL/ID 면 그대로 재생
         var s = String(q || '').trim();

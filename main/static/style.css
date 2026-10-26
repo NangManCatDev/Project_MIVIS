@@ -2503,6 +2503,17 @@ button:active { transform: scale(.92); }
 .browser-stack { flex: 1; min-height: 0; display: flex; }
 .browser-stack > .browser-webview.inactive { display: none; }
 
+/* AI 브라우저 탭은 안 보일 때도 **크기를 유지한 채 투명하게 뒤에 깐다**(display:none 이 아니라).
+   숨기면 웹뷰의 화면 영역이 0 이 되어, 요소가 전부 '화면 밖'으로 잡히고 클릭이 페이지에 닿지 않는다
+   — 실측. AI 가 웹을 조작하는 도중 사용자가 대화 탭으로 돌아가거나, 예약 작업이 뒤에서 돌 때
+   그대로 실패했다. ⚠ visibility:hidden 도 안 된다 — 크기는 남지만 Chromium 이 '숨긴 화면'으로 보고
+   진짜 입력(sendInputEvent)을 버려 클릭·입력이 닿지 않았다(실측). opacity:0 은 사람 눈에만 안 보인다.
+   pointer-events:none·z-index:-1 이라 클릭을 가로채지 않고 보이는 탭 아래에 깔린다. */
+.pane.agent-workspace:not(.active) {
+    display: flex; flex-direction: column;
+    opacity: 0; pointer-events: none; z-index: -1;
+}
+
 /* 주소창 + ☆(북마크). 별은 주소창 안 오른쪽에 얹는다(크롬과 같은 자리). */
 .browser-addr-wrap { flex: 1; min-width: 0; display: flex; position: relative; }
 .browser-addr-wrap .browser-addr { padding-right: 2rem; }
