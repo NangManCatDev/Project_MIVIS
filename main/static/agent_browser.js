@@ -5,10 +5,13 @@
  * 에이전트가 페이지를 열고(🌐) 빠르게 훑고(🔍 — 화면 스캔) 핵심 근거 문장을 강조(🖍 —
  * 화면이 각 문장으로 스크롤되며 색으로 표시)한 뒤 응답을 작성(✍ — 실시간)하는 과정이
  * 이 탭 안에서 가시적으로 흐른다. 격리 partition("mivis-agent", persist 아님)이라
- * 기존 로그인·쿠키와 분리. 보기/읽기 전용(클릭·폼·로그인 기능 없음).
+ * 기존 로그인·쿠키와 분리.
+ * 조작(클릭·입력·선택·스크롤·키)은 agentBrowserSnapshot/Inspect/Act 로 한다 — 무엇을 해도
+ * 되는지(위험 버튼·비밀번호·결제)는 **백엔드(agent_tools)가 판정**하고 여기는 실행만 한다.
  *
  * 백엔드(ws_gui)가 _send/request 로 호출:
  *   openAgentWebPage / navigateAgentWebPage / readAgentWebPage(반환) /
+ *   agentBrowserSnapshot · agentBrowserInspect · agentBrowserAct(반환) /
  *   agentHighlight(근거 강조) + agentReset / agentWrite.
  */
 'use strict';
@@ -511,6 +514,261 @@
         }
         next();
         return true;
+    };
+
+    // ── 페이지 조작(클릭·입력·선택·스크롤·키) ─────────────────────────────────
+    // 백엔드(agent_tools 의 browser_* 도구)가 request 로 부른다. 흐름:
+    //   agentBrowserSnapshot → 화면의 조작 가능한 요소에 번호(ref)를 붙여 목록을 준다
+    //   agentBrowserInspect  → 누르기 전에 그 요소가 무엇인지(위험 판정은 백엔드가 한다)
+    //   agentBrowserAct      → 실제로 누르고/치고/고르고/내린다
+    // 클릭·입력은 페이지 JS 로 흉내 내지 않고 **진짜 마우스·키 입력**(sendInputEvent·insertText)
+    // 으로 보낸다 — React 같은 사이트는 합성 click()·value 대입을 무시한다.
+    // 누르기 직전 그 요소를 잠깐 테두리로 표시해, 사람이 지금 무엇을 누르는지 화면으로 본다.
+
+    // ⚠ 아래 두 함수는 **페이지(웹뷰) 안에서** 돈다 — 바깥 변수를 쓰지 말 것.
+    function SNAPSHOT_IN_PAGE() {
+        var MAX = 150, vh = innerHeight;
+        var SEL = 'a[href],button,input:not([type=hidden]),textarea,select,summary,[onclick],' +
+                  '[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=radio],' +
+                  '[role=option],[role=combobox],[role=searchbox],[role=switch],[contenteditable=""],[contenteditable=true]';
+        function shown(el) {
+            var r = el.getBoundingClientRect();
+            if (r.width < 2 || r.height < 2) return null;
+            var cs = getComputedStyle(el);
+            if (cs.visibility === 'hidden' || cs.display === 'none' || +cs.opacity === 0) return null;
+            return r;
+        }
+        function label(el) {
+            var t = el.getAttribute('aria-label') || el.getAttribute('title') || '';
+            if (!t && el.id) {
+                try { var l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) t = l.innerText; } catch (e) {}
+            }
+            if (!t && el.labels && el.labels[0]) t = el.labels[0].innerText;
+            if (!t) t = el.innerText || '';
+            if (!t && el.tagName !== 'INPUT') t = el.textContent || '';
+            if (!t) t = el.getAttribute('placeholder') || el.getAttribute('alt') || el.getAttribute('name') || '';
+            if (!t && el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type)) t = el.value || '';
+            return String(t).replace(/\s+/g, ' ').trim().slice(0, 80);
+        }
+        document.querySelectorAll('[data-mivis-ref]').forEach(function (e) { e.removeAttribute('data-mivis-ref'); });
+        var cand = [];
+        document.querySelectorAll(SEL).forEach(function (el) {
+            var r = shown(el);
+            if (!r) return;
+            // 화면 안 → 화면 밖 가까운 순으로 고른다(150개 상한 안에 지금 보이는 것이 먼저 든다).
+            var dist = r.bottom < 0 ? 1e6 - r.bottom : (r.top > vh ? r.top - vh : 0);
+            cand.push({ el: el, r: r, dist: dist });
+        });
+        cand.sort(function (a, b) { return a.dist - b.dist || a.r.top - b.r.top || a.r.left - b.r.left; });
+        var items = [];
+        cand.slice(0, MAX).forEach(function (c, i) {
+            var el = c.el, n = i + 1;
+            el.setAttribute('data-mivis-ref', String(n));
+            var tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+            var role = el.getAttribute('role') || '';
+            var kind = tag === 'a' ? 'link' : tag === 'select' ? 'select' : tag === 'textarea' ? 'textarea'
+                     : tag === 'input' ? 'input:' + (type || 'text') : (role || tag);
+            var o = { ref: n, kind: kind, label: label(el), inView: c.dist === 0 };
+            if (tag === 'a') o.href = el.href;
+            if ((tag === 'input' || tag === 'textarea') && type !== 'password') o.value = String(el.value || '').slice(0, 60);
+            if (type === 'checkbox' || type === 'radio') o.checked = !!el.checked;
+            if (tag === 'select') {
+                o.value = el.options[el.selectedIndex] ? el.options[el.selectedIndex].text.trim() : '';
+                o.options = Array.prototype.slice.call(el.options, 0, 20).map(function (op) { return op.text.trim().slice(0, 40); });
+            }
+            if (el.disabled) o.disabled = true;
+            items.push(o);
+        });
+        return JSON.stringify({ url: location.href, title: document.title, scrollY: Math.round(scrollY),
+            pageH: document.documentElement.scrollHeight, vh: vh, total: cand.length, items: items });
+    }
+
+    function INSPECT_IN_PAGE(ref, mark) {
+        var el = document.querySelector('[data-mivis-ref="' + ref + '"]');
+        if (!el) return JSON.stringify({ missing: true });
+        var form = el.form || (el.closest && el.closest('form'));
+        var tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+        var isSubmit = (tag === 'button' && (type === '' || type === 'submit') && !!form) ||
+                       (tag === 'input' && (type === 'submit' || type === 'image'));
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        var r = el.getBoundingClientRect();
+        if (mark) {
+            // 누르는 대상을 사람이 볼 수 있게 잠깐 표시한다(페이지 스타일은 건드리지 않고 되돌린다).
+            var prev = el.style.outline, prevOff = el.style.outlineOffset;
+            el.style.outline = '3px solid #FF7EB6';
+            el.style.outlineOffset = '2px';
+            setTimeout(function () { el.style.outline = prev; el.style.outlineOffset = prevOff; }, 900);
+        }
+        var text = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+        return JSON.stringify({
+            url: location.href, title: document.title,
+            tag: tag, type: type, role: el.getAttribute('role') || '',
+            text: text.slice(0, 120), name: el.getAttribute('name') || '', id: el.id || '',
+            autocomplete: (el.getAttribute('autocomplete') || '').toLowerCase(),
+            href: el.href || '', isSubmit: isSubmit, inForm: !!form,
+            formMethod: form ? String(form.getAttribute('method') || 'get').toLowerCase() : '',
+            formAction: form ? String(form.action || '') : '',
+            editable: tag === 'textarea' || (tag === 'input' && !/^(submit|button|reset|image|checkbox|radio|file)$/.test(type))
+                      || el.isContentEditable,
+            x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+            visible: r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight
+        });
+    }
+
+    function agentWv() { return (ws && ws.wv && document.getElementById(ws.pid)) ? ws.wv : null; }
+    function waitIdle(wv, maxMs) {
+        // 클릭이 이동을 일으켰으면 끝날 때까지(최대 maxMs) 기다린다. 이동이 없으면 짧게만.
+        return new Promise(function (resolve) {
+            var t0 = Date.now();
+            (function tick() {
+                var loading = false;
+                try { loading = wv.isLoading(); } catch (e) { loading = false; }
+                if (Date.now() - t0 > maxMs || (!loading && Date.now() - t0 > 450)) return resolve();
+                setTimeout(tick, 150);
+            })();
+        });
+    }
+    function key(wv, code, mods) {
+        mods = mods || [];
+        wv.sendInputEvent({ type: 'keyDown', keyCode: code, modifiers: mods });
+        if (code === 'Enter') wv.sendInputEvent({ type: 'char', keyCode: '\r', modifiers: mods });
+        wv.sendInputEvent({ type: 'keyUp', keyCode: code, modifiers: mods });
+    }
+    function clickAt(wv, x, y) {
+        wv.sendInputEvent({ type: 'mouseMove', x: x, y: y });
+        wv.sendInputEvent({ type: 'mouseDown', x: x, y: y, button: 'left', clickCount: 1 });
+        wv.sendInputEvent({ type: 'mouseUp', x: x, y: y, button: 'left', clickCount: 1 });
+    }
+    function pageState(wv) {
+        return wv.executeJavaScript('JSON.stringify({url: location.href, title: document.title, scrollY: Math.round(scrollY), ' +
+                                    'pageH: document.documentElement.scrollHeight, vh: innerHeight})', false)
+            .then(function (s) { try { return JSON.parse(s); } catch (e) { return {}; } })
+            .catch(function () { return {}; });
+    }
+
+    /** 조작 가능한 요소 목록(JSON 문자열). 페이지가 아직 없으면 null. */
+    window.agentBrowserSnapshot = function () {
+        var wv = agentWv();
+        if (!wv) return Promise.resolve(null);
+        return waitIdle(wv, 8000).then(function () {
+            return wv.executeJavaScript('(' + SNAPSHOT_IN_PAGE.toString() + ')()', false);
+        }).then(function (s) {
+            var n = 0;
+            try { n = JSON.parse(s).items.length; } catch (e) { /* noop */ }
+            addStep('🧭', '화면 구조 파악 — 조작할 수 있는 요소 ' + n + '개');
+            return s;
+        }).catch(function () { return null; });
+    };
+
+    /** 지금 키보드 포커스가 있는 요소(JSON). Enter·Space 로 양식이 제출되는 길을 막으려고 백엔드가 본다. */
+    window.agentBrowserFocused = function () {
+        var wv = agentWv();
+        if (!wv) return Promise.resolve(null);
+        return wv.executeJavaScript('(function(){var el=document.activeElement;if(!el||el===document.body)return JSON.stringify({none:true});' +
+            'var f=el.form||(el.closest&&el.closest("form"));var tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")||"").toLowerCase();' +
+            'return JSON.stringify({url:location.href,title:document.title,tag:tag,type:type,' +
+            'text:(el.getAttribute("aria-label")||el.innerText||el.value||"").replace(/\\s+/g," ").trim().slice(0,120),' +
+            'name:el.getAttribute("name")||"",id:el.id||"",autocomplete:(el.getAttribute("autocomplete")||"").toLowerCase(),href:el.href||"",' +
+            'inForm:!!f,formMethod:f?String(f.getAttribute("method")||"get").toLowerCase():"",' +
+            'isSubmit:(tag==="button"&&(type===""||type==="submit")&&!!f)||(tag==="input"&&(type==="submit"||type==="image"))});})()', false)
+            .catch(function () { return null; });
+    };
+
+    /** ref 요소가 무엇인지(JSON). mark=true 면 화면에 잠깐 표시. */
+    window.agentBrowserInspect = function (ref, mark) {
+        var wv = agentWv();
+        if (!wv) return Promise.resolve(null);
+        return wv.executeJavaScript('(' + INSPECT_IN_PAGE.toString() + ')(' + JSON.stringify(String(ref)) + ',' + (mark ? 'true' : 'false') + ')', false)
+            .catch(function () { return null; });
+    };
+
+    /** 실제 조작. op: click | type | select | scroll | key | back | forward. 결과 JSON 문자열. */
+    window.agentBrowserAct = function (op, ref, text, opts) {
+        var wv = agentWv();
+        if (!wv) return Promise.resolve(JSON.stringify({ ok: false, error: '에이전트 브라우저가 열려 있지 않습니다' }));
+        opts = opts || {};
+        var done = function (extra) {
+            return waitIdle(wv, 10000).then(function () { return pageState(wv); }).then(function (st) {
+                return JSON.stringify(Object.assign({ ok: true }, extra || {}, { page: st }));
+            });
+        };
+        var fail = function (msg) { return JSON.stringify({ ok: false, error: msg }); };
+        var inspect = function () {
+            return window.agentBrowserInspect(ref, true).then(function (s) {
+                var info = null;
+                try { info = JSON.parse(s); } catch (e) { /* noop */ }
+                if (!info || info.missing) throw new Error('번호 ' + ref + ' 요소가 없습니다 — 화면이 바뀌었을 수 있다. browser_snapshot 을 다시 하라');
+                return info;
+            });
+        };
+        var pause = function (ms) { return new Promise(function (z) { setTimeout(z, ms); }); };
+        try {
+            if (op === 'click') {
+                return inspect().then(function (info) {
+                    addStep('👆', '클릭: ' + (info.text || info.tag));
+                    return pause(250).then(function () { clickAt(wv, info.x, info.y); return done({ clicked: info.text }); });
+                }).catch(function (e) { return fail(e.message); });
+            }
+            if (op === 'type') {
+                return inspect().then(function (info) {
+                    if (!info.editable) throw new Error('번호 ' + ref + ' 는 입력칸이 아니다(' + info.tag + ')');
+                    addStep('⌨', '입력: ' + (info.text || info.name || info.tag) + ' ← "' + String(text).slice(0, 40) + '"');
+                    clickAt(wv, info.x, info.y);
+                    return pause(150).then(function () {
+                        if (opts.clear !== false) key(wv, 'A', ['control']);
+                        return pause(60);
+                    }).then(function () {
+                        wv.insertText(String(text || ''));
+                        return pause(120);
+                    }).then(function () {
+                        if (opts.submit) key(wv, 'Enter');
+                        return done({ typed: true, submitted: !!opts.submit });
+                    });
+                }).catch(function (e) { return fail(e.message); });
+            }
+            if (op === 'select') {
+                return inspect().then(function (info) {
+                    addStep('☑', '선택: ' + (info.text || info.name) + ' → ' + text);
+                    return wv.executeJavaScript('(function(ref, want){var el=document.querySelector(\'[data-mivis-ref="\'+ref+\'"]\');' +
+                        'if(!el||el.tagName!=="SELECT")return "notselect";var w=String(want).trim().toLowerCase();' +
+                        'for(var i=0;i<el.options.length;i++){var o=el.options[i];' +
+                        'if(o.text.trim().toLowerCase()===w||String(o.value).toLowerCase()===w||o.text.trim().toLowerCase().indexOf(w)>=0){' +
+                        'el.selectedIndex=i;el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));return o.text.trim();}}' +
+                        'return "nooption";})(' + JSON.stringify(String(ref)) + ',' + JSON.stringify(String(text || '')) + ')', false)
+                        .then(function (r) {
+                            if (r === 'notselect') return fail('번호 ' + ref + ' 는 선택 상자가 아니다');
+                            if (r === 'nooption') return fail('"' + text + '" 에 맞는 선택지가 없다');
+                            return done({ selected: r });
+                        });
+                }).catch(function (e) { return fail(e.message); });
+            }
+            if (op === 'scroll') {
+                var dir = String(text || 'down');
+                addStep('📜', '스크롤: ' + dir);
+                var js = dir === 'top' ? 'scrollTo(0,0)' : dir === 'bottom' ? 'scrollTo(0,document.documentElement.scrollHeight)'
+                       : 'scrollBy(0,' + (dir === 'up' ? '-' : '') + 'Math.round(innerHeight*0.85))';
+                return wv.executeJavaScript(js, false).then(function () { return pause(350); }).then(function () { return done({}); })
+                    .catch(function () { return fail('스크롤하지 못했다'); });
+            }
+            if (op === 'key') {
+                var map = { enter: 'Enter', escape: 'Escape', esc: 'Escape', tab: 'Tab', backspace: 'Backspace',
+                            arrowdown: 'Down', down: 'Down', arrowup: 'Up', up: 'Up', arrowleft: 'Left', arrowright: 'Right',
+                            pagedown: 'PageDown', pageup: 'PageUp', home: 'Home', end: 'End', space: 'Space' };
+                var code = map[String(text || '').toLowerCase()];
+                if (!code) return Promise.resolve(fail('지원하지 않는 키: ' + text));
+                addStep('⌨', '키: ' + code);
+                key(wv, code);
+                return done({ key: code });
+            }
+            if (op === 'back' || op === 'forward') {
+                addStep(op === 'back' ? '◀' : '▶', op === 'back' ? '뒤로' : '앞으로');
+                try { if (op === 'back') { if (wv.canGoBack()) wv.goBack(); } else if (wv.canGoForward()) wv.goForward(); } catch (e) {}
+                return done({});
+            }
+        } catch (e) {
+            return Promise.resolve(fail(String(e && e.message || e)));
+        }
+        return Promise.resolve(fail('알 수 없는 동작: ' + op));
     };
 
     // 새 메시지 시작 — 활동 패널 초기화 (백엔드가 호출). 탭 없으면 no-op.

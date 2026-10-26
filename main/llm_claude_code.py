@@ -58,7 +58,9 @@ _MAX_LIVE = 3
 # 끊긴 세션의 '이어 붙일 정보'를 들고 있는 상한. 리셋마다 history 리스트가 새로 생기므로
 # 상한이 없으면 옛 리스트를 영원히 붙잡는다.
 _MAX_DORMANT = 20
-_CHAT_MAX_TURNS = 8               # OpenAI 경로의 도구 라운드 6 + 여유
+# 대화 한 턴의 도구 왕복 상한. 웹 작업(찾아 들어가 누르고 입력해 정리)은 한 턴에 수십 단계가 든다 —
+# snapshot·click·snapshot·type… 8 이면 검색창에 입력하다 끝난다.
+_CHAT_MAX_TURNS = 40
 _TURN_TIMEOUT = 300               # 이벤트가 이만큼 끊기면 멈춘 것으로 본다(초)
 _TOOL_TIMEOUT_MS = 600_000        # 도구 한 번 상한. 승인 대기(app.APPROVAL_TIMEOUT 120초)보다 길어야 한다
 
