@@ -1233,6 +1233,84 @@ window.addHistoryDivider = function (label, cid) {
     area.appendChild(d);
 };
 
+// ── 작업 모드: 쓰기 승인 카드 ─────────────────────────────────────────────
+// 쓰기 도구가 실행 **직전에** 띄운다(app.request_approval). 누르기 전까지 도구가 멈춰 있고,
+// 시간이 지나면 하지 않은 것으로 끝난다. 결말은 approvalResolve 가 알려 준다.
+// ⚠ 미리보기는 textContent 로만 넣는다 — 파일 내용이 HTML 로 해석되면 안 된다.
+var _approvalCards = {};
+
+function approvalPreview(text) {
+    var pre = el('pre', 'ap-preview');
+    var isDiff = /^--- /.test(text);
+    String(text).split('\n').forEach(function (line, i) {
+        if (i) pre.appendChild(document.createTextNode('\n'));
+        var cls = '';
+        if (isDiff && /^\+(?!\+\+ )/.test(line)) cls = 'ap-add';
+        else if (isDiff && /^-(?!-- )/.test(line)) cls = 'ap-del';
+        else if (isDiff && /^@@/.test(line)) cls = 'ap-hunk';
+        pre.appendChild(cls ? el('span', cls, line) : document.createTextNode(line));
+    });
+    return pre;
+}
+
+window.approvalRequest = function (req) {
+    if (!req || !req.id) return;
+    var area = chatAreaOf(req.cid || activeCid());
+    if (!area) return;
+    var card = el('div', 'approval-card');
+    var head = el('div', 'ap-head');
+    head.appendChild(el('span', 'ap-title', req.action || '작업 승인'));
+    var timer = el('span', 'ap-timer', '');
+    head.appendChild(timer);
+    card.appendChild(head);
+    card.appendChild(el('div', 'ap-summary', req.summary || ''));
+    if (req.preview) card.appendChild(approvalPreview(req.preview));
+    var actions = el('div', 'ap-actions');
+    var yes = el('button', 'ap-btn ap-yes', '승인');
+    var no = el('button', 'ap-btn ap-no', '거부');
+    actions.appendChild(yes);
+    actions.appendChild(no);
+    card.appendChild(actions);
+    var status = el('div', 'ap-status', '');
+    card.appendChild(status);
+    area.appendChild(card);
+    scrollToBottom();
+    tabUnread(req.cid);
+
+    var left = req.timeout || 120;
+    function tick() { timer.textContent = left > 0 ? left + '초' : ''; }
+    tick();
+    var iv = setInterval(function () { left -= 1; tick(); if (left <= 0) clearInterval(iv); }, 1000);
+
+    function reply(ok) {
+        var api = window.pywebview && window.pywebview.api;
+        if (!api || typeof api.approval_reply !== 'function') {
+            status.textContent = '승인 API 준비 중 — 잠시 뒤 다시 눌러 주세요';
+            return;
+        }
+        yes.disabled = no.disabled = true;
+        status.textContent = ok ? '승인 보내는 중…' : '거부 보내는 중…';
+        Promise.resolve(api.approval_reply(req.id, ok)).then(function (r) {
+            if (r && r.ok === false && r.error) status.textContent = r.error;
+        }).catch(function () { /* 결말은 approvalResolve 가 알려 준다 */ });
+    }
+    yes.addEventListener('click', function () { reply(true); });
+    no.addEventListener('click', function () { reply(false); });
+    _approvalCards[req.id] = { card: card, yes: yes, no: no, status: status, timer: timer, iv: iv };
+};
+
+window.approvalResolve = function (r) {
+    var c = r && _approvalCards[r.id];
+    if (!c) return;
+    clearInterval(c.iv);
+    c.yes.disabled = c.no.disabled = true;
+    c.timer.textContent = '';
+    c.status.textContent = ({ approved: '승인됨', denied: '거부됨',
+                              expired: '시간 초과 — 하지 않았습니다' })[r.status] || r.status;
+    c.card.classList.add('ap-' + r.status);
+    delete _approvalCards[r.id];
+};
+
 // 탭 상태 점(FR-TAB-02) — shell.js 가 제공. 없으면 조용히 넘어간다.
 function tabBusy(cid, on) {
     if (window.__mivisTabBusy) { try { window.__mivisTabBusy(cid, on); } catch (e) { /* noop */ } }

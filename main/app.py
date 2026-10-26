@@ -9,7 +9,8 @@ import threading
 import hashlib
 import math
 import time
-from typing import Optional, Dict, Any, Callable
+import uuid
+from typing import Optional, Dict, Any, Callable, Tuple
 from collections import defaultdict
 from pathlib import Path
 import json
@@ -367,6 +368,9 @@ class MivisApp:
         # 통화 세션 출구 — cid → CallSink. 통화 중인 대화는 소리가 폰으로 나간다.
         # 비어 있으면 모든 발화가 예전처럼 이 PC 스피커로 간다.
         self._call_sinks: Dict[str, Any] = {}
+        # 승인 대기 — id → {event, ok, cid}. 사람이 카드를 누르면 _approval_reply 가 채운다.
+        self._approvals: Dict[str, Dict[str, Any]] = {}
+        self._approvals_lock = threading.Lock()
         # 대화 관찰자 — cid → callable(kind, data). 화면 밖에서도 응답을 받아 가야 하는
         # 쪽(전화 게이트웨이)이 붙는다. 렌더러로 나가는 것과 **같은 지점**에서 뽑으므로
         # 화면과 폰이 다른 말을 하지 않는다. 등록이 없으면 비용 0.
@@ -663,6 +667,8 @@ class MivisApp:
             # 통화 탭 — 원본 음성 되짚기 / PC 에서 끊기
             self.gui.register_callback("call_audio", self._call_audio)
             self.gui.register_callback("call_hangup", self._call_hangup)
+            # 작업 모드 — 쓰기 도구의 승인 카드에서 사람이 누른 결과
+            self.gui.register_callback("approval_reply", self._approval_reply)
             self.gui.register_callback("request_exit", self._request_exit)
             # 로딩 화면 '다시 시도' — 해당 단계만 재실행 (설계서 §6.2)
             self.gui.register_callback("boot_retry", self._boot_retry)
@@ -2185,13 +2191,17 @@ class MivisApp:
             # 도구를 쓰는 턴에서는 **이 줄이 제일 먼저 뜬다** — 그래야 사용자가
             # "멈춘 게 아니라 생각 중" 임을 안다.
             self._push_step(cid, 0, "start", "__llm__", {})
-            response = self.llm_client.chat_stream(message, on_chunk=on_chunk,
-                                                   system_suffix=bdi_suffix,
-                                                   history=sess_history,
-                                                   tool_exclude=turn_tool_exclude,
-                                                   on_tool_call=on_tool_call,
-                                                   on_tool_start=on_tool_start,
-                                                   reserve_tokens=work_tokens)
+            self._turn_local.cid = cid        # 쓰기 도구의 승인 카드가 이 탭에 뜬다
+            try:
+                response = self.llm_client.chat_stream(message, on_chunk=on_chunk,
+                                                       system_suffix=bdi_suffix,
+                                                       history=sess_history,
+                                                       tool_exclude=turn_tool_exclude,
+                                                       on_tool_call=on_tool_call,
+                                                       on_tool_start=on_tool_start,
+                                                       reserve_tokens=work_tokens)
+            finally:
+                self._turn_local.cid = None
             if cid and turn_tools:
                 self._trace(cid, "tools", "도구 %d회: %s" % (
                     len(turn_tools), ", ".join(t["name"] for t in turn_tools)))
@@ -4713,6 +4723,75 @@ class MivisApp:
             self.logger.error(f"TTS 재생 오류: {e}")
         finally:
             self._push_visualize("tts_playback", {"phase": "end"})
+
+    # ─── 작업 모드: 사람 승인 ───────────────────────────────────────────────
+    APPROVAL_TIMEOUT = 120   # 초. 자리를 비웠으면 하지 않은 것으로 둔다.
+    # 지금 이 스레드가 처리 중인 대화 턴(cid). 도구는 chat_stream 을 부른 스레드에서
+    # 돌므로(OpenAI·claude_code 둘 다), 쓰기 도구가 승인 카드를 **어느 탭에** 띄울지
+    # 여기서 안다. 비어 있으면 화면 턴이 아니다(백그라운드 등) — 승인을 받을 수 없다.
+    # 클래스 속성인 이유: 턴 경로가 이걸 만지므로 __init__ 을 거치지 않은 앱(테스트의
+    # 부분 조립)에서도 있어야 한다. 값은 스레드마다 따로라 공유돼도 섞이지 않는다.
+    _turn_local = threading.local()
+
+    def request_approval(self, action: str, summary: str, preview: str = "",
+                         timeout: Optional[float] = None) -> Tuple[bool, str]:
+        """쓰기 도구가 실행 **직전에** 부른다. 지금 턴의 탭에 승인 카드를 띄우고 사람이
+        누를 때까지 기다린다 → (승인 여부, 사유).
+
+        **사람이 화면을 볼 수 없는 경우엔 묻지 않고 거부한다.**
+          · 화면 턴이 아니다(백그라운드 Agent·선제 발화 등 — _turn_local.cid 가 없다)
+          · 그 대화가 통화 중이다 — 사용자는 폰을 귀에 대고 있고 덱 화면을 보지 않는다
+        음성으로 "응" 하는 승인은 받지 않는다. 오인식 한 번이 파일 덮어쓰기가 된다.
+
+        카드에 보인 내용과 실제로 쓰는 내용이 같아야 한다 — 호출자는 미리보기를 만든
+        **바로 그 인자로** 실행해야 한다(여기서 다시 묻지 않는다).
+        """
+        cid = getattr(self._turn_local, "cid", None)
+        if not cid:
+            return False, "화면 대화가 아니라 사용자 승인을 받을 수 없습니다(백그라운드 작업에서는 쓰지 않습니다)"
+        if cid in self._call_sinks:
+            return False, "통화 중이라 화면 승인을 받을 수 없습니다. 통화가 끝난 뒤 화면에서 다시 요청해 주세요"
+        if not self.gui:
+            return False, "화면이 없어 승인을 받을 수 없습니다"
+        wait = float(timeout or self.APPROVAL_TIMEOUT)
+        aid = uuid.uuid4().hex[:12]
+        ev = threading.Event()
+        with self._approvals_lock:
+            self._approvals[aid] = {"event": ev, "ok": None, "cid": cid}
+        self._push_js("approvalRequest", {
+            "id": aid, "cid": cid, "action": action, "summary": summary,
+            "preview": preview[:20000], "timeout": int(wait)})
+        decided = ev.wait(wait)
+        with self._approvals_lock:
+            rec = self._approvals.pop(aid, {})
+        ok = bool(decided and rec.get("ok"))
+        status = "approved" if ok else ("denied" if decided else "expired")
+        self._push_js("approvalResolve", {"id": aid, "status": status})
+        self.logger.info("[작업 승인] %s — %s (%s)", action, summary, status)
+        if ok:
+            return True, ""
+        return False, ("사용자가 거부했습니다" if decided
+                       else "%d초 안에 승인이 없어 하지 않았습니다" % int(wait))
+
+    def _approval_reply(self, approval_id: str = "", ok: bool = False) -> Dict[str, Any]:
+        """승인 카드에서 누른 결과(JS → Py). 이미 끝난(시간 초과) 요청이면 무시한다."""
+        with self._approvals_lock:
+            rec = self._approvals.get(str(approval_id))
+            if rec is None:
+                return {"ok": False, "error": "이미 끝난 요청입니다"}
+            rec["ok"] = bool(ok)
+            rec["event"].set()
+        return {"ok": True}
+
+    def _push_js(self, fn: str, payload: Dict[str, Any]):
+        gui = self.gui
+        try:
+            if hasattr(gui, "push_js"):
+                gui.push_js(fn, payload)
+            elif hasattr(gui, "_send"):
+                gui._send(fn, payload)
+        except Exception as e:
+            self.logger.debug("push %s 실패: %s", fn, e)
 
     def _on_chat_message(self, text: str, conversation_id: str = None):
         """채팅 입력창으로 전달된 메시지 처리 — conversation_id 가 그 메시지가 속한 세션."""

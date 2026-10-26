@@ -13,10 +13,18 @@ main/agent_tools.py — Main Chat AI 에이전트의 '행동 권한' 도구.
      화이트리스트 안이어도 자격증명·키(config.json/.env/*.key/*.pem/id_rsa/.ssh 등)는
      읽기·목록 둘 다 거부한다. 사용자가 실수로 민감 폴더를 화이트리스트에 넣어도 키가
      새지 않게 하는 '절대 금지선'. config/프롬프트로 풀 수 없게 의도적으로 하드코딩한다.
-  3. 쓰기/삭제/이동, 셸/subprocess/os.system/eval/exec/importlib 동적실행, 브라우저
+  3. 삭제/이동, 셸/subprocess/os.system/eval/exec/importlib 동적실행, 브라우저
      클릭·폼·다운로드·로그인·결제, 캘린더 삭제·공유 등은 **이 파일에 구현하지 않는다.**
      (그런 도구가 없으므로 에이전트는 호출조차 할 수 없다.)
-     → 화이트리스트 확장은 읽기 *범위*만 넓힐 뿐, 쓰기·실행 *능력*은 절대 늘리지 않는다.
+     → 화이트리스트 확장은 읽기 *범위*만 넓힐 뿐, 실행 *능력*은 늘리지 않는다.
+  3-b. **쓰기는 예외로 연다(작업 모드 1단계, 2026-10-26).** MIVIS 전용 덱에서는 다른 도구가
+     없어 작업 능력도 MIVIS 안에 있어야 한다. 대신 경계를 셋 건다 — 전부 코드로:
+       · 범위: 작업 폴더(agent_workspace) **하나**. 읽기 화이트리스트(allowed_roots)를
+         넓혀도 쓰기 범위는 넓어지지 않는다. deny-list(2-b)도 그대로 적용된다.
+       · 사람: 실행 **직전마다** 화면 승인 카드(app.request_approval). 통화 중·백그라운드는
+         묻지 않고 거부한다. 음성 승인은 받지 않는다.
+       · 종류: 새로 쓰기·고치기뿐. 삭제·이동·실행은 여전히 없다.
+     config agent_fs.allow_write=false 면 쓰기 도구를 **등록하지 않는다**(능력 부재로 복귀).
 
 register_agent_tools(llm_client, app) 가 허용된 도구만 등록하고 그 이름 목록을 돌려준다.
 """
@@ -24,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
@@ -452,12 +461,180 @@ def read_file(path: str, app=None, gui=None, query: str = "") -> str:
         return f"오류: {e}"
 
 
+# ── 작업 모드: 쓰기 (원칙 3-b) ────────────────────────────────────────────────
+_MAX_WRITE_CHARS = 200_000          # 한 번에 쓸 수 있는 글자 수. 승인 카드가 읽을 수 있는 크기여야 한다.
+_PREVIEW_LINES = 80                 # 승인 카드 미리보기 줄 수
+
+
+def _write_root() -> Path:
+    """쓰기 가능한 유일한 폴더. 읽기 화이트리스트와 **무관하게** 고정이다."""
+    return AGENT_FS_ROOT
+
+
+def _resolve_for_write(path: str) -> "tuple[Optional[Path], str]":
+    """쓰기 대상 경로 → (절대경로, 거부 사유). 거부면 경로가 None."""
+    root = _write_root()
+    rp = _safe_resolve(path, [root])
+    if rp is None or rp == root:
+        return None, ("거부됨: 쓰기는 작업 폴더(%s) 안의 파일만 됩니다. "
+                      "상대경로로 주세요(예: 'notes/todo.md')." % root.name)
+    if _is_denied(rp):
+        return None, "거부됨: 자격증명·키로 분류되는 이름의 파일은 쓸 수 없습니다(코드로 고정된 금지선)."
+    if rp.exists() and not rp.is_file():
+        return None, "거부됨: 폴더가 있는 자리에는 파일을 쓸 수 없습니다: %s" % path
+    return rp, ""
+
+
+def _rel(rp: Path) -> str:
+    return "%s/%s" % (_write_root().name, rp.relative_to(_write_root()).as_posix())
+
+
+def _diff(old: str, new: str, label: str) -> str:
+    import difflib
+    lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(),
+                                      fromfile=label, tofile=label, lineterm="", n=2))
+    if len(lines) > _PREVIEW_LINES:
+        lines = lines[:_PREVIEW_LINES] + ["… (%d줄 더)" % (len(lines) - _PREVIEW_LINES)]
+    return "\n".join(lines)
+
+
+def _head(text: str) -> str:
+    lines = text.splitlines()
+    if len(lines) > _PREVIEW_LINES:
+        return "\n".join(lines[:_PREVIEW_LINES] + ["… (%d줄 더)" % (len(lines) - _PREVIEW_LINES)])
+    return text
+
+
+def _ask(app, action: str, summary: str, preview: str):
+    """승인을 받는다. 거부면 ToolFailure — 타임라인엔 실패로, 모델에겐 사유가 그대로 간다."""
+    ask = getattr(app, "request_approval", None)
+    if ask is None:
+        raise ToolFailure("승인 장치가 없어 쓰지 않았습니다.")
+    ok, why = ask(action, summary, preview)
+    if not ok:
+        raise ToolFailure("하지 않았습니다 — %s." % why)
+
+
+def _atomic_write(rp: Path, text: str):
+    """반쯤 쓴 파일이 남지 않게 임시 파일에 쓰고 바꿔 끼운다."""
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = rp.with_name(rp.name + ".mivis-tmp")
+    tmp.write_text(text, encoding="utf-8", newline="")
+    os.replace(tmp, rp)
+
+
+def write_file(path: str, content: str, app=None) -> str:
+    """작업 폴더 안에 파일을 새로 쓰거나 통째로 덮어쓴다. 실행 직전에 사람 승인을 받는다."""
+    rp, why = _resolve_for_write(path)
+    if rp is None:
+        raise ToolFailure(why)
+    content = str(content or "")
+    if len(content) > _MAX_WRITE_CHARS:
+        raise ToolFailure("너무 깁니다(%d자). 한 번에 %d자까지 쓸 수 있습니다." %
+                          (len(content), _MAX_WRITE_CHARS))
+    label = _rel(rp)
+    if rp.exists():
+        old = rp.read_text(encoding="utf-8", errors="replace")
+        if old == content:
+            return "내용이 같아 쓰지 않았습니다: %s" % label
+        _ask(app, "파일 덮어쓰기", "%s (%d자 → %d자)" % (label, len(old), len(content)),
+             _diff(old, content, label))
+    else:
+        _ask(app, "새 파일 만들기", "%s (%d자)" % (label, len(content)), _head(content))
+    _atomic_write(rp, content)
+    logger.info("[작업] 파일 씀: %s (%d자)", rp, len(content))
+    return "저장했습니다: %s (%d자)" % (label, len(content))
+
+
+def edit_file(path: str, old_text: str, new_text: str, app=None) -> str:
+    """작업 폴더 안 파일에서 old_text 한 곳을 new_text 로 바꾼다. 실행 직전에 사람 승인을 받는다."""
+    rp, why = _resolve_for_write(path)
+    if rp is None:
+        raise ToolFailure(why)
+    if not rp.exists():
+        raise ToolFailure("파일이 없습니다: %s — 새 파일은 write_file 로 만드세요." % path)
+    old_text, new_text = str(old_text or ""), str(new_text or "")
+    if not old_text:
+        raise ToolFailure("old_text 가 비었습니다. 바꿀 부분을 원문 그대로 주세요.")
+    before = rp.read_text(encoding="utf-8", errors="replace")
+    n = before.count(old_text)
+    if n != 1:
+        raise ToolFailure(("old_text 가 파일에 없습니다. read_file 로 원문을 다시 확인하세요."
+                           if n == 0 else
+                           "old_text 가 %d곳에 있습니다. 앞뒤 줄을 더 붙여 한 곳만 가리키게 하세요." % n))
+    after = before.replace(old_text, new_text, 1)
+    if len(after) > _MAX_WRITE_CHARS:
+        raise ToolFailure("고친 결과가 너무 깁니다(%d자)." % len(after))
+    label = _rel(rp)
+    _ask(app, "파일 고치기", label, _diff(before, after, label))
+    # 승인을 기다리는 사이 파일이 바뀌었으면 카드에 보인 것과 다른 결과가 된다 — 쓰지 않는다.
+    if rp.read_text(encoding="utf-8", errors="replace") != before:
+        raise ToolFailure("승인을 기다리는 동안 파일이 바뀌어 쓰지 않았습니다. 다시 읽고 요청하세요.")
+    _atomic_write(rp, after)
+    logger.info("[작업] 파일 고침: %s", rp)
+    return "고쳤습니다: %s" % label
+
+
+def _write_enabled(app) -> bool:
+    try:
+        return bool(((getattr(app, "config", None) or {}).get("agent_fs") or {})
+                    .get("allow_write", True))
+    except Exception:
+        return True
+
+
+def _register_write_tools(llm_client, app) -> List[str]:
+    if not _write_enabled(app):
+        logger.info("agent_fs.allow_write=false — 쓰기 도구 미등록(능력 부재)")
+        return []
+    root = _write_root().name
+    llm_client.register_function(
+        name="write_file",
+        description=(
+            "작업 폴더(%s) 안에 텍스트 파일을 새로 만들거나 통째로 덮어쓴다. "
+            "**실행 직전에 사용자가 화면에서 승인해야** 하며, 거부·시간 초과면 쓰지 않고 사유를 돌려준다. "
+            "작업 폴더 밖, 자격증명 이름(.env·*.key 등)은 쓸 수 없다. 삭제·이동·명령 실행은 할 수 없다. "
+            "기존 파일 일부만 바꿀 때는 edit_file 을 써라." % root),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string",
+                         "description": "작업 폴더 기준 상대경로(예: 'notes/todo.md'). 없는 폴더는 만든다."},
+                "content": {"type": "string", "description": "파일 전체 내용(UTF-8 텍스트)."},
+            },
+            "required": ["path", "content"],
+        },
+        func=lambda path, content: write_file(path, content, app=app),
+        group="files_write", requires_approval=True,
+    )
+    llm_client.register_function(
+        name="edit_file",
+        description=(
+            "작업 폴더(%s) 안 기존 파일에서 old_text 한 곳을 new_text 로 바꾼다. "
+            "old_text 는 파일 원문과 **정확히 같고 한 곳에만** 있어야 한다(먼저 read_file 로 확인). "
+            "**실행 직전에 사용자가 화면에서 승인해야** 한다." % root),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "작업 폴더 기준 상대경로."},
+                "old_text": {"type": "string", "description": "바꿀 부분(원문 그대로)."},
+                "new_text": {"type": "string", "description": "바꿔 넣을 내용."},
+            },
+            "required": ["path", "old_text", "new_text"],
+        },
+        func=lambda path, old_text, new_text: edit_file(path, old_text, new_text, app=app),
+        group="files_write", requires_approval=True,
+    )
+    return ["write_file", "edit_file"]
+
+
 def register_agent_tools(llm_client, app=None) -> List[str]:
     """허용된 에이전트 도구만 LLM 에 등록. 등록된 도구 이름 목록을 반환.
 
-    등록 도구: 파일 읽기(list_directory, read_file — agent_workspace 하위만) + 격리 프로필
-    브라우저(open_web_page, navigate_web_page, read_web_page — 보기/읽기 전용).
-    (쓰기/삭제/이동·셸·브라우저 클릭/로그인/결제·캘린더 쓰기 등은 의도적으로 미구현 = 능력 부재.)
+    등록 도구: 파일 읽기(list_directory, read_file — 읽기 화이트리스트 하위만) + 격리 프로필
+    브라우저(open_web_page, navigate_web_page, read_web_page — 보기/읽기 전용) +
+    작업 폴더 쓰기(write_file, edit_file — agent_workspace 하나, 매번 사람 승인, 원칙 3-b).
+    (삭제/이동·셸·브라우저 클릭/로그인/결제·캘린더 쓰기 등은 의도적으로 미구현 = 능력 부재.)
     """
     try:
         AGENT_FS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -496,8 +673,9 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         name="read_file",
         description=(
             "AI 가 읽도록 허용된 폴더(화이트리스트) 안의 텍스트 파일 내용을 읽는다(읽기 전용). "
-            "허용 폴더는 여러 개일 수 있다. 화이트리스트 밖은 접근할 수 없고, "
-            "파일을 쓰거나 수정/삭제할 수는 없다(그런 능력 자체가 없다). "
+            "허용 폴더는 여러 개일 수 있다. 화이트리스트 밖은 접근할 수 없다. "
+            "이 도구는 읽기만 한다 — 쓰기는 작업 폴더 안에서만 write_file / edit_file 로, "
+            "사용자 승인을 받아 한다. 삭제는 할 수 없다. "
             "**긴 파일에는 query 를 함께 줘라** — 그러면 전문을 임베딩 검색해 관련 부분만 "
             "돌려준다(앞부분만 잘라 보는 것보다 정확하고 토큰도 아낀다)."
         ),
@@ -861,6 +1039,8 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
     registered = ["list_directory", "read_file", "highlight_file_evidence",
                   "web_search", "open_web_page", "navigate_web_page", "read_web_page",
                   "highlight_evidence", "play_youtube"]
-    logger.info("에이전트 도구 등록(읽기전용 화이트리스트 루트=%s + 격리 브라우저): %s",
-                [str(r) for r in _allowed_roots(app)], registered)
+    registered += _register_write_tools(llm_client, app)
+    logger.info("에이전트 도구 등록(읽기 화이트리스트 루트=%s, 쓰기=%s + 격리 브라우저): %s",
+                [str(r) for r in _allowed_roots(app)],
+                str(_write_root()) if "write_file" in registered else "없음", registered)
     return registered

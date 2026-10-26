@@ -60,6 +60,7 @@ _MAX_LIVE = 3
 _MAX_DORMANT = 20
 _CHAT_MAX_TURNS = 8               # OpenAI 경로의 도구 라운드 6 + 여유
 _TURN_TIMEOUT = 300               # 이벤트가 이만큼 끊기면 멈춘 것으로 본다(초)
+_TOOL_TIMEOUT_MS = 600_000        # 도구 한 번 상한. 승인 대기(app.APPROVAL_TIMEOUT 120초)보다 길어야 한다
 
 _CONTEXT_RULE = (
     "\n\n[앱 규칙] 사용자 메시지 앞의 <context>…</context> 는 앱이 이번 턴에 붙인 배경 정보와 "
@@ -352,7 +353,10 @@ class ClaudeCodeLLMClient(LLMClient):
             include_partial_messages=partial,
             cwd=str(self._cwd),
             # 상속된 API 키를 끊는다 — 남아 있으면 구독이 아니라 API 로 과금된다.
-            env={"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""},
+            # MCP_TOOL_TIMEOUT: 도구 한 번의 벽시계 상한. 쓰기 도구는 사람 승인(최대 120초)을
+            # 기다리는 동안 반환하지 않으므로, 상한이 그보다 짧으면 사람이 눌러도 이미 끊겨 있다.
+            env={"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "",
+                 "MCP_TOOL_TIMEOUT": str(_TOOL_TIMEOUT_MS)},
             resume=resume,
             stderr=self._stderr.append,
         )

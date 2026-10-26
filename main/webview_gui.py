@@ -432,6 +432,16 @@ class JsApi:
             logger.error("call_hangup 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
+    # ⚠ ws_gui._WS_RETURN · electron_poc/preload.js WS_RETURN_METHODS 에도 같은 이름이 있다.
+    def approval_reply(self, approval_id: str = "", ok: bool = False) -> dict:
+        """작업 모드 승인 카드에서 누른 결과 → {ok}."""
+        try:
+            cb = self._gui.callbacks.get("approval_reply")
+            return cb(approval_id, bool(ok)) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("approval_reply 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     # ─── 멀티세션 대화 브리지 ─────────────────────────────────────────────────
     def create_conversation(self, title: str = None) -> dict:
         """새 대화 생성 → {ok, id, title}. 새 탭이 이 id 로 세션을 연다."""

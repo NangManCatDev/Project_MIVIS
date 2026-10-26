@@ -37,6 +37,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'create_conversation', 'list_conversations',
   'reopen_conversation', 'delete_conversation', 'rename_conversation',
   'call_audio', 'call_hangup',   // 통화 탭 — 원본 음성 되짚기 / PC 에서 끊기
+  'approval_reply',   // 작업 모드 — 쓰기 도구 승인 카드의 승인/거부
   'peek_conversation',   // 기록 오버레이 전문 미리보기(읽기 전용)
   // 세컨드 스크린 장치 어댑터 seam — Py 에 어댑터가 없으면 {ok:false} 를 돌려주고
   // 세컨드 렌더러가 데모 기기로 폴백한다.

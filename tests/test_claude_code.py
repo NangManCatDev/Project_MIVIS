@@ -189,6 +189,11 @@ opts = FakeClient.instances[-1].options
 check("하위 프로세스에 ANTHROPIC_API_KEY 를 **빈 값으로** 넘긴다(상속 차단)",
       opts["env"].get("ANTHROPIC_API_KEY") == "" and opts["env"].get("ANTHROPIC_AUTH_TOKEN") == "",
       opts["env"])
+from main.app import MivisApp
+check("도구 한 번 상한(MCP_TOOL_TIMEOUT)이 사람 승인 대기보다 길다"
+      "(짧으면 사람이 눌러도 이미 끊겨 있다 — 실구독에서 70초 승인 대기 통과 확인)",
+      int(opts["env"].get("MCP_TOOL_TIMEOUT", "0")) > MivisApp.APPROVAL_TIMEOUT * 1000,
+      opts["env"].get("MCP_TOOL_TIMEOUT"))
 
 # ═══ 3) 도구는 MIVIS 것만 ═════════════════════════════════════════════════
 print("=== 3) 도구 화이트리스트 ===")
