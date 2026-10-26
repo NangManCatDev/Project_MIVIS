@@ -23,7 +23,8 @@ main/agent_tools.py — Main Chat AI 에이전트의 '행동 권한' 도구.
          넓혀도 쓰기 범위는 넓어지지 않는다. deny-list(2-b)도 그대로 적용된다.
        · 사람: 실행 **직전마다** 화면 승인 카드(app.request_approval). 통화 중·백그라운드는
          묻지 않고 거부한다. 음성 승인은 받지 않는다.
-       · 종류: 새로 쓰기·고치기뿐. 삭제·이동·실행은 여전히 없다.
+       · 종류: 새로 쓰기·고치기, 그리고 웹 자료 내려받기(download_file — downloads/ 에, 문서·이미지
+         형식만, 50MB 상한, 실행 파일·압축 거부). 삭제·이동·실행은 여전히 없다.
      config agent_fs.allow_write=false 면 쓰기 도구를 **등록하지 않는다**(능력 부재로 복귀).
   3-c. **웹 조작도 예외로 연다(2026-10-27).** 대화로 시키면 AI 가 브라우저에서 찾아 들어가고
      누르고 입력해 정리까지 하는 것이 목표다. 경계 — 전부 코드(_judge_web_action):
@@ -588,6 +589,210 @@ def edit_file(path: str, old_text: str, new_text: str, app=None) -> str:
     return "고쳤습니다: %s" % label
 
 
+# ── 내려받기(원칙 3-b 확장): 웹 자료를 작업 폴더에 받는다 ──────────────────────
+# "논문 찾아서 받고 요약해 보고서로 저장해 줘" 의 '받고'. 쓰기와 같은 세 경계 —
+# 작업 폴더(downloads/) 하나 · 매번 승인 · 문서/이미지 형식만(실행 파일·압축 파일 거부).
+# 받는 것은 파이썬이 직접 한다(브라우저 쿠키 없음) — 공개 파일 기준이다.
+_DL_DIR = "downloads"
+_DL_MAX_BYTES = 50 * 1024 * 1024
+_DL_TYPES = {   # 확장자 → 허용 Content-Type 접두(서버가 엉뚱한 형식을 주면 거부)
+    ".pdf": ("application/pdf", "application/octet-stream", "binary/octet-stream"),
+    ".txt": ("text/",), ".md": ("text/",), ".csv": ("text/", "application/csv", "application/vnd.ms-excel"),
+    ".tsv": ("text/",), ".json": ("application/json", "text/"), ".xml": ("application/xml", "text/"),
+    ".html": ("text/html",), ".htm": ("text/html",),
+    ".docx": ("application/vnd.openxmlformats", "application/octet-stream"),
+    ".xlsx": ("application/vnd.openxmlformats", "application/octet-stream"),
+    ".pptx": ("application/vnd.openxmlformats", "application/octet-stream"),
+    ".png": ("image/png",), ".jpg": ("image/jpeg",), ".jpeg": ("image/jpeg",),
+    ".gif": ("image/gif",), ".webp": ("image/webp",),
+}
+_CT_TO_EXT = {"application/pdf": ".pdf", "text/plain": ".txt", "text/markdown": ".md", "text/csv": ".csv",
+              "application/json": ".json", "text/html": ".html", "image/png": ".png", "image/jpeg": ".jpg",
+              "image/gif": ".gif", "image/webp": ".webp"}
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+       "Chrome/140.0.0.0 Safari/537.36")
+
+
+def _dl_name(url: str, filename: str, ctype: str) -> str:
+    """저장할 파일 이름. 경로 문자·이상한 글자를 걷어내고, 확장자가 없으면 형식에서 붙인다."""
+    raw = (filename or "").strip() or urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]) or "download"
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", raw).strip(" .") or "download"
+    stem, ext = os.path.splitext(name)
+    if ext.lower() not in _DL_TYPES:
+        guess = _CT_TO_EXT.get((ctype or "").split(";")[0].strip().lower(), "")
+        if guess:
+            name, ext = (stem if ext.lower() in ("", ".php", ".aspx", ".jsp", ".cgi") else name) + guess, guess
+    return name[:120]
+
+
+def _fmt_size(n) -> str:
+    if not n:
+        return "알 수 없음"
+    return "%.1fMB" % (n / 1048576) if n >= 1048576 else "%.1fKB" % (n / 1024)
+
+
+def _dl_unique(p: Path) -> Path:
+    if not p.exists():
+        return p
+    for i in range(1, 1000):
+        q = p.with_name("%s (%d)%s" % (p.stem, i, p.suffix))
+        if not q.exists():
+            return q
+    raise ToolFailure("같은 이름의 파일이 너무 많습니다: %s" % p.name)
+
+
+def download_file(url: str, filename: str = "", app=None) -> str:
+    """URL 의 문서·이미지를 작업 폴더 downloads/ 에 받는다. 받기 직전에 사람 승인을 받는다."""
+    import urllib.request
+    u = str(url or "").strip()
+    if not re.match(r"^https?://", u, re.I):
+        raise ToolFailure("http(s) 주소만 받을 수 있습니다: %s" % u)
+    hdr = {"User-Agent": _UA, "Accept": "*/*"}
+
+    # ① 무엇인지 먼저 본다(형식·크기) — 승인 카드에 보여 주고, 실행 파일이면 묻지도 않는다.
+    ctype, size = "", None
+    for method in ("HEAD", "GET"):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(u, headers=hdr, method=method), timeout=20) as r:
+                ctype = r.headers.get("Content-Type", "") or ""
+                cl = r.headers.get("Content-Length")
+                size = int(cl) if cl and cl.isdigit() else None
+                u = r.geturl() or u        # 리다이렉트 뒤의 실제 주소
+            break
+        except Exception as e:
+            if method == "GET":
+                raise ToolFailure("주소에 접근하지 못했습니다(%s): %s" % (e, u))
+    name = _dl_name(u, filename, ctype)
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in _DL_TYPES:
+        raise ToolFailure("이 형식은 받지 않습니다('%s'). 문서·이미지(pdf, txt, md, csv, json, docx, xlsx, pptx, "
+                          "png, jpg …)만 받습니다 — 실행 파일·압축 파일은 사용자가 직접 받아야 합니다." % (ext or name))
+    ct = ctype.split(";")[0].strip().lower()
+    if ct and not any(ct.startswith(pre) for pre in _DL_TYPES[ext]):
+        raise ToolFailure("서버가 준 형식(%s)이 '%s' 와 맞지 않아 받지 않았습니다. 다운로드 링크가 맞는지 확인하세요."
+                          % (ct, ext))
+    if size is not None and size > _DL_MAX_BYTES:
+        raise ToolFailure("파일이 너무 큽니다(%.1fMB). %dMB 까지만 받습니다." % (size / 1048576, _DL_MAX_BYTES // 1048576))
+
+    rp, why = _resolve_for_write("%s/%s" % (_DL_DIR, name))
+    if rp is None:
+        raise ToolFailure(why)
+    rp = _dl_unique(rp)
+    label = _rel(rp)
+    _ask(app, "파일 내려받기", "%s → %s" % (u, label),
+         "주소: %s\n형식: %s\n크기: %s\n저장: %s" % (u, ct or "알 수 없음", _fmt_size(size), label))
+
+    # ② 받는다. 서버가 크기를 안 알려 줬을 수 있으니 받으면서도 상한을 본다.
+    tmp = rp.with_name(rp.name + ".mivis-tmp")
+    got = 0
+    try:
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(urllib.request.Request(u, headers=hdr), timeout=60) as r, open(tmp, "wb") as f:
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if got > _DL_MAX_BYTES:
+                    raise ToolFailure("받는 도중 %dMB 를 넘어 멈췄습니다." % (_DL_MAX_BYTES // 1048576))
+                f.write(chunk)
+        if ext == ".pdf":
+            with open(tmp, "rb") as f:
+                if not f.read(5).startswith(b"%PDF"):
+                    raise ToolFailure("PDF 라고 했지만 내용이 PDF 가 아닙니다(로그인·안내 페이지일 수 있습니다).")
+        os.replace(tmp, rp)
+    except ToolFailure:
+        raise
+    except Exception as e:
+        raise ToolFailure("내려받기 실패: %s" % e)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+    logger.info("[작업] 내려받음: %s ← %s (%d bytes)", rp, u, got)
+    hint = " read_pdf(path='%s') 로 읽을 수 있습니다." % label if ext == ".pdf" else ""
+    return "받았습니다: %s (%.1fKB).%s" % (label, got / 1024, hint)
+
+
+# ── PDF 읽기(읽기 전용) ───────────────────────────────────────────────────
+_pdf_cache: dict = {}   # (경로, 수정시각) → [(쪽 번호, 텍스트)]
+
+
+def _pdf_pages(rp: Path) -> List["tuple[int, str]"]:
+    key = (str(rp), rp.stat().st_mtime)
+    if key not in _pdf_cache:
+        from .pdf_study import _extract_text, _split_pages   # PyMuPDF 우선·pypdf 폴백 — PDF 학습과 같은 추출기
+        text, _n = _extract_text(rp)
+        _pdf_cache.clear()                                    # 하나만 들고 있는다(메모리)
+        _pdf_cache[key] = _split_pages(text)
+    return _pdf_cache[key]
+
+
+def _parse_pages(spec: str, n: int) -> List[int]:
+    out: List[int] = []
+    for part in re.split(r"[,\s]+", str(spec or "").strip()):
+        m = re.match(r"^(\d+)(?:-(\d+))?$", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+            out += [p for p in range(min(a, b), max(a, b) + 1) if 1 <= p <= n and p not in out]
+    return out
+
+
+def read_pdf(path: str, query: str = "", pages: str = "", app=None) -> str:
+    """허용 폴더 안 PDF 의 글을 읽는다. 길면 pages(예 '1-3,7') 또는 query 로 고른 쪽만."""
+    roots = _allowed_roots(app)
+    rp = _safe_resolve(path, roots)
+    if rp is None:
+        raise ToolFailure("허용된 읽기 폴더 밖입니다: %s — list_directory() 로 허용 폴더를 확인하세요." % path)
+    if _is_denied(rp):
+        raise ToolFailure("자격증명·키로 분류되는 파일은 읽을 수 없습니다(코드로 고정된 금지선).")
+    if not rp.is_file():
+        raise ToolFailure("파일이 없습니다: %s" % path)
+    if rp.suffix.lower() != ".pdf":
+        raise ToolFailure("PDF 가 아닙니다 — 텍스트 파일은 read_file 로 읽으세요.")
+    try:
+        pg = _pdf_pages(rp)
+    except Exception as e:
+        raise ToolFailure("PDF 를 읽지 못했습니다: %s" % e)
+    n = len(pg)
+    total = sum(len(t) for _p, t in pg)
+    if not total or total < 20 * max(1, n):
+        raise ToolFailure("글자가 거의 없는 PDF 입니다(스캔본일 수 있음). 화면의 PDF 학습 도구에서 OCR 을 쓰세요.")
+    want = _parse_pages(pages, n)
+    head = "[%s — %d쪽, %d자]" % (rp.name, n, total)
+    if want:
+        chosen = [x for x in pg if x[0] in want]
+        why = "요청한 쪽"
+    elif total <= _MAX_READ_FILE_CHARS:
+        chosen, why = pg, "전체"
+    elif str(query or "").strip():
+        from .pdf_study import _keyword_score
+        ranked = sorted(pg, key=lambda x: -_keyword_score(query, x[1]))
+        chosen, used = [], 0
+        for x in ranked:
+            if used + len(x[1]) > _MAX_READ_FILE_CHARS and chosen:
+                break
+            chosen.append(x)
+            used += len(x[1])
+        chosen.sort(key=lambda x: x[0])
+        why = "'%s' 와 관련 높은 쪽" % query
+    else:
+        chosen, used = [], 0
+        for x in pg:
+            if used + len(x[1]) > _MAX_READ_FILE_CHARS and chosen:
+                break
+            chosen.append(x)
+            used += len(x[1])
+        why = "앞부분(더 필요하면 pages='쪽 범위' 나 query 를 주라)"
+    body = "\n\n".join("[페이지 %d]\n%s" % (p, t.strip()) for p, t in chosen)
+    if len(body) > _MAX_READ_FILE_CHARS * 1.5:
+        body = body[:int(_MAX_READ_FILE_CHARS * 1.5)] + "\n…(이하 생략)"
+    _push(getattr(app, "gui", None), "agentFileRead", {"label": rp.name, "content": body})
+    return "%s %s: %s쪽\n\n%s" % (head, why, ",".join(str(p) for p, _t in chosen), body)
+
+
 def _write_enabled(app) -> bool:
     try:
         return bool(((getattr(app, "config", None) or {}).get("agent_fs") or {})
@@ -638,7 +843,24 @@ def _register_write_tools(llm_client, app) -> List[str]:
         func=lambda path, old_text, new_text: edit_file(path, old_text, new_text, app=app),
         group="files_write", requires_approval=True,
     )
-    return ["write_file", "edit_file"]
+    llm_client.register_function(
+        name="download_file",
+        description=(
+            "웹의 문서·이미지 파일(pdf, txt, md, csv, json, docx, xlsx, pptx, png, jpg …)을 작업 폴더(%s/%s)에 "
+            "내려받는다. **받기 직전에 사용자가 화면에서 승인해야** 한다. 실행 파일·압축 파일은 받지 않는다. "
+            "공개 파일 기준이다(로그인이 필요한 파일은 실패할 수 있다). PDF 를 받았으면 read_pdf 로 읽는다." % (root, _DL_DIR)),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "받을 파일의 주소(PDF 링크 등)"},
+                "filename": {"type": "string", "description": "저장할 이름(선택, 예: 'attention.pdf')"},
+            },
+            "required": ["url"],
+        },
+        func=lambda url, filename="": download_file(url, filename, app=app),
+        group="files_write", requires_approval=True,
+    )
+    return ["write_file", "edit_file", "download_file"]
 
 
 # ── 웹 조작(원칙 3-c): 클릭·입력·선택·스크롤·키 ─────────────────────────────────
@@ -1271,6 +1493,24 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
                   "highlight_evidence", "play_youtube"]
     registered += _register_write_tools(llm_client, app)
     registered += _register_browser_act_tools(llm_client, app)
+    llm_client.register_function(
+        name="read_pdf",
+        description=(
+            "허용 폴더 안의 PDF 글을 읽는다(읽기 전용). 내려받은 논문·보고서를 읽을 때 쓴다. 길면 query(찾는 주제)로 "
+            "관련 높은 쪽만, 또는 pages('1-3,7')로 특정 쪽만 읽는다. 텍스트 파일은 read_file 을 쓴다."),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "PDF 경로(예: 'agent_workspace/downloads/attention.pdf')"},
+                "query": {"type": "string", "description": "찾는 주제(선택) — 긴 PDF 에서 관련 쪽만 고른다"},
+                "pages": {"type": "string", "description": "읽을 쪽(선택, 예: '1-3,7')"},
+            },
+            "required": ["path"],
+        },
+        func=lambda path, query="", pages="": read_pdf(path, query, pages, app=app),
+        group="files",
+    )
+    registered.append("read_pdf")
     logger.info("에이전트 도구 등록(읽기 화이트리스트 루트=%s, 쓰기=%s + 격리 브라우저): %s",
                 [str(r) for r in _allowed_roots(app)],
                 str(_write_root()) if "write_file" in registered else "없음", registered)
