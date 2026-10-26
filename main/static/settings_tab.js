@@ -31,6 +31,18 @@
     var _ttsModels = [];
     var _ttsCurrent = {};       // 서버가 지금 올려 둔 모델 {model, checkpoint, style}
 
+    // TTS 모델 콤보는 config(현재 선택)와 엔진 서버의 모델 목록 둘 다 있어야 올바로 채워진다.
+    // 두 비동기 호출은 순서 보장이 없으므로(풀스크린 등), 둘 다 도착했을 때만 채운다.
+    // 그러지 않으면 모델 목록이 먼저 오면 첫 모델로 잘못 선택되고 저장된
+    // 체크포인트·스타일 선택이 날아가, 그대로 저장 시 config 가 오염된다.
+    // ⚠ **파일 범위여야 한다.** 예전엔 doLoad() 안의 지역변수였는데 loadTtsModels()(doLoad 밖 —
+    //   '새로고침' 단추도 부른다)가 이 둘을 써서, 서버 목록이 도착하는 순간 ReferenceError 로 죽었다.
+    //   상태 줄만 '연결됨'으로 바뀌고 모델·체크포인트·스타일 콤보는 끝내 비어 있었다(692ed95 부터).
+    var _gotConfig = false, _gotTtsModels = false;
+    function _maybeFillTts() {
+        if (_gotConfig && _gotTtsModels) fillTtsModelOptions(_fullConfig || {});
+    }
+
     // AI 파일 접근(읽기 화이트리스트) — 사용자가 추가한 허용 폴더 절대경로 배열.
     // 저장 시 config.agent_fs.allowed_roots 로 머지된다(기본 agent_workspace 는 백엔드가 항상 포함).
     var _agentRoots = [];
@@ -156,14 +168,9 @@
         var a = api();
         if (!a) { setStatus('설정 API 준비 중…', 'warn'); return; }
 
-        // TTS 모델 콤보는 config(현재 선택)와 엔진 서버의 모델 목록 둘 다 있어야 올바로 채워진다.
-        // 두 비동기 호출은 순서 보장이 없으므로(풀스크린 등), 둘 다 도착했을 때만 채운다.
-        // 그러지 않으면 모델 목록이 먼저 오면 첫 모델로 잘못 선택되고 저장된
-        // 체크포인트·스타일 선택이 날아가, 그대로 저장 시 config 가 오염된다.
-        var _gotConfig = false, _gotTtsModels = false;
-        function _maybeFillTts() {
-            if (_gotConfig && _gotTtsModels) fillTtsModelOptions(_fullConfig || {});
-        }
+        // 다시 불러올 때마다 '둘 다 도착' 을 처음부터 센다(_maybeFillTts — 파일 범위).
+        _gotConfig = false;
+        _gotTtsModels = false;
 
         // 1) 전체 config
         a.settings_get_config().then(function (res) {
