@@ -130,8 +130,8 @@ class Llm(LLMClient):
 
 llm = Llm()
 names = at._register_write_tools(llm, FakeApp())
-check("write_file / edit_file 등록", names == ["write_file", "edit_file"])
-check("둘 다 requires_approval", all(llm.requires_approval(n) for n in names))
+check("write_file / edit_file / download_file 등록", names == ["write_file", "edit_file", "download_file"], names)
+check("셋 다 requires_approval", all(llm.requires_approval(n) for n in names))
 check("전용 그룹(files_write) — 턴별 노출을 따로 끌 수 있다",
       all(llm.function_meta[n]["group"] == "files_write" for n in names))
 st = {}
