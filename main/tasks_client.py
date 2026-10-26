@@ -42,7 +42,11 @@ class TasksClient:
     def __init__(self, auth):
         self._auth = auth                 # GoogleAuth
         self._lock = threading.Lock()
+        # googleapiclient(httplib2) 서비스는 스레드 안전하지 않다 — WS 호출마다 스레드가 생겨(panels·빅픽처가
+        # 동시에 tasks_list, set_done 과 list 가 겹침) 가끔 SSL 오류로 실패했다. API 호출은 이 잠금으로 하나씩.
+        self._api_lock = threading.RLock()
         self._svc = None
+        self._svc_creds = None            # _svc 를 만든 자격증명 객체 — 바뀌면 다시 만든다
         self._list_id: Optional[str] = None
         self._cache: Optional[Dict[str, Any]] = None
         self._cache_at = 0.0
@@ -53,13 +57,17 @@ class TasksClient:
     def _service(self):
         creds = self._auth.credentials(interactive=False)
         if not creds:
+            self._svc, self._svc_creds, self._list_id = None, None, None
             return None
-        if self._svc is not None:
+        # 처음 받은 자격증명에 묶어 한 번만 만들던 동안, 토큰이 만료·취소돼 '연결'을 다시 눌러 새 자격증명을
+        # 받아도 옛 서비스로 invalid_grant 만 반복했다(앱을 껐다 켜야 풀림). 객체가 바뀌면 다시 만든다.
+        if self._svc is not None and self._svc_creds is creds:
             return self._svc
         try:
             from googleapiclient.discovery import build
             # cache_discovery=False — 디스크 캐시가 없으면 oauth2client 경고가 시끄럽다.
             self._svc = build("tasks", "v1", credentials=creds, cache_discovery=False)
+            self._svc_creds, self._list_id = creds, None
             return self._svc
         except Exception as e:
             logger.error("Tasks 서비스 생성 실패: %s", e)
@@ -90,6 +98,10 @@ class TasksClient:
             if fresh:
                 return dict(self._cache, cached=True)
 
+        with self._api_lock:
+            return self._list_fetch()
+
+    def _list_fetch(self) -> Dict[str, Any]:
         svc = self._service()
         if not svc:
             return {"ok": True, "connected": False, "items": [],
@@ -156,6 +168,10 @@ class TasksClient:
     # ── 쓰기 (FR-TSK-03) ────────────────────────────────────────────────────
 
     def set_done(self, task_id: str, done: bool) -> Dict[str, Any]:
+        with self._api_lock:
+            return self._set_done_locked(task_id, done)
+
+    def _set_done_locked(self, task_id: str, done: bool) -> Dict[str, Any]:
         svc = self._service()
         if not svc:
             return {"ok": False, "reason": "Google 계정이 연결되지 않았습니다"}
@@ -173,6 +189,10 @@ class TasksClient:
             return {"ok": False, "reason": "구글에 반영하지 못했습니다"}
 
     def add(self, title: str, due: Optional[str] = None) -> Dict[str, Any]:
+        with self._api_lock:
+            return self._add_locked(title, due)
+
+    def _add_locked(self, title: str, due: Optional[str] = None) -> Dict[str, Any]:
         svc = self._service()
         if not svc:
             return {"ok": False, "reason": "Google 계정이 연결되지 않았습니다"}

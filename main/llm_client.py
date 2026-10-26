@@ -2,7 +2,9 @@
 LLM 클라이언트 모듈
 다양한 LLM API와 통신
 """
+import contextlib
 import logging
+import threading
 import time
 from typing import Optional, Dict, Any, List, Callable, Sequence, Set
 import json
@@ -103,6 +105,23 @@ def tool_result_text(result) -> str:
         return (str(result) + "\n(⚠ 이 엔진은 화면 이미지를 받지 못한다 — 이미지를 본 것처럼 말하지 말고 "
                 "browser_snapshot 의 번호로 조작하라.)")
     return result
+
+
+# 이 스레드의 도구 실행을 멈출 조건(BDI 작업 취소·예산 소진). chat_stream 인자를 세 구현에
+# 다 늘리지 않으려고 스레드 로컬로 둔다 — 세 제공자 모두 도구를 **호출 스레드에서** 실행한다
+# (Claude Code 도 큐로 받아 호출 스레드의 _run_tool 에서 돈다).
+_stop_local = threading.local()
+
+
+@contextlib.contextmanager
+def tool_stop_when(reason_fn: Callable[[], Optional[str]]):
+    """이 블록 안에서 reason_fn() 이 사유(문자열)를 내면 다음 도구부터 실행하지 않는다."""
+    prev = getattr(_stop_local, "fn", None)
+    _stop_local.fn = reason_fn
+    try:
+        yield
+    finally:
+        _stop_local.fn = prev
 
 
 class ToolFailure(Exception):
@@ -447,6 +466,18 @@ class LLMClient:
         if status is not None:
             status["ok"], status["reason"] = True, ""
 
+        # 작업이 취소됐거나 예산이 다 됐으면 더 실행하지 않는다 — 예전엔 취소·예산을 LLM 호출
+        # 앞뒤에서만 봐서, 한 번의 호출(최대 12라운드) 동안 몇 분씩 웹을 더 돌았다(감사).
+        _stop_fn = getattr(_stop_local, "fn", None)
+        if _stop_fn is not None:
+            try:
+                _why = _stop_fn()
+            except Exception:
+                _why = None
+            if _why:
+                return _fail("stopped", f"작업이 멈췄습니다({_why}). 도구를 더 부르지 말고 "
+                                        "지금까지 확인한 것만 짧게 적고 끝내세요.")
+
         if function_name not in self.functions:
             return _fail("unknown", f"함수 '{function_name}'를 찾을 수 없습니다.")
         if allowed is not None and function_name not in allowed:
@@ -636,6 +667,8 @@ class OpenAILLMClient(LLMClient):
         """
         hist = history if history is not None else self.conversation_history
         allowed = self._allowed_names(tool_groups, tool_exclude)
+        # 지난 실패 사유를 지운다 — 남겨 두면 크레딧을 채운 뒤의 빈 응답에도 '크레딧이 다 떨어져'가 떴다.
+        self.last_error = self.last_error_message = None
         try:
             # 대화 기록에 사용자 메시지 추가(해당 세션)
             self._remember_into(hist, "user", message)
@@ -894,6 +927,7 @@ class AnthropicLLMClient(LLMClient):
         인자 의미는 OpenAI 쪽 chat_stream 과 동일하다."""
         hist = history if history is not None else self.conversation_history
         allowed = self._allowed_names(tool_groups, tool_exclude)
+        self.last_error = self.last_error_message = None
         try:
             effective_system = self._effective_system_prompt(system_suffix, system_override)
             # 대화 기록에 사용자 메시지 추가(해당 세션)

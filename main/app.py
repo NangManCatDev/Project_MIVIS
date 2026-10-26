@@ -889,10 +889,10 @@ class MivisApp:
             return
         self._boot("llm", "run", "다시 연결 중")
         try:
-            self._initialize_llm(show_message=False)
+            ready = self._initialize_llm(show_message=False)
             model = (self.config.get("llm", {}) or {}).get("model", "")
             tools = len(getattr(self.llm_client, "functions", {}) or {}) if self.llm_client else 0
-            if self.llm_client:
+            if ready:
                 self._boot("llm", "ok", f"{model} · 도구 {tools}")
             else:
                 self._boot("llm", "err", "클라이언트 생성 실패")
@@ -1026,8 +1026,7 @@ class MivisApp:
             # 실측 1.0초는 전부 `openai` 모듈 import 비용이다.
             self._boot("llm", "run")
             _llm_t0 = time.time()
-            self._initialize_llm()
-            if self.llm_client:
+            if self._initialize_llm():
                 _tools = len(getattr(self.llm_client, "functions", {}) or {})
                 self._boot("llm", "ok", f"{_model} · 도구 {_tools}",
                            int((time.time() - _llm_t0) * 1000))
@@ -1370,6 +1369,9 @@ class MivisApp:
             self._register_calendar_functions()
         if getattr(self, "event_trigger", None) is not None:
             self.event_trigger.calendar_service = self.calendar_service
+        # 길찾기의 '직전 일정을 출발지로' 추정도 같은 객체를 본다(빠뜨리면 재시작 전까지 옛 캐시).
+        if getattr(self, "transport_service", None) is not None:
+            self.transport_service.calendar_service = self.calendar_service
 
     def _calendar_block_reason(self) -> Optional[str]:
         """캘린더를 못 읽고 있으면 그 사유. 정상이면 None.
@@ -1427,7 +1429,8 @@ class MivisApp:
                 return "캘린더를 조회할 수 없습니다: " + _why
             try:
                 time_min = datetime.strptime(start_date, "%Y-%m-%d")
-                time_max = datetime.strptime(end_date, "%Y-%m-%d")
+                # 끝 날짜도 **그날 하루 전체** — 자정으로 두면 끝 날짜의 일정이 통째로 빠졌다.
+                time_max = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
                 events = self.calendar_service.get_events(time_min, time_max)
                 return self.calendar_service.format_events_for_llm(events)
             except Exception as e:
@@ -1928,10 +1931,15 @@ class MivisApp:
         except Exception:
             pass
 
-    def _add_calendar_context_to_prompt(self, system_prompt: str) -> str:
-        """시스템 프롬프트에 일정 컨텍스트 추가"""
+    def _format_calendar_block(self) -> str:
+        """매 턴 system_suffix 로 붙일 일정 현황 블록(캐시를 읽을 뿐 네트워크 없음).
+
+        예전엔 LLM 초기화 때 시스템 프롬프트에 한 번 박아서, 상주로 하루 넘게 켜 두면
+        어제의 '오늘 3개'와 이미 지난 일정을 '가장 가까운 일정'으로 계속 보냈다(감사).
+        실행 중에 구글을 연결해도 블록이 없었다.
+        """
         if not self.calendar_service:
-            return system_prompt
+            return ""
 
         try:
             # 전체 일정 현황 요약
@@ -1955,13 +1963,18 @@ class MivisApp:
             calendar_section += "- 특정 날짜 범위 → get_events_by_range\n"
             calendar_section += "- 절대 함수를 호출하지 않고 '일정이 없다'고 단정짓지 마세요\n"
 
-            return system_prompt + calendar_section
+            return calendar_section
         except Exception as e:
             self.logger.error(f"일정 컨텍스트 추가 오류: {e}")
-            return system_prompt
+            return ""
     
-    def _initialize_llm(self, show_message: bool = True):
-        """LLM 클라이언트 초기화"""
+    def _initialize_llm(self, show_message: bool = True) -> bool:
+        """LLM 클라이언트 초기화. 새 클라이언트가 준비됐으면 True.
+
+        새 것은 지역 변수에서 만들어 initialize() 가 성공했을 때만 바꿔 끼운다 — 예전엔 실패한
+        클라이언트가 그대로 self.llm_client 에 남아 부팅 화면은 'llm ok', 매 턴은 '응답 생성 실패'였다.
+        실패하면 쓰던 연결을 그대로 둔다.
+        """
         llm_config = self.config.get("llm", {})
         api_key = llm_config.get("api_key", "")
         # claude_code 는 API 키가 아니라 Claude Code 의 구독 로그인으로 돈다.
@@ -1970,7 +1983,7 @@ class MivisApp:
         if needs_key and not api_key:
             if show_message and self.gui:
                 self.gui.add_mivis_message("LLM API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해주세요.")
-            return
+            return False
         
         provider = llm_config.get("provider", "openai")
         model = llm_config.get("model", "gpt-4o")
@@ -2003,20 +2016,7 @@ class MivisApp:
         self.logger.info(f"시스템 프롬프트 로드 완료 (프롬프트: {prompt_name}, BDI 적용: {bdi_applied}, 길이: {len(system_prompt)}자)")
         
         try:
-            # 설정 저장마다 클라이언트를 새로 만든다. claude_code 는 세션마다 claude.exe
-            # (≈190MB)를 띄워 두므로, 옛 것을 닫지 않으면 앱이 꺼질 때까지 남는다.
-            _old = getattr(self, "llm_client", None)
-            if _old is not None and hasattr(_old, "close"):
-                try:
-                    _old.close()
-                except Exception as e:
-                    self.logger.debug("이전 LLM 클라이언트 정리 실패(무시): %s", e)
-            self.llm_client = create_llm_client(provider, api_key, model,
-                                                aux_model=aux_model)
-            
-            # 일정 컨텍스트 추가
-            if self.calendar_service:
-                system_prompt = self._add_calendar_context_to_prompt(system_prompt)
+            new_client = create_llm_client(provider, api_key, model, aux_model=aux_model)
 
             # 캐릭터 표정 태그 지시 — 답변 맨 끝에 감정 태그를 붙이게 한다.
             # 프론트(chat.js)가 이 태그를 파싱해 캐릭터 이미지를 바꾸고 화면에는 숨긴다.
@@ -2026,15 +2026,21 @@ class MivisApp:
                 system_prompt += self._emotion_tag_instruction()
 
             if system_prompt:
-                self.llm_client.system_prompt = system_prompt
+                new_client.system_prompt = system_prompt
 
             # 캐릭터 few-shot(말투 샘플)을 고정 주입 — 첫 응답부터 캐릭터 말투를 잡는다.
             try:
-                self.llm_client.few_shot = self._load_character_few_shot()
+                new_client.few_shot = self._load_character_few_shot()
             except Exception as e:
                 self.logger.warning(f"few-shot 주입 실패(무시): {e}")
 
-            if self.llm_client.initialize():
+            if new_client.initialize():
+                # 설정 저장마다 클라이언트를 새로 만든다. claude_code 는 세션마다 claude.exe
+                # (≈190MB)를 띄워 두므로 옛 것을 닫아야 하는데, 그 자리에서 닫으면 흐르던 답변
+                # (통화 중 답변 포함)이 잘렸다 — 진행 중인 호출이 끝난 뒤 뒤에서 닫는다.
+                _old = getattr(self, "llm_client", None)
+                self.llm_client = new_client
+                self._retire_llm_client(_old)
                 # 캘린더 조회 함수 등록
                 self._register_calendar_functions()
                 # 교통 정보 함수 등록
@@ -2052,15 +2058,31 @@ class MivisApp:
                 self._register_service_check_tool()
                 self._register_daily_tools()
                 self.logger.info(f"LLM 클라이언트 초기화 완료 (프롬프트: {prompt_name})")
-            else:
-                self.logger.warning("LLM 클라이언트 초기화 실패")
-                if show_message and self.gui:
-                    self.gui.add_mivis_message(
-                        "Claude Code 를 쓸 수 없습니다. claude-agent-sdk 설치를 확인해주세요."
-                        if not needs_key else
-                        "LLM 연결에 실패했습니다. 설정에서 API 키를 확인해주세요.")
+                return True
+            self.logger.warning("LLM 클라이언트 초기화 실패")
+            if show_message and self.gui:
+                self.gui.add_mivis_message(
+                    "Claude Code 를 쓸 수 없습니다. claude-agent-sdk 설치를 확인해주세요."
+                    if not needs_key else
+                    "LLM 연결에 실패했습니다. 설정에서 API 키를 확인해주세요.")
         except Exception as e:
             self.logger.error(f"LLM 클라이언트 초기화 오류: {e}")
+        return False
+
+    def _retire_llm_client(self, old):
+        """바꿔 끼운 옛 LLM 클라이언트를 진행 중인 호출이 끝난 뒤 뒤에서 닫는다."""
+        if old is None:
+            return
+        retire = getattr(old, "retire", None) or getattr(old, "close", None)
+        if retire is None:
+            return
+
+        def _run():
+            try:
+                retire()
+            except Exception as e:
+                self.logger.debug("이전 LLM 클라이언트 정리 실패(무시): %s", e)
+        threading.Thread(target=_run, name="llm-retire", daemon=True).start()
     
     def _on_voice_recognized(self, text: str):
         """음성 인식 결과 처리 — 활성 세션에 귀속"""
@@ -2129,7 +2151,9 @@ class MivisApp:
         sess = self._session(cid) if cid else None
 
         # 에이전트 RAG 가 query 없이 read_web_page 를 호출할 때 쓸 기본 질의(사용자 질문).
+        # 턴 문맥(스레드 로컬)에 둔다 — 통화 턴·예약 작업과 겹치면 앱 전역 값이 남의 질문으로 바뀌었다.
         self._current_user_message = message
+        self._turn_local.user_message = message
         if sess is not None:
             sess["current_user_message"] = message
 
@@ -2167,7 +2191,7 @@ class MivisApp:
 
         # 이번 턴에 그린 지도들. 화면에는 푸시로 이미 나갔고, 이 목록은 **저장할 본문에**
         # [[ROUTE:id]] 를 붙이는 데만 쓴다(재시작 후 복원용 열쇠).
-        self._turn_route_ids = []
+        self._turn_local.route_ids = []          # 스레드 로컬 — 겹치는 턴(통화·예약)끼리 섞이지 않게
 
         tts_cfg = self.config.get("tts", {})
         # 음성 에이전트: 화면엔 한국어 답변을 그대로 표시하고, 음성은 별도 에이전트가
@@ -2386,6 +2410,10 @@ class MivisApp:
                             self._trace(cid, "proactive_eval",
                                         "후속발화 요청" if followup_request else "후속발화 없음")
                         if followup_request:
+                            # 이 턴의 대화에 붙인다 — 없으면 3분 뒤 그때 보던 탭에 뜨고 어느 history 에도 안 들어가,
+                            # 사용자가 "응"이라고 답해도 모델은 자기가 뭘 물었는지 몰랐다.
+                            if cid and isinstance(getattr(followup_request, "context", None), dict):
+                                followup_request.context.setdefault("conversation_id", cid)
                             self.utterance_engine.request_utterance(followup_request)
                             # BDI Intention 가시화: 마지막 발화 결정을 이 세션에 기록.
                             _ctx = getattr(followup_request, "context", {}) or {}
@@ -2436,6 +2464,10 @@ class MivisApp:
                     ).start()
             elif not response:
                 if self.gui:
+                    # 앞부분이 이미 흘렀다면(도구 2라운드에서 429 등) 그 말풍선을 먼저 마감한다 —
+                    # 안 하면 그 탭의 스트리밍 표시·스피너가 다음 성공 턴까지 남고 지도 카드도 갇혔다.
+                    if streaming_started[0]:
+                        self.gui.finish_last_message(cid)
                     self.gui.set_thinking(False)
                     # 429(TPM 초과)를 '실패' 로 뭉뚱그리면 사용자는 앱이 고장난 줄 안다.
                     # 실측: 50초를 기다린 끝에 나온 게 "응답 생성에 실패했습니다" 한 줄이었고,
@@ -2461,6 +2493,11 @@ class MivisApp:
             _msg = "응답 생성 중 오류가 발생했습니다."
             self._tap(cid, "error", text=_msg)
             if self.gui:
+                if streaming_started[0]:
+                    try:
+                        self.gui.finish_last_message(cid)
+                    except Exception:
+                        pass
                 self.gui.set_thinking(False)
                 self.gui.add_mivis_message(_msg, conversation_id=cid)
         finally:
@@ -3097,7 +3134,7 @@ class MivisApp:
 
     def _with_route_keys(self, text: str) -> str:
         """저장할 본문 끝에 이번 턴의 [[ROUTE:id]] 를 붙인다(없으면 그대로)."""
-        ids = getattr(self, "_turn_route_ids", None) or []
+        ids = getattr(self._turn_local, "route_ids", None) or []
         if not ids:
             return text
         keys = " ".join(f"[[ROUTE:{rid}]]" for rid in ids)
@@ -3129,15 +3166,23 @@ class MivisApp:
 
             # 좌표를 DB 에 남긴다 — 메모리 고리는 최근 20건뿐이라 재시작하면 사라진다.
             # 대화는 복원되는데 지도만 빈칸이 되던 것을 막는다.
+            # 그 턴의 대화(앞에 떠 있는 탭 아님) — 저장도 화면 카드도.
+            cid = self._turn_cid()
             if self.state_tracker:
-                self.state_tracker.save_route_geometry(route_id, self._active_cid, geo)
+                self.state_tracker.save_route_geometry(route_id, cid, geo)
 
             # 이번 턴에 그릴 지도 id — 저장할 답변 본문에 [[ROUTE:id]] 로 남겨
             # 재시작 후 복원 때 같은 지도를 다시 찾을 수 있게 한다(화면에는 지도로 렌더).
-            self._turn_route_ids.append(route_id)
+            ids = getattr(self._turn_local, "route_ids", None)
+            if ids is not None:
+                ids.append(route_id)
 
+            # 사람이 없는 작업(예약·BDI)은 화면 카드를 밀지 않는다 — 붙을 답변 말풍선이 없어서
+            # 예전엔 활성 탭의 마지막 답 아래에 출근길 지도가 붙었다(감사).
+            if getattr(self._turn_local, "background", False):
+                return
             if self.gui and hasattr(self.gui, "_send"):
-                self.gui._send("routeMap", geo)
+                self.gui._send("routeMap", dict(geo, cid=cid))
                 self.logger.info("경로 지도 푸시: %s (좌표 %d개)",
                                  route_id, len(geo.get("coords") or []))
         except Exception as e:
@@ -3504,6 +3549,7 @@ class MivisApp:
             "desire":    self._format_desire_block(cid) if cid else "",
             "intention": self._format_intention_block(cid) if cid else "",
             "second":    self._format_second_events_block(),
+            "calendar":  self._format_calendar_block(),
             "usage":     (self.usage.summary_for_llm(who=self._user_call())
                           if self.usage else ""),
             "call_rule": self._format_call_name_rule(),
@@ -4657,6 +4703,17 @@ class MivisApp:
             except Exception:
                 pass
 
+    def _bump_tts_gen(self, conversation_id: str = None) -> None:
+        """이 대화에서 나가던 말을 무효로 한다 — 발화 스레드가 다음 문장 전에 세대를 보고 멈춘다.
+
+        통화를 끊거나(끊은 뒤 남은 답이 PC 스피커로 나갔다) 끼어들었을 때(지금 문장만 끊기고
+        다음 문장은 계속 나왔다) 쓴다.
+        """
+        if not conversation_id:
+            return
+        with self._tts_gen_lock:
+            self._tts_gen[conversation_id] += 1
+
     def _gen_alive(self, gen, conversation_id: str = None) -> bool:
         """이 발화가 아직 유효한가 — 같은 대화에서 더 새로운 메시지가 오지 않았는가.
 
@@ -5421,8 +5478,10 @@ class MivisApp:
             self._apply_character_to_config()
             self._write_config()
             self._push_character_to_gui()
-            # 새 시스템 프롬프트 즉시 반영 위해 LLM 재init(_on_settings_save 꼬리와 동일 패턴)
-            if self.config.get("llm", {}).get("api_key"):
+            # 새 시스템 프롬프트 즉시 반영 위해 LLM 재init(_on_settings_save 꼬리와 동일 패턴).
+            # claude_code 는 키 없이 돈다 — api_key 만 보면 구독 모드에선 프롬프트가 안 바뀌었다.
+            _llm = self.config.get("llm", {})
+            if _llm.get("api_key") or _llm.get("provider") == "claude_code":
                 self._initialize_llm(show_message=False)
             self.logger.info(f"캐릭터 활성화: {name}")
             return {"ok": True}
@@ -5502,10 +5561,8 @@ class MivisApp:
             api_key = llm_config.get("api_key", "")
             if api_key or llm_config.get("provider", "openai") == "claude_code":
                 prompt_name = llm_config.get("system_prompt", "default")
-                # _initialize_llm 내부에서 이미 initialize()를 호출함
-                self._initialize_llm(show_message=False)
-                # 초기화 성공 여부는 _initialize_llm 내부에서 로깅됨
-                if self.llm_client:
+                # 실패하면 쓰던 연결이 그대로 남으므로 self.llm_client 가 아니라 반환값으로 판단한다.
+                if self._initialize_llm(show_message=False):
                     if self.gui:
                         # ⚠ 프롬프트 파일 이름을 그대로 찍으면 거짓말이 된다 — 캐릭터
                         #   인라인 본문(llm.system_prompt_text)이 있으면 그게 항상 이기고
@@ -5517,7 +5574,9 @@ class MivisApp:
                             f"설정이 저장되었고 LLM이 재연결되었습니다. ({_which})")
                 else:
                     if self.gui:
-                        self.gui.add_mivis_message("설정이 저장되었지만 LLM 연결에 실패했습니다.")
+                        self.gui.add_mivis_message(
+                            "설정이 저장되었지만 새 LLM 연결에 실패했습니다"
+                            + (" — 이전 연결을 계속 씁니다." if self.llm_client else "."))
             else:
                 self.llm_client = None
                 if self.gui:
@@ -5842,9 +5901,16 @@ class MivisApp:
         if bad:
             return bad
         try:
-            ok = self.health_store.update(int(entry_id or 0),
-                                          **(fields if isinstance(fields, dict) else {}))
-            return {"ok": bool(ok), "entry": self.health_store.get(int(entry_id or 0))}
+            fields = fields if isinstance(fields, dict) else {}
+            ok = self.health_store.update(int(entry_id or 0), **fields)
+            entry = self.health_store.get(int(entry_id or 0))
+            out = {"ok": bool(ok), "entry": entry}
+            if not ok and entry and "amount" in fields:
+                from .health_store import range_error, _num
+                why = range_error(entry.get("kind"), _num(fields.get("amount")))
+                if why:
+                    out["reason"] = why
+            return out
         except Exception as e:
             self.logger.error("_health_update 오류: %s", e, exc_info=True)
             return {"ok": False, "reason": str(e)}
@@ -6581,7 +6647,7 @@ class MivisApp:
             # 4. 후속 질문 분석기 초기화
             self.followup_analyzer = FollowupAnalyzer(
                 config=self.config,
-                llm_client=self.llm_client,
+                llm_client=lambda: self.llm_client,   # 설정 저장으로 바뀐 클라이언트를 따라간다
                 prompt_manager=PromptManager()
             )
             

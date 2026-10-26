@@ -121,43 +121,41 @@ class CalendarService:
         if time_min is None and time_max is None:
             return events
         
-        # timezone 정보 통일 (naive datetime을 aware datetime으로 변환)
-        if time_min and time_min.tzinfo is None:
-            time_min = time_min.replace(tzinfo=timezone.utc).astimezone()
-        if time_max and time_max.tzinfo is None:
-            time_max = time_max.replace(tzinfo=timezone.utc).astimezone()
-        
+        # 시간대 없는 값은 **로컬 시각**이다 — 호출부(get_events_by_range·transport)는 모두 로컬 시각을 그냥 넘긴다.
+        # 예전엔 UTC 로 보고 바꿔서 KST 에선 조회 창이 9시간 밀렸다: '내일 일정'에서 08:30·14:00 이 빠지고
+        # 다음날 07:00 이 끼었고, 길찾기의 '직전 일정 장소'는 늘 비었다(감사 실측). naive.astimezone() = 로컬로 해석.
+        if time_min is not None:
+            time_min = time_min.astimezone()
+        if time_max is not None:
+            time_max = time_max.astimezone()
+
+        def _bound(d):
+            try:
+                if 'dateTime' in d:
+                    return datetime.fromisoformat(d['dateTime'].replace('Z', '+00:00')).astimezone()
+                if 'date' in d:
+                    # 종일 일정 — 그 날짜의 **로컬** 자정(UTC 자정으로 보면 KST 09:00 이 된다)
+                    return datetime.fromisoformat(d['date']).astimezone()
+            except Exception:
+                return None
+            return None
+
         filtered = []
         for event in events:
-            start = event.get('start', {})
-            event_time = None
-            
-            # 이벤트 시간 파싱
-            if 'dateTime' in start:
-                try:
-                    event_time = datetime.fromisoformat(start['dateTime'].replace('Z', '+00:00'))
-                    # UTC를 로컬 시간대로 변환
-                    if event_time.tzinfo:
-                        event_time = event_time.astimezone()
-                except:
-                    pass
-            elif 'date' in start:
-                try:
-                    # 날짜만 있는 경우 (하루 종일 이벤트)
-                    event_time = datetime.fromisoformat(start['date'])
-                    # naive datetime을 로컬 시간대 aware datetime으로 변환
-                    event_time = event_time.replace(tzinfo=timezone.utc).astimezone()
-                except:
-                    pass
-            
-            if event_time is None:
+            start = _bound(event.get('start', {}) or {})
+            if start is None:
                 continue
-            
-            # 필터링
-            if time_min and event_time < time_min:
+            end = _bound(event.get('end', {}) or {}) or start
+            # [start, end) 가 조회 창과 **겹치면** 넣는다 — 시작 시각만 보면 진행 중인 일정·여러 날짜 일정이
+            # 오늘에서 빠진다. 길이 0 인 일정은 시작 시각이 창 안이면.
+            if time_max is not None and start > time_max:
                 continue
-            if time_max and event_time > time_max:
-                continue
+            if time_min is not None:
+                if end > start:
+                    if end <= time_min:
+                        continue
+                elif start < time_min:
+                    continue
             
             filtered.append(event)
         

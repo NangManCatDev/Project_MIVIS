@@ -204,6 +204,9 @@ class SttEngine:
             return None
         key = self._key()
         with self._lock:
+            # 쓰기 직전에 사용 시각을 찍는다 — 다시 올린 모델이 옛 _last_used 를 들고 있으면
+            # 정리 스레드가 방금 올린 것을 바로 내렸다(감사).
+            self._last_used = time.time()
             if self._model is not None and self._model_key == key:
                 return self._model
             # 설정이 바뀌었으면 옛 모델을 버린다. 안 그러면 model 을 바꿔도
@@ -309,7 +312,10 @@ class SttEngine:
               입력이 음성이 아니면 `ok:False` 다. 둘을 섞지 마라.
         """
         t0 = time.perf_counter()
-        model = self._ensure()
+        with self._lock:
+            model = self._ensure()
+            # 이름은 지금 잡아 둔다 — 정리 스레드가 중간에 내리면 _model_key 가 None 이 된다.
+            mname = self._model_key[0] if self._model_key else None
         if model is None:
             return {"ok": False, "text": "", "error": "로컬 STT 를 쓸 수 없다",
                     "ms": 0, "model": None}
@@ -318,13 +324,13 @@ class SttEngine:
             data = self._as_input(audio, sample_rate)
         except Exception as e:
             return {"ok": False, "text": "", "error": "음성을 읽지 못했다: %s" % e,
-                    "ms": 0, "model": self._model_key[0]}
+                    "ms": 0, "model": mname}
         if data is None:
             # 발화라고 볼 수 없는 입력. **빈 결과를 성공으로 돌려주지 않는다** —
             # "아무 말도 안 했다" 와 "오디오가 깨졌다" 는 다른 사건이고,
             # 호출자가 할 일도 다르다(다시 말한다 vs 연결을 확인한다).
             return {"ok": False, "text": "", "error": "음성이라고 볼 수 없는 입력이다",
-                    "ms": 0, "model": self._model_key[0]}
+                    "ms": 0, "model": mname}
 
         # 첫 번째 그물 — 소리 크기. 모델을 부르기 **전에** 판정하므로 공짜다.
         try:
@@ -336,7 +342,7 @@ class SttEngine:
                 if rms < floor:
                     return {"ok": True, "text": "", "quiet": True, "rms": round(rms, 5),
                             "ms": int((time.perf_counter() - t0) * 1000),
-                            "model": self._model_key[0],
+                            "model": mname,
                             "language": str(self._cfg().get("language") or DEFAULT_LANGUAGE)}
         except Exception:
             pass          # 못 재면 그냥 모델에 맡긴다
@@ -374,19 +380,19 @@ class SttEngine:
                     kept.append(x)
                 text = "".join(x.text for x in kept).strip()
                 text = self._drop_prompt_echo(text, extra_vocabulary)
-            self._last_used = time.time()
+                self._last_used = time.time()
             return {
                 "ok": True,
                 "text": text,
                 "ms": int((time.perf_counter() - t0) * 1000),
-                "model": self._model_key[0],
+                "model": mname,
                 "language": getattr(info, "language", lang),
             }
         except Exception as e:
             logger.error("STT 실패: %s", e, exc_info=True)
             return {"ok": False, "text": "", "error": str(e),
                     "ms": int((time.perf_counter() - t0) * 1000),
-                    "model": self._model_key[0] if self._model_key else None}
+                    "model": mname}
 
     def _drop_prompt_echo(self, text: str, extra: Optional[str]) -> str:
         """받아적은 것이 사실은 **내가 준 어휘 목록**이면 버린다.

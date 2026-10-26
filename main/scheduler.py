@@ -278,6 +278,9 @@ class TaskScheduler:
 
     def tick(self):
         """한 바퀴: 할 일이 있으면 하나 돌린다(바쁘면 1분 미룬다)."""
+        # 유예는 기동 때만이 아니라 매 바퀴 — 앱을 켠 채 PC 가 07~21시 절전했다 깨면
+        # 08:00 아침 브리핑이 밤 9시에 나갔다(감사). 너무 늦은 것은 다음 시각으로 넘긴다.
+        self._catch_up()
         due = self.due()
         if not due:
             return

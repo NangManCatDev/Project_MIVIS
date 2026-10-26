@@ -122,7 +122,11 @@ function newFile(dir, name) {
   catch (e) { return fail(e); }
 }
 
-function copy(src, destDir) {
+// 복사·이동·드라이브 탐색은 비동기다 — Electron 메인 스레드에서 동기로 돌면 수 GB 를 USB 로 옮기는 동안
+// 두 창이 모두 '응답 없음'이 되고 모든 IPC(지표·콘솔·기기)가 멈췄다(감사).
+const fsp = fs.promises;
+
+async function copy(src, destDir) {
   if (!exists(src)) return { ok: false, error: '복사할 것이 없습니다' };
   if (!dirOk(destDir)) return { ok: false, error: '붙여 넣을 폴더가 없습니다' };
   let st;
@@ -131,12 +135,12 @@ function copy(src, destDir) {
   const target = uniqueTarget(destDir, path.basename(src));
   if (!target) return { ok: false, error: '비는 이름을 찾지 못했습니다' };
   try {
-    fs.cpSync(src, target, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true });
+    await fsp.cp(src, target, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true });
     return { ok: true, path: target };
   } catch (e) { return fail(e); }
 }
 
-function move(src, destDir, extra) {
+async function move(src, destDir, extra) {
   const why = protectedReason(src, extra);
   if (why) return { ok: false, error: why };
   if (!exists(src)) return { ok: false, error: '옮길 것이 없습니다' };
@@ -147,17 +151,17 @@ function move(src, destDir, extra) {
   if (st.isDirectory() && inside(destDir, src)) return { ok: false, error: '폴더를 그 안으로 옮길 수 없습니다' };
   const target = uniqueTarget(destDir, path.basename(src));
   if (!target) return { ok: false, error: '비는 이름을 찾지 못했습니다' };
-  try { fs.renameSync(src, target); return { ok: true, path: target }; }
+  try { await fsp.rename(src, target); return { ok: true, path: target }; }
   catch (e) {
     if (!e || e.code !== 'EXDEV') return fail(e);
     // 다른 드라이브(USB 등)로 옮기기 — 복사가 **다 끝난 뒤에만** 원본을 지운다. 복사가 실패하면 원본은 그대로.
     try {
-      fs.cpSync(src, target, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true });
+      await fsp.cp(src, target, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true });
     } catch (e2) {
-      try { fs.rmSync(target, { recursive: true, force: true }); } catch (_) { /* 반쯤 복사된 것 정리 */ }
+      try { await fsp.rm(target, { recursive: true, force: true }); } catch (_) { /* 반쯤 복사된 것 정리 */ }
       return fail(e2);
     }
-    try { fs.rmSync(src, { recursive: true, force: true }); }
+    try { await fsp.rm(src, { recursive: true, force: true }); }
     catch (e3) { return { ok: true, path: target, warning: '복사는 됐지만 원래 자리의 것을 지우지 못했습니다' }; }
     return { ok: true, path: target };
   }
@@ -173,7 +177,7 @@ async function trash(p, trashFn, extra) {
 }
 
 /** 왼쪽 '자리' 목록 — 표준 폴더 + 드라이브(USB 포함). getPath = Electron app.getPath. */
-function places(getPath) {
+async function places(getPath) {
   const out = [];
   const add = (name, kind, key) => {
     let p = '';
@@ -187,16 +191,23 @@ function places(getPath) {
   add('사진', 'pictures', 'pictures');
   add('동영상', 'videos', 'videos');
   add('음악', 'music', 'music');
-  return { ok: true, places: out, drives: drives() };
+  return { ok: true, places: out, drives: await drives() };
 }
 
-function drives() {
+// 끊긴 네트워크 드라이브는 답이 수십 초 늦다 — 기다리지 않고 '없음'으로 본다.
+function within(ms, promise) {
+  let t;
+  return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timeout')), ms); })])
+    .finally(() => clearTimeout(t));
+}
+
+async function drives() {
   const out = [];
   if (process.platform === 'win32') {
-    for (let c = 65; c <= 90; c++) {
-      const root = String.fromCharCode(c) + ':\\';
-      try { fs.readdirSync(root); out.push({ name: String.fromCharCode(c) + ':', path: root }); } catch (_) { /* 없음·빈 광학 드라이브 */ }
-    }
+    const letters = [];
+    for (let c = 65; c <= 90; c++) letters.push(String.fromCharCode(c));
+    const seen = await Promise.all(letters.map((l) => within(1500, fsp.readdir(l + ':\\')).then(() => true, () => false)));
+    letters.forEach((l, i) => { if (seen[i]) out.push({ name: l + ':', path: l + ':\\' }); });   // 없음·빈 광학·끊긴 드라이브는 뺀다
     return out;
   }
   out.push({ name: '/', path: '/' });

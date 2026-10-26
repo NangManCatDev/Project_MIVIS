@@ -225,8 +225,14 @@ class LocationService:
             if geocoder:
                 geocoded = geocoder.address_to_coords(location.address)
                 if geocoded:
-                    location = geocoded
-                    location.source = LocationSource.DEFAULT
+                    # 사본으로 — 지오코더 캐시가 돌려준 객체의 source 를 바꾸면 그 캐시가 오염된다.
+                    import dataclasses
+                    location = dataclasses.replace(geocoded, source=LocationSource.DEFAULT)
+            if location.lat == 0.0 and location.lng == 0.0:
+                # 좌표를 끝내 못 얻었다 — (0,0)을 위치로 돌려주지 않는다. 예전엔 그대로 돌려주고 5분 캐시해서,
+                # 날씨(지오코더 없이 부름)가 적도 기준으로 나오고 그 사이 길찾기 출발지도 (0,0)이 됐다(감사 실측).
+                # 캐시하지도 않는다 — 다음 호출(지오코더 있는 길찾기)이 다시 시도할 수 있게.
+                return None, ConfidenceLevel.LOW, "주소(%s)의 좌표를 아직 모릅니다" % location.address
         
         # 캐시 저장
         if location:

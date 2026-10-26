@@ -86,6 +86,11 @@ var METHOD_TIMEOUT = {
   service_check: 60000,          // 항목마다 바깥을 두드린다(Claude 세션 열기 포함) — 최대 ~25초
   briefing_now: 120000,          // 날씨·일정·할 일을 모으고 말투를 입힌다(AI 1회)
   claude_auth: 150000,           // 코드를 넣고 토큰 교환까지 최대 90초 + 상태 확인(claude_auth.py)
+  // 백엔드가 음성 서버의 모델 로드를 최대 120초 기다린다(app._tts_set_model). 15초로 끊으면 실제로는
+  // 바뀌었는데 화면엔 '전환 실패'가 뜨고, 다음 저장 때 같은 전환을 또 요청했다(감사).
+  tts_set_model: 130000,
+  char_activate: 130000,         // 캐릭터 적용이 위 모델 전환을 같이 기다린다
+  health_estimate: 90000,        // AI 로 음식·운동을 추정한다(LLM 1회)
 };
 function connectWS() {
   try {

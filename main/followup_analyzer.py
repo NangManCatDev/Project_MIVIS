@@ -20,7 +20,8 @@ class FollowupAnalyzer:
         """
         Args:
             config: 설정 딕셔너리
-            llm_client: LLM 클라이언트 (선택적, 규칙 기반 우선)
+            llm_client: LLM 클라이언트 또는 그것을 돌려주는 함수(선택적, 규칙 기반 우선).
+                함수를 주면 설정 저장으로 클라이언트가 바뀌어도 새 것을 쓴다.
             prompt_manager: 프롬프트 관리자
         """
         self.config = config
@@ -219,13 +220,17 @@ class FollowupAnalyzer:
         conversation_history: list
     ) -> Optional[str]:
         """후속 질문 메시지 생성"""
-        if self.use_llm_analysis and self.llm_client:
+        if self.use_llm_analysis and self._client():
             # LLM 사용 (비용 고려하여 선택적)
             return self._generate_followup_with_llm(user_message, ai_response, conversation_history)
         else:
             # 규칙 기반 (기본)
             return self._generate_followup_rule_based(user_message, ai_response)
     
+    def _client(self):
+        c = self.llm_client
+        return c() if callable(c) and not hasattr(c, "complete") else c
+
     def _generate_followup_rule_based(self, user_message: str, ai_response: str) -> Optional[str]:
         """규칙 기반 후속 질문 생성"""
         # 간단한 템플릿 기반
@@ -264,22 +269,17 @@ class FollowupAnalyzer:
             # LLM 호출
             user_prompt = f"사용자: {user_message}\n\nAI: {ai_response}\n\n위 대화 후 진행을 촉진하는 짧은 메시지를 생성하세요."
             
-            # 시스템 프롬프트 임시 저장
-            original_prompt = self.llm_client.system_prompt
-            self.llm_client.system_prompt = followup_prompt
-            
-            try:
-                response = self.llm_client.chat(user_prompt)
-                if response:
-                    # 길이 제한
-                    if len(response) > self.max_followup_length:
-                        response = response[:self.max_followup_length] + "..."
-                    return response
-            finally:
-                # 원래 프롬프트 복원
-                self.llm_client.system_prompt = original_prompt
-            
-            return None
+            # 1회성 complete — 예전엔 공유 클라이언트의 system_prompt 를 잠시 바꿔치기하고 chat() 을
+            # 불러, 동시에 도는 턴(통화 등)이 후속질문 프롬프트로 답했고, chat() 은 도구를 범위·승인
+            # 게이트 없이 열어 두었다(감사). complete 는 기록·도구 없이 한 번만 부른다.
+            response = (self._client().complete(followup_prompt, user_prompt, max_tokens=80) or "").strip()
+            if response:
+                # 길이 제한
+                if len(response) > self.max_followup_length:
+                    response = response[:self.max_followup_length] + "..."
+                return response
+            # 미지원 제공자('' 반환)는 규칙 기반으로
+            return self._generate_followup_rule_based(user_message, ai_response)
         except Exception as e:
             logger.error(f"LLM 후속 질문 생성 실패: {e}")
             # 폴백: 규칙 기반

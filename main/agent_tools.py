@@ -517,7 +517,8 @@ def read_file(path: str, app=None, gui=None, query: str = "") -> str:
         #    버리지 않는다. LLM 이 query 를 빼먹으면 사용자 발화를 질의로 쓴다.
         q = (query or "").strip()
         if not q and app is not None:
-            q = str(getattr(app, "_current_user_message", "") or "").strip()
+            q = str(getattr(getattr(app, "_turn_local", None), "user_message", None)
+                    or getattr(app, "_current_user_message", "") or "").strip()
         if q:
             try:
                 from .agent_rag import retrieve, embedding_client
@@ -1583,7 +1584,8 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         #  목록으로 떼어내지 않는다 — 그런 방식은 언어·표현마다 깨져 일반화가 안 된다.
         #  핵심 주제만 검색하려면 LLM 이 read_web_page(query=...) 로 직접 주는 게 정석이다.)
         if not q and app is not None:
-            q = str(getattr(app, "_current_user_message", "") or "").strip()
+            q = str(getattr(getattr(app, "_turn_local", None), "user_message", None)
+                    or getattr(app, "_current_user_message", "") or "").strip()
         # 질문이 있고 문서가 길면 → '관련 부분만' 추려 반환(토큰 절약·정확도↑). 임베딩을 못 쓰면
         # (Claude 구독·OpenAI 크레딧 소진) 낱말 검색으로 고른다(agent_rag.keyword_retrieve).
         if q and len(text) >= _MIN_RAG_CHARS:

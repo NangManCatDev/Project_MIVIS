@@ -19,11 +19,32 @@ const path = require('path');
 const IS_WIN = process.platform === 'win32';
 
 // ════════════════════ 실행 ════════════════════
+// 출력은 바이트로 받아 푼다. netsh 같은 콘솔 도구는 OEM 코드페이지(한국어 윈도우는 949)로 내보내서
+// utf8 로 읽으면 한글 SSID·'개방'·오류 글이 깨졌다(감사 실측: netsh /? 에 U+FFFD 608개).
+// UTF-8 로 맞으면 그대로(PowerShell 은 OutputEncoding 을 UTF8 로 둔다), 아니면 OEM 코드페이지로.
+const OEM_LABEL = { 949: 'euc-kr', 932: 'shift_jis', 936: 'gbk', 950: 'big5', 866: 'ibm866',
+                    437: 'windows-1252', 850: 'windows-1252', 1252: 'windows-1252' };
+let _oemDecoder = null;
+function oemDecoder() {
+  if (_oemDecoder) return _oemDecoder;
+  let cp = 0;
+  try {
+    const out = require('child_process').execFileSync('cmd', ['/c', 'chcp'], { windowsHide: true, timeout: 3000 });
+    cp = parseInt((/(\d+)\s*$/.exec(out.toString('latin1').trim()) || [])[1], 10) || 0;
+  } catch (_) { /* 모르면 utf-8 */ }
+  try { _oemDecoder = new TextDecoder(OEM_LABEL[cp] || 'utf-8'); } catch (_) { _oemDecoder = new TextDecoder('utf-8'); }
+  return _oemDecoder;
+}
+function decodeOut(buf) {
+  if (!buf || !buf.length) return '';
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (_) { /* utf-8 아님 */ }
+  return IS_WIN ? oemDecoder().decode(buf) : Buffer.from(buf).toString('utf8');
+}
 function run(cmd, args, timeout) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: timeout || 15000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' },
+    execFile(cmd, args, { timeout: timeout || 15000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: 'buffer' },
       (err, stdout, stderr) => resolve({ code: err ? (typeof err.code === 'number' ? err.code : -1) : 0,
-                                         stdout: String(stdout || ''), stderr: String(stderr || ''),
+                                         stdout: decodeOut(stdout), stderr: decodeOut(stderr),
                                          missing: !!(err && err.code === 'ENOENT') }));
   });
 }
@@ -384,17 +405,16 @@ async function runPlan(p) {
 async function wifiConnectWin(p) {
   // 이미 저장된 프로필이 있으면 그것으로, 아니면 비밀번호로 프로필을 만들어 붙고 XML 은 바로 지운다.
   let r = await run('netsh', ['wlan', 'connect', 'name=' + p.ssid], 20000);
-  if (r.code === 0 && !p.password) return r;
-  if (r.code !== 0 || p.password) {
-    const xml = path.join(os.tmpdir(), 'mivis-wlan-' + process.pid + '-' + Date.now() + '.xml');
-    try {
-      fs.writeFileSync(xml, wifiProfileXml(p.ssid, p.password), { encoding: 'utf8', mode: 0o600 });
-      const add = await run('netsh', ['wlan', 'add', 'profile', 'filename=' + xml, 'user=current'], 15000);
-      if (add.code !== 0) return add;
-    } finally { try { fs.unlinkSync(xml); } catch (_) { /* noop */ } }
-    r = await run('netsh', ['wlan', 'connect', 'name=' + p.ssid], 20000);
-  }
-  return r;
+  // 저장된 프로필로 붙었으면 끝 — 화면은 잠긴 네트워크면 늘 비밀번호를 묻는데, 여기서 그 비밀번호로
+  // 프로필을 다시 만들면 오타 하나에 멀쩡한 저장 프로필이 덮이고 연결이 끊겼다(감사).
+  if (r.code === 0) return r;
+  const xml = path.join(os.tmpdir(), 'mivis-wlan-' + process.pid + '-' + Date.now() + '.xml');
+  try {
+    fs.writeFileSync(xml, wifiProfileXml(p.ssid, p.password), { encoding: 'utf8', mode: 0o600 });
+    const add = await run('netsh', ['wlan', 'add', 'profile', 'filename=' + xml, 'user=current'], 15000);
+    if (add.code !== 0) return add;
+  } finally { try { fs.unlinkSync(xml); } catch (_) { /* noop */ } }
+  return run('netsh', ['wlan', 'connect', 'name=' + p.ssid], 20000);
 }
 
 /** 동작 하나. 전원은 args.confirm === true 일 때만(화면의 확인 대화상자를 거친 것만). */

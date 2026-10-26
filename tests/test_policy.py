@@ -77,6 +77,15 @@ check("'그만두지 말고 계속해' 는 DROP 아님(부정어 가드)",
 check("긴 문장 속 '그만' 은 DROP 아님",
       should_reconsider(it, TurnContext(
           user_message="그만한 수준의 논문이 또 있는지 세 편 더 찾아서 정리해줘")).action != "DROP")
+check("'그 작업 취소해' → DROP(지시어는 이 작업)",
+      should_reconsider(it, TurnContext(user_message="그 작업 취소해")).action == "DROP")
+check("'논문 찾는 거 그만해' → DROP(목표와 겹친다)",
+      should_reconsider(FakeIntention(goal="논문 세 편을 찾아 비교"),
+                        TurnContext(user_message="논문 찾는 거 그만해")).action == "DROP")
+for _other in ("음악 그만 틀어", "알람 취소해줘", "유튜브 그만"):
+    check("'%s' 는 다른 대상 — 진행 중 작업을 지우지 않는다" % _other,
+          should_reconsider(FakeIntention(goal="논문 세 편을 찾아 비교"),
+                            TurnContext(user_message=_other)).action != "DROP")
 check("'고마워' 는 DROP 이 아니다 — 만족은 중단이 아니다",
       should_reconsider(it, TurnContext(user_message="고마워")).action != "DROP",
       should_reconsider(it, TurnContext(user_message="고마워")).action)

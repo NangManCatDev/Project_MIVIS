@@ -23,7 +23,6 @@ import hmac
 import json
 import logging
 import os
-import queue
 import shutil
 import subprocess
 import sys
@@ -36,8 +35,9 @@ from typing import Any, Dict, Optional
 # 애노테이션이 전부 문자열이고, FastAPI 는 그 문자열을 **모듈 전역**에서 해석한다.
 # 함수 안에서 import 하면 `Request` 를 못 찾아 경로 인자를 쿼리 파라미터로 오인하고,
 # 모든 엔드포인트가 422 로 죽는다(실측).
-from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +152,10 @@ def build_app(mivis_app, calls, token: str):
         got = (request.headers.get("authorization") or "")
         if not got.lower().startswith("bearer "):
             raise HTTPException(status_code=401, detail="unauthorized")
-        if not hmac.compare_digest(got[7:].strip(), token):
+        # bytes 로 비교한다 — str 끼리면 비ASCII 가 섞인 헤더에 compare_digest 가 TypeError 를 내
+        # 401 대신 500 이 났다.
+        if not hmac.compare_digest(got[7:].strip().encode("utf-8", "surrogateescape"),
+                                   token.encode("utf-8")):
             raise HTTPException(status_code=401, detail="unauthorized")
 
     def _character_name() -> str:
@@ -203,7 +206,8 @@ def build_app(mivis_app, calls, token: str):
                     accept = list(a)
         except Exception:
             pass          # 몸통이 없는 것은 정상이다(예전 앱은 안 보낸다)
-        res = calls.start(accept=accept)
+        # 막는 일(SQLite·화면 푸시)은 스레드로 — 이벤트 루프에서 하면 그동안 SSE·음성 조각이 멈춘다.
+        res = await run_in_threadpool(calls.start, accept=accept)
         if not res.get("ok"):
             raise HTTPException(status_code=503, detail=res.get("error") or "cannot start")
         return {**res, "character": _character_name()}
@@ -217,7 +221,7 @@ def build_app(mivis_app, calls, token: str):
         except Exception:
             raise HTTPException(status_code=400, detail="bad json")
         body = body or {}
-        res = calls.say(call_id, body.get("text") or "", body.get("turn_id"))
+        res = await run_in_threadpool(calls.say, call_id, body.get("text") or "", body.get("turn_id"))
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("error") or "cannot say")
         _begin_budget(session.cid, res.get("turn_id"), body.get("sent_at_ms"))
@@ -288,7 +292,8 @@ def build_app(mivis_app, calls, token: str):
             from .mobile_vad import SpeechGate
             b = ((_cfg(mivis_app).get("barge") or {}) if isinstance(_cfg(mivis_app), dict) else {})
             gate = SpeechGate(rms=float(b.get("rms") or 0.01),
-                              frames=int(b.get("frames") or 2))
+                              frames=int(b.get("frames") or 2),
+                              frame_bytes=int(sr * 2 * 0.1))      # 100ms 프레임으로 다시 묶어 잰다
 
         buf = bytearray()
         t_first = None
@@ -310,7 +315,8 @@ def build_app(mivis_app, calls, token: str):
             raise HTTPException(status_code=400, detail="너무 짧습니다")
 
         t0 = time.time()
-        res = engine.transcribe(bytes(buf), sample_rate=sr)
+        # 모델을 다시 올리면 몇 초 걸린다 — 이벤트 루프에서 돌리면 그동안 모든 요청이 멈췄다.
+        res = await run_in_threadpool(engine.transcribe, bytes(buf), sample_rate=sr)
         stt_ms = int((time.time() - t0) * 1000)
         if not res.get("ok"):
             raise HTTPException(status_code=503, detail=res.get("error") or "인식 실패")
@@ -321,7 +327,7 @@ def build_app(mivis_app, calls, token: str):
         # 원본은 남긴다. 받아적은 글자가 틀렸을 때 귀로 확인할 방법이 있어야 한다 —
         # 폰 STT 시절 따로 올리던 '보험'이 여기서는 공짜다(이미 PC 에 있다).
         try:
-            calls.save_audio(call_id, tid, _wav(bytes(buf), sr))
+            await run_in_threadpool(calls.save_audio, call_id, tid, _wav(bytes(buf), sr))
         except Exception as e:
             logger.debug("통화 원본 음성 저장 실패(무시): %s", e)
 
@@ -329,7 +335,7 @@ def build_app(mivis_app, calls, token: str):
             return {"ok": True, "text": "", "turn_id": tid, "stt_ms": stt_ms,
                     "seconds": round(seconds, 2), "spoke": False}
 
-        said = calls.say(call_id, text, tid)
+        said = await run_in_threadpool(calls.say, call_id, text, tid)
         if not said.get("ok"):
             raise HTTPException(status_code=400, detail=said.get("error") or "cannot say")
 
@@ -362,25 +368,43 @@ def build_app(mivis_app, calls, token: str):
                 sink.interrupt()
         except Exception as e:
             logger.debug("통화 출구 중단 실패(무시): %s", e)
+        # 출구 중단은 지금 문장 하나만 끊는다(다음 문장의 begin() 이 표시를 지운다) —
+        # 세대를 올려야 남은 문장이 다시 나오지 않는다.
+        try:
+            mivis_app._bump_tts_gen(session.cid)
+        except Exception as e:
+            logger.debug("끼어들기 세대 갱신 실패(무시): %s", e)
         try:
             session.emit("flush")
         except Exception:
             pass
 
     @api.post("/v1/call/{call_id}/audio")
-    async def call_audio(call_id: str, request: Request,
-                         turn_id: str = Form(...), file: UploadFile = File(...)):
+    async def call_audio(call_id: str, request: Request):
         """STT 보험 — 폰이 받아적은 텍스트와 **함께** 올려 보내는 원본 음성.
 
         텍스트는 /say 로 먼저 가고 이건 뒤따라온다. 순서를 묶지 않는 게 핵심이다 —
         업로드를 기다렸다가 LLM 을 시작하면 폰 STT 가 빠른 이유가 사라진다.
         """
+        # 인증이 먼저다 — Form/File 파라미터로 받으면 FastAPI 가 인증 전에 멀티파트를 끝까지
+        # 받아 임시파일로 썼다(크기 상한 없이). 선언된 길이로 먼저 거르고, 인증 뒤에 연다.
         _auth(request)
         _call_or_404(call_id)
+        try:
+            declared = int(request.headers.get("content-length") or 0)
+        except ValueError:
+            declared = 0
+        if declared > MAX_AUDIO_BYTES + 64 * 1024:
+            raise HTTPException(status_code=413, detail="audio too large")
+        form = await request.form()
+        turn_id = str(form.get("turn_id") or "")
+        file = form.get("file")
+        if not turn_id or file is None or not hasattr(file, "read"):
+            raise HTTPException(status_code=400, detail="turn_id 와 file 이 필요합니다")
         data = await file.read()
         if len(data) > MAX_AUDIO_BYTES:
             raise HTTPException(status_code=413, detail="audio too large")
-        res = calls.save_audio(call_id, turn_id, data)
+        res = await run_in_threadpool(calls.save_audio, call_id, turn_id, data)
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("error") or "cannot save")
         # 경로는 내부 사정이다 — 폰에 알려줄 이유가 없다.
@@ -406,21 +430,30 @@ def build_app(mivis_app, calls, token: str):
         """
         _auth(request)
         session = _call_or_404(call_id)
+        # 연결마다 자기 커서로 읽는다(둘이 붙어도 나눠 갖지 않는다). 재접속이 Last-Event-ID 를
+        # 보내면 거기서 잇고, 없으면 아직 아무 연결로도 안 나간 것부터.
+        try:
+            cursor = int(request.headers.get("last-event-id") or "")
+        except ValueError:
+            cursor = session.delivered
 
         def gen():
+            pos = cursor
             yield "retry: 2000\n\n"
             while True:
-                try:
-                    ev = session.events.get(timeout=SSE_KEEPALIVE_SEC)
-                except queue.Empty:
-                    yield ": keepalive\n\n"          # 유휴 연결 유지
-                    continue
-                if ev is None:                       # 통화 종료
+                batch = session.wait_events(pos, SSE_KEEPALIVE_SEC)
+                if batch is None:                    # 통화 종료(끝난 통화에 붙어도 바로 여기)
                     yield "event: end\ndata: {}\n\n"
                     return
-                yield ("event: %s\ndata: %s\n\n"
-                       % (ev.get("kind", "message"),
-                          json.dumps(ev, ensure_ascii=False)))
+                if not batch:
+                    yield ": keepalive\n\n"          # 유휴 연결 유지
+                    continue
+                for seq, ev in batch:
+                    pos = seq
+                    session.mark_delivered(seq)
+                    yield ("id: %d\nevent: %s\ndata: %s\n\n"
+                           % (seq, ev.get("kind", "message"),
+                              json.dumps(ev, ensure_ascii=False)))
 
         return StreamingResponse(gen(), media_type="text/event-stream", headers={
             "Cache-Control": "no-cache",
@@ -431,7 +464,7 @@ def build_app(mivis_app, calls, token: str):
     async def call_end(call_id: str, request: Request):
         _auth(request)
         _call_or_404(call_id)
-        return calls.end(call_id)
+        return await run_in_threadpool(calls.end, call_id)
 
     # ─── 확장 모듈 ───────────────────────────────────────────────────────────
     #
@@ -551,6 +584,8 @@ class MobileGateway:
         if len(token) < MIN_TOKEN_LEN:
             return ("토큰이 너무 짧음 (%d자 < %d자) — 짧은 토큰은 없느니만 못한 안심을 준다"
                     % (len(token), MIN_TOKEN_LEN))
+        if not token.isascii():
+            return "토큰에 영문·숫자 아닌 글자가 있음 — HTTP 헤더로 보낼 수 없어 폰이 붙지 못한다"
         return None
 
     def _resolve_bind(self, cfg: Dict[str, Any]) -> str:

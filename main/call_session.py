@@ -21,8 +21,8 @@ CallSink 로 간다 — 이 PC 스피커에서는 **소리가 나지 않는다**
 """
 from __future__ import annotations
 
+import collections
 import logging
-import queue
 import threading
 import uuid
 from datetime import datetime
@@ -33,8 +33,8 @@ from .voice import CallSink
 
 logger = logging.getLogger(__name__)
 
-# 통화 한 건이 스트림 큐에 쌓아 둘 수 있는 이벤트 상한. 폰이 스트림을 안 읽고
-# 사라져도(지하철·앱 종료) 메모리가 무한히 늘지 않게 한다.
+# 통화 한 건이 스트림 기록에 남겨 둘 이벤트 상한. 폰이 스트림을 안 읽고
+# 사라져도(지하철·앱 종료) 메모리가 무한히 늘지 않게 한다(오래된 것부터 밀려난다).
 MAX_PENDING_EVENTS = 512
 
 
@@ -52,8 +52,16 @@ class CallSession:
         # 이 통화의 음성 형식 — 폰이 시작할 때 말한 것과 PC 가 할 수 있는 것의 교집합.
         # `wav` 가 기본이다(모르는 상대에게 새 형식을 밀어 넣지 않는다).
         self.fmt = "wav"
-        # 게이트웨이(SSE)가 꺼내 갈 이벤트. 폰이 아직 안 붙었어도 여기 쌓였다가 흘러간다.
-        self.events: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+        # 스트림 이벤트 기록(번호 붙음). 연결마다 자기 커서로 읽는다 — 예전엔 큐 하나에서
+        # 꺼내 가서, 재접속 직후엔 죽은 연결이 다음 이벤트를 먼저 가져가 음성 조각·answer_end
+        # 가 사라졌고 종료 신호도 한 연결만 받았다(감사). 폰이 아직 안 붙었어도 여기 남는다.
+        self._log: "collections.deque" = collections.deque(maxlen=MAX_PENDING_EVENTS)
+        self._seq = 0
+        self._closed = False
+        self._cv = threading.Condition()
+        #: 어느 연결로든 한 번 내보낸 마지막 번호 — Last-Event-ID 없이 붙은 연결은 여기부터
+        #: (안 나간 것부터) 받는다. 옛 큐의 '꺼내 가지 않은 것은 남는다'와 같은 뜻.
+        self.delivered = 0
         self._dropped = 0
 
     @property
@@ -61,17 +69,40 @@ class CallSession:
         return self.ended_at is None
 
     def emit(self, kind: str, **data):
-        """스트림에 이벤트 하나. 큐가 넘치면 **버리고 센다** — 통화를 막지 않는다."""
-        if self.events.qsize() >= MAX_PENDING_EVENTS:
-            self._dropped += 1
-            if self._dropped in (1, 10, 100):     # 도배 방지: 처음·10번째·100번째만
-                logger.warning("통화 스트림 적체로 이벤트 폐기(call=%s, 누적 %d건) — "
-                               "폰이 스트림을 읽고 있지 않다", self.call_id, self._dropped)
-            return
-        self.events.put({"kind": kind, **data})
+        """스트림에 이벤트 하나. 기록이 넘치면 **가장 오래된 것이 밀려난다** — 통화를 막지 않는다."""
+        with self._cv:
+            if len(self._log) >= MAX_PENDING_EVENTS and self._log[0][0] > self.delivered:
+                self._dropped += 1
+                if self._dropped in (1, 10, 100):     # 도배 방지: 처음·10번째·100번째만
+                    logger.warning("통화 스트림 적체로 이벤트 폐기(call=%s, 누적 %d건) — "
+                                   "폰이 스트림을 읽고 있지 않다", self.call_id, self._dropped)
+            self._seq += 1
+            self._log.append((self._seq, {"kind": kind, **data}))
+            self._cv.notify_all()
 
     def close_stream(self):
-        self.events.put(None)          # SSE 루프 종료 신호
+        """스트림 끝 — 붙어 있는 연결 **모두**가 남은 것을 받은 뒤 end 를 받는다."""
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+
+    def wait_events(self, after: int, timeout: float):
+        """번호 after 다음 이벤트들을 [(seq, ev)] 로. 없으면 timeout 까지 기다린다.
+
+        돌려줄 것이 없는데 스트림이 닫혔으면 None(끝). 시간이 다 되면 빈 목록(keepalive).
+        """
+        with self._cv:
+            self._cv.wait_for(lambda: (self._log and self._log[-1][0] > after) or self._closed,
+                              timeout=timeout)
+            out = [(s, e) for s, e in self._log if s > after]
+            if not out and self._closed:
+                return None
+            return out
+
+    def mark_delivered(self, seq: int):
+        with self._cv:
+            if seq > self.delivered:
+                self.delivered = seq
 
     def info(self) -> Dict[str, Any]:
         return {
@@ -315,6 +346,11 @@ class CallSessionManager:
                 logger.debug("통화 출구 해제 실패(무시): %s", e)
         app._call_sinks.pop(session.cid, None)
         app._chat_taps.pop(session.cid, None)
+        # 답을 만들던 중에 끊으면 그 답이 출구 없이 PC 스피커로 나갔다 — 세대를 올려 버린다.
+        try:
+            app._bump_tts_gen(session.cid)
+        except Exception as e:
+            logger.debug("통화 종료 세대 갱신 실패(무시): %s", e)
 
         secs = int((session.ended_at - session.started_at).total_seconds())
         self._push_tab_state(session.cid, "ended", secs)

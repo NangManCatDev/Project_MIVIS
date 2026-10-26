@@ -92,6 +92,12 @@ class AgentContext:
 
     # ── 기억 ─────────────────────────────────────────────────────────────────
     def remember(self, kind: str, text: str, source_tool: Optional[str] = None) -> None:
+        # 닫힌(취소·drop) 의도에는 쓰지 않는다 — drop 때 지운 기억이 뒤늦은 breadcrumb 으로 되살아났다.
+        try:
+            if self.should_stop():
+                return
+        except Exception:
+            pass
         try:
             self.store.add_memory(self.intention_id, self.conversation_id,
                                   kind, text, source_tool=source_tool)
@@ -144,12 +150,19 @@ class AgentContext:
         # (system_override 로 대체했다), 하는 일은 검색·읽기·정리다. 대신 라운드가 많아
         # **전체 비용에서 제일 큰 항목**이다 — 한 번의 조사가 12라운드씩 재전송된다.
         # 사용자가 듣는 말(메인 대화·선제 발화·음성)은 그대로 본 모델을 쓴다.
-        return self.llm.chat_stream(
-            message, on_chunk=None, system_override=system_suffix,
-            history=[], tool_groups=self.tool_groups,
-            on_tool_call=_tool, background=True,
-            max_rounds=AGENT_MAX_ROUNDS, max_output_tokens=AGENT_MAX_OUTPUT_TOKENS,
-            model=getattr(self.llm, "aux_model", None))
+        def _stop_reason() -> Optional[str]:
+            if self.should_stop():
+                return "취소됨"
+            return self.budget.exhausted()
+
+        from ..llm_client import tool_stop_when
+        with tool_stop_when(_stop_reason):
+            return self.llm.chat_stream(
+                message, on_chunk=None, system_override=system_suffix,
+                history=[], tool_groups=self.tool_groups,
+                on_tool_call=_tool, background=True,
+                max_rounds=AGENT_MAX_ROUNDS, max_output_tokens=AGENT_MAX_OUTPUT_TOKENS,
+                model=getattr(self.llm, "aux_model", None))
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -16,8 +16,6 @@ const state = {
     streamingBuffer: '',
     streamingBubble: null,
     mapCounter: 0,
-    // 백엔드가 보내온 경로 지도(좌표 포함). 답변 버블이 끝나면 그 안에 붙인다.
-    pendingRouteMaps: [],
 };
 
 // ─── 멀티탭: 활성 pane 추적 + 요소 리졸버 ─────────────────────────────────────
@@ -56,20 +54,44 @@ function cidOfPane(paneId) {
 }
 function activeCid() { return cidOfPane(_activePaneId); }
 
+// 백엔드는 메인 대화(pane-shell)를 'main' 이 아니라 **실제 기본 cid**(app._default_cid)로 부른다.
+// 그 cid 는 등록된 pane 이 없어서, 예전엔 '지금 보고 있는 탭'에 그렸다 — 메인에 질문하고 첫 글자 전에 탭 B 로
+// 옮기면 메인의 답이 B 에 생기고 끝까지 B 에서 흘렀다(감사). 기본 cid 는 'main' 으로 맞춘다.
+// 기본 cid 를 아직 모르면(목록 로드 전 — 부팅 복원) 등록 안 된 cid 는 메인으로 본다.
+function normCid(cid) {
+    if (!cid) return activeCid();
+    if (cid === MAIN_CID) return MAIN_CID;
+    if (_sessions[cid] && _sessions[cid].pane) return cid;
+    var d = window.MivisSessions && window.MivisSessions.defaultCid;
+    if (!d || cid === d) return MAIN_CID;
+    return cid;                                  // 닫힌 탭의 대화 — chatAreaOf 가 화면 밖으로 보낸다
+}
+window.mivisNormCid = normCid;
+
 function sess(cid) {
-    cid = cid || activeCid();
+    cid = normCid(cid);
     return _sessions[cid] || (_sessions[cid] = {
         activeBubble: null, streamingId: null, streamingBuffer: '', pane: null,
     });
 }
-// 세션의 chat-area(없으면 활성). 버블이 자기 pane 에 머물도록.
+// 세션의 chat-area. 버블은 **자기 대화의 pane** 에만 — 지금 보고 있는 탭으로 떨어지지 않는다.
+//   메인('main')       → pane-shell 의 #chat-area (pane-shell 은 세션 등록이 없어 예전엔 활성 pane 으로 떨어졌다)
+//   닫힌 탭의 대화     → 화면 밖(붙지 않은 상자). 대화는 DB 에 남고, 다시 열면 복원된다.
+var _orphanArea = null;
 function chatAreaOf(cid) {
+    cid = normCid(cid);
     var s = _sessions[cid];
     if (s && s.pane) {
         var a = s.pane.querySelector('.chat-area, #chat-area');
         if (a) return a;
     }
-    return activeChatArea();
+    if (cid === MAIN_CID) {
+        var m = document.querySelector('#pane-shell #chat-area') || document.getElementById('chat-area');
+        if (m) return m;
+        return activeChatArea();
+    }
+    if (!_orphanArea) { _orphanArea = document.createElement('div'); _orphanArea.className = 'chat-area'; }
+    return _orphanArea;
 }
 
 // 작업 과정 타임라인(agent_flow.js)이 cid→pane 해석에 쓴다.
@@ -838,9 +860,9 @@ window.addUserMessage = function (htmlText, timestamp, cid) {
     area.appendChild(made.row);
     appendLog('user', htmlText);
     scrollToBottom();
-    // 새 질문이 시작되면 아직 못 붙인 지도는 버린다 — 직전 턴이 중간에 끊겼을 때
-    // 그 지도가 엉뚱한 답변에 딸려 붙는 것을 막는다.
-    state.pendingRouteMaps = [];
+    // 새 질문이 시작되면 **이 대화의** 아직 못 붙인 지도는 버린다 — 직전 턴이 중간에 끊겼을 때
+    // 그 지도가 엉뚱한 답변에 딸려 붙는 것을 막는다(다른 탭의 지도는 건드리지 않는다).
+    sess(cid).pendingRouteMaps = [];
 };
 
 // ─── 경로 지도 푸시 (Python → JS) ────────────────────────────────────────────
@@ -850,21 +872,23 @@ window.addUserMessage = function (htmlText, timestamp, cid) {
 //
 // 도구 호출은 답변 스트리밍보다 **먼저** 끝나므로 버블이 아직 없다. 큐에 담아 두었다가
 // finishStreaming 에서 붙인다.
+// 대기열은 **대화별**이다(geo.cid — 그 턴의 대화). 전역 하나였던 동안 탭 A 에서 길찾기가 도는 사이 탭 B 의 답이
+// 먼저 끝나면 A 의 경로 카드가 B 답 아래 붙었다(감사).
 window.routeMap = function (geo) {
     if (!geo || !geo.origin || !geo.destination) return;
-    state.pendingRouteMaps.push(geo);
+    var s = sess(geo.cid);
+    (s.pendingRouteMaps = s.pendingRouteMaps || []).push(geo);
     // 스트리밍이 이미 끝난 뒤 도착했으면(재조회 등) 지금 바로 붙인다.
-    var s = sess(activeCid());
     if (!s.streamingId && s.activeBubble && s.activeBubble.body) {
-        flushRouteMaps(s.activeBubble.body);
+        flushRouteMaps(s.activeBubble.body, s);
     }
 };
 
-// 큐에 쌓인 경로 지도를 주어진 컨테이너에 붙인다.
-function flushRouteMaps(parent) {
-    if (!parent || !state.pendingRouteMaps.length) return;
-    var queued = state.pendingRouteMaps;
-    state.pendingRouteMaps = [];
+// 그 대화의 대기열에 쌓인 경로 지도를 주어진 컨테이너에 붙인다.
+function flushRouteMaps(parent, s) {
+    if (!parent || !s || !s.pendingRouteMaps || !s.pendingRouteMaps.length) return;
+    var queued = s.pendingRouteMaps;
+    s.pendingRouteMaps = [];
     queued.forEach(function (geo) {
         parent.appendChild(buildRouteCard(geo));
     });
@@ -1376,7 +1400,7 @@ window.finishStreaming = function (messageId, cid) {
         b.finish();           // 전체 즉시 표시 + 마크다운 렌더
         appendLog('mivis', ex.text);   // 로그엔 전문 기록
         // 이번 턴에 계산된 경로가 있으면 답변 아래에 지도를 붙인다.
-        flushRouteMaps(b.body);
+        flushRouteMaps(b.body, s);
     }
     if (ex.emotion) setEmotion(ex.emotion);
     s.streamingId = null;

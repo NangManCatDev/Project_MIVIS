@@ -185,13 +185,14 @@ sink.begin()
 sink.play(b"RIFF" + b"\0" * 300)
 
 
+_cursors = {}
+
+
 def drain_until(session, kind, limit=20):
-    """스트림에는 call_started 등 다른 이벤트도 흐른다 — 찾는 것만 집는다."""
-    for _ in range(limit):
-        try:
-            e = session.events.get_nowait()
-        except Exception:
-            return None
+    """스트림에는 call_started 등 다른 이벤트도 흐른다 — 찾는 것만 집는다(읽은 데까지 기억)."""
+    pos = _cursors.get(id(session), 0)
+    for seq, e in (session.wait_events(pos, 0) or [])[:limit]:
+        _cursors[id(session)] = seq
         if e and e.get("kind") == kind:
             return e
     return None

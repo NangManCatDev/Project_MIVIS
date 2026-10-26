@@ -139,7 +139,11 @@ class MivisWsGUI:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._conn: Optional[WebSocket] = None
         self._out_queue: list = []             # 연결 전 Py→JS 버퍼
-        self._out_lock = threading.Lock()
+        self._out_lock = threading.Lock()      # 연결 확인·버퍼·연결 교체를 한 덩어리로
+        # fire-and-forget JS→Py 는 한 줄로 세운 전용 스레드에서 — 이벤트 루프에서 돌리면 usage_note(SQLite
+        # 최대 10초) 같은 것이 그동안 스트리밍 청크·모든 응답을 멈췄다(감사). 한 스레드라 순서는 지킨다.
+        self._inbound_q: "queue.Queue" = queue.Queue()
+        self._inbound_worker: Optional[threading.Thread] = None
         self._app: Optional[FastAPI] = None
         # Py→JS 요청-응답 (반환값이 필요한 호출용 — 예: read_web_page)
         self._pending: Dict[int, Dict[str, Any]] = {}
@@ -183,8 +187,7 @@ class MivisWsGUI:
                         return
                 await websocket.accept()
                 gui._loop = asyncio.get_running_loop()
-                gui._conn = websocket
-                gui._flush_out()
+                gui._attach(websocket)
                 logger.info("Electron 렌더러 WS 연결됨")
                 try:
                     while True:
@@ -201,8 +204,9 @@ class MivisWsGUI:
                 except Exception as e:
                     logger.debug("ws 수신 오류: %s", e)
                 finally:
-                    if gui._conn is websocket:
-                        gui._conn = None
+                    with gui._out_lock:
+                        if gui._conn is websocket:
+                            gui._conn = None
             return True
         except Exception as e:
             logger.error("WsGUI 초기화 실패: %s", e)
@@ -229,10 +233,18 @@ class MivisWsGUI:
         fn = getattr(self._jsapi, method, None)
         if fn is None:
             return
-        try:
-            fn(*args)
-        except Exception as e:
-            logger.debug("dispatch %s 오류: %s", method, e)
+        if self._inbound_worker is None or not self._inbound_worker.is_alive():
+            self._inbound_worker = threading.Thread(target=self._inbound_loop, name="ws-inbound", daemon=True)
+            self._inbound_worker.start()
+        self._inbound_q.put((method, fn, args))
+
+    def _inbound_loop(self):
+        while True:
+            method, fn, args = self._inbound_q.get()
+            try:
+                fn(*args)
+            except Exception as e:
+                logger.debug("dispatch %s 오류: %s", method, e)
 
     def _dispatch_return(self, method: Optional[str], args: list, req_id):
         """반환값이 필요한 JS→Py 요청(settings_*). JsApi 의 해당 메서드를 호출하고
@@ -277,15 +289,18 @@ class MivisWsGUI:
 
     def _send_payload(self, payload: Dict[str, Any]):
         text = json.dumps(payload, ensure_ascii=False)
-        loop, conn = self._loop, self._conn
-        if loop is not None and conn is not None:
+        # 연결 확인과 버퍼 넣기를 같은 락 안에서 — 예전엔 '연결 없음'을 본 직후 연결·비우기가 끝나면
+        # 그 메시지가 다음 재접속까지 버퍼에 남았다(bootDone 이면 로딩 화면이 멈춘다).
+        with self._out_lock:
+            loop, conn = self._loop, self._conn
+            if loop is None or conn is None:
+                self._out_queue.append(text)
+                return
             try:
                 asyncio.run_coroutine_threadsafe(conn.send_text(text), loop)
-                return
             except Exception as e:
                 logger.debug("ws 전송 오류: %s", e)
-        with self._out_lock:
-            self._out_queue.append(text)
+                self._out_queue.append(text)
 
     def request(self, fn: str, *args, timeout: float = 12.0):
         """Py→JS 호출 후 JS 의 반환값을 동기 대기(스레드에서 호출). 연결 없음/타임아웃 시 None.
@@ -310,15 +325,18 @@ class MivisWsGUI:
                 slot["result"] = result
                 slot["event"].set()
 
-    def _flush_out(self):
+    def _attach(self, websocket):
+        """새 연결을 끼우고 쌓인 것을 먼저 보낸다(이벤트 루프 안에서). 락 안에서 차례를 잡아 두므로
+        그 뒤에 다른 스레드가 보내는 것은 버퍼 뒤에 선다."""
         with self._out_lock:
+            self._conn = websocket
             pending = self._out_queue[:]
             self._out_queue.clear()
-        for p in pending:
-            try:
-                asyncio.run_coroutine_threadsafe(self._conn.send_text(p), self._loop)
-            except Exception:
-                pass
+            for p in pending:
+                try:
+                    asyncio.ensure_future(websocket.send_text(p))
+                except Exception:
+                    pass
 
     # ─── 준비 / 로딩 ──────────────────────────────────────────────────────────
     def wait_ready(self, timeout: Optional[float] = None) -> bool:
@@ -330,7 +348,7 @@ class MivisWsGUI:
     # ─── 부팅 로딩 화면 (MIVIS_로딩화면_요구사항설계서_v2.md §4) ────────────────
     # 렌더러의 boot_screen.js 가 window.bootStep / window.bootDone 으로 받는다.
     # 새 채널이 아니라 기존 _send 를 그대로 쓴다 — WS 연결 전 호출은 _out_queue 에
-    # 쌓였다가 _flush_out() 으로 전달되므로, 연결(실측 T+4.6s)보다 먼저 끝나는
+    # 쌓였다가 _attach() 로 전달되므로, 연결(실측 T+4.6s)보다 먼저 끝나는
     # cfg·db 단계가 유실되지 않는다.
 
     def boot_step(self, key: str, state: str, detail: str = "", ms: Optional[int] = None):

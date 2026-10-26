@@ -139,16 +139,29 @@ class GoogleCalendarClient:
             return []
         
         try:
-            # 이벤트 조회 (시간 제한 없음)
-            events_result = self.service.events().list(
-                calendarId='primary',
-                maxResults=max_results,
-                singleEvents=True,
-                orderBy='startTime'
-            ).execute()
-            
-            events = events_result.get('items', [])
-            logger.info(f"캘린더 이벤트 {len(events)}개 조회 완료 (전체)")
+            # 조회 창을 정하고 **페이지를 끝까지** 받는다. 예전엔 timeMin 없이 한 페이지(최대 2500)만 받아서,
+            # 몇 해 전부터 매일 반복하는 일정 하나만 있어도 과거 반복분이 첫 페이지를 채워 오늘·다가오는 일정이
+            # 통째로 빠졌다 — 그런데 오류가 아니라 '일정 없음'으로 보였다(감사). 지난 60일 ~ 앞으로 1년.
+            from datetime import timezone as _tz
+            now = datetime.now(_tz.utc)
+            time_min = (now - timedelta(days=60)).isoformat()
+            time_max = (now + timedelta(days=366)).isoformat()
+            events: List[Dict[str, Any]] = []
+            page_token = None
+            for _ in range(20):                        # 2500 × 20 — 그 이상은 화면·LLM 이 쓸 수 없다
+                events_result = self.service.events().list(
+                    calendarId='primary',
+                    timeMin=time_min, timeMax=time_max,
+                    maxResults=max_results,
+                    singleEvents=True,
+                    orderBy='startTime',
+                    pageToken=page_token,
+                ).execute()
+                events.extend(events_result.get('items', []))
+                page_token = events_result.get('nextPageToken')
+                if not page_token:
+                    break
+            logger.info(f"캘린더 이벤트 {len(events)}개 조회 완료 (지난 60일 ~ 1년 뒤)")
             
             self.last_error = None
             return events
@@ -198,8 +211,11 @@ class GoogleCalendarClient:
             end_dt = datetime.fromisoformat(end['dateTime'].replace('Z', '+00:00'))
             end_time_str = end_dt.strftime('%H:%M')
         elif 'date' in end:
-            end_dt = datetime.fromisoformat(end['date'])
-            end_time_str = end_dt.strftime('%Y년 %m월 %d일')
+            # 종일 일정의 end.date 는 **그날을 포함하지 않는다**(하루짜리 28일 → end 29일). 하루를 빼고,
+            # 시작과 같은 날이면 적지 않는다 — 예전엔 하루짜리가 "28일 ~ 29일"로 LLM 에 갔다.
+            end_dt = datetime.fromisoformat(end['date']) - timedelta(days=1)
+            same_day = 'date' in start and end_dt.date() == datetime.fromisoformat(start['date']).date()
+            end_time_str = "" if same_day else end_dt.strftime('%Y년 %m월 %d일')
         
         # 포맷팅
         result = f"- {summary}"

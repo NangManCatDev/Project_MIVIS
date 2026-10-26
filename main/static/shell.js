@@ -239,6 +239,8 @@
     // Python 이 cid 없이 렌더 함수를 부르면 그건 '지금 활성인 대화' 라는 뜻이다.
     function tabOf(cid) {
         if (!cid) cid = currentCid();
+        // 백엔드는 메인 대화를 실제 기본 cid 로 부른다(chat.js normCid 주석) — 그것도 pane-shell 탭이다.
+        if (window.mivisNormCid) cid = window.mivisNormCid(cid);
         if (!cid || cid === (window.MAIN_CID || 'main')) {
             return document.querySelector('.shell-tab[data-pane="pane-shell"]');
         }

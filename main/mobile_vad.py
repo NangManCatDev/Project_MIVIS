@@ -67,9 +67,15 @@ class SpeechGate:
     충분하고, 매 조각마다 flush 를 쏘면 폰이 재생을 시작하지도 못한다.
     """
 
-    def __init__(self, rms: float = DEFAULT_RMS, frames: int = DEFAULT_FRAMES):
+    def __init__(self, rms: float = DEFAULT_RMS, frames: int = DEFAULT_FRAMES,
+                 frame_bytes: int = 3200):
         self.rms = float(rms)
         self.frames = max(1, int(frames))
+        # 네트워크 조각은 길이가 제멋대로다(홀수도 온다). 받은 그대로 재면 남은 1바이트를 버리고
+        # 다음 조각을 0번 바이트부터 다시 짝지어 엉뚱한 값을 계산해, 잔향에도 끼어들기가
+        # 열렸다(감사 시뮬레이션). 고정 길이(기본 100ms@16kHz) 프레임으로 다시 묶어 잰다.
+        self.frame_bytes = max(2, int(frame_bytes) // 2 * 2)
+        self._pending = bytearray()
         self._hot = 0
         self._fired = False
         #: 지금까지 본 가장 큰 조각 에너지. 문턱을 다시 정할 때 근거가 된다 —
@@ -81,9 +87,20 @@ class SpeechGate:
         return self._fired
 
     def feed(self, pcm: bytes) -> bool:
-        """조각 하나. **이번에 처음 열렸으면** True."""
+        """조각 하나(길이 무관). **이번에 처음 열렸으면** True."""
         if self._fired:
             return False
+        self._pending.extend(pcm)
+        n = self.frame_bytes
+        while len(self._pending) >= n:
+            frame = bytes(self._pending[:n])
+            del self._pending[:n]
+            if self._feed_frame(frame):
+                self._pending.clear()
+                return True
+        return False
+
+    def _feed_frame(self, pcm: bytes) -> bool:
         v = rms16(pcm)
         if v > self.peak:
             self.peak = v
@@ -103,6 +120,7 @@ class SpeechGate:
         self._hot = 0
         self._fired = False
         self.peak = 0.0
+        self._pending.clear()
 
 
 def confirm_speech(pcm: bytes, sample_rate: int = 16000) -> Optional[bool]:

@@ -171,9 +171,14 @@ class GoogleAuth:
                                         % code)
                     creds = None
 
-            if (not creds or not creds.valid) and interactive:
-                creds = self._run_flow()
+            if (creds and creds.valid) or not interactive:
+                self._creds = creds if (creds and creds.valid) else None
+                return self._creds
 
+        # 동의 화면(최대 AUTH_TIMEOUT 초)은 **잠금 밖에서** 돈다 — 예전엔 잠금을 쥔 채 돌아, 브라우저에서
+        # 동의하는 동안 상태 표시·할 일·브리핑이 최대 150초 멈췄고 '인증 중'도 화면에 못 떴다(감사).
+        creds = self._run_flow()
+        with self._lock:
             self._creds = creds if (creds and creds.valid) else None
             return self._creds
 
@@ -188,7 +193,9 @@ class GoogleAuth:
             return None
         try:
             from google.oauth2.credentials import Credentials
-            return Credentials.from_authorized_user_info(data, SCOPES)
+            # 저장된 scopes 를 그대로 읽는다 — SCOPES 를 넘기면 그것으로 덮여 _has_scopes 가 늘 True 라
+            # '스코프 부족 → 다시 동의' 가 죽은 길이었다. scopes 가 없는 옛 토큰만 요청 목록으로 본다.
+            return Credentials.from_authorized_user_info(data, None if data.get("scopes") else SCOPES)
         except Exception as e:
             logger.warning("저장된 토큰을 해석하지 못했습니다: %s", e)
             return None
@@ -233,6 +240,11 @@ class GoogleAuth:
         라고만 쓰면 사용자는 무엇을 고쳐야 할지 모른다 — 실제로 가장 흔한 원인을 짚어 준다.
         """
         low = msg.lower()
+        if "scope has changed" in low:
+            return ("일부 권한만 허용되었습니다. 다시 연결하면서 캘린더·할 일 권한을 모두 체크해 주세요.")
+        if "'nonetype' object has no attribute 'replace'" in low:
+            # run_local_server 가 시간 초과되면 리다이렉트 주소가 None 이라 이 오류로 끝난다(라이브러리 사정).
+            msg, low = "timed out", "timed out"
         if "access_denied" in low:
             return ("Google 이 접근을 거부했습니다(access_denied). OAuth 동의 화면이 '테스트' 상태면 "
                     "테스트 사용자에 본인 계정을 추가하거나, 앱을 '프로덕션' 으로 게시하세요.")

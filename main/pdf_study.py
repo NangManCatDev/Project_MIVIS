@@ -26,6 +26,7 @@ import math
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -415,7 +416,15 @@ class PdfStudy:
         return self._cfg().get("llm") or {}
 
     def _api_key(self) -> str:
-        return str(self._llm_cfg().get("api_key") or os.getenv("OPENAI_API_KEY") or "").strip()
+        """OpenAI 전용 기능(임베딩·OCR·이 도구의 답변)이 쓰는 키 — service_check._openai_key 와 같은 규칙.
+
+        Anthropic 키(sk-ant-)는 OpenAI 에 못 쓴다. 예전엔 provider 와 상관없이 llm.api_key 를 그대로
+        OpenAI 로 보내, Anthropic 키가 OpenAI 서버의 Authorization 헤더로 나갔다(감사).
+        """
+        key = str(self._llm_cfg().get("api_key") or "").strip()
+        if not key or key.startswith("sk-ant-"):
+            key = str(os.getenv("OPENAI_API_KEY") or "").strip()
+        return key
 
     def _model(self) -> str:
         """생성용 모델. provider 가 openai 가 아니면 이 도구만 OpenAI 기본값을 쓴다.
@@ -763,17 +772,41 @@ class PdfStudy:
             logger.warning("[pdf] 벡터스토어 이전 저장 실패: %s", e)
         return store
 
+    # 키워드로 굳은 저장소를 임베딩으로 다시 만들어 보는 간격(초) — 키가 틀렸으면 매 질문마다 401 을 사지 않게.
+    EMBED_RETRY_SEC = 600
+
+    def _stale_keyword(self, doc_id: str, store: Dict[str, Any]) -> bool:
+        """임베딩 없이 저장됐는데 지금은 키가 있다 — 다시 만들 때다(간격을 두고).
+
+        예전엔 키 없이 첫 질문을 하거나 네트워크가 잠깐 끊기면 has_embeddings:false 가 영구히 남아,
+        키를 넣어도 그 PDF 는 파일이 바뀌기 전까지 키워드 검색만 했다(감사).
+        """
+        if store.get("has_embeddings") or not store.get("chunks") or not self._api_key():
+            return False
+        tried = getattr(self, "_embed_retry", None)
+        if tried is None:
+            tried = self._embed_retry = {}
+        now = time.time()
+        if now - tried.get(doc_id, 0) < self.EMBED_RETRY_SEC:
+            return False
+        tried[doc_id] = now
+        return True
+
     def _store(self, doc_id: str) -> Dict[str, Any]:
         p = self._vec_path(doc_id)
         if p.exists():
             try:
-                return self._migrate_inline(doc_id, json.loads(p.read_text(encoding="utf-8")))
+                store = self._migrate_inline(doc_id, json.loads(p.read_text(encoding="utf-8")))
+                if not self._stale_keyword(doc_id, store):
+                    return store
             except Exception as e:
                 logger.warning("[pdf] 벡터스토어 로드 실패(재빌드): %s", e)
         with self._lock(doc_id):
             if p.exists():          # 기다리는 동안 다른 스레드가 만들어 뒀을 수 있다
                 try:
-                    return self._migrate_inline(doc_id, json.loads(p.read_text(encoding="utf-8")))
+                    store = self._migrate_inline(doc_id, json.loads(p.read_text(encoding="utf-8")))
+                    if store.get("has_embeddings") or not self._api_key():
+                        return store
                 except Exception:
                     pass
             return self._build_store(doc_id)

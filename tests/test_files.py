@@ -101,13 +101,15 @@ const out = {};
   out.newFile = o.newFile(d, '메모.txt');
   fs.writeFileSync(path.join(d, '메모.txt'), 'hi');
   out.newFileDup = o.newFile(d, '메모.txt');
-  out.copySame = o.copy(path.join(d, '메모.txt'), d);
-  out.copyIntoSelf = o.copy(path.join(d, '사진'), path.join(d, '사진'));
-  out.moveInto = o.move(path.join(d, '메모 (2).txt'), path.join(d, '사진'));
-  out.moveSameDir = o.move(path.join(d, '메모.txt'), d);
-  out.moveDirIntoSelf = o.move(path.join(d, '사진'), path.join(d, '사진'));
+  out.copySame = await o.copy(path.join(d, '메모.txt'), d);
+  out.copyIntoSelf = await o.copy(path.join(d, '사진'), path.join(d, '사진'));
+  out.moveInto = await o.move(path.join(d, '메모 (2).txt'), path.join(d, '사진'));
+  out.moveSameDir = await o.move(path.join(d, '메모.txt'), d);
+  out.moveDirIntoSelf = await o.move(path.join(d, '사진'), path.join(d, '사진'));
   fs.writeFileSync(path.join(d, '메모 (2).txt'), 'again');
-  out.moveCollide = o.move(path.join(d, '메모 (2).txt'), path.join(d, '사진'));
+  out.moveCollide = await o.move(path.join(d, '메모 (2).txt'), path.join(d, '사진'));
+  const pl = await o.places(() => d);
+  out.placesAsync = !!(pl && pl.ok && Array.isArray(pl.drives) && pl.drives.length > 0);
   out.renameCase = o.rename(path.join(d, '메모.txt'), '메모.TXT');
   out.renameOnto = o.rename(path.join(d, '메모.TXT'), '사진');
   out.renameBad = o.rename(path.join(d, '메모.TXT'), 'x?y');
@@ -150,6 +152,7 @@ else:
     check("같은 폴더로 이동은 거절", not r["moveSameDir"]["ok"])
     check("폴더를 그 안으로 이동 거절", not r["moveDirIntoSelf"]["ok"])
     check("이동할 자리에 같은 이름 → '이름 (2)' (덮어쓰지 않음)", r["moveCollide"]["ok"] and r["moveCollide"]["path"].endswith("메모 (2) (2).txt"), r["moveCollide"])
+    check("드라이브 탐색도 비동기(메인 스레드를 막지 않음)", r.get("placesAsync") is True, r.get("placesAsync"))
     check("대소문자만 바꾸는 이름 바꾸기", r["renameCase"]["ok"])
     check("있는 이름으로 바꾸기 거절", r["renameOnto"] == {"ok": False, "error": "같은 이름이 이미 있습니다"})
     check("금지 글자로 바꾸기 거절", not r["renameBad"]["ok"])

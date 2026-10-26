@@ -49,6 +49,14 @@ LIMITS = {
 }
 KCAL_MAX = 20000                        # 한 건 기준. 이걸 넘으면 자릿수 오타다
 
+
+def range_error(kind: str, amount) -> Optional[str]:
+    """수치가 그 종류의 범위 밖이면 사람이 읽을 사유. 괜찮으면 None. add·update 가 같은 규칙을 쓴다."""
+    lo_hi = LIMITS.get(kind)
+    if amount is None or not lo_hi or lo_hi[1] <= amount <= lo_hi[2]:
+        return None
+    return "%s 값 %s 이(가) 범위(%s~%s %s) 밖입니다" % (kind, amount, lo_hi[1], lo_hi[2], lo_hi[0])
+
 # ── 목표 ────────────────────────────────────────────────────────────────────
 # **방향이 항목마다 다르다.** 이걸 뭉개면 같은 진행바가 정반대를 뜻하게 된다 —
 # 섭취 120% 는 나쁜 소식이고 운동 120% 는 좋은 소식이다. 화면이 그걸 구분해서
@@ -308,19 +316,34 @@ class HealthStore:
             return None
 
     def update(self, entry_id: int, **fields) -> bool:
-        """`UPDATABLE` 에 있는 칸만 바꾼다. 나머지는 조용히 무시한다."""
+        """`UPDATABLE` 에 있는 칸만 바꾼다. 나머지는 조용히 무시한다.
+
+        add() 와 같은 범위 검사를 한다 — 예전엔 고칠 때는 검사가 없어 체중 72.4 를 724 로 고치면
+        그대로 저장되고 추세 그래프가 납작해졌다(감사). 범위 밖 수치면 아무것도 바꾸지 않고 False.
+        """
         sets, params = [], []
         for k, v in (fields or {}).items():
             if k not in UPDATABLE:
                 continue
             if k in ("amount",):
                 v = _num(v)
+                row = self.get(int(entry_id)) if v is not None else None
+                why = range_error((row or {}).get("kind"), v)
+                if why:
+                    logger.warning("health.update: %s — 저장하지 않음", why)
+                    return False
             elif k == "kcal":
-                v = int(_num(v)) if _num(v) is not None else None
+                n = _num(v)
+                v = int(n) if n is not None and 0 <= n <= KCAL_MAX else None
             elif k == "estimated":
                 v = 1 if v else 0
-            elif k == "detail" and isinstance(v, (dict, list)):
-                v = json.dumps(v, ensure_ascii=False)[:DETAIL_MAX]
+            elif k == "detail":
+                if isinstance(v, (dict, list)):
+                    v = json.dumps(v, ensure_ascii=False)
+                # 잘라 저장하면 JSON 이 깨진다 — 너무 길면 이 칸은 바꾸지 않는다.
+                if isinstance(v, str) and len(v) > DETAIL_MAX:
+                    logger.warning("health.update: detail 이 %d자를 넘어 그대로 둔다", DETAIL_MAX)
+                    continue
             elif isinstance(v, str):
                 v = _clip(v, NOTE_MAX if k == "note" else TITLE_MAX)
             sets.append("%s = ?" % k)

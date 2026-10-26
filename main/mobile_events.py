@@ -256,7 +256,9 @@ class MobileEventStore:
         self.max_events = int(max_events)
         self._timeout = float(timeout)
         self._local = threading.local()
-        self._conns: List[sqlite3.Connection] = []
+        # (만든 스레드, 연결). 스레드가 죽으면 다음 연결을 만들 때 닫는다 — anyio 워커는 10초
+        # 놀면 없어졌다 다시 생겨서, 닫지 않으면 연결과 WAL 핸들이 계속 쌓였다(감사).
+        self._conns: List[tuple] = []
         self._lock = threading.RLock()
         self._subs: List[Callable[[Dict[str, Any]], None]] = []
         try:
@@ -280,7 +282,17 @@ class MobileEventStore:
                 logger.debug("이벤트 DB WAL 전환 실패(무시): %s", e)
             self._local.conn = conn
             with self._lock:
-                self._conns.append(conn)
+                alive = []
+                for owner, c in self._conns:
+                    if owner.is_alive():
+                        alive.append((owner, c))
+                    else:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+                alive.append((threading.current_thread(), conn))
+                self._conns = alive
         return conn
 
     def _init_db(self) -> None:
@@ -306,7 +318,7 @@ class MobileEventStore:
     def close(self) -> None:
         """열어 둔 커넥션을 전부 닫는다(테스트·종료용)."""
         with self._lock:
-            for c in self._conns:
+            for _owner, c in self._conns:
                 try:
                     c.close()
                 except Exception:

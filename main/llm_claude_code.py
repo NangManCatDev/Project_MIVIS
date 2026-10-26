@@ -31,6 +31,8 @@ import asyncio
 import atexit
 import collections
 import concurrent.futures
+import contextlib
+import functools
 import json
 import logging
 import os
@@ -94,6 +96,15 @@ class _Loop:
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
 
 
+def _counted(fn):
+    """진행 중인 호출로 센다 — retire() 가 이게 끝나길 기다린 뒤 닫는다."""
+    @functools.wraps(fn)
+    def wrapper(self, *a, **kw):
+        with self._call():
+            return fn(self, *a, **kw)
+    return wrapper
+
+
 class _Session:
     """history 리스트 하나에 묶인 SDK 세션. 리스트는 **동일성(is)** 으로 찾는다 —
     리셋·탭 전환은 리스트를 새로 만들므로 자연히 새 세션이 된다."""
@@ -125,6 +136,9 @@ class ClaudeCodeLLMClient(LLMClient):
         self._sessions: List[_Session] = []
         self._pool_lock = threading.Lock()
         self._stderr = collections.deque(maxlen=40)
+        # 진행 중인 호출 수 — 바꿔 끼워진 클라이언트는 이게 0 이 된 뒤에 닫는다(retire).
+        self._inflight = 0
+        self._inflight_cv = threading.Condition()
 
     # ── 기동 ────────────────────────────────────────────────────────────────
     def initialize(self) -> bool:
@@ -153,7 +167,36 @@ class ClaudeCodeLLMClient(LLMClient):
         for s in live:
             self._disconnect(s)
 
+    def retire(self, timeout: float = 600):
+        """설정 저장으로 바꿔 끼워진 클라이언트를 정리한다(app 이 뒤 스레드에서 부른다).
+
+        예전엔 그 자리에서 close() 해 흐르던 답변(통화 중 답변 포함)이 잘렸고, 이벤트 루프
+        스레드는 멈추지 않은 채 atexit 이 옛 인스턴스를 붙잡아 저장할 때마다 하나씩 쌓였다.
+        진행 중인 호출이 끝나길 기다린 뒤 세션을 끊고, 루프를 멈추고, atexit 에서 뺀다.
+        """
+        with self._inflight_cv:
+            self._inflight_cv.wait_for(lambda: self._inflight == 0, timeout=timeout)
+        self.close()
+        try:
+            atexit.unregister(self.close)
+        except Exception:
+            pass
+        if self._loop:
+            self._loop.loop.call_soon_threadsafe(self._loop.loop.stop)
+
+    @contextlib.contextmanager
+    def _call(self):
+        with self._inflight_cv:
+            self._inflight += 1
+        try:
+            yield
+        finally:
+            with self._inflight_cv:
+                self._inflight -= 1
+                self._inflight_cv.notify_all()
+
     # ── 공개 API ────────────────────────────────────────────────────────────
+    @_counted
     def chat_stream(self, message: str, on_chunk: Optional[Callable[[str], None]] = None,
                     system_suffix: Optional[str] = None,
                     history: Optional[list] = None,
@@ -234,6 +277,7 @@ class ClaudeCodeLLMClient(LLMClient):
         return self.complete_stream(system_prompt, user_content, on_chunk=None,
                                     max_tokens=max_tokens, temperature=temperature, model=model)
 
+    @_counted
     def complete_stream(self, system_prompt: str, user_content: str,
                         on_chunk=None, max_tokens: int = 300, temperature: float = 0.8,
                         model: Optional[str] = None) -> str:
@@ -248,6 +292,7 @@ class ClaudeCodeLLMClient(LLMClient):
         finally:
             self._disconnect(sess)
 
+    @_counted
     def account_status(self) -> Dict[str, Any]:
         """구독 로그인을 **대화 없이** 확인한다(시작 점검). 도구 없는 세션을 열어 계정 정보만 보고
         닫는다 — 모델을 부르지 않으니 사용량을 쓰지 않는다. 이메일 같은 식별 정보는 돌려주지 않는다."""

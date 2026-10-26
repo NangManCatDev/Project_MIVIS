@@ -65,6 +65,15 @@ ABORT_WORDS = ("그만", "그만해", "그만하자", "취소", "필요없어", 
 # 중단어가 들어 있어도 취소가 **아닌** 문장. "그만두지 말고 계속해" 같은 것.
 ABORT_NEGATORS = ("말고", "말구", "계속", "아니", "하지마", "그대로")
 
+# 중단 발화에서 중단어를 뗀 뒤 남아도 '무엇을' 이 되지 않는 말 — 지시어·어미·군말.
+# 이것까지 떼고 아무것도 안 남으면 그 중단은 **지금 하는 작업**을 가리킨다("그만", "그 작업 취소해").
+# 뭔가 남으면("음악 그만 틀어", "알람 취소해줘") 다른 대상이다 — 그 말이 작업 목표와 겹칠 때만
+# 그 작업의 중단으로 본다. 예전엔 부분문자열 하나로 그 대화의 진행 중 작업을 전부 지웠고,
+# dropped 는 되돌릴 수 없다(감사).
+ABORT_FILLERS = ("하던거", "하던것", "그작업", "이작업", "작업", "그거", "그것", "이거", "이것",
+                 "주세요", "해줘", "해라", "할게", "할래", "하자", "됐어", "됐다", "해요",
+                 "이제", "그냥", "모두", "전부", "다", "좀", "해", "요", "줘", "둬", "어", "야")
+
 # 신호 2 — **전환**. 이 목록은 FollowupAnalyzer 에 하나도 없어 여기서 새로 정의한다.
 SWITCH_WORDS = ("그거말고", "그건말고", "그말고", "대신", "말고", "바꿔", "바꿔서",
                 "다른걸로", "다른거로", "부터먼저", "먼저", "수정해", "변경해")
@@ -169,6 +178,16 @@ def topic_overlap(message: str, goal: str) -> float:
     return round(m / denom, 4) if denom else 0.0
 
 
+def _abort_targets(squashed: str, raw: str, goal: str) -> bool:
+    """중단 발화가 이 작업을 가리키는가 — 대상 없이 그만이거나, 남은 말이 목표와 겹치면."""
+    rest = squashed
+    for w in sorted(ABORT_WORDS + ABORT_FILLERS, key=len, reverse=True):
+        rest = rest.replace(w, "")
+    if not rest:
+        return True
+    return topic_overlap(raw, goal) > 0
+
+
 def _squash(text: str) -> str:
     """어휘 매칭용 — 공백과 문장부호를 없앤 한 덩어리.
 
@@ -233,8 +252,10 @@ def should_reconsider(intention, turn: TurnContext,
     miss = int(getattr(intention, "miss_streak", 0) or 0)
 
     # 1. 명시적 중단 — 짧은 메시지 한정. 긴 문장 속의 "그만" 은 대개 다른 뜻이다.
+    #    그리고 **이 작업을** 가리킬 때만(_abort_targets).
     if len(msg) <= 20 and any(w in msg for w in ABORT_WORDS) \
-            and not any(n in msg for n in ABORT_NEGATORS):
+            and not any(n in msg for n in ABORT_NEGATORS) \
+            and _abort_targets(msg, turn.user_message, goal):
         return Decision("DROP", "사용자가 중단을 지시", miss, overlap)
 
     # 2. 명시적 전환

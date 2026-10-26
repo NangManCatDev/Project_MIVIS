@@ -320,11 +320,29 @@ check("Agent 세션은 끝나면 닫는다", ag.disconnected)
 c.close()
 check("close() 가 살아 있는 세션을 모두 끊는다", all(s.client is None for s in c._sessions))
 
+# retire — 설정 저장으로 바꿔 끼운 옛 클라이언트. 진행 중인 호출이 끝난 뒤에 닫고 루프도 멈춘다.
+import threading as _th
+r = new_client()
+_gate = _th.Event()
+_done = _th.Event()
+with r._call():                                   # 흐르던 답변 하나를 흉내 낸다
+    _t = _th.Thread(target=lambda: (r.retire(timeout=10), _done.set()), daemon=True)
+    _t.start()
+    _gate.wait(0.3)
+    check("retire 는 진행 중인 호출을 끊지 않고 기다린다", not _done.is_set())
+_done.wait(5)
+check("호출이 끝나면 retire 가 마친다", _done.is_set())
+_gate.wait(0.2)
+check("retire 뒤 이벤트 루프가 멈춘다(설정 저장마다 루프 스레드가 쌓이지 않게)",
+      not r._loop.loop.is_running())
+
 # ═══ 11) 배선 ═══════════════════════════════════════════════════════════
 print("=== 11) 배선 ===")
 app = open("main/app.py", encoding="utf-8").read()
 check("claude_code 는 API 키 없이도 초기화된다", 'needs_key = llm_config.get("provider", "openai") != "claude_code"' in app)
-check("설정 저장 때 옛 클라이언트를 닫는다(claude.exe 누수 방지)", "_old.close()" in app)
+check("설정 저장 때 옛 클라이언트를 정리한다(claude.exe 누수 방지)", "self._retire_llm_client(_old)" in app)
+check("새 클라이언트는 initialize() 가 성공했을 때만 바꿔 끼운다",
+      app.index("if new_client.initialize():") < app.index("self.llm_client = new_client"))
 check("클라이언트가 준 실패 사유를 화면에 쓴다", 'getattr(self.llm_client, "last_error_message", None)' in app)
 html = open("main/static/index.html", encoding="utf-8").read()
 check("설정 드롭다운에 claude_code 가 있다", 'value="claude_code"' in html)

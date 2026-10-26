@@ -416,11 +416,15 @@ class UtteranceDecisionEngine:
             # 쿨다운 시작
             self.last_utterance_time = datetime.now()
             
-            # 상태 추적기에 AI 발화 기록 — 활성 세션에 귀속(멀티세션)
-            try:
-                _cid = self.active_cid_getter() if self.active_cid_getter else None
-            except Exception:
-                _cid = None
+            # 상태 추적기에 AI 발화 기록 — **그 요청의 대화**에(멀티세션). 앞에 떠 있는 탭으로 기록하던 동안,
+            # A 의 작업 완료 알림이 화면·history 는 A 에, DB 는 그때 보던 B 에 들어가 재시작 때 B 문맥에 섞였다.
+            # 대화가 안 정해진 요청(시간대 인사 등)만 활성 탭으로.
+            _cid = (getattr(request, "context", {}) or {}).get("conversation_id")
+            if not _cid:
+                try:
+                    _cid = self.active_cid_getter() if self.active_cid_getter else None
+                except Exception:
+                    _cid = None
             if _cid:
                 self.state_tracker.track_ai_message(_cid, message)
             
