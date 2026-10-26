@@ -44,6 +44,14 @@ main/agent_tools.py — Main Chat AI 에이전트의 '행동 권한' 도구.
        · 로그인 상태에서는 버튼 하나가 메일 발송·글 게시·주문이 된다 — 승인 단어를 그만큼 넓힌다
          (답장·전달·보관·스팸·차단·팔로우·등록·저장 …, _RISKY_WORDS). 아이콘만 있는 버튼도 툴팁
          글자(data-tooltip)로 판정한다.
+  3-e. **MIVIS 화면 리모컨(2026-10-27).** "설정 열어줘", "음악 멈춰", "VS Code 띄워줘" 를 대화로 한다.
+     **정해진 동작만** 있다(ui_remote.js 의 동작표) — MIVIS 화면을 아무 데나 누르는 능력은 없다.
+     화면을 누를 수 있으면 승인 카드를 스스로 누르고(사람 확인 소멸), 터미널·VS Code 로 명령을
+     실행하고, 설정에서 자기 권한을 넓힐 수 있기 때문이다(2026-10-27 사용자 결정: 리모컨만).
+       · 열기·탭 전환·음악·모드뿐. 터미널·VS Code·설정은 **열어 보여 주기까지** — 명령·입력·저장 없음.
+       · 대화·통화·설정·캐릭터 탭은 닫지 않는다(대화나 고치던 내용이 사라진다).
+       · 사용자 브라우저(persist:mivis-browser)에 임의 주소를 열지 않는다 — 앱 타일의 고정 주소만.
+       · 예약 작업(백그라운드) 중엔 화면을 움직이지 않는다.
 
 register_agent_tools(llm_client, app) 가 허용된 도구만 등록하고 그 이름 목록을 돌려준다.
 """
@@ -1203,6 +1211,134 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
             "browser_ask_login"]
 
 
+# ── MIVIS 화면 리모컨(원칙 3-e) ────────────────────────────────────────────────
+UI_OPEN_TARGETS = {
+    "settings": "설정(section 으로 칸까지: 상태 점검·아침 브리핑·캘린더·폰 연결·위치·UI·AI 파일 접근·AI 웹 작업·캐릭터·LLM·사용자 정보)",
+    "history": "대화 기록", "health": "Health", "bdi": "BDI 상태", "character": "캐릭터 생성/편집",
+    "vscode": "VS Code 탭", "terminal": "터미널 탭(열기만 — 명령은 사람이)", "ytmusic": "YouTube Music",
+    "youtube": "YouTube", "discord": "Discord", "chrome": "브라우저 탭(구글 첫 화면)",
+    "new_chat": "새 대화 탭", "ai_tab": "AI 브라우저 탭",
+}
+_TAB_KIND = {"chat": "대화", "call": "통화", "settings": "설정", "bdi": "BDI", "character": "캐릭터",
+             "browser": "브라우저", "terminal": "터미널", "media": "미디어", "ai": "AI 브라우저", "web": "웹",
+             "health": "Health", "pdf": "PDF", "other": "기타"}
+
+
+def _register_ui_remote_tools(llm_client, app) -> List[str]:
+    def _remote(action: str, args: dict) -> dict:
+        tl = getattr(app, "_turn_local", None) if app is not None else None
+        if tl is not None and getattr(tl, "background", False):
+            raise ToolFailure("예약 작업 중에는 화면을 움직이지 않습니다(사용자가 보던 화면을 빼앗지 않는다).")
+        gui = getattr(app, "gui", None) if app is not None else None
+        if gui is None or not hasattr(gui, "request"):
+            raise ToolFailure("화면 조작을 사용할 수 없습니다(렌더러 미연결).")
+        raw = gui.request("mivisRemote", action, args, timeout=15.0)
+        try:
+            d = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except Exception:
+            d = {}
+        if not d:
+            raise ToolFailure("화면이 응답하지 않았습니다.")
+        if not d.get("ok"):
+            raise ToolFailure(str(d.get("error") or "실패했습니다"))
+        return d
+
+    def _where(d: dict) -> str:
+        a = d.get("active") or {}
+        s = "지금 화면: %s 탭 '%s'" % (_TAB_KIND.get(a.get("kind"), a.get("kind", "?")), a.get("label", "")) if a else ""
+        m = d.get("music") or {}
+        if m.get("up"):
+            s += " · 음악 %s%s%s" % ("재생 중" if m.get("playing") else "멈춤",
+                                   (" — %s" % m["title"]) if m.get("title") else "",
+                                   (" · 음량 %s" % m["volume"]) if m.get("volume") is not None else "")
+        return s
+
+    def ui_state() -> str:
+        d = _remote("state", {})
+        lines = ["열린 탭:"]
+        for t in d.get("tabs") or []:
+            lines.append("  %d. [%s] %s%s" % (t["n"], _TAB_KIND.get(t["kind"], t["kind"]), t["label"],
+                                             "  ← 지금" if t.get("active") else ""))
+        lines.append("모드: %s" % ("공부(BDI_edu)" if d.get("mode") == "edu" else "기본"))
+        lines.append(_where(d))
+        return "\n".join(lines)
+
+    def ui_open(target: str, section: str = "") -> str:
+        target = str(target or "").strip()
+        if target not in UI_OPEN_TARGETS:
+            raise ToolFailure("열 수 있는 것: %s" % ", ".join(UI_OPEN_TARGETS))
+        d = _remote("open", {"target": target, "section": str(section or "")})
+        head = "열었습니다: %s%s" % (UI_OPEN_TARGETS[target].split("(")[0],
+                                   (" → '%s' 칸" % d["section"]) if d.get("section") else "")
+        if d.get("note"):
+            head += " (%s)" % d["note"]
+        if target in ("terminal", "vscode"):
+            head += ". 명령 실행·입력은 사용자가 직접 합니다(AI 는 열기만)."
+        if target == "settings":
+            head += ". 값을 바꾸고 저장하는 것은 사용자가 직접 합니다."
+        return head + "\n" + _where(d)
+
+    def ui_tab(action: str, tab: str) -> str:
+        action = str(action or "").strip().lower()
+        if action not in ("switch", "close"):
+            raise ToolFailure("action 은 switch 또는 close 입니다.")
+        d = _remote("tab", {"op": action, "tab": str(tab)})
+        return ("닫았습니다: %s" % d.get("closed") if action == "close" else "옮겼습니다: %s" % d.get("switched")) \
+            + "\n" + _where(d)
+
+    def ui_music(action: str, value: int = 0) -> str:
+        action = str(action or "").strip().lower()
+        if action not in ("play", "pause", "next", "prev", "mute", "unmute", "volume"):
+            raise ToolFailure("action: play · pause · next · prev · mute · unmute · volume(value 0~100)")
+        d = _remote("music", {"action": action, "value": value})
+        return "했습니다: %s\n%s" % (action if action != "volume" else "음량 %s" % value, _where(d))
+
+    def ui_mode(mode: str) -> str:
+        mode = str(mode or "").strip().lower()
+        if mode not in ("main", "edu", "toggle_view"):
+            raise ToolFailure("mode: main(기본) · edu(공부) · toggle_view(화면 전환)")
+        d = _remote("mode", {"mode": mode})
+        return "바꿨습니다: %s\n%s" % (mode, _where(d))
+
+    group = "ui"
+    reg = llm_client.register_function
+    reg(name="ui_state",
+        description="MIVIS 화면에 지금 열린 탭 목록(번호·종류·이름)과 보고 있는 탭, 음악 상태를 본다. 탭을 옮기거나 닫기 전에 쓴다.",
+        parameters={"type": "object", "properties": {}, "required": []}, func=ui_state, group=group)
+    reg(name="ui_open",
+        description=("MIVIS 화면에서 탭을 연다(사용자가 '설정 열어줘', 'VS Code 띄워줘', '음악 앱 보여줘', '새 대화' 라고 "
+                     "하면). target: " + "; ".join("%s=%s" % kv for kv in UI_OPEN_TARGETS.items()) +
+                     ". 여는 것까지만 한다 — 설정 값 바꾸기·저장, 터미널 명령, 승인 카드 누르기는 할 수 없다(사용자 몫)."),
+        parameters={"type": "object", "properties": {
+            "target": {"type": "string", "enum": list(UI_OPEN_TARGETS)},
+            "section": {"type": "string", "description": "target=settings 일 때 펼칠 칸 이름(선택)"}},
+            "required": ["target"]},
+        func=ui_open, group=group)
+    reg(name="ui_tab",
+        description=("열린 탭으로 옮기거나(switch) 닫는다(close). tab 은 ui_state 의 번호나 이름 일부. **닫을 수 있는 것은 "
+                     "브라우저·터미널·AI 브라우저·웹·미디어·Health·BDI·PDF 탭뿐**이다 — 대화·통화·설정·캐릭터 탭은 닫지 "
+                     "않는다(대화나 고치던 내용이 사라진다). 그런 탭을 닫아 주겠다고 제안하지 마라."),
+        parameters={"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["switch", "close"]},
+            "tab": {"type": "string", "description": "ui_state 의 탭 번호 또는 이름 일부"}},
+            "required": ["action", "tab"]},
+        func=ui_tab, group=group)
+    reg(name="ui_music",
+        description=("배경 음악 플레이어(YouTube Music)와 전체 음량을 조작한다: play · pause · next · prev · mute · unmute · "
+                     "volume(value 0~100). 특정 곡을 찾아 틀 때는 play_youtube 를 쓴다."),
+        parameters={"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["play", "pause", "next", "prev", "mute", "unmute", "volume"]},
+            "value": {"type": "integer", "description": "volume 일 때 0~100"}},
+            "required": ["action"]},
+        func=ui_music, group=group)
+    reg(name="ui_mode",
+        description="화면 모드를 바꾼다: main(기본 대화 화면) · edu(공부 모드, BDI_edu) · toggle_view(한 모니터일 때 화면 전환).",
+        parameters={"type": "object", "properties": {
+            "mode": {"type": "string", "enum": ["main", "edu", "toggle_view"]}}, "required": ["mode"]},
+        func=ui_mode, group=group)
+    return ["ui_state", "ui_open", "ui_tab", "ui_music", "ui_mode"]
+
+
 def register_agent_tools(llm_client, app=None) -> List[str]:
     """허용된 에이전트 도구만 LLM 에 등록. 등록된 도구 이름 목록을 반환.
 
@@ -1630,6 +1766,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
                   "highlight_evidence", "play_youtube"]
     registered += _register_write_tools(llm_client, app)
     registered += _register_browser_act_tools(llm_client, app)
+    registered += _register_ui_remote_tools(llm_client, app)
     llm_client.register_function(
         name="read_pdf",
         description=(
