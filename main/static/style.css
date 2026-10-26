@@ -2450,6 +2450,59 @@ button:active { transform: scale(.92); }
 }
 .browser-webview { display: inline-flex; }   /* <webview> 가 영역을 가득 채우도록 */
 
+/* 브라우저 페이지 탭 줄(크롬식) — 주소창 위. 브라우저 탭 하나 = 크롬 창 하나(browser.js).
+   새 창 링크는 여는 쪽 옆 페이지 탭으로 열린다. 넘치면 가로로 스크롤(스크롤바는 숨김). */
+.browser-tabs {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    min-height: 30px;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+.browser-tabs::-webkit-scrollbar { display: none; }
+.browser-page-tab {
+    display: flex; align-items: center; gap: 6px;
+    height: 28px; padding: 0 5px 0 9px;
+    flex: 0 1 200px; min-width: 64px; max-width: 220px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: rgba(var(--bg-rgb), 0.35);
+    color: var(--tx3); font-size: 0.78rem;
+    cursor: pointer; user-select: none;
+    transition: background .15s, color .15s;
+}
+.browser-page-tab:hover { background: var(--s1); color: var(--tx2); }
+.browser-page-tab.active {
+    background: var(--s2); color: var(--tx);
+    border-color: var(--glass-bdr);
+}
+.browser-page-tab .bpt-icon { width: 14px; height: 14px; flex: none; border-radius: 3px; }
+.browser-page-tab .bpt-title {
+    flex: 1; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.browser-page-tab .bpt-close {
+    width: 18px; height: 18px; flex: none;
+    display: grid; place-items: center;
+    border-radius: var(--pill); font-size: 0.875rem; line-height: 1;
+    opacity: .55;
+}
+.browser-page-tab .bpt-close:hover { opacity: 1; background: var(--s0); color: var(--dang); }
+.browser-newtab {
+    flex: none; width: 28px; height: 28px;
+    border-radius: var(--pill);
+    background: transparent; color: var(--tx3);
+    font: inherit; font-size: 1.05rem; line-height: 1;
+    cursor: pointer;
+}
+.browser-newtab:hover { background: var(--s1); color: var(--tx); }
+/* 페이지들의 웹뷰를 겹쳐 두고 보고 있는 것만 보인다. 숨김은 display:none — 비활성 MIVIS 탭이
+   이미 같은 방식으로 웹뷰를 숨기고 되살린다. */
+.browser-stack { flex: 1; min-height: 0; display: flex; }
+.browser-stack > .browser-webview.inactive { display: none; }
+
 /* AI 에이전트 브라우저 배지 (격리 프로필 — browser.js 와 구분) */
 .agent-badge {
     flex-shrink: 0;

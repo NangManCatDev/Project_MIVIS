@@ -154,10 +154,12 @@ window.MIVIS_APPS = [
     // VS Code 탭. 탭은 하나만 — 이미 열려 있으면 그 탭을 보여준다(서버도 하나다).
     // 첫 실행은 서버를 내려받느라 탭에 "내려받는 중" 이 잠시 뜨고 스스로 넘어간다.
     // pywebview 백엔드엔 인앱 탭이 없어 외부 창(open_app → webview_gui._APPS)으로 폴백한다.
-    var vscodePane = null, vscodeOpening = false;
+    var vscodeView = null, vscodeOpening = false;
     window.openVscodeTab = function () {
-        if (vscodePane && document.getElementById(vscodePane)) {
-            window.activatePane(vscodePane);
+        // 브라우저 탭 안에 페이지 탭이 여럿일 수 있다(예: GitHub 로그인 창이 옆 탭으로 열림).
+        // 탭 단위가 아니라 **VS Code 웹뷰**를 찾아 그 페이지를 보여준다. 닫혔으면 새로 연다.
+        if (vscodeView && vscodeView.isConnected && typeof window.focusBrowserWebview === 'function'
+                && window.focusBrowserWebview(vscodeView)) {
             return;
         }
         var a = api();
@@ -169,8 +171,10 @@ window.MIVIS_APPS = [
         vscodeOpening = true;
         Promise.resolve(a.vscode_web()).then(function (res) {
             if (res && res.ok && res.url) {
-                vscodePane = window.openBrowserTab(res.url, 'VS Code');
-                seedMenuBar(vscodePane);
+                var pid = window.openBrowserTab(res.url, 'VS Code');
+                var pane = pid && document.getElementById(pid);
+                vscodeView = pane && pane.querySelector('webview');   // 새 브라우저의 첫 페이지 = VS Code
+                seedMenuBar(vscodeView);
             } else if (window.MivisNotify) {
                 window.MivisNotify('err', 'VS Code', (res && res.error) || '열지 못했습니다');
             }
@@ -185,9 +189,7 @@ window.MIVIS_APPS = [
     // 서버 파일이 아니라 **브라우저 IndexedDB** 에 있다 — 둘 다 실측), 그래서 탭 안에서 직접 쓴다.
     // 값이 **없을 때만** 넣는다 — 사용자가 나중에 ≡ 로 되돌리면 그 선택을 덮지 않는다.
     // 넣었으면 한 번 새로고침한다(VS Code 는 기동할 때 설정을 읽었다). 다음 로드는 'kept' 라 멈춘다.
-    function seedMenuBar(pid) {
-        var pane = pid && document.getElementById(pid);
-        var wv = pane && pane.querySelector('webview');
+    function seedMenuBar(wv) {
         if (!wv) return;
         var done = false;
         wv.addEventListener('did-finish-load', function () {
