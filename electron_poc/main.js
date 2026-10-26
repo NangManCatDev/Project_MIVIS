@@ -886,29 +886,130 @@ ipcMain.handle('api:on_send_message', (e, text) => { console.log('send_chat_mess
 // ⚠ 렌더러는 **id 만** 보낸다. 경로를 렌더러에서 받으면 페이지 하나가 아무 exe 나 띄울 수 있다.
 // (pywebview 백엔드의 같은 표: main/webview_gui.py _APPS. 예전엔 여기가 빈 처리기라
 //  ok 만 돌려주고 아무것도 띄우지 않았다.)
-const EXTERNAL_APPS = {
-  vscode: [
-    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Microsoft VS Code', 'Code.exe'),
-    'C:\\Program Files\\Microsoft VS Code\\Code.exe',
-  ],
-};
+// (VS Code 는 여기가 아니라 아래 api:vscode_web 으로 **탭 안에서** 연다.)
+const EXTERNAL_APPS = {};
+
+// 외부 실행 파일에 넘길 환경. VS Code 등 Electron 앱에 MIVIS 의 ELECTRON_* 를 물려주면
+// 엉뚱하게 뜬다 — ELECTRON_RUN_AS_NODE 가 남아 있으면 창 없이 node 로 돈다.
+function childEnv() {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('ELECTRON_')));
+}
+
 ipcMain.handle('api:open_app', (e, id) => {
   const cands = EXTERNAL_APPS[String(id || '')];
   if (!cands) return { ok: false, error: '등록되지 않은 앱: ' + id };
-  // VS Code 도 Electron 앱이다. MIVIS 의 ELECTRON_* 환경을 물려주면 엉뚱하게 뜬다 —
-  // ELECTRON_RUN_AS_NODE 가 남아 있으면 Code.exe 가 창 없이 node 로 돈다.
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('ELECTRON_')));
   for (const p of cands) {
     try {
       if (p && fs.existsSync(p)) {
-        spawn(p, [], { detached: true, stdio: 'ignore', env }).unref();
+        spawn(p, [], { detached: true, stdio: 'ignore', env: childEnv() }).unref();
         return { ok: true, launched: p };
       }
     } catch (_) {}
   }
   return { ok: false, error: '실행 파일을 찾지 못했습니다: ' + id };
 });
+
+// ── VS Code 를 탭 안에서 — code serve-web ─────────────────────────────────────
+// 데스크톱 VS Code 는 독립 네이티브 창이라 탭(<webview>)에 끼울 수 없다. 대신 VS Code 에
+// 들어 있는 공식 웹 서버(code serve-web)를 이 PC 에 띄우고 인앱 브라우저 탭으로 연다.
+// 로컬 파일·터미널을 그대로 쓰는 진짜 VS Code 다(확장은 ~/.vscode-server 에 따로 깔린다).
+// ⚠ 127.0.0.1 에만 열고 실행마다 새 토큰을 붙인다. 토큰이 없으면 같은 PC 의 아무 웹페이지가
+//   그 포트로 VS Code — 곧 터미널, 곧 임의 명령 — 를 쥘 수 있다. 실측: 토큰 없음·틀림 → 403.
+// 첫 실행은 서버를 내려받는다(이 PC 실측 약 45초). 그동안 serve-web 이 "내려받는 중" 페이지를
+// 주고 스스로 새로고침하므로, 포트가 열리기만 하면 탭을 바로 열어도 된다.
+let vscodeWeb = null;            // { proc, url }
+let vscodeWebStarting = null;    // 동시에 두 번 눌러도 서버는 하나
+
+function vscodeCli() {
+  const cands = [
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Microsoft VS Code', 'bin', 'code-tunnel.exe'),
+    'C:\\Program Files\\Microsoft VS Code\\bin\\code-tunnel.exe',
+  ];
+  return cands.find((p) => p && fs.existsSync(p)) || null;
+}
+
+// 포트는 **고정을 먼저** 쓴다. VS Code 웹은 열어 둔 편집기·레이아웃을 브라우저 저장소에 두는데
+// 그 저장소는 origin(=포트)마다 따로다 — 매번 무작위 포트면 켤 때마다 처음 상태로 돌아간다.
+// 고정 포트가 이미 쓰이고 있을 때만 빈 포트로 물러선다.
+const VSCODE_WEB_PORT = 18765;
+
+function freePort(preferred) {
+  const tryListen = (p) => new Promise((resolve, reject) => {
+    const srv = require('net').createServer();
+    srv.once('error', reject);
+    srv.listen(p, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+  return tryListen(preferred).catch(() => tryListen(0));
+}
+
+function waitListening(port, ms) {
+  const t0 = Date.now();
+  return new Promise((resolve, reject) => {
+    (function tryOnce() {
+      const s = require('net').connect(port, '127.0.0.1');
+      s.once('connect', () => { s.destroy(); resolve(); });
+      s.once('error', () => {
+        s.destroy();
+        if (Date.now() - t0 > ms) reject(new Error('VS Code 서버가 ' + Math.round(ms / 1000) + '초 안에 뜨지 않았습니다'));
+        else setTimeout(tryOnce, 250);
+      });
+    })();
+  });
+}
+
+function killTree(pid) {
+  // code-tunnel 은 실제 서버(node)를 자식으로 띄운다 — 트리째 끝내야 남지 않는다(실측).
+  try { require('child_process').execSync('taskkill /PID ' + pid + ' /T /F', { timeout: 5000, stdio: 'ignore' }); }
+  catch (e) {}
+}
+
+async function startVscodeWeb() {
+  if (vscodeWeb && vscodeWeb.proc.exitCode === null) return vscodeWeb.url;
+  const cli = vscodeCli();
+  if (!cli) throw new Error('VS Code 가 설치돼 있지 않습니다 (bin\\code-tunnel.exe 없음)');
+  const port = await freePort(VSCODE_WEB_PORT);
+  const token = require('crypto').randomBytes(24).toString('hex');
+  const proc = spawn(cli, ['serve-web', '--host', '127.0.0.1', '--port', String(port),
+                           '--connection-token', token, '--accept-server-license-terms'],
+                     { env: childEnv(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  // 서버가 시작 줄에 토큰 붙은 주소를 찍는다 — 로그에는 가려서 남긴다.
+  const log = (d) => String(d).split(/\r?\n/).forEach((l) => {
+    if (l.trim()) console.log('[vscode-web]', l.split(token).join('***'));
+  });
+  proc.stdout.on('data', log);
+  proc.stderr.on('data', log);
+  proc.on('exit', (code) => {
+    console.log('[vscode-web] 종료 code=' + code);
+    if (vscodeWeb && vscodeWeb.proc === proc) vscodeWeb = null;
+  });
+  try { await waitListening(port, 30000); }
+  catch (e) { killTree(proc.pid); throw e; }
+  vscodeWeb = { proc, url: 'http://127.0.0.1:' + port + '/?tkn=' + token };
+  return vscodeWeb.url;
+}
+
+function stopVscodeWeb() {
+  if (!vscodeWeb) return;
+  const pid = vscodeWeb.proc.pid;
+  vscodeWeb = null;
+  killTree(pid);
+}
+
+ipcMain.handle('api:vscode_web', async () => {
+  try {
+    if (!vscodeWebStarting) {
+      vscodeWebStarting = startVscodeWeb().finally(() => { vscodeWebStarting = null; });
+    }
+    return { ok: true, url: await vscodeWebStarting };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+app.on('before-quit', stopVscodeWeb);
 ipcMain.handle('api:open_url_external', (e, url) => {
   const u = String(url || '').trim();
   if (!u) return { ok: false, error: 'empty url' };

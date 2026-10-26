@@ -113,6 +113,7 @@
         if (window.MivisAudio) window.MivisAudio.register(wv, 'web', label || 'Browser');
 
         window.activatePane(pid);
+        return pid;   // 같은 탭을 다시 보여주려는 호출부(예: VS Code)가 쓴다
     };
 
     function closeTab(tabId) {

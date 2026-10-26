@@ -66,9 +66,10 @@ window.MIVIS_APPS = [
     // 에서 '실패·경보' 라 건강 도구에 쓰면 경고로 읽힌다).
     { id: 'health', label: 'Health', icon: 'heart', tone: 'rose',
       type: 'action', action: 'openHealth' },
-    // VS Code — 외부 실행(type 없음 → open_app). 탭이 아니라 별도 창으로 뜬다.
-    // 설치돼 있지 않으면(예: 덱) 눌러도 아무 일 없이 콘솔에 경고만 남는다.
-    { id: 'vscode', label: 'VS Code', icon: 'code', tone: 'sky' },
+    // VS Code — **탭 안에서** 연다(openVscodeTab → main.js api:vscode_web 이 code serve-web
+    // 을 띄운다). 데스크톱 VS Code 창은 탭에 끼울 수 없어서 웹 서버 방식을 쓴다.
+    { id: 'vscode', label: 'VS Code', icon: 'code', tone: 'sky',
+      type: 'action', action: 'openVscodeTab' },
 ];
 
 (function () {
@@ -148,6 +149,33 @@ window.MIVIS_APPS = [
         }).catch(function () {
             if (el) el.classList.remove('launching');
         });
+    };
+
+    // VS Code 탭. 탭은 하나만 — 이미 열려 있으면 그 탭을 보여준다(서버도 하나다).
+    // 첫 실행은 서버를 내려받느라 탭에 "내려받는 중" 이 잠시 뜨고 스스로 넘어간다.
+    // pywebview 백엔드엔 인앱 탭이 없어 외부 창(open_app → webview_gui._APPS)으로 폴백한다.
+    var vscodePane = null, vscodeOpening = false;
+    window.openVscodeTab = function () {
+        if (vscodePane && document.getElementById(vscodePane)) {
+            window.activatePane(vscodePane);
+            return;
+        }
+        var a = api();
+        if (!a || typeof a.vscode_web !== 'function' || typeof window.openBrowserTab !== 'function') {
+            if (a && a.open_app) a.open_app('vscode');
+            return;
+        }
+        if (vscodeOpening) return;           // 서버 기동 중 연타
+        vscodeOpening = true;
+        Promise.resolve(a.vscode_web()).then(function (res) {
+            if (res && res.ok && res.url) {
+                vscodePane = window.openBrowserTab(res.url, 'VS Code');
+            } else if (window.MivisNotify) {
+                window.MivisNotify('err', 'VS Code', (res && res.error) || '열지 못했습니다');
+            }
+        }).catch(function (e) {
+            if (window.MivisNotify) window.MivisNotify('err', 'VS Code', String(e));
+        }).then(function () { vscodeOpening = false; });
     };
 
     // 버튼은 백엔드 없이도 즉시 렌더 (실행은 클릭 시 api 사용)

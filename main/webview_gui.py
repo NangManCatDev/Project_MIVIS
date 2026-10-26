@@ -37,7 +37,8 @@ _APPS = {
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     ],
-    # ⚠ Electron 경로는 electron_poc/main.js 의 EXTERNAL_APPS 를 쓴다 — 같은 id 로 둘 다.
+    # VS Code — pywebview 엔 인앱 탭이 없어 외부 창으로 연다(apps.js openVscodeTab 의 폴백).
+    # Electron 은 main.js 의 api:vscode_web 으로 탭 안에서 연다.
     "vscode": [
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Microsoft VS Code", "Code.exe"),
         r"C:\Program Files\Microsoft VS Code\Code.exe",
