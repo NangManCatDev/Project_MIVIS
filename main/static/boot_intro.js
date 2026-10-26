@@ -1,32 +1,27 @@
 /**
- * MIVIS 부팅 인트로 — 스팀 빅픽처(스팀 덱) 시작 화면처럼.
+ * MIVIS 부팅 인트로 — 스팀 빅픽처(스팀 덱) 시작 화면처럼. 메인·세컨드 화면이 같이 쓴다.
  *
  *   어둠 → 빛줄기 → 로고가 빛으로 그려짐 → 번쩍(+효과음) → 'MIVIS' → 숨 쉬며 대기 → 확대되며 진입
  *
- * 그림·움직임은 style.css(#boot-intro), 마크업은 index.html(첫 페인트부터 덮는다). 여기는
+ * 그림·움직임은 intro.css(.bi-intro), 마크업은 각 HTML(첫 페인트부터 덮는다). 여기는
  *   · 효과음 — WebAudio 로 그 자리에서 합성한다(스팀 소리를 베끼지 않는다. 알림음 audio_chime.js 와 같은
- *     음량·음소거 설정을 따른다).
- *   · 대기 중 한 줄 — 지금 무엇을 기다리는지(boot_screen.js 가 step 으로 알려 준다).
- *   · 진단 HUD 로 넘기기 — 필수 실패·45초 초과면 저절로, 'D' 로는 언제든. 진단 화면(단계·로그·다시 시도)은
- *     하나도 없애지 않았다 — 인트로는 그 위에 덮인 막일 뿐이다.
+ *     음량·음소거 설정을 따른다). **메인 화면만** 낸다 — 두 창이 같이 울리면 소리가 겹친다.
+ *   · 대기 중 한 줄 — 지금 무엇을 기다리는지(부팅 화면·세컨드 게이트가 step 으로 알려 준다).
+ *   · 진단 화면으로 넘기기 — 실패·너무 오래 걸림이면 저절로, 'D' 로는 언제든. 진단 화면(단계·로그·다시 시도·
+ *     단독 모드)은 하나도 없애지 않았다 — 인트로는 그 위에 덮인 막일 뿐이다.
  *   · 건너뛰기 — 등장 연출 중 아무 키·클릭이면 바로 대기 모습으로.
  *
- * boot_screen.js 가 부른다: MivisBootIntro.step(이름) · .reveal(이유) · .leave()
+ *   MivisIntro.mount(el, {sound}) → { step(이름) · reveal(이유) · leave() · isRevealed() }
+ *   메인: #boot-intro 가 있으면 저절로 붙어 window.MivisBootIntro (boot_screen.js 가 부른다).
+ *   세컨드: second_boot.js 가 #second-intro 에 붙인다(소리 없음).
  */
 'use strict';
 
 (function () {
-    var INTRO_MS = 2800;               // 등장 연출 길이(CSS 타임라인과 같다)
-    var el = document.getElementById('boot-intro');
-    if (!el) return;
-    var statusEl = document.getElementById('bi-status');
-    var t0 = Date.now(), revealed = false, left = false, holdTimer = null;
-
-    function phase(p) { el.setAttribute('data-phase', p); }
-    holdTimer = setTimeout(function () { if (!revealed && !left) phase('hold'); }, INTRO_MS);
+    var INTRO_MS = 2800;               // 등장 연출 길이(intro.css 타임라인과 같다)
 
     // ── 효과음 ───────────────────────────────────────────────────────────
-    // 0.2s 빛줄기와 함께 '쉬익'(대역 잡음이 위로 쓸려 올라감), 1.9s 번쩍과 함께 맑은 화음 두 음 + 잔향.
+    // 0.2s 빛줄기와 함께 '쉬익'(대역 잡음이 위로 쓸려 올라감), 1.9s 번쩍과 함께 맑은 화음 세 음 + 잔향.
     function chimeSettings() {
         var vol = 0.6, muted = false;
         try {
@@ -82,59 +77,85 @@
         };
         if (ctx.state === 'suspended' && ctx.resume) ctx.resume().then(go, go); else go();
     }
-    var reduce = false;
-    try { reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { /* noop */ }
-    if (!reduce) playIntroSound();
 
-    // ── 건너뛰기 · 자세히 ─────────────────────────────────────────────────
-    function skip() {
-        if (revealed || left || el.getAttribute('data-skip') === '1') return;
-        if (Date.now() - t0 >= INTRO_MS) return;
-        el.setAttribute('data-skip', '1');
-        clearTimeout(holdTimer);
-        phase('hold');
+    /** 단계 이름 → 한 줄. '언어 모델' → '언어 모델 준비 중', '기동 준비'·'브리지 연결' → '… 중'(말이 겹치지 않게). */
+    function statusText(name) {
+        var t = String(name || '').trim();
+        if (!t) return '';
+        if (/(중|…)$/.test(t)) return t;
+        return t + (/(준비|연결|로드|구독|조회|복원|대기)$/.test(t) ? ' 중' : ' 준비 중');
     }
-    function toggleDetails() {
-        if (left) return;
-        if (revealed) { revealed = false; phase('hold'); }
-        else { revealed = true; phase('hidden'); }
-    }
-    document.addEventListener('keydown', function (e) {
-        if (left || !document.getElementById('boot-intro')) return;
-        if (window.__mivisBootDone) return;
-        if (e.isComposing || e.keyCode === 229) return;
-        if ((e.key === 'd' || e.key === 'D' || e.key === 'ㅇ') && !e.ctrlKey && !e.altKey && !e.metaKey) {
-            e.preventDefault();
-            toggleDetails();
-            return;
+
+    function mount(el, opts) {
+        opts = opts || {};
+        var statusEl = el.querySelector('.bi-status');
+        var t0 = Date.now(), revealed = false, left = false, holdTimer = null;
+
+        function phase(p) { el.setAttribute('data-phase', p); }
+        holdTimer = setTimeout(function () { if (!revealed && !left) phase('hold'); }, INTRO_MS);
+
+        var reduce = false;
+        try { reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { /* noop */ }
+        if (opts.sound && !reduce) playIntroSound();
+
+        // ── 건너뛰기 · 자세히 ─────────────────────────────────────────────
+        function skip() {
+            if (revealed || left || el.getAttribute('data-skip') === '1') return;
+            if (Date.now() - t0 >= INTRO_MS) return;
+            el.setAttribute('data-skip', '1');
+            clearTimeout(holdTimer);
+            phase('hold');
         }
-        skip();
-    }, true);
-    el.addEventListener('click', skip);
+        function toggleDetails() {
+            if (left) return;
+            if (revealed) { revealed = false; phase('hold'); }
+            else { revealed = true; phase('hidden'); }
+        }
+        document.addEventListener('keydown', function (e) {
+            if (left || !el.isConnected) return;
+            if (e.isComposing || e.keyCode === 229) return;
+            if ((e.key === 'd' || e.key === 'D' || e.key === 'ㅇ') && !e.ctrlKey && !e.altKey && !e.metaKey) {
+                // 인트로가 떠 있는 동안의 D 는 여기서 끝낸다 — 세컨드 화면에선 D 가 '기기 보기' 단축키라
+                // 뒤 대시보드의 보기까지 바뀌었다. 인트로가 걷힌 뒤(left)엔 원래대로 간다.
+                e.preventDefault();
+                e.stopPropagation();
+                toggleDetails();
+                return;
+            }
+            skip();
+        }, true);
+        el.addEventListener('click', skip);
 
-    // ── 부팅 화면이 부르는 것 ─────────────────────────────────────────────
-    window.MivisBootIntro = {
-        /** 지금 기다리는 일 한 줄('언어 모델' → '언어 모델 준비 중'). */
-        step: function (name) {
-            if (statusEl && name) statusEl.textContent = String(name) + ' 준비 중';
-        },
-        /** 필수 실패·너무 오래 걸림 — 진단 화면을 보여 준다(다시 시도·로그가 거기 있다). */
-        reveal: function (why) {
-            if (left) return;
-            revealed = true;
-            clearTimeout(holdTimer);
-            phase('hidden');
-            if (statusEl && why) statusEl.textContent = String(why);
-        },
-        /** 진입 — 로고가 다가오며 사라진다. 부모(#loading-screen)도 같이 걷힌다. */
-        leave: function () {
-            if (left) return;
-            left = true;
-            clearTimeout(holdTimer);
-            if (revealed) return;          // 진단 화면을 보는 중이었다 — 그 화면의 퇴장 연출을 그대로 둔다
-            if (statusEl) statusEl.textContent = '';
-            phase('leave');
-        },
-        isRevealed: function () { return revealed; }
-    };
+        return {
+            /** 지금 기다리는 일 한 줄. */
+            step: function (name) {
+                var t = statusText(name);
+                if (statusEl && t) statusEl.textContent = t;
+            },
+            /** 실패·너무 오래 걸림 — 진단 화면을 보여 준다(다시 시도·로그가 거기 있다). */
+            reveal: function (why) {
+                if (left) return;
+                revealed = true;
+                clearTimeout(holdTimer);
+                phase('hidden');
+                if (statusEl && why) statusEl.textContent = String(why);
+            },
+            /** 진입 — 로고가 다가오며 사라진다. 부모(오버레이)도 같이 걷힌다. */
+            leave: function () {
+                if (left) return;
+                left = true;
+                clearTimeout(holdTimer);
+                if (revealed) return;          // 진단 화면을 보는 중이었다 — 그 화면의 퇴장 연출을 그대로 둔다
+                if (statusEl) statusEl.textContent = '';
+                phase('leave');
+            },
+            isRevealed: function () { return revealed; }
+        };
+    }
+
+    window.MivisIntro = { mount: mount, statusText: statusText };
+
+    // 메인 화면 — 마크업이 있으면 저절로 붙는다(boot_screen.js 가 window.MivisBootIntro 를 부른다).
+    var mainEl = document.getElementById('boot-intro');
+    if (mainEl) window.MivisBootIntro = mount(mainEl, { sound: true });
 })();

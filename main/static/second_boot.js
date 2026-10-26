@@ -55,6 +55,11 @@
     var MAIN_WAIT_MS = 40000;
 
     var B = document.body, gate = null, elSteps = null, closed = false, solo = false;
+    // 위에 덮인 인트로(boot_intro.js — 메인과 같은 그림, 소리 없음). 없거나 터져도 연결은 계속된다.
+    var intro = null;
+    function introCall(method, arg) {
+        try { if (intro && typeof intro[method] === 'function') intro[method](arg); } catch (e) { /* noop */ }
+    }
     var t0 = (window.performance && performance.now) ? performance.now() : Date.now();
 
     function $(id) { return document.getElementById(id); }
@@ -76,7 +81,10 @@
         var s = byKey(k); if (!s) return;
         s.state = state;
         if (detail) s.ok = detail;
-        if (state === 'run') $('sg-sub').innerHTML = '<b>' + esc(s.n) + '</b> 진행 중…';
+        if (state === 'run') {
+            $('sg-sub').innerHTML = '<b>' + esc(s.n) + '</b> 진행 중…';
+            introCall('step', s.n);
+        }
         render();
         try { if (window.JS2 && JS2.log) JS2.log.add(state === 'err' ? 'ERROR' : 'INFO',
             s.n + (state === 'ok' ? ' 완료' + (detail ? ' · ' + detail : '') : state === 'err' ? ' 실패' : ' 시작'),
@@ -92,6 +100,7 @@
     function openDashboard() {
         if (closed) return;
         closed = true;
+        introCall('leave');      // 로고가 다가오며 사라진다 — 게이트(.5s 페이드)와 같이 걷힌다
         var panels = [].slice.call(document.querySelectorAll('.main .pnl'));
         var dock = document.querySelector('.dockbar');
         if (dock) panels.push(dock);
@@ -113,6 +122,7 @@
         $('sg-hint').textContent = '단독 모드에서는 기기 제어와 로그만 사용할 수 있습니다.' +
             (code ? '  (' + code + ')' : '');
         $('sg-acts').hidden = false;
+        introCall('reveal', reason);   // 인트로를 걷고 분기(메인 창 실행·단독 모드·다시 연결)를 보인다
         setLinkChip('err', '연결 실패');
         try { if (window.JS2 && JS2.log) JS2.log.add('ERROR', '메인 창 연결 실패 — ' + reason +
             (code ? ' [' + code + ']' : ''), null, null); } catch (e) { /* noop */ }
@@ -246,6 +256,11 @@
         gate = $('sgate');
         elSteps = $('sg-steps');
         if (!gate || !elSteps) return;
+        // 소리는 메인 화면만 낸다 — 두 창이 같은 순간에 울리면 겹친다.
+        var introEl = $('second-intro');
+        if (introEl && window.MivisIntro) {
+            try { intro = window.MivisIntro.mount(introEl, { sound: false }); } catch (e) { intro = null; }
+        }
 
         $('sg-solo').addEventListener('click', goSolo);
         $('sg-retry').addEventListener('click', run);

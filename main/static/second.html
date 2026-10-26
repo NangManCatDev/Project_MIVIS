@@ -11,6 +11,8 @@
     <!-- 디자인 토큰 — 메인 UI(index.html)와 같은 파일. §4.1 NFR-TKN "동일 토큰 공유". -->
     <link rel="stylesheet" href="tokens.css">
     <link rel="stylesheet" href="second.css">
+    <!-- 부팅 인트로 — 메인(index.html)과 같은 파일 -->
+    <link rel="stylesheet" href="intro.css">
 </head>
 <!-- data-* 셸 상태 — second.js 가 관리하고 CSS 가 읽는다.
      state : idle|listening|thinking|speaking   (IPC-02, FR-CHR-02)
@@ -221,9 +223,37 @@
 </div>
 
 <!-- ═══════════════ 연결 대기 게이트 (MIVIS_부팅화면_요구사항설계서_v2.md §8) ═══════════════
-     세컨드는 **초기화하지 않는다. 연결만 한다.** 그래서 메인처럼 3초짜리 연출을 넣지 않는다 —
-     정상 경로에서는 이 오버레이가 1초 안에 사라지고, 메인 창이 없을 때만 남아서 분기를 준다. -->
+     세컨드는 **초기화하지 않는다. 연결만 한다.** 다만 두 화면이 같이 열리도록 메인 진입을 기다린다
+     (메인 7~18초) — 그 기다림을 메인과 같은 인트로가 덮는다. 인트로가 기다림을 늘리지는 않는다.
+     메인 창이 없으면 인트로가 걷히고 아래 분기(메인 창 실행·단독 모드·다시 연결)가 보인다. -->
 <div class="sgate" id="sgate" role="status" aria-live="polite">
+    <!-- 인트로(빅픽처식) — 메인과 같은 그림(intro.css), 소리는 메인만. second_boot.js 가 붙인다. -->
+    <div id="second-intro" class="bi-intro" data-phase="intro" aria-label="MIVIS 세컨드 스크린 시작 중">
+        <div class="bi-stage">
+            <div class="bi-rays" aria-hidden="true"></div>
+            <div class="bi-streak" aria-hidden="true"></div>
+            <svg class="bi-logo" viewBox="0 0 24 24" aria-hidden="true">
+                <defs>
+                    <!-- userSpaceOnUse — 기본(objectBoundingBox)이면 폭이 0인 세로선에 그라데이션이 안 칠해진다 -->
+                    <linearGradient id="bi-grad" gradientUnits="userSpaceOnUse" x1="5" y1="3" x2="19" y2="21">
+                        <stop offset="0" stop-color="rgb(185,169,250)"/>
+                        <stop offset=".55" stop-color="rgb(127,231,208)"/>
+                        <stop offset="1" stop-color="rgb(255,169,201)"/>
+                    </linearGradient>
+                </defs>
+                <path class="bi-hex" d="M12 3l7 5v8l-7 5-7-5V8z" pathLength="100"/>
+                <path class="bi-spine" d="M12 3v18" pathLength="100"/>
+            </svg>
+            <div class="bi-flash" aria-hidden="true"></div>
+            <div class="bi-word">MIVIS</div>
+            <div class="bi-sub">SECOND SCREEN</div>
+        </div>
+        <div class="bi-foot">
+            <div class="bi-bar"><i></i></div>
+            <div class="bi-status">연결하는 중</div>
+            <div class="bi-hint">D — 연결 상태</div>
+        </div>
+    </div>
     <div class="sgbox">
         <div class="sgorb" aria-hidden="true">
             <svg viewBox="0 0 120 120">
@@ -250,6 +280,8 @@
 <script src="second_log.js"></script>
 <script src="second_metrics.js"></script>
 <script src="second_devices.js"></script>
+<!-- 인트로 모듈이 먼저 — second_boot.js 가 MivisIntro.mount 로 #second-intro 에 붙인다 -->
+<script src="boot_intro.js"></script>
 <script src="second_boot.js"></script>
 <script src="second.js"></script>
 </body>
