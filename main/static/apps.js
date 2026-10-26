@@ -170,6 +170,7 @@ window.MIVIS_APPS = [
         Promise.resolve(a.vscode_web()).then(function (res) {
             if (res && res.ok && res.url) {
                 vscodePane = window.openBrowserTab(res.url, 'VS Code');
+                seedMenuBar(vscodePane);
             } else if (window.MivisNotify) {
                 window.MivisNotify('err', 'VS Code', (res && res.error) || '열지 못했습니다');
             }
@@ -177,6 +178,69 @@ window.MIVIS_APPS = [
             if (window.MivisNotify) window.MivisNotify('err', 'VS Code', String(e));
         }).then(function () { vscodeOpening = false; });
     };
+
+    // 상단 메뉴 바(File · Edit · Selection · View …)를 켠다. VS Code **웹판의 기본값은 'compact'**
+    // — 메뉴가 왼쪽 위 ≡ 하나로 접힌다(데스크톱은 'classic').
+    // 이 설정은 '애플리케이션' 범위라 서버 쪽 설정 파일로는 줄 수 없고(Machine 은 무시, User 는
+    // 서버 파일이 아니라 **브라우저 IndexedDB** 에 있다 — 둘 다 실측), 그래서 탭 안에서 직접 쓴다.
+    // 값이 **없을 때만** 넣는다 — 사용자가 나중에 ≡ 로 되돌리면 그 선택을 덮지 않는다.
+    // 넣었으면 한 번 새로고침한다(VS Code 는 기동할 때 설정을 읽었다). 다음 로드는 'kept' 라 멈춘다.
+    function seedMenuBar(pid) {
+        var pane = pid && document.getElementById(pid);
+        var wv = pane && pane.querySelector('webview');
+        if (!wv) return;
+        var done = false;
+        wv.addEventListener('did-finish-load', function () {
+            if (done) return;
+            done = true;
+            wv.executeJavaScript('(' + vscodeMenuBarSeed.toString() + ')()').then(function (r) {
+                if (r === 'set') wv.reload();
+            }).catch(function () { /* 메뉴가 접혀 있을 뿐 — 쓰는 데는 지장 없다 */ });
+        });
+    }
+
+    // ⚠ 이 함수는 VS Code 탭(웹뷰) **안에서** 돈다 — 바깥 변수를 쓰지 말 것.
+    // 저장 형식은 VS Code 의 IndexedDB 파일 시스템 그대로: DB 'vscode-web-db' / 저장소
+    // 'vscode-userdata-store' / 키 = 경로 '/User/settings.json' / 값 = UTF-8 바이트.
+    function vscodeMenuBarSeed() {
+        return new Promise(function (resolve) {
+            var STORE = 'vscode-userdata-store', KEY = '/User/settings.json', t0 = Date.now();
+            (function tryOpen() {
+                // DB 는 VS Code 가 기동하며 만든다. 우리가 먼저 열면 빈 DB 를 만들어 버리므로 기다린다.
+                indexedDB.databases().then(function (list) {
+                    if (!list.some(function (d) { return d.name === 'vscode-web-db'; })) {
+                        if (Date.now() - t0 > 15000) return resolve('nodb');
+                        return setTimeout(tryOpen, 300);
+                    }
+                    var req = indexedDB.open('vscode-web-db');
+                    req.onerror = function () { resolve('err'); };
+                    req.onsuccess = function () {
+                        var db = req.result;
+                        if (!db.objectStoreNames.contains(STORE)) { db.close(); return resolve('nostore'); }
+                        var tx = db.transaction(STORE, 'readwrite'), os = tx.objectStore(STORE);
+                        var get = os.get(KEY);
+                        get.onsuccess = function () {
+                            var obj = {};
+                            var text = get.result ? new TextDecoder().decode(get.result) : '';
+                            if (text.trim()) {
+                                // 주석·끝 쉼표가 있는 파일(JSONC)은 건드리지 않는다 — 망가뜨리느니 접힌 메뉴가 낫다.
+                                try { obj = JSON.parse(text); } catch (e) { db.close(); return resolve('jsonc'); }
+                            }
+                            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) { db.close(); return resolve('odd'); }
+                            if (Object.prototype.hasOwnProperty.call(obj, 'window.menuBarVisibility')) {
+                                db.close(); return resolve('kept');
+                            }
+                            obj['window.menuBarVisibility'] = 'classic';
+                            os.put(new TextEncoder().encode(JSON.stringify(obj, null, 4)), KEY);
+                            tx.oncomplete = function () { db.close(); resolve('set'); };
+                            tx.onerror = function () { db.close(); resolve('err'); };
+                        };
+                        get.onerror = function () { db.close(); resolve('err'); };
+                    };
+                }, function () { resolve('err'); });
+            })();
+        });
+    }
 
     // 버튼은 백엔드 없이도 즉시 렌더 (실행은 클릭 시 api 사용)
     document.addEventListener('DOMContentLoaded', render);

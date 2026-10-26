@@ -991,8 +991,26 @@ async function startVscodeWeb() {
   });
   try { await waitListening(port, 30000); }
   catch (e) { killTree(proc.pid); throw e; }
-  vscodeWeb = { proc, url: 'http://127.0.0.1:' + port + '/?tkn=' + token };
+  const origin = 'http://127.0.0.1:' + port;
+  await forceVscodeEnglish(origin);
+  vscodeWeb = { proc, url: origin + '/?tkn=' + token };
   return vscodeWeb.url;
+}
+
+// 표시 언어를 영어로 고정한다. serve-web 은 매번 **최신** 서버(1.143)를 받는데, 마켓의 한국어
+// 언어팩은 1.131 에 멈춰 있다. 버전이 어긋나면 번역 문자열 번호가 밀려 엉뚱한 문구가 엉뚱한
+// 자리에 붙는다(실측: 검색창에 "경고 알림 아이콘에 사용되는 색입니다", 상태바 "Checks failed").
+// 언어팩이 깔리면 VS Code 가 vscode.nls.locale=ko 쿠키를 남기고, 서버는 그 쿠키로 언어를 고른다
+// — ko 면 깨지고 en 이면 정상인 것을 같은 서버·같은 언어팩으로 대조해 확인했다.
+// 맞는 한국어 언어팩이 나오면 이 함수만 빼면 된다.
+async function forceVscodeEnglish(origin) {
+  try {
+    const { session } = require('electron');
+    await session.fromPartition('persist:mivis-browser').cookies.set({
+      url: origin, name: 'vscode.nls.locale', value: 'en',
+      expirationDate: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
+    });
+  } catch (e) { console.warn('[vscode-web] 언어 쿠키 설정 실패:', e && e.message); }
 }
 
 function stopVscodeWeb() {
