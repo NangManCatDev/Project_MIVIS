@@ -495,14 +495,20 @@
         var hr = new Date().getHours();
         $('bp-greet').textContent = hr < 5 ? '늦은 밤이에요' : hr < 11 ? '좋은 아침이에요'
                                   : hr < 17 ? '좋은 오후예요' : hr < 22 ? '좋은 저녁이에요' : '늦은 밤이에요';
+        // 원 안의 얼굴: 사용자 아바타(설정 → 사용자 정보) → 캐릭터 그림 → 구슬(그라디언트).
         // 무대가 Live2D 모델을 그리고 있으면 #vn-char(설정 캐릭터의 그림)는 숨어 있고 무대와 다른
-        // 인물일 수 있다 — 그땐 얼굴 대신 구슬(그라디언트)을 보인다. 그림이 없을 때도 구슬.
-        var img = $('bp-face-img'), src = document.querySelector('#pane-shell #vn-char, #pane-shell .vn-char');
+        // 인물일 수 있다 — 그땐 캐릭터 그림을 쓰지 않는다. 못 읽으면(파일 삭제 등) 구슬.
+        var img = $('bp-face-img'), u = window.mivisUser || {};
+        var src = document.querySelector('#pane-shell #vn-char, #pane-shell .vn-char');
         var live2d = !!(window.MivisLive2D && window.MivisLive2D.active && window.MivisLive2D.active());
-        var want = (!live2d && src && src.getAttribute('src')) || '';
+        var want = '', pos = '50% 50%';
+        if (u.hasAvatar && u.avatarUrl) want = u.avatarUrl;
+        else if (!live2d && src && src.getAttribute('src')) { want = src.getAttribute('src'); pos = '50% 3%'; }
         if (img && img.getAttribute('src') !== want) {
             img.onerror = function () { img.style.visibility = 'hidden'; };
             img.onload = function () { img.style.visibility = ''; };
+            img.style.objectPosition = pos;
+            // src 는 setAttribute 로만 — 아바타 경로는 사용자 입력에서 온다(chat.js paintUserAvatar 와 같은 규칙).
             if (want) img.setAttribute('src', want);
             else { img.removeAttribute('src'); img.style.visibility = 'hidden'; }
         }
@@ -795,6 +801,15 @@
 
         var b = $('btn-bp');
         if (b) b.addEventListener('click', function () { set(true); });
+
+        // 설정에서 아바타를 바꾸면 백엔드가 setUserProfile 을 푸시한다 — 홈의 얼굴도 바로 바꾼다.
+        // chat.js 를 고치지 않고 감싼다. 원본을 먼저 부른다(agent_flow.js wrap 과 같은 패턴).
+        var _setUser = window.setUserProfile;
+        window.setUserProfile = function () {
+            var r = typeof _setUser === 'function' ? _setUser.apply(this, arguments) : undefined;
+            try { if (on && document.body.classList.contains('bp-home')) renderHero(); } catch (e2) { /* noop */ }
+            return r;
+        };
 
         var _prevPaneHook = window.__onPaneChange;
         window.__onPaneChange = function (pid) {

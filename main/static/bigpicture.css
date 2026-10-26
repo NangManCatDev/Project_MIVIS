@@ -105,6 +105,9 @@ body.bp .tabadd svg { width: 18px; height: 18px; }
 .bp-wins svg { width: 17px; height: 17px; }
 .bp-wins b { font-weight: 600; color: var(--tx); }
 
+/* '1920 미만이면 일부 열이 접힘' 안내(shell.js)는 데스크톱 5열 기준이다 — 빅픽처는 한 열이라 해당 없다 */
+body.bp .res-note { display: none !important; }
+
 body.bp #status-area { font-size: 14px; }
 
 .bp-quick {
@@ -155,8 +158,8 @@ body.bp.bp-home #bp-home {
     box-shadow: 0 0 0 3px rgba(var(--lav-rgb), .35), 0 0 60px rgba(var(--lav-rgb), .3);
     animation: bpBreathe 5s ease-in-out infinite;
 }
-/* 캐릭터 이미지는 정사각 초상(Elaina 509²)도, 세로 전신(Yuuka 548×1280)도 있다 — 위쪽(얼굴)을 맞춘다 */
-.bp-face img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 3%; display: block; }
+/* 사용자 아바타는 가운데, 캐릭터 그림은 위쪽(세로 전신 Yuuka 548×1280 의 얼굴)에 맞춘다 — JS 가 고른다 */
+.bp-face img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 50%; display: block; }
 @keyframes bpBreathe { 50% { box-shadow: 0 0 0 3px rgba(var(--lav-rgb), .5), 0 0 90px rgba(var(--lav-rgb), .42); } }
 
 .bp-hero h1 { margin: 0 0 .3em; font-size: clamp(28px, 2.4vw, 44px); font-weight: 700; letter-spacing: -.01em; color: var(--tx); }

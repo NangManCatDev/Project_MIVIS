@@ -78,7 +78,12 @@ check("못 읽으면 사유를 쓴다(지어내지 않는다)", "cal.reason ||" 
       and "'점검하지 못했습니다 — '" in js)
 check("상태 점검은 무겁다 — 10분에 한 번, '다시 점검'은 사람이", "SVC_STALE_MS = 10 * 60 * 1000" in js
       and "loadSvc(true)" in js)
-check("Live2D 가 무대를 그리면 얼굴 대신 구슬(무대와 다른 인물을 보이지 않는다)", "MivisLive2D.active()" in js)
+check("원 안의 얼굴은 사용자 아바타가 먼저(설정 → 사용자 정보)", "if (u.hasAvatar && u.avatarUrl) want = u.avatarUrl;" in js)
+check("아바타를 바꾸면(setUserProfile 푸시) 홈 얼굴도 바로 — 원본을 먼저 부른다",
+      "var _setUser = window.setUserProfile;" in js and "_setUser.apply(this, arguments)" in js)
+check("아바타 경로는 setAttribute 로만(사용자 입력)", "img.setAttribute('src', want)" in js)
+check("Live2D 가 무대를 그리면 캐릭터 그림 대신 구슬(무대와 다른 인물을 보이지 않는다)", "MivisLive2D.active()" in js)
+check("데스크톱 5열 기준 해상도 안내는 빅픽처에서 숨긴다", "body.bp .res-note { display: none !important; }" in css)
 check("데이터 글자는 textContent 로(innerHTML 은 정적 SVG 뿐)",
       not re.search(r"innerHTML\s*=\s*[^;]*(\.title|\.label|\.detail|\.text|\.when|\.reason)", js))
 
