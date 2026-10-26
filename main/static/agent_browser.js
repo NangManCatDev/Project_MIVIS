@@ -536,12 +536,28 @@
 
     // 현재 페이지 텍스트 반환(Promise). 읽기 전에 화면을 위→아래로 빠르게 훑어(스캔)
     // 에이전트가 '읽는 동작'을 탭 안에서 실제로 보이게 한 뒤 텍스트를 추출한다.
+    // 백엔드(read_web_page)는 15초를 기다린다. 그 안에 **무엇이든** 돌려줘야 한다 — 광고가 많은 뉴스
+    // 사이트는 로딩이 끝나지 않고, 훑기 스크롤이 지연 로딩을 더 깨워 추출이 15초를 넘겼다(실측: USA Today
+    // 21.6초 → '함수 실행 중 오류: timed out'). 이제 11초가 되면 그때까지 그려진 글자만 빠르게 가져간다.
+    var READ_DEADLINE_MS = 11000;
     window.readAgentWebPage = function () {
-        return new Promise(function (resolve) {
-            if (!ws || !ws.wv) { resolve(''); return; }
-            var wv = ws.wv, tries = 0;
+        return new Promise(function (resolve0) {
+            if (!ws || !ws.wv) { resolve0(''); return; }
+            var wv = ws.wv, tries = 0, settled = false;
+            function resolve(v) { if (!settled) { settled = true; clearTimeout(guard); resolve0(v); } }
+            var guard = setTimeout(function () {
+                // 마감 — 본문 추출기 대신 화면 글자 그대로(가볍다). 그것도 2초 안에 안 오면 빈손.
+                addStep('⏱', '페이지가 무거워 지금까지 그려진 글자만 읽습니다');
+                var quick = setTimeout(function () { resolve(''); }, 2000);
+                try {
+                    wv.executeJavaScript('(document.title||"") + "\\n\\n" + ((document.body && document.body.innerText) || "")', false)
+                        .then(function (t) { clearTimeout(quick); resolve(String(t || '').slice(0, 60000)); })
+                        .catch(function () { clearTimeout(quick); resolve(''); });
+                } catch (e) { clearTimeout(quick); resolve(''); }
+            }, READ_DEADLINE_MS);
             addStep('📖', '페이지 읽는 중…');
             function extract() {
+                if (settled) return;
                 try {
                     wv.executeJavaScript(
                         // 본문만 추출(메뉴·각주·동영상 임베드·광고·관련 링크 제거). 미주입 시 폴백.
@@ -571,6 +587,7 @@
                 try { loading = wv.isLoading(); } catch (e) { loading = false; }
                 if ((!ws.ready || loading) && tries < 40) { setTimeout(tryRead, 200); return; }
                 ensureHL();
+                if (loading) { extract(); return; }     // 8초가 지나도 로딩 중 — 훑기 스크롤은 지연 로딩만 깨운다
                 addStep('🔍', '문서 빠르게 훑는 중…');   // 화면을 위→아래로 스캔
                 scanPage().then(extract);
             }

@@ -465,17 +465,16 @@ def read_file(path: str, app=None, gui=None, query: str = "") -> str:
         if not q and app is not None:
             q = str(getattr(app, "_current_user_message", "") or "").strip()
         if q:
-            client = getattr(getattr(app, "llm_client", None), "client", None) if app else None
             try:
-                from .agent_rag import retrieve
-            except Exception:
-                retrieve = None
-            if retrieve is not None and client is not None:
-                picked = retrieve(client, str(rp), content, q)
-                if picked:
-                    return ("[파일이 %d자라 '%s' 와 관련된 부분만 전문에서 검색해 발췌함. "
-                            "인용은 아래 발췌 원문 그대로 사용하라. 전문은 화면 '파일' 탭에 있다]"
-                            "\n\n%s" % (len(content), q, picked))
+                from .agent_rag import retrieve, embedding_client
+                picked = retrieve(embedding_client(app), str(rp), content, q)
+            except Exception as e:
+                logger.debug("파일 발췌 실패(앞부분으로): %s", e)
+                picked = None
+            if picked:
+                return ("[파일이 %d자라 '%s' 와 관련된 부분만 전문에서 검색해 발췌함. "
+                        "인용은 아래 발췌 원문 그대로 사용하라. 전문은 화면 '파일' 탭에 있다]"
+                        "\n\n%s" % (len(content), q, picked))
         # ② 폴백: 앞부분 절단.
         return (content[:_MAX_READ_FILE_CHARS]
                 + "\n\n…[파일이 %d자라 앞 %d자만 보여준다. 더 필요하면 "
@@ -1390,19 +1389,19 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         #  핵심 주제만 검색하려면 LLM 이 read_web_page(query=...) 로 직접 주는 게 정석이다.)
         if not q and app is not None:
             q = str(getattr(app, "_current_user_message", "") or "").strip()
-        # 질문이 있고 문서가 길면 → 임베딩 RAG 로 '관련 부분만' 추려 반환(토큰 절약·정확도↑).
+        # 질문이 있고 문서가 길면 → '관련 부분만' 추려 반환(토큰 절약·정확도↑). 임베딩을 못 쓰면
+        # (Claude 구독·OpenAI 크레딧 소진) 낱말 검색으로 고른다(agent_rag.keyword_retrieve).
         if q and len(text) >= _MIN_RAG_CHARS:
-            client = getattr(getattr(app, "llm_client", None), "client", None) if app else None
             try:
-                from .agent_rag import retrieve
-            except Exception:
-                retrieve = None
-            if retrieve is not None and client is not None:
-                picked = retrieve(client, _state.get("url", ""), text, q)
-                if picked:
-                    return (f"[질문 '{q}' 와 관련된 부분만 페이지 전문에서 검색해 발췌함. "
-                            f"인용은 아래 발췌 원문 그대로 사용하세요.]\n\n{picked}")
-        # 폴백: 앞부분 절단(질문 없음/짧음/임베딩 불가/실패)
+                from .agent_rag import retrieve, embedding_client
+                picked = retrieve(embedding_client(app), _state.get("url", ""), text, q)
+            except Exception as e:
+                logger.debug("페이지 발췌 실패(앞부분으로): %s", e)
+                picked = None
+            if picked:
+                return (f"[질문 '{q}' 와 관련된 부분만 페이지 전문에서 검색해 발췌함. "
+                        f"인용은 아래 발췌 원문 그대로 사용하세요.]\n\n{picked}")
+        # 폴백: 앞부분 절단(질문 없음/짧음/질문과 겹치는 데가 없음)
         if len(text) > _MAX_READ_WEB_CHARS:
             text = (text[:_MAX_READ_WEB_CHARS]
                     + "\n\n…(이하 생략: 페이지가 길어 앞부분만 읽었습니다. "

@@ -99,12 +99,12 @@ def check_openai_features(app) -> Result:
     """대화 AI 가 Claude 여도 PDF 공부(임베딩·OCR)와 긴 문서 의미 검색은 OpenAI 로 돈다."""
     key = _openai_key(app)
     if not key:
-        return ("warn", "OpenAI 키가 없어 PDF 공부·긴 문서 의미 검색이 꺼져 있습니다(긴 문서는 앞부분 위주로 읽음)",
+        return ("warn", "OpenAI 키가 없어 PDF 공부·긴 문서 의미 검색이 꺼져 있습니다(긴 문서는 낱말 검색으로 읽음)",
                 "쓰려면 설정 → LLM 에 OpenAI 키를 넣으세요(대화 AI 는 그대로 둬도 됩니다)")
     state, detail, fix = _probe_openai(key)
     if state == "ok":
         return "ok", "PDF 공부·문서 의미 검색 사용 가능", ""
-    return state, "PDF 공부·긴 문서 의미 검색 — " + detail, fix
+    return state, "PDF 공부·긴 문서 의미 검색 — " + detail + "(긴 문서는 낱말 검색으로 대신 읽음)", fix
 
 
 def check_google(app) -> Result:

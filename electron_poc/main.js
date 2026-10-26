@@ -361,6 +361,33 @@ function isAgentWebContents(contents) {
   } catch (e) { return false; }
 }
 
+// AI 브라우저는 사람이 보는 브라우저가 아니라 **일하는** 브라우저다 — 광고·추적 요청을 막는다.
+// 실측(2026-10-27): 뉴스 기사(USA Today) 하나가 광고 iframe 마다 렌더러를 띄워 프로세스가 50개 가까이
+// 늘었고, 페이지 JS 가 바빠 본문 읽기(executeJavaScript)가 30초 넘게 돌아오지 않았다.
+// 사용자의 MIVIS 브라우저(persist:mivis-browser)는 건드리지 않는다. 사이트 기능을 깰 수 있는 것
+// (페이스북 SDK — 'Facebook 으로 로그인', 구글 태그 매니저 — 동의 창)은 일부러 넣지 않았다.
+const AGENT_AD_HOSTS = [
+  'doubleclick.net', 'googlesyndication.com', 'googleadservices.com', 'googletagservices.com',
+  'adservice.google.com', 'google-analytics.com', 'amazon-adsystem.com', 'adnxs.com', 'rubiconproject.com',
+  'pubmatic.com', 'openx.net', 'criteo.com', 'criteo.net', 'taboola.com', 'outbrain.com', 'casalemedia.com',
+  'indexww.com', '3lift.com', 'sharethrough.com', 'teads.tv', 'yieldmo.com', 'adsrvr.org', 'bidswitch.net',
+  'smartadserver.com', 'media.net', 'moatads.com', 'scorecardresearch.com', 'quantserve.com', 'krxd.net',
+  'bluekai.com', 'adsafeprotected.com', 'doubleverify.com', 'rlcdn.com', 'demdex.net', 'chartbeat.com',
+  'chartbeat.net', 'hotjar.com', 'mathtag.com', 'lijit.com', 'sonobi.com', 'gumgum.com', 'kargo.com',
+  '33across.com', 'connatix.com', 'adform.net', 'seedtag.com', 'permutive.com', 'id5-sync.com',
+  'mobon.net', 'dable.io', 'realclick.co.kr', 'adop.cc', 'veta.naver.com', 'display.ad.daum.net',
+];
+function blockAgentAds() {
+  const { session } = require('electron');
+  const urls = [];
+  for (const h of AGENT_AD_HOSTS) urls.push('*://' + h + '/*', '*://*.' + h + '/*');
+  for (const p of AGENT_PARTITIONS) {
+    try {
+      session.fromPartition(p).webRequest.onBeforeRequest({ urls }, (d, cb) => cb({ cancel: true }));
+    } catch (e) { console.warn('[agent-ads] ' + p + ' 차단 설정 실패:', e && e.message); }
+  }
+}
+
 // 웹 탭(<webview>) 안의 팝업·target=_blank 는 크롬처럼 **여는 쪽 브라우저의 새 페이지 탭**으로
 // 연다(browser.js openBrowserPopup). 그 브라우저의 웹뷰가 아니면(AI 에이전트 브라우저 등) 새 MIVIS
 // 탭으로, 메인 창이 없으면(세컨드 등) 예전처럼 같은 웹뷰로.
@@ -1336,6 +1363,7 @@ ipcMain.on('mivis-hide', () => { if (mainWin) mainWin.minimize(); });
 ipcMain.on('mivis-show', () => { if (mainWin) { mainWin.restore(); mainWin.show(); } });
 
 app.whenReady().then(() => {
+  blockAgentAds();
   // 임베드 표시(Electron/앱 토큰)를 UA 에서 제거 → 구글 로그인 등 호환성↑ (순수 Chrome UA 처럼)
   try {
     app.userAgentFallback = app.userAgentFallback
