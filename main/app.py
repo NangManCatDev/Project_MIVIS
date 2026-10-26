@@ -2552,6 +2552,8 @@ class MivisApp:
         if conn is None:
             return 0
         changed = 0
+        gone = 0
+        ok = False
         try:
             rows = conn.execute(
                 "SELECT key, value FROM session_state"
@@ -2575,13 +2577,35 @@ class MivisApp:
             # 수 없고(get/set_beliefs 가 항상 'beliefs:{cid}'), 어느 대화에도 속하지
             # 않아 화면에 뜨지 않는다. 기억 그래프만 이걸 'person:user' 에 붙여
             # **삭제된 대화의 사실이 영원히 남는** 통로가 된다.
-            gone = conn.execute("DELETE FROM session_state WHERE key = 'beliefs'").rowcount
-            if changed or gone:
-                conn.commit()
-                self.logger.info("belief KV 정리: 옛 스키마 %d개 변환, 전역 키 %d개 삭제",
-                                 changed, gone or 0)
+            gone = conn.execute("DELETE FROM session_state WHERE key = 'beliefs'").rowcount or 0
+            ok = True
         except Exception as e:
             self.logger.warning("belief KV 마이그레이션 실패(무시하고 계속): %s", e)
+        finally:
+            # ⚠ **트랜잭션을 여기서 반드시 닫는다 — 안 닫으면 앱의 다른 저장소가 전부 막힌다.**
+            #
+            # `tracker.conn` 은 기본 isolation_level 이라 UPDATE/DELETE 가 나가는 순간
+            # 파이썬이 암묵 트랜잭션을 열고, SQLite 는 **한 행도 안 바뀌어도** 그 자리에서
+            # 쓰기 락을 잡는다(WAL write lock). 위 DELETE 는 이미 지운 뒤라 거의 항상
+            # 0행인데, 옛 코드는 `if changed or gone:` 안에서만 커밋해서 **바로 그 흔한
+            # 경우에 락을 쥔 채 기동을 계속했다.**
+            #
+            # 실측(2026-08-26 17:15): 그 뒤에 열리는 `IntentionStore.purge_old_dropped`
+            # 와 `HealthStore.migrate` 가 `BEGIN IMMEDIATE` 에서 각각 busy_timeout 10초를
+            # 다 쓰고 'database is locked' 로 죽었다. 그래서 `health_entries` 표가 아예
+            # 안 만들어졌고, Health 탭은 앱을 다시 켤 때까지 'no such table' 만 냈다.
+            # 락은 한참 뒤 `set_session_start_time` 의 커밋에서야 우연히 풀렸다.
+            try:
+                if conn.in_transaction:
+                    if ok:
+                        conn.commit()
+                    else:
+                        conn.rollback()      # 도중에 깨졌으면 반쪽 변환을 남기지 않는다
+            except Exception:
+                pass
+        if ok and (changed or gone):
+            self.logger.info("belief KV 정리: 옛 스키마 %d개 변환, 전역 키 %d개 삭제",
+                             changed, gone)
         return changed
 
     @classmethod
@@ -5030,12 +5054,24 @@ class MivisApp:
         self.health_store = None
         self._health_job = None          # 화면의 수동 가져오기 손잡이
         self._health_watch_job = None    # 감시기의 것 — 둘을 섞지 않는다
+        self._health_open_error = ""     # 왜 못 열었나 — 화면까지 실어 보낸다
         try:
             from .health_store import HealthStore
             store = HealthStore(self.state_db_path())
-            store.migrate()
+            if not store.migrate():
+                # **스키마가 안 올라간 저장소는 들고 있지 않는다.** 들고 있으면 이 세션
+                # 내내 모든 질의가 'no such table' 로 죽고, 사용자는 앱을 다시 켜는 것
+                # 말고는 방법이 없다(실측 2026-08-26). migrate 실패는 대개 기동 중
+                # 겹친 쓰기 락 같은 **일시적** 사유라, 열지 못한 것으로 두면
+                # `_health_ready` 가 다음 호출에서 그냥 다시 시도해 성공한다.
+                store.close()
+                self._health_open_error = "스키마를 만들지 못했습니다"
+                self.logger.warning("Health 스키마 마이그레이션 실패 — 저장소를 열지 않는다"
+                                    "(다음 호출에서 재시도)")
+                return
             self.health_store = store
         except Exception as e:
+            self._health_open_error = str(e)
             self.logger.warning("Health 저장소 초기화 실패(Health 탭만 비활성): %s", e,
                                 exc_info=True)
 
@@ -5145,7 +5181,9 @@ class MivisApp:
         if not getattr(self, "health_store", None):
             self._init_health_store()
         if not getattr(self, "health_store", None):
-            return {"ok": False, "reason": "건강 기록 저장소를 열지 못했습니다."}
+            why = getattr(self, "_health_open_error", "") or ""
+            return {"ok": False,
+                    "reason": "건강 기록 저장소를 열지 못했습니다." + (" — %s" % why if why else "")}
         return None
 
     def _health_day(self, day: str = "") -> dict:

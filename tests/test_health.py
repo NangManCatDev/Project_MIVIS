@@ -221,6 +221,133 @@ check("AI 도구도 같은 경로를 쓴다",
 check("초기화 실패가 앱을 세우지 않는다",
       "Health 저장소 초기화 실패" in app)
 
+# ═══ ⑨-b 기동 중 쓰기 락 ═══════════════════════════════════════════════════
+# 실측 2026-08-26: Health 탭이 통째로 'no such table: health_entries' 만 냈다.
+# 범인은 Health 가 아니라 **한 줄 앞서 기동한 belief KV 정리**였다 —
+# 0행 DELETE 로 열린 암묵 트랜잭션을 커밋하지 않아 state.db 쓰기 락을 쥔 채 기동을
+# 계속했고, 뒤따르던 IntentionStore.purge_old_dropped 와 HealthStore.migrate 가
+# BEGIN IMMEDIATE 에서 10초씩 기다리다 죽었다. 표가 아예 안 만들어졌다.
+print("=== ⑨-b 기동 경로가 state.db 쓰기 락을 놓는가 ===")
+from main.app import MivisApp
+
+
+def _write_locked(path):
+    """다른 연결이 이 DB 에 쓰기 트랜잭션을 열 수 있나."""
+    p = sqlite3.connect(path, timeout=0.3, isolation_level=None)
+    try:
+        p.execute("BEGIN IMMEDIATE")
+        p.execute("ROLLBACK")
+        return False
+    except sqlite3.OperationalError:
+        return True
+    finally:
+        p.close()
+
+
+_bd = os.path.join(tempfile.mkdtemp(), "s.db")
+_bc = sqlite3.connect(_bd)                 # tracker 와 같은 **기본 isolation_level**
+_bc.row_factory = sqlite3.Row
+_bc.execute("PRAGMA journal_mode=WAL")
+_bc.execute("CREATE TABLE session_state (key TEXT PRIMARY KEY, value TEXT)")
+_bc.commit()
+
+
+class _KVApp:
+    logger = logging.getLogger("t")
+    _norm_belief_fact = MivisApp._norm_belief_fact
+
+    class state_tracker:
+        conn = _bc
+
+
+MivisApp._migrate_belief_kv(_KVApp())
+check("**바꿀 게 없어도 트랜잭션을 닫는다**(0행 DELETE 도 쓰기 락을 잡는다)",
+      _bc.in_transaction is False)
+check("**뒤따르는 저장소가 곧바로 쓸 수 있다**(BDI·Health 마이그레이션이 여기서 죽었다)",
+      not _write_locked(_bd))
+
+_bc.execute("INSERT INTO session_state VALUES ('beliefs:c1', ?)",
+            (json.dumps({"facts": ["사용자는 커널을 좋아한다"]}, ensure_ascii=False),))
+_bc.execute("INSERT INTO session_state VALUES ('beliefs', '{}')")
+_bc.commit()
+_n = MivisApp._migrate_belief_kv(_KVApp())
+check("옛 문자열 스키마는 그대로 dict 로 올린다", _n == 1, _n)
+check("변환이 **커밋된다**(락만 놓고 일을 안 하면 안 된다)",
+      isinstance(json.loads(_bc.execute(
+          "SELECT value FROM session_state WHERE key='beliefs:c1'"
+      ).fetchone()["value"])["facts"][0], dict))
+check("전역 'beliefs' 키를 지운다",
+      _bc.execute("SELECT COUNT(*) c FROM session_state WHERE key='beliefs'")
+      .fetchone()["c"] == 0)
+check("일을 하고 나서도 락을 놓는다", not _write_locked(_bd))
+_bc.close()
+
+# 락이 걸린 상태에서 migrate 가 어떻게 실패하는가 — 그리고 앱이 그걸 어떻게 받는가.
+_hd = os.path.join(tempfile.mkdtemp(), "h2.db")
+_holder = sqlite3.connect(_hd, isolation_level=None)
+_holder.execute("PRAGMA journal_mode=WAL")
+_holder.execute("BEGIN IMMEDIATE")         # 기동 중 겹친 쓰기 락을 흉내낸다
+_st = HealthStore(_hd, timeout=0.3)
+check("**락이 잡혀 있으면 migrate 는 False 를 반환한다**(예외를 밖으로 내지 않는다)",
+      _st.migrate() is False)
+check("그때 표는 만들어지지 않았다",
+      not sqlite3.connect(_hd).execute(
+          "SELECT COUNT(*) FROM sqlite_master WHERE name='health_entries'").fetchone()[0])
+_st.close()
+_holder.execute("ROLLBACK")
+_holder.close()
+
+import main.health_store as _hs_mod
+
+
+class _StubStore:
+    closed = False
+
+    def __init__(self, *a, **k):
+        pass
+
+    def migrate(self):
+        return False
+
+    def close(self):
+        _StubStore.closed = True
+
+
+class _HApp:
+    logger = logging.getLogger("t")
+    health_store = "sentinel"              # 열려 있던 것처럼 두고 시작한다
+    _init_health_store = MivisApp._init_health_store
+    _open_health_store = MivisApp._open_health_store
+    _health_ready = MivisApp._health_ready
+
+    def state_db_path(self):
+        return _hd
+
+
+_real_store = _hs_mod.HealthStore
+_hs_mod.HealthStore = _StubStore
+try:
+    _ha = _HApp()
+    _ha._open_health_store()
+    check("**스키마를 못 올리면 저장소를 들고 있지 않는다**"
+          "(들고 있으면 이 세션 내내 모든 질의가 'no such table' 로 죽는다)",
+          _ha.health_store is None)
+    check("실패한 연결은 닫는다", _StubStore.closed)
+    _why = _ha._health_ready() or {}
+    check("**다음 호출에서 다시 시도한다**(락은 대개 일시적이다)",
+          _why.get("ok") is False, _why)
+    check("왜 못 열었는지 화면까지 실어 보낸다", "스키마" in _why.get("reason", ""), _why)
+finally:
+    _hs_mod.HealthStore = _real_store
+
+# 락이 풀린 뒤에는 같은 경로가 그냥 성공해야 한다 — 재시도가 말뿐이면 의미가 없다.
+_ha2 = _HApp()
+_ha2._open_health_store()
+check("락이 풀리면 재시도가 성공한다", _ha2.health_store is not None)
+check("그제서야 표가 생긴다",
+      bool(sqlite3.connect(_hd).execute(
+          "SELECT COUNT(*) FROM sqlite_master WHERE name='health_entries'").fetchone()[0]))
+
 # ═══ ⑩ AI 도구 — 없는 것을 있는 것처럼 말하지 않는가 ═══════════════════════
 print("=== ⑩ AI 읽기 도구 ===")
 from main.llm_client import LLMClient
