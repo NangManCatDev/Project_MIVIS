@@ -143,6 +143,10 @@ DEFAULT_AUX_MODEL = {
     "gpt-4o": "gpt-4o-mini",
     "gpt-4.1": "gpt-4.1-mini",
     "gpt-4-turbo": "gpt-4o-mini",
+    "claude-opus-5-5": "claude-haiku-5-5",
+    "claude-sonnet-5-5": "claude-haiku-5-5",
+    "opus": "haiku",
+    "sonnet": "haiku",
 }
 
 
@@ -982,6 +986,25 @@ def create_llm_client(provider: str = "openai", api_key: Optional[str] = None,
         client = AnthropicLLMClient(api_key=api_key,
                                     model=model or "claude-3-sonnet-20240229",
                                     aux_model=aux_model)
+    elif provider.lower() == "claude_code":
+        # 구독 로그인으로 도는 Claude Code. api_key 는 쓰지 않는다(OpenAI 키는 임베딩용으로 남는다).
+        # SDK 는 이 provider 를 고를 때만 import 한다 — openai 사용자에게 의존성을 강요하지 않는다.
+        from .llm_claude_code import ClaudeCodeLLMClient, DEFAULT_MODEL, DEFAULT_AUX_MODEL as _CC_AUX
+        from .llm_claude_code import _ALIASES as _CC_ALIASES
+
+        def _claude_name(m):
+            return bool(m) and (m.startswith("claude-") or m in _CC_ALIASES)
+
+        # provider 만 바꾸고 모델 칸에 'gpt-4o' 가 남아 있는 경우가 흔하다. 그대로 보내면
+        # Claude Code 가 모르는 모델이라 첫 턴부터 실패한다.
+        if not _claude_name(model):
+            if model:
+                logger.warning("claude_code 에 맞지 않는 모델 '%s' → %s 로 대체", model, DEFAULT_MODEL)
+            model = DEFAULT_MODEL
+        if aux_model and not _claude_name(aux_model):
+            logger.warning("claude_code 에 맞지 않는 보조 모델 '%s' → %s 로 대체", aux_model, _CC_AUX)
+            aux_model = _CC_AUX
+        client = ClaudeCodeLLMClient(model=model, aux_model=aux_model or _CC_AUX)
     else:
         raise ValueError(f"지원하지 않는 LLM 제공자: {provider}")
     

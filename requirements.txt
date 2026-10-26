@@ -15,6 +15,7 @@ pyaudio>=0.2.11  # 오디오 입출력 (음성 인식에 필요)
 # LLM 클라이언트
 openai>=1.0.0  # OpenAI API
 anthropic>=0.18.0  # Anthropic (Claude) API
+claude-agent-sdk>=0.2.174  # Claude Code(구독 로그인) — provider "claude_code"
 
 # .exe 빌드 도구
 pyinstaller>=5.0

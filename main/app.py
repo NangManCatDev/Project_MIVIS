@@ -1864,8 +1864,10 @@ class MivisApp:
         """LLM 클라이언트 초기화"""
         llm_config = self.config.get("llm", {})
         api_key = llm_config.get("api_key", "")
-        
-        if not api_key:
+        # claude_code 는 API 키가 아니라 Claude Code 의 구독 로그인으로 돈다.
+        needs_key = llm_config.get("provider", "openai") != "claude_code"
+
+        if needs_key and not api_key:
             if show_message and self.gui:
                 self.gui.add_mivis_message("LLM API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해주세요.")
             return
@@ -1901,6 +1903,14 @@ class MivisApp:
         self.logger.info(f"시스템 프롬프트 로드 완료 (프롬프트: {prompt_name}, BDI 적용: {bdi_applied}, 길이: {len(system_prompt)}자)")
         
         try:
+            # 설정 저장마다 클라이언트를 새로 만든다. claude_code 는 세션마다 claude.exe
+            # (≈190MB)를 띄워 두므로, 옛 것을 닫지 않으면 앱이 꺼질 때까지 남는다.
+            _old = getattr(self, "llm_client", None)
+            if _old is not None and hasattr(_old, "close"):
+                try:
+                    _old.close()
+                except Exception as e:
+                    self.logger.debug("이전 LLM 클라이언트 정리 실패(무시): %s", e)
             self.llm_client = create_llm_client(provider, api_key, model,
                                                 aux_model=aux_model)
             
@@ -1941,7 +1951,10 @@ class MivisApp:
             else:
                 self.logger.warning("LLM 클라이언트 초기화 실패")
                 if show_message and self.gui:
-                    self.gui.add_mivis_message("LLM 연결에 실패했습니다. 설정에서 API 키를 확인해주세요.")
+                    self.gui.add_mivis_message(
+                        "Claude Code 를 쓸 수 없습니다. claude-agent-sdk 설치를 확인해주세요."
+                        if not needs_key else
+                        "LLM 연결에 실패했습니다. 설정에서 API 키를 확인해주세요.")
         except Exception as e:
             self.logger.error(f"LLM 클라이언트 초기화 오류: {e}")
     
@@ -2320,7 +2333,11 @@ class MivisApp:
                     # cid 를 실어야 그 메시지가 속한 탭에 뜬다. 예전엔 생략돼 있어서
                     # **활성 탭**에 붙었다 — 통화처럼 포그라운드가 아닌 대화의 오류가
                     # 엉뚱한 탭에 나타난다.
-                    if getattr(self.llm_client, "last_error", None) == "rate_limit":
+                    # 클라이언트가 사유를 사람 말로 준 경우가 먼저다 — claude_code 는
+                    # 로그인 문제·구독 한도(풀리는 시각 포함)를 여기에 담는다.
+                    if getattr(self.llm_client, "last_error_message", None):
+                        _msg = self.llm_client.last_error_message
+                    elif getattr(self.llm_client, "last_error", None) == "rate_limit":
                         _msg = ("OpenAI 사용량 한도(분당 토큰)에 걸려 이번 답을 만들지 못했습니다. "
                                 "잠시 뒤 다시 물어봐 주세요.")
                     else:
