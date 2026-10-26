@@ -263,9 +263,7 @@ app.on('web-contents-created', (event, contents) => {
     const type = contents.getType && contents.getType();
     if (type === 'webview') {
       contents.setWindowOpenHandler(({ url }) => {
-        if (url && /^https?:\/\//i.test(url)) {
-          try { contents.loadURL(url); } catch (e) {}
-        }
+        webviewOpenWindow(contents, url);
         return { action: 'deny' };
       });
       return;
@@ -335,6 +333,20 @@ app.on('web-contents-created', (event, contents) => {
     });
   } catch (e) {}
 });
+
+// 웹 탭(<webview>) 안의 팝업·target=_blank 는 **새 MIVIS 탭**으로 연다.
+// 예전엔 같은 웹뷰에 loadURL 해서 여는 쪽 페이지가 통째로 사라졌다. 실측 사례: VS Code 탭에서
+// GitHub 로그인 → VS Code 가 기기 코드(XXXX-XXXX)를 띄우고 github.com/login/device 를 여는데,
+// 그 페이지가 VS Code 를 덮어 버려 입력할 코드를 볼 수 없었다.
+// 메인 창이 없거나(세컨드 등) 탭을 못 열면 예전처럼 같은 웹뷰에 연다.
+function webviewOpenWindow(contents, url) {
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  const sameView = () => { try { contents.loadURL(url); } catch (e) { /* noop */ } };
+  if (!mainWin || mainWin.isDestroyed()) return sameView();
+  mainWin.webContents.executeJavaScript(
+    'typeof window.openBrowserTab === "function" ? (window.openBrowserTab(' + JSON.stringify(url) + ', "Browser"), true) : false'
+  ).then((opened) => { if (!opened) sameView(); }).catch(sameView);
+}
 
 /** 지정 인덱스의 디스플레이(없으면 primary)의 작업 영역. */
 function displayArea(idx) {
