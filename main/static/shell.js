@@ -72,6 +72,7 @@
         // 사용자가 대화 속 링크를 눌러 연 웹 탭(chat_links.js → agent_browser 사용자 슬롯).
         if (pid.indexOf('pane-user') === 0) return ICON.globe;
         if (pid.indexOf('pane-health') === 0) return ICON.heart;
+        if (pid.indexOf('pane-files') === 0) return ICON.folder;
         return ICON.file;
     }
 

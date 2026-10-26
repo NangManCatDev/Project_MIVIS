@@ -1213,11 +1213,12 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
 
 # ── MIVIS 화면 리모컨(원칙 3-e) ────────────────────────────────────────────────
 UI_OPEN_TARGETS = {
-    "settings": "설정(section 으로 칸까지: 상태 점검·아침 브리핑·캘린더·폰 연결·위치·UI·AI 파일 접근·AI 웹 작업·캐릭터·LLM·사용자 정보)",
+    "settings": "설정(section 으로 칸까지: 기기·상태 점검·아침 브리핑·캘린더·폰 연결·위치·UI·AI 파일 접근·AI 웹 작업·캐릭터·LLM·사용자 정보)",
     "history": "대화 기록", "health": "Health", "bdi": "BDI 상태", "character": "캐릭터 생성/편집",
     "vscode": "VS Code 탭", "terminal": "터미널 탭(열기만 — 명령은 사람이)", "ytmusic": "YouTube Music",
     "youtube": "YouTube", "discord": "Discord", "chrome": "브라우저 탭(구글 첫 화면)",
     "new_chat": "새 대화 탭", "ai_tab": "AI 브라우저 탭",
+    "files": "파일 탭(열기만 — 이름 바꾸기·옮기기·휴지통은 사람이)",
 }
 _TAB_KIND = {"chat": "대화", "call": "통화", "settings": "설정", "bdi": "BDI", "character": "캐릭터",
              "browser": "브라우저", "terminal": "터미널", "media": "미디어", "ai": "AI 브라우저", "web": "웹",

@@ -26,12 +26,13 @@
         if (pid.indexOf('pane-call') === 0) return 'call';
         var table = [['pane-settings', 'settings'], ['pane-bdi', 'bdi'], ['pane-char-create', 'character'],
                      ['pane-browser', 'browser'], ['pane-term', 'terminal'], ['pane-media', 'media'],
-                     ['pane-agent', 'ai'], ['pane-user', 'web'], ['pane-health', 'health'], ['pane-pdfs', 'pdf']];
+                     ['pane-agent', 'ai'], ['pane-user', 'web'], ['pane-health', 'health'], ['pane-pdfs', 'pdf'],
+                     ['pane-files', 'files']];
         for (var i = 0; i < table.length; i++) if (pid.indexOf(table[i][0]) === 0) return table[i][1];
         return 'other';
     }
     // 닫아도 되는 종류. 대화·통화는 대화가 사라지고, 설정·캐릭터는 고치던 내용이 사라진다 — 닫지 않는다.
-    var CLOSABLE = { browser: 1, terminal: 1, media: 1, ai: 1, web: 1, health: 1, bdi: 1, pdf: 1 };
+    var CLOSABLE = { browser: 1, terminal: 1, media: 1, ai: 1, web: 1, health: 1, bdi: 1, pdf: 1, files: 1 };
 
     function tabs() {
         var out = [], bar = $('shell-tabs');
@@ -71,7 +72,8 @@
         '아침 브리핑': '아침 브리핑', '브리핑': '아침 브리핑', '상태 점검': '상태 점검', '점검': '상태 점검',
         '캘린더': '캘린더', '폰 연결': '폰 연결', '폰': '폰 연결', '위치': '위치 · 길찾기', '길찾기': '위치 · 길찾기',
         'ui': 'UI', '화면': 'UI', 'ai 파일 접근': 'AI 파일 접근', '파일 접근': 'AI 파일 접근',
-        'ai 웹 작업': 'AI 웹 작업', '웹 작업': 'AI 웹 작업', '로그인': 'AI 웹 작업'
+        'ai 웹 작업': 'AI 웹 작업', '웹 작업': 'AI 웹 작업', '로그인': 'AI 웹 작업',
+        '기기': '기기', '와이파이': '기기', 'wi-fi': '기기', '블루투스': '기기', '배터리': '기기', '밝기': '기기'
     };
     function revealSettings(section) {
         var title = SETTINGS_SECTIONS[String(section || '').trim().toLowerCase()];
@@ -109,6 +111,8 @@
         character: function () { return call('handleCharacterCreate'); },
         vscode: function () { return app('vscode'); },
         terminal: function () { return app('terminal'); },
+        // 파일 탭 — 열어 보이기만. 그 안의 이름 바꾸기·옮기기·휴지통은 사람이 누른다(여기엔 클릭이 없다).
+        files: function () { return app('files'); },
         ytmusic: function () { return app('ytmusic'); },
         youtube: function () { return app('youtube'); },
         discord: function () { return app('discord'); },

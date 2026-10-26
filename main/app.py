@@ -774,6 +774,7 @@ class MivisApp:
             self.gui.register_callback("service_check", self._service_check)
             self.gui.register_callback("briefing_now", self._briefing_now)
             self.gui.register_callback("schedule_list", self._schedule_list)
+            self.gui.register_callback("claude_auth", self._claude_auth)
             self.gui.register_callback("mobile_pair_qr", self._mobile_pair_qr)
             self.gui.register_callback("pdf_study_open", self._pdf_study_open)
             self.gui.register_callback("pdf_study_page", self._pdf_study_page)
@@ -4976,6 +4977,53 @@ class MivisApp:
         except Exception as e:
             self.logger.error("briefing_now 오류: %s", e, exc_info=True)
             return {"ok": False, "error": str(e)}
+
+    def _claude_auth(self, action: str, arg: str = "") -> dict:
+        """설정 → LLM → Claude 계정. 로그인 자체는 사람이 Anthropic 페이지에서 하고, MIVIS 는 주소를 열고
+        코드를 넘길 뿐이다(claude_auth.py). 각자 자기 계정으로 — 구독 공유 금지(사용자 원칙)."""
+        from . import claude_auth
+        try:
+            flow = getattr(self, "_claude_login", None)
+            if action == "status":
+                return claude_auth.status()
+            if action == "start":
+                if flow is None:
+                    flow = self._claude_login = claude_auth.LoginFlow()
+                return flow.start()
+            if action == "code":
+                if flow is None:
+                    return {"ok": False, "error": "진행 중인 로그인이 없습니다 — 로그인을 다시 눌러 주세요", "restart": True}
+                r = flow.submit(arg)
+                if r.get("ok"):
+                    self._after_claude_account_change()
+                return r
+            if action == "cancel":
+                return flow.cancel() if flow else {"ok": True, "cancelled": False}
+            if action == "logout":
+                r = claude_auth.logout()
+                if r.get("ok"):
+                    self._after_claude_account_change()
+                return r
+            return {"ok": False, "error": "모르는 동작: %s" % action}
+        except Exception as e:
+            self.logger.error("claude_auth(%s) 오류: %s", action, e, exc_info=True)
+            return {"ok": False, "error": str(e)}
+
+    def _after_claude_account_change(self):
+        """계정이 바뀌었다 — 살아 있는 Claude 세션(claude.exe)은 옛 자격 증명으로 떠 있다. 끊어 두면 다음
+        대화가 새 계정으로 연다. 상태 점검 캐시도 버린다(옛 '로그인 안 됨'을 1분간 보이지 않게)."""
+        try:
+            from .llm_claude_code import ClaudeCodeLLMClient
+            llm = getattr(self, "llm_client", None)
+            if isinstance(llm, ClaudeCodeLLMClient):
+                llm.close()
+        except Exception as e:
+            self.logger.debug("Claude 세션 정리 실패(무시): %s", e)
+        try:
+            from . import service_check
+            service_check._cache.update(at=0.0, result=None)
+        except Exception:
+            pass
 
     def _schedule_list(self) -> dict:
         """빅픽처 홈의 '예약된 일' 선반. 읽기만 — 만들기·지우기는 대화(schedule_task 도구)로 한다."""

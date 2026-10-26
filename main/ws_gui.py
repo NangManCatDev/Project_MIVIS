@@ -81,6 +81,8 @@ _WS_RETURN = {
     "briefing_now",
     # 빅픽처 홈 '예약된 일' 선반(읽기만). app._schedule_list.
     "schedule_list",
+    # 설정 → LLM → Claude 계정(claude_auth.py). app._claude_auth(action, arg).
+    "claude_auth",
     # PDF 학습 도구 — pdf_study.py · app.py `_pdf_study_*` · webview_gui.JsApi ·
     # preload.js WS_RETURN_METHODS 와 같은 이름. ocr 은 즉시 반환하고 진행은 푸시로 온다.
     "pdf_study_open", "pdf_study_page", "pdf_study_ask",

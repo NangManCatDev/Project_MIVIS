@@ -24,6 +24,8 @@ window.MIVIS_ICONS.apps = {
     // 음악 — 원 안의 음표. video 와 실루엣이 확실히 달라 작게 줄여도 구분된다.
     note:    '<circle cx="12" cy="12" r="9"/><circle cx="10.2" cy="14.6" r="1.9"/>'
            + '<path d="M12.1 14.6V8.2l3.9-1v5.2"/>',
+    // 파일 — 폴더 실루엣 + 안쪽 줄. 빈 폴더만 두면 작게 줄였을 때 archive(상자)와 헷갈린다.
+    folder:  '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M7 13h10"/>',
     app:     '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
     // 건강 — 하트 실루엣 + 맥박선. 하트만 두면 '즐겨찾기' 로 읽히고, 맥박선만 두면
     // 작게 줄였을 때 term(터미널) 아이콘의 프롬프트 기호와 헷갈린다. 둘을 겹친다.
@@ -40,6 +42,8 @@ window.MIVIS_ICONS.apps = {
 window.MIVIS_APPS = [
     { id: 'chrome', label: 'Chrome', icon: 'globe', tone: 'sky', type: 'browser', url: 'https://www.google.com' },
     { id: 'terminal', label: '터미널', icon: 'term', tone: 'mint', type: 'terminal' },
+    // 파일 — 창 하나 크기의 파일 탭(files_tab.js). 빅픽처에선 하단 파일 패널이 걷히므로 여기가 파일을 만지는 곳이다.
+    { id: 'files', label: '파일', icon: 'folder', tone: 'butter', type: 'action', action: 'openFilesTab' },
     // Discord 웹앱 — 인앱 브라우저 탭(persist 세션이라 로그인 유지). 데스크톱 앱 대신 웹 클라이언트.
     { id: 'discord', label: 'Discord', icon: 'chat', tone: 'lav', type: 'browser', url: 'https://discord.com/app' },
     // 설정 — 클릭 시 설정 탭(settings_tab.js) 열기.

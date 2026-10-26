@@ -1213,10 +1213,10 @@ ipcMain.handle('api:fs_list', (e, p) => {
     const entries = [];
     for (const name of names) {
       const full = path.join(base, name);
-      let isDir = false, size = 0;
-      try { const st = fs.statSync(full); isDir = st.isDirectory(); size = isDir ? 0 : st.size; }
+      let isDir = false, size = 0, mtime = 0;
+      try { const st = fs.statSync(full); isDir = st.isDirectory(); size = isDir ? 0 : st.size; mtime = st.mtimeMs; }
       catch (_) { continue; }
-      entries.push({ name, path: full, is_dir: isDir, size });
+      entries.push({ name, path: full, is_dir: isDir, size, mtime });
       if (entries.length >= 500) break;
     }
     entries.sort((a, b) => (a.is_dir !== b.is_dir) ? (a.is_dir ? -1 : 1)
@@ -1241,6 +1241,27 @@ ipcMain.handle('api:fs_save', (e, p, content) => {
   try { fs.writeFileSync(p, content, 'utf8'); return { ok: true, path: p, size: Buffer.byteLength(content) }; }
   catch (err) { return { ok: false, error: String(err) }; }
 });
+
+// 파일 관리 — 이름 바꾸기·새 폴더·새 메모·복사·이동·휴지통·자리(fs_ops.js). 사람이 화면에서 누르는 것이다
+// (AI 도구가 아니다 — AI 는 여전히 지우거나 옮기지 못한다). 지우기는 휴지통으로만. MIVIS 폴더 자체는 다루지 않는다.
+const fsOps = require('./fs_ops');
+const FS_GUARD = [PROJECT_ROOT];
+ipcMain.handle('api:fs_rename', (e, p, name) => fsOps.rename(p, name, FS_GUARD));
+ipcMain.handle('api:fs_mkdir', (e, dir, name) => fsOps.mkdir(dir, name));
+ipcMain.handle('api:fs_new_file', (e, dir, name) => fsOps.newFile(dir, name));
+ipcMain.handle('api:fs_copy', (e, src, dir) => fsOps.copy(src, dir));
+ipcMain.handle('api:fs_move', (e, src, dir) => fsOps.move(src, dir, FS_GUARD));
+ipcMain.handle('api:fs_trash', (e, p) => fsOps.trash(p, (x) => require('electron').shell.trashItem(x), FS_GUARD));
+ipcMain.handle('api:fs_places', () => fsOps.places((k) => app.getPath(k)));
+
+// 기기 조작 — 배터리·밝기·시스템 음량·Wi-Fi·블루투스·전원(device_control.js). 덱엔 OS 설정을 열 길이 없다.
+// 사람이 빠른 메뉴·설정에서 누르는 것(AI 도구 아님). 전원은 화면의 확인 상자를 거친 것만(confirm:true).
+// 윈도우 음량 조절용 작은 DLL 을 APP_STATE_DIR 에 한 번 빌드해 둔다(매번 컴파일하면 1초+).
+const deviceCtl = require('./device_control');
+const DEVICE_OPTS = { dllDir: APP_STATE_DIR };
+try { fs.mkdirSync(APP_STATE_DIR, { recursive: true }); } catch (_) { /* noop */ }
+ipcMain.handle('api:device_status', () => deviceCtl.status(DEVICE_OPTS));
+ipcMain.handle('api:device_command', (e, action, args) => deviceCtl.command(String(action || ''), args || {}, DEVICE_OPTS));
 
 // 부팅 로그 저장 폴더 (%APPDATA%/MIVIS/logs). 렌더러는 경로를 모르고 mkdir 도 못 한다 —
 // 여기서 만들어 두고 경로만 돌려준다. 그 다음 쓰기는 위 fs_save 가 한다.

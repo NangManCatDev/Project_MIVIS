@@ -31,6 +31,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'service_check',                     // 설정 탭 '상태 점검' — 바깥 서비스가 지금 되는가
   'briefing_now',                      // 설정 탭 '아침 브리핑 — 지금 들어 보기'
   'schedule_list',                     // 빅픽처 홈 '예약된 일' 선반(읽기만)
+  'claude_auth',                       // 설정 → LLM → Claude 계정(상태·로그인·코드·취소·로그아웃)
   // PDF 학습 도구 — 파일 탐색기에서 PDF 를 열면 뷰어 옆 칼럼에 붙는 Q&A·퀴즈·번역·OCR.
   // ocr 은 즉시 반환하고 진행/결말은 pdfStudyOcr 푸시로 온다.
   'pdf_study_open', 'pdf_study_page', 'pdf_study_ask',
@@ -53,6 +54,10 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
   'google_status', 'google_connect', 'google_signout',
   'tasks_list', 'tasks_set_done', 'tasks_add'];                          // FR-PNL-08/09 사용 기록
 const IPC_METHODS = ['list_displays', 'fs_list', 'fs_read', 'fs_save',
+  // 파일 관리(fs_ops.js) — 사람이 파일 탭·파일 패널에서 누르는 것. 지우기는 휴지통으로만.
+  'fs_rename', 'fs_mkdir', 'fs_new_file', 'fs_copy', 'fs_move', 'fs_trash', 'fs_places',
+  // 기기 조작(device_control.js) — 배터리·밝기·음량·Wi-Fi·블루투스·전원. 전원은 confirm:true 만.
+  'device_status', 'device_command',
   'term_init', 'term_run', 'term_complete', 'open_app', 'open_url_external', 'sys_stats',
   'vscode_web',       // 빠른 도구 VS Code — code serve-web 을 띄우고 탭에서 열 주소를 돌려준다
   'agent_login_clear', // AI 브라우저(persist:mivis-agent) 로그인·쿠키 지우기
@@ -80,6 +85,7 @@ var METHOD_TIMEOUT = {
   pdf_study_translate: 120000,
   service_check: 60000,          // 항목마다 바깥을 두드린다(Claude 세션 열기 포함) — 최대 ~25초
   briefing_now: 120000,          // 날씨·일정·할 일을 모으고 말투를 입힌다(AI 1회)
+  claude_auth: 150000,           // 코드를 넣고 토큰 교환까지 최대 90초 + 상태 확인(claude_auth.py)
 };
 function connectWS() {
   try {

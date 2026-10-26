@@ -179,15 +179,14 @@
                     ? function () { fsLoad(e.path); }
                     : function () { fsOpenFile(e.path); }
             };
-            // 폴더만 우클릭 → '즐겨찾기에 추가' (다른 항목은 추가하지 않음)
-            if (e.is_dir) {
-                tileOpts.onContext = function (ev) {
-                    ev.preventDefault();
-                    showContextMenu(ev.clientX, ev.clientY, [
-                        { label: '즐겨찾기에 추가', onClick: function () { addFavorite(e.path, e.name); } }
-                    ]);
-                };
-            }
+            // 우클릭 → 열기·이름 바꾸기·복사·잘라내기·(폴더)즐겨찾기·휴지통 — 파일 탭과 같은 동작(files_tab.js MivisFsOps)
+            tileOpts.onContext = function (ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                var items = window.MivisFsOps ? window.MivisFsOps.itemMenu(e, fs.path)
+                          : (e.is_dir ? [{ label: '즐겨찾기에 추가', onClick: function () { addFavorite(e.path, e.name); } }] : []);
+                if (items.length) showContextMenu(ev.clientX, ev.clientY, items);
+            };
             grid.appendChild(makeTile(tileOpts));
         });
 
@@ -560,6 +559,40 @@
     // 외부에서 패널 새로고침이 필요할 때 (선택)
     window.fsRefresh = function () { fsLoad(fs.path || ''); };
 
+    // ─── 파일 탭(files_tab.js)·파일 동작(MivisFsOps)과 나누는 손잡이 ─────────────
+    // 열기(편집기·이미지/음악/영상 뷰어·PDF)·아이콘·우클릭 메뉴·즐겨찾기는 여기 한 벌만 둔다.
+    // 이름 바꾸기·옮기기·휴지통 전에 그 파일이 탭으로 열려 있는지 본다 — 열린 편집 탭이 옛 경로로
+    // 저장하면 지운 파일이 되살아나거나 옮긴 파일이 둘이 된다.
+    function openFileTabs() {
+        var out = [];
+        Object.keys(tabs).forEach(function (p) { out.push({ path: p, dirty: !!tabs[p].dirty }); });
+        Object.keys(mediaTabs).forEach(function (p) { out.push({ path: p, dirty: false }); });
+        return out;
+    }
+    function closeFileTab(p) {
+        if (tabs[p]) {
+            if (tabs[p].dirty) return false;          // 저장 안 한 편집은 묻지 않고 닫지 않는다
+            closeEntry(tabs[p]);
+            return true;
+        }
+        var m = mediaTabs[p];
+        var x = m && m.tab.querySelector('.tab-close');
+        if (x) x.click();                             // 각 탭의 닫기 처리(재생 멈춤 등)를 그대로
+        return true;
+    }
+    window.MivisFsUi = {
+        open: fsOpenFile,
+        menu: showContextMenu,
+        icon: function (name, isDir) { return fsSvg(isDir ? 'folder' : iconForFile(name)); },
+        kind: function (name, isDir) { return isDir ? 'folder' : iconForFile(name); },
+        svg: fsSvg,
+        addFavorite: addFavorite,
+        favorites: function () { return favorites.slice(); },
+        openTabs: openFileTabs,
+        closeTab: closeFileTab,
+        refresh: function () { fsLoad(fs.path || ''); }
+    };
+
     // ─── 즐겨찾기 (좌측 사이드바) ───────────────────────────────────────────────
     function loadFavorites() {
         try {
@@ -627,8 +660,9 @@
         var m = document.createElement('div');
         m.className = 'fs-ctxmenu';
         items.forEach(function (it) {
+            if (it.sep) { var s = document.createElement('div'); s.className = 'fs-ctxmenu-sep'; m.appendChild(s); return; }
             var b = document.createElement('button');
-            b.className = 'fs-ctxmenu-item';
+            b.className = 'fs-ctxmenu-item' + (it.danger ? ' danger' : '');
             b.textContent = it.label;
             b.addEventListener('click', function () { closeContextMenu(); it.onClick(); });
             m.appendChild(b);
@@ -701,6 +735,16 @@
         // 즐겨찾기 사이드바 초기 렌더 (localStorage 에서 로드)
         favorites = loadFavorites();
         renderFavorites();
+
+        // 빈 자리 우클릭 → 새 폴더·새 메모·붙여넣기 (타일 우클릭은 타일이 먼저 받고 멈춘다)
+        var gridEl = $('fs-grid');
+        if (gridEl) {
+            gridEl.addEventListener('contextmenu', function (ev) {
+                if (!window.MivisFsOps || !fs.path) return;
+                ev.preventDefault();
+                showContextMenu(ev.clientX, ev.clientY, window.MivisFsOps.blankMenu(fs.path));
+            });
+        }
 
         // FILESYSTEM 검색 — 현재 폴더 내 이름 필터 (즉시, 백엔드 호출 없음)
         var searchEl = $('fs-search');

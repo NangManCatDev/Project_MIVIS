@@ -630,6 +630,26 @@
                                 <span class="settings-label">API 키</span>
                                 <input id="set-apikey" class="settings-input" type="password" autocomplete="off" spellcheck="false">
                             </label>
+                            <!-- Claude 구독 계정 — 제공자 claude_code 가 쓰는 로그인(claude_account.js · claude_auth.py).
+                                 덱엔 대화형 터미널이 없어 여기서 한다. 비밀번호는 Anthropic 페이지에 사람이 넣는다. -->
+                            <div class="settings-field" style="align-items:center">
+                                <span class="settings-label">Claude 계정</span>
+                                <div class="uav-row">
+                                    <span class="cl-acct" id="cl-acct">확인 중…</span>
+                                    <button type="button" id="cl-login" class="toolbar-btn">로그인</button>
+                                    <button type="button" id="cl-logout" class="toolbar-btn" hidden>로그아웃</button>
+                                </div>
+                            </div>
+                            <div class="cl-flow" id="cl-flow" hidden>
+                                <p class="settings-hint">① 열린 <b>Claude 로그인</b> 탭에서 내 계정으로 로그인하세요. ② 마지막 화면에 나오는 <b>코드</b>를 복사해 아래에 붙여 넣으세요.</p>
+                                <div class="uav-row">
+                                    <input id="cl-code" class="settings-input" type="text" autocomplete="off" spellcheck="false" placeholder="코드 붙여넣기">
+                                    <button type="button" id="cl-code-ok" class="toolbar-btn">확인</button>
+                                    <button type="button" id="cl-reopen" class="toolbar-btn">로그인 탭 다시 열기</button>
+                                    <button type="button" id="cl-cancel" class="toolbar-btn">취소</button>
+                                </div>
+                            </div>
+                            <p class="settings-hint" id="cl-msg">제공자가 claude_code 일 때 쓰는 구독 로그인입니다. 각자 자기 계정으로 로그인하세요.</p>
                         </section>
 
                         <!-- 사용자 정보 — 모든 대화·모든 턴의 시스템 프롬프트에 실린다.
@@ -696,6 +716,18 @@
                                     <button type="button" id="set-brief-now" class="toolbar-btn">지금 들어 보기</button>
                                     <span id="set-brief-status" class="settings-hint"></span>
                                 </div>
+                            </div>
+                        </section>
+
+                        <!-- 기기 (device_panel.js · Electron device_control.js) — 배터리·밝기·시스템 음량·Wi-Fi·블루투스·전원.
+                             덱엔 OS 설정이 없어 여기서 바꾼다. 빅픽처 빠른 메뉴에도 같은 패널이 있다. -->
+                        <section class="settings-section settings-acc">
+                            <button type="button" class="settings-acc-head" data-acc="acc-device" aria-expanded="false">
+                                <span class="settings-acc-caret">▶</span>
+                                <span class="settings-section-title">기기</span>
+                            </button>
+                            <div id="acc-device" class="settings-acc-body" hidden>
+                                <div id="set-device-panel"></div>
                             </div>
                         </section>
 
@@ -1234,9 +1266,15 @@
     <script src="boot_intro.js"></script>
     <script src="boot_screen.js"></script>
     <script src="fs_browser.js"></script>
+    <!-- 파일 탭 + 파일 동작(이름 바꾸기·복사·이동·휴지통) — fs_browser.js 의 열기·메뉴를 쓴다 -->
+    <script src="files_tab.js"></script>
+    <!-- 기기 패널(배터리·밝기·음량·Wi-Fi·블루투스·전원) — files_tab.js 의 확인 상자·알림을 쓴다 -->
+    <script src="device_panel.js"></script>
     <!-- PDF 학습 탭 — fs_browser.js 의 탭 인프라(window.activatePane)를 쓰므로 그 뒤 -->
     <script src="pdf_study.js"></script>
     <script src="settings_tab.js"></script>
+    <!-- 설정 → LLM → Claude 계정(로그인·로그아웃) -->
+    <script src="claude_account.js"></script>
     <script src="bdi_tab.js"></script>
     <script src="char_create_tab.js"></script>
     <script src="chat_tab.js"></script>

@@ -66,14 +66,15 @@
         play: svg('<path d="m6 3 14 9-14 9z"/>', 2),
         pause: svg('<path d="M7 4h3v16H7zM14 4h3v16h-3z"/>', 2),
         note: svg('<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>'),
-        cal: svg('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 11h18"/>')
+        cal: svg('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 11h18"/>'),
+        bat: svg('<rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 11v2"/>', 2)
     };
 
     // ── 탭 종류 → 이름·색. ui_remote.js kindOf 와 같은 표 ─────────────────
     var KINDS = [['pane-settings', '설정', 'butter'], ['pane-bdi', 'BDI', 'lav'], ['pane-char-create', '캐릭터', 'rose'],
                  ['pane-browser', '브라우저', 'sky'], ['pane-term', '터미널', 'mint'], ['pane-media', '미디어', 'coral'],
                  ['pane-agent', 'AI 작업', 'mint'], ['pane-user', '웹', 'sky'], ['pane-health', 'Health', 'rose'],
-                 ['pane-pdfs', 'PDF', 'peach'], ['pane-call', '통화', 'sky']];
+                 ['pane-pdfs', 'PDF', 'peach'], ['pane-call', '통화', 'sky'], ['pane-files', '파일', 'butter']];
     function kindOf(pid) {
         if (pid === 'pane-shell' || pid.indexOf('pane-chat-') === 0) return { name: '대화', tone: 'lav' };
         for (var i = 0; i < KINDS.length; i++) {
@@ -127,6 +128,7 @@
             document.body.classList.add('bp');
             showHome();
             tick();
+            if (window.MivisDevice) window.MivisDevice.refresh();   // 배터리 표시(있는 기기만)
         } else {
             closeAll();
             document.body.classList.remove('bp', 'bp-home');
@@ -162,6 +164,7 @@
 
         var bell = bar.querySelector('.bellw');
         var quick = btn('bp-quick bp-only',
+            '<span class="i bat" id="bp-bat" hidden>' + IC.bat + '<span id="bp-bat-v"></span></span>' +
             '<span class="i" id="bp-vol-ico">' + IC.vol + '<span id="bp-vol">—</span></span><span class="clk" id="bp-clock">--:--</span>',
             '빠른 메뉴 — 음악 · 소리 · 화면', function () { renderQam(); openDrawer('bp-qam'); });
         if (bell) bell.parentNode.insertBefore(quick, bell.nextSibling);
@@ -266,10 +269,10 @@
             box.appendChild(btn('bp-tg', '<span>YT Music 열기<small>플레이어를 창으로 보기</small></span>' + IC.note, '',
                                 function () { closeAll(); if (window.launchApp) window.launchApp('ytmusic'); hideHome(); }));
 
-            box.appendChild(el('div', 'bp-cap', '소리'));
+            // 웹·음악 음량(MIVIS 안의 웹 소리 전부) — 기기의 시스템 음량은 아래 기기 패널에 따로 있다.
             var sl = el('div', 'bp-sl');
-            sl.innerHTML = '<div class="lb"><span>전체 음량</span><span id="bp-sl-v">—</span></div>' +
-                           '<input type="range" id="bp-sl" min="0" max="100" step="1" aria-label="전체 음량">';
+            sl.innerHTML = '<div class="lb"><span>웹·음악 음량</span><span id="bp-sl-v">—</span></div>' +
+                           '<input type="range" id="bp-sl" min="0" max="100" step="1" aria-label="웹·음악 음량">';
             box.appendChild(sl);
             var r = sl.querySelector('input');
             r.addEventListener('input', function () { setVol(r.value, false); });
@@ -281,9 +284,16 @@
             bc.id = 'bp-broadcast';
             box.appendChild(bc);
 
+            // 기기 — 배터리·밝기·시스템 음량·Wi-Fi·블루투스·전원(device_panel.js). 덱엔 OS 설정이 없어 여기서 바꾼다.
+            // 전원이 끝에 오도록 맨 아래에 둔다.
+            var dv = el('div');
+            dv.id = 'bp-device';
+            box.appendChild(dv);
+
             if (window.MivisYTM && window.MivisYTM.onUpdate) window.MivisYTM.onUpdate(function () { syncQam(); });
         }
         syncQam();
+        if (window.MivisDevice) window.MivisDevice.mount($('bp-device'));     // 열 때마다 상태를 새로(4초 안이면 그대로)
     }
     function setVol(v, final) {
         if (!window.MivisAudio || !window.MivisAudio.setMaster) return;
@@ -824,6 +834,20 @@
         }
 
         setInterval(tick, 10000);
+        // 배터리 — 기기 패널의 상태를 받아 위 막대에 %만. 배터리가 없는 기기(데스크톱)에선 숨는다.
+        if (window.MivisDevice) {
+            window.MivisDevice.onChange(function (s) {
+                var b = s && s.ok && s.battery, w = $('bp-bat'), v = $('bp-bat-v');
+                if (!w || !v) return;
+                w.hidden = !(b && b.present);
+                if (!b || !b.present) return;
+                v.textContent = (b.percent != null ? b.percent : '—') + '%';
+                w.classList.toggle('low', (b.percent || 0) <= 15 && !b.charging);
+                w.classList.toggle('chg', !!b.charging);
+                w.title = '배터리 ' + b.percent + '%' + (b.charging ? ' · 충전 중' : '');
+            });
+            setInterval(function () { if (on) window.MivisDevice.refresh(); }, 120000);
+        }
         setInterval(function () { if (on && document.body.classList.contains('bp-home')) refreshHome(false); }, 5 * 60 * 1000);
 
         if (lsGet(LS_KEY) === '1') set(true);

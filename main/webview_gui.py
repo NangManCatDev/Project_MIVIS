@@ -367,6 +367,15 @@ class JsApi:
             logger.error("briefing_now 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
+    def claude_auth(self, action: str, arg: str = "") -> dict:
+        """설정 → LLM → Claude 계정. action: status·start·code·cancel·logout (claude_auth.py)."""
+        try:
+            cb = self._gui.callbacks.get("claude_auth")
+            return cb(action, arg) if cb else {"ok": False, "error": "콜백 없음"}
+        except Exception as e:
+            logger.error("claude_auth 오류: %s", e)
+            return {"ok": False, "error": str(e)}
+
     def schedule_list(self) -> dict:
         """빅픽처 홈의 '예약된 일' — 예약 작업 목록(읽기만)."""
         try:
