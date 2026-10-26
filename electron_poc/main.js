@@ -266,6 +266,7 @@ app.on('web-contents-created', (event, contents) => {
         webviewOpenWindow(contents, url);
         return { action: 'deny' };
       });
+      contents.on('before-input-event', (e, input) => webviewShortcut(contents, e, input));
       return;
     }
     // ── MIVIS UI 자체(메인 창·세컨드 창)의 이탈 방지 ──
@@ -350,6 +351,70 @@ function webviewOpenWindow(contents, url) {
     + 'return false; })(' + Number(contents.id) + ', ' + JSON.stringify(url) + ')';
   mainWin.webContents.executeJavaScript(js)
     .then((opened) => { if (!opened) sameView(); }).catch(sameView);
+}
+
+// 페이지 **안**에서 누른 크롬 단축키. 포커스가 웹뷰 안이면 키가 페이지로 가서 렌더러(browser.js)의
+// keydown 이 못 받는다 — 여기서 가로채 browserShortcut 으로 보낸다. 표는 browser.js keyAction 과 같다.
+// ⚠ VS Code 탭은 건드리지 않는다: Ctrl+W·F·Tab·P·R·D… 가 전부 VS Code 자신의 단축키다.
+function browserShortcutAction(input) {
+  const ctrl = input.control || input.meta, k = String(input.key || '').toLowerCase();
+  if (ctrl && !input.alt) {
+    if (k === 't') return 'newTab';
+    if (k === 'w') return 'closeTab';
+    if (k === 'tab') return input.shift ? 'prevTab' : 'nextTab';
+    if (k === 'pagedown') return 'nextTab';
+    if (k === 'pageup') return 'prevTab';
+    if (k === 'l') return 'focusAddr';
+    if (k === 'f') return 'find';
+    if (k === 'r') return 'reload';
+    if (k === 'd') return 'bookmark';
+    if (k === 'p') return 'print';
+    if (k === '=' || k === '+') return 'zoomIn';
+    if (k === '-') return 'zoomOut';
+    if (k === '0') return 'zoomReset';
+    if (input.shift && k === 'b') return 'toggleBookmarkBar';
+    if (/^[1-9]$/.test(k)) return 'tab' + k;
+  }
+  if (input.alt && !ctrl) {
+    if (k === 'arrowleft') return 'back';
+    if (k === 'arrowright') return 'forward';
+    if (k === 'd') return 'focusAddr';
+  }
+  if (k === 'f5') return 'reload';
+  if (k === 'f6') return 'focusAddr';
+  if (k === 'f12') return 'devtools';
+  return null;
+}
+
+function isVscodeWebContents(contents) {
+  try { return !!(vscodeWeb && contents.getURL().startsWith(new URL(vscodeWeb.url).origin)); }
+  catch (e) { return false; }
+}
+
+function webviewShortcut(contents, e, input) {
+  if (input.type !== 'keyDown') return;
+  const a = browserShortcutAction(input);
+  if (!a || isVscodeWebContents(contents)) return;
+  e.preventDefault();
+  // 크롬 탭 줄이 없는 웹뷰(AI 에이전트 브라우저·YT Music)는 공통 동작만 그 웹뷰에 직접 한다.
+  const fallback = () => {
+    try {
+      const nav = contents.navigationHistory;
+      const z = contents.getZoomLevel();
+      if (a === 'reload') contents.reload();
+      else if (a === 'back' && nav.canGoBack()) nav.goBack();
+      else if (a === 'forward' && nav.canGoForward()) nav.goForward();
+      else if (a === 'zoomIn') contents.setZoomLevel(Math.min(5, z + 0.5));
+      else if (a === 'zoomOut') contents.setZoomLevel(Math.max(-5, z - 0.5));
+      else if (a === 'zoomReset') contents.setZoomLevel(0);
+      else if (a === 'devtools') contents.openDevTools();
+    } catch (err) { /* noop */ }
+  };
+  if (!mainWin || mainWin.isDestroyed()) return fallback();
+  mainWin.webContents.executeJavaScript(
+    '(typeof window.browserShortcut === "function") && window.browserShortcut('
+      + Number(contents.id) + ', ' + JSON.stringify(a) + ')'
+  ).then((done) => { if (!done) fallback(); }).catch(fallback);
 }
 
 /** 지정 인덱스의 디스플레이(없으면 primary)의 작업 영역. */

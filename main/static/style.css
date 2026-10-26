@@ -2503,6 +2503,75 @@ button:active { transform: scale(.92); }
 .browser-stack { flex: 1; min-height: 0; display: flex; }
 .browser-stack > .browser-webview.inactive { display: none; }
 
+/* 주소창 + ☆(북마크). 별은 주소창 안 오른쪽에 얹는다(크롬과 같은 자리). */
+.browser-addr-wrap { flex: 1; min-width: 0; display: flex; position: relative; }
+.browser-addr-wrap .browser-addr { padding-right: 2rem; }
+.browser-star {
+    position: absolute; right: 0.3rem; top: 50%; transform: translateY(-50%);
+    width: 1.6rem; height: 1.6rem; border-radius: var(--pill);
+    background: transparent; color: var(--tx3);
+    font: inherit; font-size: 1rem; line-height: 1; cursor: pointer;
+}
+.browser-star:hover { background: var(--s1); color: var(--tx); }
+.browser-star.on { color: var(--butter); }
+
+/* 페이지에서 찾기(Ctrl+F) — 툴바 안에 열린다. */
+.browser-find { display: flex; align-items: center; gap: 0.25rem; flex: 0 1 18rem; min-width: 12rem; }
+.browser-find[hidden] { display: none; }
+.browser-find-in {
+    flex: 1; min-width: 0;
+    background: rgba(var(--bg-rgb), 0.65);
+    border: 1px solid var(--teal);
+    border-radius: var(--radius-sm);
+    color: var(--text-h1); font: inherit; font-size: 0.8rem;
+    padding: 0.3rem 0.5rem; outline: none;
+}
+.browser-find-count { font-size: 0.72rem; color: var(--text-dim); min-width: 2.6rem; text-align: center; font-variant-numeric: tabular-nums; }
+
+/* 북마크 바 — 북마크가 하나라도 있고 '북마크 바 표시' 가 켜져 있을 때만. */
+.browser-bookmarks { flex-shrink: 0; display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-height: 26px; }
+.browser-bookmarks[hidden] { display: none; }
+.browser-bookmarks::-webkit-scrollbar { display: none; }
+.browser-bm {
+    display: flex; align-items: center; gap: 5px;
+    height: 24px; padding: 0 4px 0 7px; max-width: 180px; flex: none;
+    border-radius: var(--radius-sm);
+    color: var(--tx2); font-size: 0.75rem; cursor: pointer; user-select: none;
+}
+.browser-bm:hover { background: var(--s1); color: var(--tx); }
+.browser-bm .bm-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.browser-bm .bm-del { width: 16px; height: 16px; flex: none; display: grid; place-items: center; border-radius: var(--pill); opacity: 0; }
+.browser-bm:hover .bm-del { opacity: .6; }
+.browser-bm .bm-del:hover { opacity: 1; background: var(--s0); color: var(--dang); }
+
+/* ⋮ 메뉴 — 버튼 아래 오른쪽 정렬로 뜬다(위치는 browser.js 가 잰다). */
+.browser-menu {
+    position: absolute; z-index: 20; min-width: 15rem;
+    padding: 0.3rem;
+    background: var(--s2);
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .45);
+}
+.browser-menu[hidden] { display: none; }
+.browser-menu .bm-item {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+    padding: 0.38rem 0.6rem; border-radius: 6px;
+    background: transparent; color: var(--tx); font: inherit; font-size: 0.8rem; text-align: left; cursor: pointer;
+}
+.browser-menu .bm-item:hover { background: var(--s1); }
+.browser-menu .bm-keys { color: var(--text-dim); font-size: 0.72rem; font-family: var(--font-mono); }
+.browser-menu .bm-item.checked .bm-text::before { content: '✓ '; color: var(--mint); }
+.browser-menu .bm-sep { height: 1px; margin: 0.25rem 0.3rem; background: var(--glass-bdr); }
+.browser-menu .bm-zoom { display: flex; align-items: center; gap: 0.4rem; padding: 0.3rem 0.6rem; font-size: 0.8rem; color: var(--tx); }
+.browser-menu .bm-zoom .bm-text { flex: 1; }
+.browser-menu .bm-zbtn {
+    width: 1.8rem; height: 1.6rem; border-radius: 6px;
+    background: var(--s1); color: var(--tx); font: inherit; cursor: pointer;
+}
+.browser-menu .bm-zbtn:hover { background: var(--s0); }
+.browser-menu .bm-zlabel { min-width: 3rem; text-align: center; font-variant-numeric: tabular-nums; cursor: pointer; }
+
 /* AI 에이전트 브라우저 배지 (격리 프로필 — browser.js 와 구분) */
 .agent-badge {
     flex-shrink: 0;
