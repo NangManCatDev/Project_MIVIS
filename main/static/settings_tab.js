@@ -675,17 +675,45 @@
         renderAgentRoots();
     }
 
-    function addAgentRoot() {
+    // Electron 다이얼로그는 역슬래시, Tk 는 슬래시로 경로를 준다. 저장 형식이 갈리면 같은
+    // 폴더가 두 줄로 쌓이고 중복 검사도 못 한다 — 슬래시로 통일한다(Py 의 Path 는 둘 다 읽는다).
+    function normRoot(p) {
+        var s = String(p || '').trim().replace(/\\/g, '/');
+        if (s.length > 3) s = s.replace(/\/+$/, '');   // 'C:/' 같은 드라이브 루트는 보존
+        return s;
+    }
+    function sameRoot(a, b) { return normRoot(a).toLowerCase() === normRoot(b).toLowerCase(); }
+
+    /** 폴더 선택창을 띄운다. Electron 이면 Node 다이얼로그(pick_path)를 쓴다.
+     *
+     *  Py 의 pick_folder 는 Tk 다이얼로그인데 그 부모(Tk root)가 withdraw 된 숨은 창이다.
+     *  Windows 는 포그라운드를 쥔 프로세스(Electron)의 전체화면 창 위로 남의 프로세스 창을
+     *  올려 주지 않는다 — 그래서 다이얼로그가 키오스크 창 **뒤에서** 열려 "눌러도 아무 반응이
+     *  없다"로 보였다. pick_path 는 mainWin 을 부모로 주는 모달이라 항상 위에 뜬다
+     *  (main.js 의 api:pick_path — 건강 데이터 가져오기가 이미 같은 이유로 이걸 쓴다).
+     *  pywebview 백엔드에는 pick_path 가 없으므로 그때만 pick_folder 로 폴백한다.
+     */
+    function pickFolder() {
         var a = api();
-        if (!a || !a.pick_folder) { setStatus('폴더 선택 API 준비 중…', 'warn'); return; }
-        a.pick_folder('AI 가 읽을 폴더 선택').then(function (res) {
+        if (a && typeof a.pick_path === 'function') {
+            return Promise.resolve(a.pick_path({ mode: 'dir', title: 'AI 가 읽을 폴더 선택' }));
+        }
+        if (a && typeof a.pick_folder === 'function') {
+            return Promise.resolve(a.pick_folder('AI 가 읽을 폴더 선택'));
+        }
+        return Promise.reject(new Error('폴더 선택 API 준비 중'));
+    }
+
+    function addAgentRoot() {
+        pickFolder().then(function (res) {
             if (!res || !res.ok) {
                 if (res && res.error) setStatus('폴더 선택 실패: ' + res.error, 'err');
                 return;   // 취소(path 빈문자열)면 조용히 무시
             }
-            var path = (res.path || '').trim();
+            var path = normRoot(res.path);
             if (!path) return;                                   // 취소
-            if (_agentRoots.indexOf(path) !== -1) {              // 중복 방지
+            var dup = _agentRoots.some(function (r) { return sameRoot(r, path); });
+            if (dup) {                                           // 중복 방지
                 setStatus('이미 추가된 폴더입니다', 'warn');
                 return;
             }
