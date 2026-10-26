@@ -109,11 +109,19 @@ class GoogleCalendarClient:
             
             events = events_result.get('items', [])
             logger.info(f"캘린더 이벤트 {len(events)}개 조회 완료")
-            
+            self.last_error = None
             return events
-            
+
         except Exception as e:
             logger.error(f"캘린더 이벤트 조회 실패: {e}")
+            # get_all_events 와 같은 규칙 — 빈 목록만 돌려주면 위층은 '일정 없음'과 구분하지 못한다.
+            try:
+                from .tasks_client import explain_api_error
+                self.last_error = explain_api_error(
+                    e, api_label="Google Calendar API", scope_hint="calendar",
+                    fallback="일정을 가져오지 못했습니다")
+            except Exception:
+                self.last_error = "일정을 가져오지 못했습니다"
             return []
     
     def get_all_events(self, max_results: int = 2500) -> List[Dict[str, Any]]:
