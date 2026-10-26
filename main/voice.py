@@ -6,6 +6,8 @@ import time
 from typing import Callable, List, Optional
 import logging
 
+from .speech_text import clean_for_speech
+
 logger = logging.getLogger(__name__)
 
 # 립싱크 엔벨로프 창 길이(ms). 엔벨로프 생성과 재생 위치 인덱싱이
@@ -652,6 +654,13 @@ class VoiceSynthesis:
         Returns:
             WAV 바이트. 합성 실패·무음 사유 발생 시 None.
         """
+        # 화면용 마크다운(**강조**·# 제목·- 목록·[링크](주소)·`코드`·표)을 말할 글로. 모든 발화
+        # 경로(일반 답·일본어 대사·선제 발화·브리핑·통화)가 여기를 지나는 마지막 관문이다(speech_text.py).
+        text = clean_for_speech(text)
+        if not text:
+            # 코드 블록뿐이던 답 등 — 말할 게 없다. 무음 알림(_silent)을 띄울 일이 아니다.
+            logger.debug("TTS: 마크다운을 걷고 나니 말할 글이 없어 건너뜀")
+            return None
         try:
             if self._use_api_server:
                 # 필요한 모듈 import 확인

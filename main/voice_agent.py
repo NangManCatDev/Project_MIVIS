@@ -14,6 +14,8 @@ import logging
 import re
 from typing import Callable
 
+from .speech_text import clean_for_speech
+
 logger = logging.getLogger(__name__)
 
 # 코어 음성 규칙 — 사용자 프롬프트와 무관하게 코드에서 '항상' 앞에 붙여 강제하는 규칙.
@@ -45,7 +47,9 @@ _SENT_RE = re.compile(r"[^。！？!?]*[。！？!?]")
 
 def _strip_unspeakable(text: str) -> str:
     """발화 대사에서 코드블록·백틱·수식 기호를 제거하고 한 흐름으로 다듬는다."""
-    s = _FENCE_RE.sub(" ", text)               # 펜스 코드블록 통째 제거
+    # 마크다운부터 말로 — 아래 수식 기호 제거가 '/' 를 지워 링크가 'https:x.coma' 로 망가지기 전에.
+    s = clean_for_speech(text)
+    s = _FENCE_RE.sub(" ", s)                  # 펜스 코드블록 통째 제거
     s = s.replace("`", "")                     # 남은 백틱 제거(내용은 유지)
     s = _MATH_RE.sub(" ", s)                   # 수식 연산자/기호 제거(오독 방지)
     s = re.sub(r"[ \t]*\r?\n[ \t]*", " ", s)   # 줄바꿈 → 공백(코드/수식 줄이 문장으로 쪼개지지 않게)
