@@ -122,8 +122,6 @@ class ClaudeCodeLLMClient(LLMClient):
         self._sessions: List[_Session] = []
         self._pool_lock = threading.Lock()
         self._stderr = collections.deque(maxlen=40)
-        # 사용자에게 보일 실패 사유. app 이 last_error 보다 먼저 본다.
-        self.last_error_message: Optional[str] = None
 
     # ── 기동 ────────────────────────────────────────────────────────────────
     def initialize(self) -> bool:

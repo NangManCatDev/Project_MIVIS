@@ -24,6 +24,19 @@ def _is_rate_limit(e: Exception) -> bool:
     return "429" in t or "rate limit" in t or "rate_limit" in t
 
 
+_QUOTA_MARKS = ("insufficient_quota", "credit_balance_exhausted")
+
+
+def _is_quota_exhausted(e: Exception) -> bool:
+    """크레딧·쿼터 소진인가. OpenAI 는 이것도 **429** 로 준다 — 하지만 기다린다고 풀리지 않는다.
+    _is_rate_limit 보다 **먼저** 봐야 한다. 실측(2026-10-27): credit_balance_exhausted 를
+    '분당 토큰 한도에 걸렸으니 잠시 뒤 다시' 로 안내해서, 사용자는 기다리면 되는 줄 알았다."""
+    if getattr(e, "code", None) in _QUOTA_MARKS or getattr(e, "type", None) in _QUOTA_MARKS:
+        return True
+    t = str(e)
+    return any(m in t for m in _QUOTA_MARKS)
+
+
 def compact_tool_messages(messages, budget: int = _TOOL_CTX_CHARS) -> int:
     """도구 결과 총량을 상한 아래로 눌러 담는다. **오래된 것부터** 앞부분만 남긴다.
 
@@ -180,9 +193,11 @@ class LLMClient:
         # ⚠ 인스턴스 전역 카운터라 **동시 턴에서는 델타가 섞인다**. Phase 0 은 기록만
         #   하고, 정확한 턴별 계수가 필요해지면 호출 스코프 카운터로 승격한다.
         self.api_calls = 0
-        # 마지막 실패의 종류: None | "rate_limit" | "error".
+        # 마지막 실패의 종류: None | "rate_limit" | "quota" | "auth" | "error".
         # 호출부가 사용자에게 **왜** 실패했는지 말할 수 있게 한다(429 는 고장이 아니다).
         self.last_error: Optional[str] = None
+        # 사용자에게 그대로 보일 실패 사유(있으면 app 이 last_error 보다 먼저 쓴다).
+        self.last_error_message: Optional[str] = None
 
     def initialize(self) -> bool:
         """LLM 클라이언트 초기화"""
@@ -718,9 +733,18 @@ class OpenAILLMClient(LLMClient):
             # 429(TPM 초과)는 '고장'이 아니라 '한도'다. 같은 문구로 뭉뚱그리면 사용자도
             # 나중의 나도 원인을 못 찾는다 — 실제로 50초를 기다린 끝에 나온 게
             # "응답 생성에 실패했습니다" 한 줄이었다.
-            self.last_error = "rate_limit" if _is_rate_limit(e) else "error"
+            if _is_quota_exhausted(e):
+                self.last_error = "quota"
+                self.last_error_message = (
+                    "OpenAI 크레딧이 다 떨어져 답을 만들지 못했습니다. 기다려도 풀리지 않습니다 — "
+                    "platform.openai.com 에서 충전하거나, 설정 → LLM 제공자를 "
+                    "claude_code(구독 로그인)로 바꿔 주세요.")
+            else:
+                self.last_error = "rate_limit" if _is_rate_limit(e) else "error"
+                self.last_error_message = None
             logger.error("LLM 스트리밍 통신 오류%s: %s",
-                         " (사용량 한도)" if self.last_error == "rate_limit" else "", e)
+                         {"rate_limit": " (사용량 한도)", "quota": " (크레딧 소진)"}
+                         .get(self.last_error, ""), e)
             return None
 
 
