@@ -371,7 +371,9 @@ function createWindow() {
   // 런처(run.py)는 창이 생기기 전에 끝나므로 로딩 화면에 아무것도 보내지 않는다.
   // 그 구간의 결과는 여기서 **직접 관측**하면 똑같다 — 새 채널(boot.json 등)을 만들지 않는다.
   // BDI_edu(:8000)는 일부러 보지 않는다: 외부 프로젝트이고 배포판에서 격리된다(§3.2.2).
-  win.webContents.once('did-finish-load', () => {
+  // `on` 이어야 한다(once 가 아니라) — 개발 중 자동 적용(hot)이 화면을 새로고침하면 로딩 화면이
+  // 처음부터 다시 그려지는데, 이 'boot' 단계가 다시 오지 않으면 거기서 영영 멈춘다.
+  win.webContents.on('did-finish-load', () => {
     const send = (ch, p) => { try { win.webContents.send(ch, p); } catch (e) { /* noop */ } };
     send('boot:log', { level: 'DEBUG', tag: 'boot',
       msg: `electron=${process.versions.electron} · node=${process.versions.node} · ${process.platform}` });
@@ -570,7 +572,8 @@ function createSecondWindow() {
   secondWin.on('closed', () => { secondWin = null; });
 
   // 최신 지표 스냅샷을 바로 한 장 밀어 첫 화면이 '—' 로 남지 않게 한다.
-  secondWin.webContents.once('did-finish-load', () => {
+  // `on` — 개발 중 자동 적용(hot)이 세컨드도 새로고침하므로 매 로드마다 다시 밀어야 한다.
+  secondWin.webContents.on('did-finish-load', () => {
     if (statsCache) sendSecond('second:stats', statsCache);
     // 메인이 이미 진입해 버린 뒤에 세컨드가 떴다면, 그 사실을 지금 알려 준다.
     if (mainIntroDone) sendSecond('second:main-ready', true);
@@ -1201,6 +1204,106 @@ app.whenReady().then(() => {
   startSampler();                       // IPC-01 지표 단일 수집
   if (!SECOND_ONLY) createWindow();
   createSecondWindow();                 // 세컨드 스크린 (NO_SECOND 면 내부에서 무시)
+  if (!SECOND_ONLY) startHotReload();   // 개발 중 자동 적용 (배포판·MIVIS_HOT=0 이면 안 켠다)
 });
+
+// ── 개발 중 자동 적용(hot reload) ───────────────────────────────────────────
+// 코드를 고칠 때마다 앱 전체(TTS 서버·BDI_edu 까지)를 껐다 켜지 않게 한다. 바뀐 것에 따라:
+//   · .css                    → 스타일시트만 갈아 끼운다(새로고침 없음 — 화면 상태 그대로)
+//   · .py / .js / .html       → 백엔드 재기동 + 화면 새로고침. Electron 창·TTS 서버·BDI_edu 는
+//     그대로라 전체 재시작보다 훨씬 빠르다(TTS 웜업 5초·서버 기동이 빠진다).
+//     ⚠ 화면만 새로고침하면 안 된다 — 대화 복원과 부팅 단계는 백엔드가 **기동 때 한 번만**
+//       보내서, 빈 대화창이나 로딩 화면에서 멈춘다. 둘을 같이 새로 시작하면 평소 기동과 같은 길이다.
+//   · electron_poc 의 main.js · preload*.js → 메인 프로세스 코드라 실행 중에 갈아 끼울 수 없다.
+//     알림만 띄운다(이것만은 앱을 다시 켜야 한다).
+// 배포판(PACKAGED)에서는 켜지 않는다. 끄려면 MIVIS_HOT=0.
+const HOT = !PACKAGED && process.env.MIVIS_HOT !== '0';
+// 앱이 **스스로 쓰는** 파일은 보지 않는다 — 안 그러면 캐릭터 저장 한 번에 앱이 재기동한다.
+const HOT_IGNORE = /[\\/](__pycache__|node_modules|characters|vendor|_shots)[\\/]|\.(pyc|tmp|mivis-tmp)$|~$/i;
+const HOT_CODE = /\.(py|js|html|css)$/i;
+const ELECTRON_MAIN = new Set(['main.js', 'preload.js', 'preload_second.js']);
+
+function startHotReload() {
+  if (!HOT) return;
+  const pending = new Set();
+  let timer = null;
+  const watch = (dir, recursive) => {
+    try {
+      fs.watch(dir, { recursive }, (ev, file) => {
+        if (!file) return;
+        const full = path.join(dir, String(file));
+        if (HOT_IGNORE.test(full) || !HOT_CODE.test(full)) return;
+        pending.add(full);
+        // 저장 한 번에 이벤트가 여러 번 온다(에디터의 임시 파일·두 번 쓰기). 모아서 한 번에.
+        clearTimeout(timer);
+        timer = setTimeout(() => { const f = [...pending]; pending.clear(); hotApply(f); }, 400);
+      });
+      return true;
+    } catch (e) { console.warn('[hot] 감시 실패:', dir, e.message); return false; }
+  };
+  if (watch(path.join(REPO, 'main'), true)) {
+    watch(__dirname, false);
+    console.log('[hot] 개발 중 자동 적용 켜짐 — main/ · electron_poc/ 감시 (끄려면 MIVIS_HOT=0)');
+  }
+}
+
+let hotBusy = false, hotAgain = null;
+async function hotApply(files) {
+  if (hotBusy) { hotAgain = (hotAgain || []).concat(files); return; }
+  hotBusy = true;
+  try {
+    const rel = files.map((f) => path.relative(REPO, f).replace(/\\/g, '/'));
+    const mainProc = rel.filter((r) => r.startsWith('electron_poc/') && ELECTRON_MAIN.has(path.basename(r)));
+    const css = rel.filter((r) => /\.css$/i.test(r));
+    const rest = rel.filter((r) => !mainProc.includes(r) && !css.includes(r));
+
+    if (mainProc.length) {
+      hotNotify('warn', '앱 재시작 필요', mainProc.join(', ') + ' — Electron 메인 코드는 실행 중에 바꿀 수 없습니다');
+    }
+    let cssMissed = false;
+    if (css.length) {
+      const names = css.map((r) => path.basename(r));
+      const n = await hotSwapCss(mainWin, names) + await hotSwapCss(secondWin, names);
+      console.log('[hot] CSS 교체:', names.join(', '), '(' + n + '곳)');
+      cssMissed = n === 0;           // 링크로 안 걸린 CSS(@import 등) — 새로 시작해야 보인다
+    }
+    if (rest.length || cssMissed) {
+      console.log('[hot] 백엔드 재기동 + 화면 새로고침:', (rest.length ? rest : css).join(', '));
+      stopBackend();
+      startBackend();               // 포트를 쥔 옛 프로세스는 startBackend 가 치운다
+      mainIntroDone = false;        // 메인 인트로가 다시 돈다 — 세컨드가 먼저 끝나 버리지 않게
+      for (const w of [mainWin, secondWin]) {
+        try { if (w && !w.isDestroyed()) w.webContents.reloadIgnoringCache(); } catch (e) { /* noop */ }
+      }
+    }
+  } finally {
+    hotBusy = false;
+    if (hotAgain) { const f = hotAgain; hotAgain = null; hotApply(f); }
+  }
+}
+
+function hotSwapCss(win, names) {
+  if (!win || win.isDestroyed()) return Promise.resolve(0);
+  const js = '(' + function (names) {
+    var n = 0;
+    document.querySelectorAll('link[rel="stylesheet"]').forEach(function (l) {
+      var href = (l.getAttribute('href') || '').split('?')[0];
+      if (names.indexOf(href.split('/').pop()) >= 0) { l.href = href + '?hot=' + Date.now(); n++; }
+    });
+    return n;
+  }.toString() + ')(' + JSON.stringify(names) + ')';
+  return win.webContents.executeJavaScript(js).catch(() => 0);
+}
+
+function hotNotify(level, title, sub) {
+  console.log('[hot]', title, '—', sub);
+  try {
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.executeJavaScript(
+        'window.MivisNotify && window.MivisNotify(' + [level, title, sub].map((s) => JSON.stringify(s)).join(',') + ')'
+      ).catch(() => {});
+    }
+  } catch (e) { /* noop */ }
+}
 app.on('window-all-closed', () => { stopBackend(); app.quit(); });
 app.on('before-quit', stopBackend);
