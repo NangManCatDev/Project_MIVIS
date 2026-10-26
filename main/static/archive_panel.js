@@ -80,6 +80,7 @@
         q.addEventListener('input', function () { _query = q.value.trim().toLowerCase(); renderList(); });
         // Esc 는 전역 핸들러가 오버레이를 닫는다. 검색어가 있으면 먼저 지운다.
         q.addEventListener('keydown', function (ev) {
+            if (ev.isComposing || ev.keyCode === 229) return;     // 한글 조합 중
             if (ev.key === 'Escape' && q.value) {
                 ev.stopPropagation(); q.value = ''; _query = ''; renderList();
             }
@@ -373,7 +374,13 @@
             return;
         }
         a.list_conversations(true).then(function (res) {
-            _list = (res && res.conversations) || [];
+            var fresh = (res && res.conversations) || [];
+            // 그 사이 대화가 이어졌으면(updated_at 이 바뀜) 전문 캐시를 버린다 — 예전엔 지울 때 말고는 비우지 않아
+            // 다시 열면 새 메시지가 빠진 옛 전문이 나왔고, 내보내기·전문 검색도 옛 내용이었다(감사).
+            var was = {};
+            _list.forEach(function (c) { was[c.id] = c.updated_at; });
+            fresh.forEach(function (c) { if (_cache[c.id] && was[c.id] !== c.updated_at) delete _cache[c.id]; });
+            _list = fresh;
             _defaultCid = (res && res.default_cid) || null;
             renderList();
             if (window.refreshSessionPanel) window.refreshSessionPanel();

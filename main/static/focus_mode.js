@@ -226,6 +226,8 @@
         toggle: toggle,
         set: setOn,
         isOn: function () { return on; },
+        reapply: applyFocusClass,          // 학습 모드 전환 등 isChatPane 이 바뀌었을 때 다시 판정
+
         setWidth: setWidth,
         setFont: setFont
     };
@@ -271,6 +273,8 @@
                 if (e.key === '0') { setFont(FS_DEF); e.preventDefault(); return; }
             }
             if (typing) return;
+            // 빅픽처 중엔 집중 모드를 켜지 않는다 — 조절 단추는 숨은 채 body.focus 가 켜지고 빅픽처를 끈 뒤에도 남았다.
+            if (document.body.classList.contains('bp')) return;
             if (e.key === 'f' || e.key === 'F' || e.key === 'ㄹ') { toggle(); e.preventDefault(); return; }
             if (e.key === 'Escape' && on) { setOn(false); e.preventDefault(); }
         });

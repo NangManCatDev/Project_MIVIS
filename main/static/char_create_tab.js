@@ -259,6 +259,9 @@
         clearExampleRows();
         if (!name) return;
         a.char_load_examples(name).then(function (res) {
+            // 그 사이 다른 캐릭터를 골랐으면 버린다 — 드롭다운에서 ↓ 를 두 번 누르면 두 응답이 모두 붙어
+            // A 와 B 의 예시가 섞였고, 그대로 '예시 저장'하면 B 에 A 의 말투가 들어갔다(감사).
+            if (currentName() !== name) return;
             var ex = (res && res.examples) || [];
             ex.forEach(function (p) { addExampleRow(p.user, p.assistant); });
         }).catch(function () {});

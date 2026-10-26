@@ -55,6 +55,8 @@
     var MAIN_WAIT_MS = 40000;
 
     var B = document.body, gate = null, elSteps = null, closed = false, solo = false;
+    // 12초 안전망이 비켜설 때 — 실패 화면(다시 연결 단추가 거기 있다)과 메인 인트로 대기(상한 40초)는 각자 결말이 있다.
+    var ownEnding = false;
     // 위에 덮인 인트로(boot_intro.js — 메인과 같은 그림, 소리 없음). 없거나 터져도 연결은 계속된다.
     var intro = null;
     function introCall(method, arg) {
@@ -115,6 +117,7 @@
     }
 
     function fail(reason, code) {
+        ownEnding = true;
         mark('main', 'err');
         $('sg-title').textContent = '메인 창을 찾을 수 없습니다';
         $('sg-sub').innerHTML = '<b style="color:var(--dang)">' + esc(reason) + '</b>';
@@ -215,6 +218,7 @@
 
     /** 메인 인트로가 끝나기를 기다린다 — 두 화면이 같은 순간에 열리도록. */
     function waitMainUi() {
+        ownEnding = true;               // 이 대기에는 자기 상한(MAIN_WAIT_MS)이 있다
         mark('mainui', 'run');
         $('sg-sub').innerHTML = '<b>메인 화면</b> 준비를 기다리는 중…';
         var b = bridge(), got = false, w0 = now();
@@ -276,7 +280,9 @@
         /* 안전망: 어떤 이유로든 12초 안에 결론이 안 나면 대시보드를 연다.
            세컨드는 곁눈질 감시 화면이다 — 연결이 안 됐다고 화면 자체를 잠가 두면 손해다. */
         setTimeout(function () {
-            if (!closed) {
+            // 실패 화면을 12초 뒤 강제로 닫으면 [다시 연결]을 누를 곳이 없어지고, 메인 인트로 대기(40초)보다 먼저
+            // 열면 두 화면 인트로가 따로 끝났다(감사).
+            if (!closed && !ownEnding) {
                 try { if (window.JS2 && JS2.log) JS2.log.add('WARN', '연결 확인 지연 — 화면을 먼저 엽니다', null, null); }
                 catch (e) { /* noop */ }
                 openDashboard();

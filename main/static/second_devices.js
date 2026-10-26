@@ -835,10 +835,21 @@ window.JS2 = window.JS2 || {};
             if (r && r.ok && Array.isArray(r.devices)) {
                 var wasDemo = demoMode;
                 demoMode = false;
-                devices = r.devices.map(normalize);
+                // 같은 id 는 **같은 객체를 갱신**한다 — 통째로 새 객체로 바꾸면 열려 있는 상세의 조작부가 옛 객체를
+                // 붙잡고 있어서, 15초 뒤 '풍량 3단'을 눌러도 화면이 새 객체(2단)로 되돌아갔다(감사).
+                var byId = {};
+                if (!wasDemo) devices.forEach(function (d) { byId[d.id] = d; });
+                devices = r.devices.map(normalize).map(function (n) {
+                    var old = byId[n.id];
+                    if (!old) return n;
+                    for (var k in n) if (n.hasOwnProperty(k)) old[k] = n[k];
+                    return old;
+                });
                 if (wasDemo) JS2.log.add('OK', '장치 어댑터 연결됨 — 실제 기기 ' + devices.length + '대', null, null);
-            } else if (!devices.length || demoMode) {
-                if (!demoMode) JS2.log.add('WARN', '장치 어댑터 없음 — 데모 기기로 표시', null, null);
+            } else if (!demoMode && !devices.length) {
+                // 데모 기기는 **들어갈 때 한 번만** 만든다 — 15초마다 다시 만들어 모든 조작이 원상복구됐다.
+                // (실제 기기를 보던 중 한 번 실패한 것은 그대로 둔다.)
+                JS2.log.add('WARN', '장치 어댑터 없음 — 데모 기기로 표시', null, null);
                 demoMode = true;
                 devices = demoDevices();
             }

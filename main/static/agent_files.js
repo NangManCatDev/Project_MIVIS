@@ -126,7 +126,7 @@
         ensureWorkspace();
         if (!ws) return true;
         var p = payload || {};
-        window.activatePane(ws.pid);
+        if (!p.background) window.activatePane(ws.pid);   // 예약·BDI 는 뒤에서 — 보던 화면을 빼앗지 않는다
         setAddr(p.label || p.path || '');
         addStep('📁', '폴더 열기: ' + (p.label || p.path || '(루트 목록)'));
         clearViewer();
@@ -156,7 +156,7 @@
         ensureWorkspace();
         if (!ws) return true;
         var p = payload || {};
-        window.activatePane(ws.pid);
+        if (!p.background) window.activatePane(ws.pid);
         setAddr(p.label || p.path || '');
 
         if (p.denied) {

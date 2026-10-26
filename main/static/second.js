@@ -108,7 +108,10 @@ window.JS2 = window.JS2 || {};
         $('view-dev').hidden = v !== 'dev';
         $('v-log').setAttribute('aria-selected', String(v === 'log'));
         $('v-dev').setAttribute('aria-selected', String(v === 'dev'));
-        if (v === 'log') setMidHeader('시스템 로그', null);
+        if (v === 'log') {
+            setMidHeader('시스템 로그', null);
+            if (window.JS2 && JS2.log && JS2.log.refresh) JS2.log.refresh();
+        }
     }
 
     function setMidHeader(title, tag) {

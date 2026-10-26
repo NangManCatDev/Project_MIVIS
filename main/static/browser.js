@@ -232,6 +232,7 @@
             if (!/^zoom/.test(a)) menu.el.hidden = true;
         });
         addr.addEventListener('keydown', function (ev) {
+            if (ev.isComposing || ev.keyCode === 229) return;   // 한글 조합 중의 Enter/Esc 는 IME 몫
             if (ev.key === 'Escape') { if (w.active) addr.value = urlOf(w.active); addr.blur(); return; }
             if (ev.key !== 'Enter' || !w.active) return;
             var u = toUrl(addr.value);
@@ -242,6 +243,7 @@
         // 찾기
         findIn.addEventListener('input', function () { runFind(w, true, false); });
         findIn.addEventListener('keydown', function (ev) {
+            if (ev.isComposing || ev.keyCode === 229) return;   // 한글 조합 중의 Enter/Esc 는 IME 몫
             if (ev.key === 'Enter') { ev.preventDefault(); runFind(w, !ev.shiftKey, true); }
             else if (ev.key === 'Escape') { closeFind(w); }
         });

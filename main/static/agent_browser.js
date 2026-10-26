@@ -403,6 +403,8 @@
         var w = slotOf(kind);
         if (!w) return;
         var wasActive = w.pane && w.pane.classList.contains('active');
+        // 오디오 패널에서도 뗀다 — 남기면 떨어진 웹뷰가 유령 줄로 남고 폴링·리스너가 샜다(감사). browser.js 와 같다.
+        if (window.MivisAudio && w.wv) { try { window.MivisAudio.unregister(w.wv); } catch (e) { /* noop */ } }
         try { w.tab.remove(); w.pane.remove(); } catch (e) { /* noop */ }
         setSlot(kind, null);
         if (wasActive && window.activatePane) window.activatePane('pane-shell');
@@ -470,16 +472,20 @@
             }
             addStep('🔎', '유튜브 검색: ' + q);
             var tries = 0;
+            // 이 슬롯을 붙잡고 본다 — 찾는 도중 사용자가 AI 탭을 닫으면 ws 가 null 이 되어 TypeError 로 멈추고
+            // 이 Promise 는 끝나지 않았다(감사). 슬롯이 바뀌었으면 null 로 끝낸다.
+            var slot = ws;
             function findFirst() {
+                if (ws !== slot) { resolve(null); return; }
                 tries += 1;
                 var loading = true;
-                try { loading = ws.wv.isLoading(); } catch (e) { loading = false; }
-                if ((!ws.ready || loading) && tries < 30) { setTimeout(findFirst, 300); return; }
-                ws.wv.executeJavaScript(YT_FIRST_JS, false).then(function (r) {
+                try { loading = slot.wv.isLoading(); } catch (e) { loading = false; }
+                if ((!slot.ready || loading) && tries < 30) { setTimeout(findFirst, 300); return; }
+                slot.wv.executeJavaScript(YT_FIRST_JS, false).then(function (r) {
                     var o = null; if (r) { try { o = JSON.parse(r); } catch (e) {} }
                     if (o && o.href) {
-                        try { ws.wv.loadURL(o.href); } catch (e) {}
-                        ws.addr.value = o.href;
+                        try { slot.wv.loadURL(o.href); } catch (e) {}
+                        slot.addr.value = o.href;
                         addStep('▶', '재생: ' + (o.title || o.href));
                         resolve({ url: o.href, title: o.title || '' });
                         return;
@@ -543,7 +549,7 @@
     window.readAgentWebPage = function () {
         return new Promise(function (resolve0) {
             if (!ws || !ws.wv) { resolve0(''); return; }
-            var wv = ws.wv, tries = 0, settled = false;
+            var slot = ws, wv = ws.wv, tries = 0, settled = false;   // 읽는 도중 탭을 닫아도 이 슬롯으로 끝낸다
             function resolve(v) { if (!settled) { settled = true; clearTimeout(guard); resolve0(v); } }
             var guard = setTimeout(function () {
                 // 마감 — 본문 추출기 대신 화면 글자 그대로(가볍다). 그것도 2초 안에 안 오면 빈손.
@@ -584,8 +590,9 @@
             function tryRead() {
                 tries += 1;
                 var loading = true;
+                if (ws !== slot) { resolve(''); return; }
                 try { loading = wv.isLoading(); } catch (e) { loading = false; }
-                if ((!ws.ready || loading) && tries < 40) { setTimeout(tryRead, 200); return; }
+                if ((!slot.ready || loading) && tries < 40) { setTimeout(tryRead, 200); return; }
                 ensureHL();
                 if (loading) { extract(); return; }     // 8초가 지나도 로딩 중 — 훑기 스크롤은 지연 로딩만 깨운다
                 addStep('🔍', '문서 빠르게 훑는 중…');   // 화면을 위→아래로 스캔

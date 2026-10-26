@@ -157,7 +157,9 @@ window.JS2 = window.JS2 || {};
         // elViewport.scrollTop 은 아직 이전(더 긴) 목록의 값이라, 그대로 쓰면 first 가
         // last 를 넘어 화면에 한 줄도 안 그려진다 — '1428건인데 목록이 텅 빔' 증상.
         var h = elViewport.clientHeight || 1;
-        var maxTop = Math.max(0, n * ROW_H - h);
+        // 바닥은 scrollHeight 로 잰다 — 뷰포트의 위아래 패딩(6px+6px)이 더해져서, 행 수로만 재면 바닥까지 12px 이
+        // 남아 '따라가기'가 첫 넘침에 풀리고 '새 로그 ▼'를 눌러도 다시 떴다(감사).
+        var maxTop = Math.max(0, Math.max(n * ROW_H, elViewport.scrollHeight) - h);
         if (stick) elViewport.scrollTop = maxTop;
 
         var top = Math.max(0, Math.min(elViewport.scrollTop, maxTop));
@@ -243,6 +245,8 @@ window.JS2 = window.JS2 || {};
         levels: LEVELS,
         row: row,                                     // 기기 상세 섹션이 재사용
         size: function () { return all.length; },
+        /** 로그 뷰로 돌아왔을 때 — 숨어 있는 동안(높이 0) 몇 줄만 그려 두었던 것을 다시 그린다. */
+        refresh: function () { render(); },
         /** '전체 로그에서 보기' — 검색창에 기기명을 넣고 로그 뷰로 (FR-DTL-04) */
         searchFor: function (text) {
             if (elSearch) { elSearch.value = text || ''; q = String(text || '').trim().toLowerCase(); }

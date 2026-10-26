@@ -175,7 +175,13 @@
         };
         seek.addEventListener('pointerup', seekEnd);
         seek.addEventListener('pointercancel', seekEnd);
-        seek.addEventListener('change', seekEnd);
+        // 키보드(←→)로 옮긴 것은 끌기가 아니라 바로 change 다 — 끌기 중일 때만 보던 동안 시간 표시만 잠깐 바뀌고
+        // 위치는 그대로였다(감사). 끌기가 아니면 곧바로 탐색한다.
+        seek.addEventListener('change', function () {
+            if (seekDragging) { seekEnd(); return; }
+            var s = window.MivisYTM && window.MivisYTM.state();
+            if (s && s.dur > 0 && window.MivisYTM) window.MivisYTM.seek(s.dur * (seek.value / 1000));
+        });
         // 슬라이더 밖에서 손을 떼면 pointerup 이 안 올 수 있다. 그대로 두면 seekDragging 이
         // 참으로 굳어 진행바가 영영 갱신되지 않는다(멈춘 것처럼 보인다).
         window.addEventListener('pointerup', function () {

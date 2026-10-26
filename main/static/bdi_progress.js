@@ -44,9 +44,13 @@
 
     function runStart(intent) {
         if (endTimer) { clearTimeout(endTimer); endTimer = 0; }
-        ACT = []; curA = -1;
+        // 백그라운드 작업이 도는 중이면 그 진행(큐·경과 시간)을 지우지 않는다 — runEnd 에만 있던 보호를
+        // 여기에도. 아무 말이나 한 번 하면 작업 진행이 사라지고 시간이 0 부터 다시 셌다(감사).
+        if (!(running && bgCount() > 0)) {
+            ACT = []; curA = -1;
+            t0 = Date.now();
+        }
         running = true;
-        t0 = Date.now();
         setIntent(intent || null);
         var bar = $('stbar');
         if (bar) bar.setAttribute('data-run', '1');
@@ -241,8 +245,10 @@
     }
 
     function bind() {
+        // 턴의 끝은 finishStreaming 만이 아니다 — 첫 글자 전에 실패하면(429·예외) 백엔드는 setThinking(false) 만
+        // 보낸다. 그때도 끝내야 진행바가 '실행 중'으로 굳어 시간이 계속 오르지 않는다(감사).
         wrap('setThinking', function (isThinking) {
-            if (isThinking) runStart(null);
+            if (isThinking) runStart(null); else runEnd(null);
         });
         wrap('startMivisStreaming', function () { actGo('응답 생성'); });
         wrap('finishStreaming', function () { runEnd(null); });

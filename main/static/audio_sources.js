@@ -155,9 +155,14 @@
     function toggleMute(s) {
         try {
             var next = !s.el.isAudioMuted();
+            var wasDucked = s.duckedByUs && s.duckMode === 'gain';
             s.el.setAudioMuted(next);
             s.muted = next;
             s.duckedByUs = false;      // 사용자가 직접 만졌다 — 덕킹 복원 대상에서 뺀다
+            s.duckMode = null;
+            // 낮춰 두었던 페이지 볼륨을 원래대로 다시 쓴다 — 안 쓰면 다음 폴링이 감쇠값(0.3)을 사용자 값으로
+            // 받아 슬라이더가 30%로 굳고, 음소거를 풀어도 30%였다(감사).
+            if (wasDucked) pushVol(s, true);
             render();
         } catch (e) { /* noop */ }
     }
@@ -378,18 +383,23 @@
 
         s.duckedByUs = true;
         s.duckMode = 'gain';                      // 아래에서 실패하면 'mute' 로 내린다
+        // 이번 덕킹의 번호 — 응답이 늦게 와서 그 사이 덕킹이 풀렸으면(또는 새 덕킹이면) 끄지 않는다. 예전엔 무거운
+        // 페이지의 늦은 응답이 풀린 뒤에 음소거를 걸었고, 되돌릴 사람이 없어 그 소스가 영구히 꺼졌다(감사).
+        var gen = s.duckGen = (s.duckGen || 0) + 1;
+        function fallbackMute() {
+            if (!s.duckedByUs || s.duckGen !== gen) return;
+            try { s.el.setAudioMuted(true); s.duckMode = 'mute'; } catch (e) { /* noop */ }
+        }
         var js = "(function(){var m=document.querySelectorAll('video,audio');"
                + "if(!m.length)return false;"
                + "m.forEach(function(e){e.volume=" + effVol(s).toFixed(3) + ";});return true;})()";
         try {
             s.el.executeJavaScript(js).then(function (ok) {
-                if (!ok) {
-                    // 미디어 요소가 없다(Web Audio 만 쓰는 플레이어) — 끄는 수밖에 없다.
-                    try { s.el.setAudioMuted(true); s.duckMode = 'mute'; } catch (e) { /* noop */ }
-                }
+                // 미디어 요소가 없다(Web Audio 만 쓰는 플레이어) — 끄는 수밖에 없다.
+                if (!ok) fallbackMute();
                 sync(); render();
             }).catch(function () {
-                try { s.el.setAudioMuted(true); s.duckMode = 'mute'; } catch (e) { /* noop */ }
+                fallbackMute();
                 sync(); render();
             });
         } catch (e) {

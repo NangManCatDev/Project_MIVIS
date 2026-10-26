@@ -136,11 +136,14 @@
             if (!r) { fails++; return st; }
             fails = 0;
 
-            var keys = ['ok', 'loading', 'title', 'artist', 'art', 'paused', 'muted', 'repeatMode'];
+            var keys = ['ok', 'loading', 'title', 'artist', 'art', 'paused', 'repeatMode'];
             for (var i = 0; i < keys.length; i++) {
                 var k = keys[i];
                 if (r[k] !== undefined && st[k] !== r[k]) st[k] = r[k];
             }
+            // 음소거는 웹뷰 단위다(mute()). <video>.muted 는 늘 false 라 그 값으로 덮으면 0.5초 안에 아이콘이
+            // '소리 켜짐'으로 돌아가고, 다시 누르면 오히려 켜졌다(감사). 웹뷰에 직접 묻는다.
+            try { st.muted = !!wv.isAudioMuted(); } catch (e) { /* noop */ }
 
             // 위치·길이는 **반드시 한 곳에서 짝으로** 가져온다. 두 출처를 섞으면 곡이
             // 넘어가는 순간 어긋난 짝이 만들어진다(그게 손잡이가 왔다갔다한 원인이다).
@@ -221,6 +224,13 @@
             emit();
         });
         wv.addEventListener('destroyed', function () { teardown(); });
+        // 렌더러가 죽으면(크래시·메모리 부족) destroyed 는 오지 않는다 — 폴링이 null 만 받아 '재생 중'으로 얼고
+        // 진행바만 흘렀다(감사). 정지로 표시하고 다시 띄운다(탭·자리는 그대로).
+        wv.addEventListener('render-process-gone', function () {
+            st.paused = true; st.loading = true; emit();
+            var dead = wv;
+            setTimeout(function () { try { if (dead === wv) dead.reload(); } catch (e) { teardown(); } }, 1000);
+        });
 
         // 오디오 소스로 등록 — 마스터 볼륨·덕킹·레벨 미터가 전부 여기에 걸린다.
         if (window.MivisAudio) window.MivisAudio.register(wv, 'music', 'YouTube Music');

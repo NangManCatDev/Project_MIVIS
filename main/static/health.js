@@ -231,8 +231,12 @@
 
         // 오늘이 아닌 날에 적으면 시각을 모른다. **정오**로 둔다 — 자정은 전날/다음날
         // 경계에 걸려 어느 날 기록인지 흔들린다.
-        var at = (_day === todayKey()) ? new Date().toISOString().slice(0, 19)
-                                       : (_day + 'T12:00:00');
+        // 로컬 시각으로 — toISOString 은 UTC 라 한국시간 10시 기록이 '01:00'으로 찍혀, 시각순 정렬과 '최신 체중'이
+        // 틀어졌다(감사). 백엔드·가져오기는 모두 로컬 시각이다.
+        var now = new Date();
+        var at = (_day === todayKey())
+            ? new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19)
+            : (_day + 'T12:00:00');
 
         _busy = true;
         setStatus('저장 중…');

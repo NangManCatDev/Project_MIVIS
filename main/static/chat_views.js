@@ -63,14 +63,16 @@
         if (!strip) return;
         strip.addEventListener('click', function (e) {
             var b = e.target.closest ? e.target.closest('.vtab') : null;
-            if (b && b.getAttribute('data-view')) setView(b.getAttribute('data-view'));
+            // window.setChatView 를 거친다 — 다른 모듈(memory_graph 의 '지식' 탭 로드)이 그걸 감싸 두는데, 지역
+            // setView 를 바로 부르면 그 감싼 일이 안 돌아 빈 그래프가 새로고침 전까지 남았다(감사).
+            if (b && b.getAttribute('data-view')) window.setChatView(b.getAttribute('data-view'));
         });
         // 좌우 화살표로 탭 이동 (NFR-A11Y: 키보드만으로 전 기능 도달)
         strip.addEventListener('keydown', function (e) {
             if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
             var i = VIEWS.indexOf(cur);
             var next = VIEWS[(i + (e.key === 'ArrowRight' ? 1 : VIEWS.length - 1)) % VIEWS.length];
-            setView(next);
+            window.setChatView(next);
             var b = strip.querySelector('.vtab[data-view="' + next + '"]');
             if (b) b.focus();
             e.preventDefault();
@@ -95,8 +97,10 @@
             var open = pop.hidden;
             pop.hidden = !open;
             btn.setAttribute('aria-expanded', String(open));
-            if (open && window.MivisSessionsRefresh) {
-                try { window.MivisSessionsRefresh(); } catch (err) { /* noop */ }
+            // 목록을 지금 다시 받는다(shell.js 가 refreshSessionPanel 로 내보낸다 — 예전 이름은 아무도 정의하지
+            // 않아 최대 20초 묵은 목록이 보였다).
+            if (open && window.refreshSessionPanel) {
+                try { window.refreshSessionPanel(); } catch (err) { /* noop */ }
             }
         });
         // 목록에서 세션을 고르면 shell.js 가 탭을 열어 준다 — 우리는 팝오버만 닫는다.

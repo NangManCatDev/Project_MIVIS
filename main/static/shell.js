@@ -285,6 +285,9 @@
             var tab = document.querySelector('.shell-tab.active');
             orig.apply(this, arguments);           // 먼저 보낸다 — 제목은 부수적
             if (!text || !tab) return;
+            // 실제로 나갔을 때만(보내면 입력 칸이 비워진다). 다른 탭이 생각 중이라 보내지 않았는데도
+            // 탭 이름이 확정되던 것(감사).
+            if (input && input.value.trim() === text) return;
             var lbl = tab.querySelector('.tab-label');
             if (!lbl || DEFAULT_TITLES.indexOf(lbl.textContent.trim()) < 0) return;
             var title = autoTitle(text);
@@ -987,8 +990,11 @@
         });
         chain.then(function () {
             _restoring = false;
+            // 되살리는 것은 대화 탭뿐이다 — 설정·BDI·Health 같은 정적 pane 은 탭 버튼이 openSettingsTab 등을
+            // 거쳐야만 생기므로, 그 pane 으로 켜면 탭 없는 빈 설정 화면이 뜨고 Ctrl+W 도 듣지 않았다(감사).
+            var ok = wantActive === 'pane-shell' || String(wantActive || '').indexOf('pane-chat-') === 0;
             if (window.activatePane) {
-                window.activatePane($(wantActive) ? wantActive : 'pane-shell');
+                window.activatePane(ok && $(wantActive) ? wantActive : 'pane-shell');
             }
             persistTabs();
             refreshSessions();
@@ -1029,6 +1035,8 @@
     var _lastSpace = 0;
     function initKeys() {
         document.addEventListener('keydown', function (ev) {
+            // 한글 조합 중의 키는 IME 몫이다(Esc 로 조합을 취소하는 중에 오버레이가 닫히지 않게).
+            if (ev.isComposing || ev.keyCode === 229) return;
             var typing = isTyping(ev.target);
 
             // Esc — 오버레이/팝업/음성 순으로 닫는다

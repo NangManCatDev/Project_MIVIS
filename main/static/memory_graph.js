@@ -568,7 +568,8 @@
             if (typeof prevSet === 'function') prevSet(name);
             if (name === 'know') {
                 dirty = true;
-                if (!loaded) setTimeout(load, 60);
+                // 비어 있던 그래프(시작 때 빈 결과·시간 초과)면 들어올 때 다시 받는다 — 그 사이 대화가 기억을 쌓았을 수 있다.
+                if (!loaded || !nodes.length) { loaded = false; setTimeout(load, 60); }
             }
         };
         start();

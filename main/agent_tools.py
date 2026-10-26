@@ -396,12 +396,24 @@ def _links_from_browser(gui):
     return out
 
 
+# 지금 턴이 사람 없는 작업(예약·BDI)인가 — register_agent_tools 가 앱의 턴 문맥에 묶는다.
+_is_background = lambda: False
+
+
 def _push(gui, fn: str, payload) -> None:
     """파일 에이전트 워크스페이스(agent_files.js)로 시각화 이벤트 단방향 푸시.
     push_js(webview/ws 공용) 우선, 없으면 _send(ws) 폴백. 둘 다 없으면 조용히 무시
-    (시각화는 부가기능 — 읽기 동작·반환값엔 전혀 영향 없음)."""
+    (시각화는 부가기능 — 읽기 동작·반환값엔 전혀 영향 없음).
+
+    백그라운드 턴이면 background 를 실어 보낸다 — 화면이 'AI 파일 읽기' 탭으로 넘어가지 않게. 예전엔
+    예약 작업이 파일을 읽는 순간 사용자가 쓰던 편집기·대화가 그 탭으로 바뀌었다(감사)."""
     if gui is None:
         return
+    try:
+        if isinstance(payload, dict) and _is_background():
+            payload = dict(payload, background=True)
+    except Exception:
+        pass
     try:
         if hasattr(gui, "push_js"):
             gui.push_js(fn, payload)
@@ -1407,6 +1419,8 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
     작업 폴더 쓰기(write_file, edit_file — agent_workspace 하나, 매번 사람 승인, 원칙 3-b).
     (삭제/이동·셸·브라우저 클릭/로그인/결제·캘린더 쓰기 등은 의도적으로 미구현 = 능력 부재.)
     """
+    global _is_background
+    _is_background = lambda: bool(getattr(getattr(app, "_turn_local", None), "background", False))
     try:
         AGENT_FS_ROOT.mkdir(parents=True, exist_ok=True)
     except Exception as e:

@@ -100,8 +100,14 @@
         });
         return out;
     }
+    // 빅픽처의 길(메뉴·홈·창 전환)은 메인 대화 화면 기준이다. 켠 뒤에 AI 가 학습 모드로 바꿔 놓으면(ui_remote)
+    // 모드 단추가 숨어 있어서 '메인 대화'·'설정'이 모두 EDU iframe 만 보였다(감사) — 길을 고를 때 학습 모드를 접는다.
+    function leaveEdu() {
+        if (window._mivisMode === 'edu' && typeof window.setMode === 'function') window.setMode('main');
+    }
     function go(pid) {
         closeAll();
+        leaveEdu();
         if (typeof window.activatePane === 'function') window.activatePane(pid);
         hideHome();
     }
@@ -223,7 +229,7 @@
         var homeOn = document.body.classList.contains('bp-home');
         var act = tabs().filter(function (t) { return t.active; })[0];
         function item(ic, label, fn, cls) {
-            var b = btn('bp-mi' + (cls ? ' ' + cls : ''), ic + '<span></span>', '', function () { closeAll(); fn(); });
+            var b = btn('bp-mi' + (cls ? ' ' + cls : ''), ic + '<span></span>', '', function () { closeAll(); leaveEdu(); fn(); });
             b.lastChild.textContent = label;
             box.appendChild(b);
         }

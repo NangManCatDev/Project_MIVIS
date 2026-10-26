@@ -603,12 +603,19 @@ function charImg(emotion) {
     return vn.charDir + '/' + e + '.png';
 }
 
-// 캐릭터 이미지 교체 (유효한 표정일 때만) — 큰 캐릭터 + 활성 버블 헤더 얼굴 동기화
-function setEmotion(name) {
+// 캐릭터 이미지 교체 (유효한 표정일 때만) — 큰 캐릭터 + 그 대화의 버블 헤더 얼굴 동기화.
+// cid 를 주면 **그 대화의** 화면만 바꾼다. 예전엔 늘 지금 보는 탭을 바꿔서, 뒤에서 끝난 탭 B 의 [emotion:sad]
+// 가 보고 있던 탭 A 의 캐릭터와 A 에서 흐르던 버블 얼굴까지 sad 로 바꿨다(감사).
+function setEmotion(name, cid) {
     if (!name || vn.emotions.indexOf(name) < 0) return;
-    vn.emotion = name;
+    var mine = !cid || normCid(cid) === activeCid();
+    if (mine) vn.emotion = name;
     var next = charImg(name);
     var img = activeCharImg();
+    if (!mine) {
+        var p = sess(cid).pane;
+        img = p ? p.querySelector('.vn-char, #vn-char') : null;
+    }
     if (img && img.getAttribute('src') !== next) {
         img.style.opacity = '0.35';
         var pre = new Image();
@@ -616,8 +623,8 @@ function setEmotion(name) {
         pre.onerror = function () { img.style.opacity = '1'; };
         pre.src = next;
     }
-    // 활성 세션 버블 헤더의 작은 얼굴도 같은 표정으로
-    var _ab = sess().activeBubble;
+    // 그 대화의 진행 버블 헤더의 작은 얼굴도 같은 표정으로
+    var _ab = sess(cid).activeBubble;
     if (_ab && _ab.face && _ab.face.getAttribute('src') !== next) {
         _ab.face.src = next;
     }
@@ -1209,15 +1216,18 @@ window.addMivisMessage = function (htmlText, timestamp, cid) {
     // 비스트리밍 1회 응답: 감정 태그 분리 → 새 버블 → 타이핑(긴 내용은 버블 내부 스크롤).
     var s = sess(cid);
     var ex = extractEmotion(htmlText);
-    if (s.activeBubble) s.activeBubble.finish();   // 이 세션의 진행 버블 마무리
+    // 이 대화의 답이 흐르는 중이면 그 버블은 건드리지 않는다 — 예전엔 진행 중인 답을 끝난 것으로 굳히고
+    // 자기 버블로 바꿔치기해, 이어지는 청크가 방금 온 안내문을 덮어 지웠다(감사). 옆에 따로 즉시 그린다.
+    var streaming = !!s.streamingId;
+    if (!streaming && s.activeBubble) s.activeBubble.finish();   // 이 세션의 진행 버블 마무리
     var b = new MivisBubble(chatAreaOf(cid || activeCid()));
-    s.activeBubble = b;
+    if (!streaming) s.activeBubble = b;
     b.streaming = false;
     b.shown = 0;
     b.setFull(ex.text);   // 마크다운 원문(렌더는 finish 가 처리)
-    b.type();
+    if (streaming) b.finish(); else b.type();
     appendLog('mivis', ex.text);
-    if (ex.emotion) setEmotion(ex.emotion);
+    if (ex.emotion) setEmotion(ex.emotion, cid);
     tabUnread(cid);
     scrollToBottom();
 };
@@ -1402,7 +1412,7 @@ window.finishStreaming = function (messageId, cid) {
         // 이번 턴에 계산된 경로가 있으면 답변 아래에 지도를 붙인다.
         flushRouteMaps(b.body, s);
     }
-    if (ex.emotion) setEmotion(ex.emotion);
+    if (ex.emotion) setEmotion(ex.emotion, cid);
     s.streamingId = null;
     s.streamingBuffer = '';
     s.activeBubble = null;
@@ -1680,6 +1690,9 @@ window.setMode = function (mode) {
     }
 
     window._mivisMode = mode;
+    // 집중 모드는 학습 모드(iframe)에서 걸리면 안 된다 — 모드가 바뀌면 다시 판정한다. 예전엔 집중 모드에서
+    // '학습'을 누르면 EDU iframe 이 창 전체로 늘어났다(감사).
+    if (window.MivisFocus && window.MivisFocus.reapply) window.MivisFocus.reapply();
 };
 
 // ─── EDU 툴바 — iframe 내비게이션 ───────────────────────────────────────

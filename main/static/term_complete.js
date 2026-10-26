@@ -56,6 +56,9 @@
             a.term_complete(line, cwd).then(function (res) {
                 busy = false;
                 if (!res || !res.ok) return;
+                // 완성은 PowerShell 을 띄워 수백 ms 걸린다. 그 사이 계속 쳤거나 실행(Enter)했으면 옛 줄로 덮지 않는다 —
+                // 친 글자가 사라지거나, 실행 뒤 비운 칸에 그 명령이 다시 채워졌다(감사).
+                if (input.value !== line) return;
                 var matches = res.matches || [];
                 if (!matches.length) return;
 

@@ -130,11 +130,7 @@
 
         tab.addEventListener('click', function (ev) {
             if (ev.target === close) return;
-            activate();
-            // 탭을 떠나 있는 동안 다른 화면이 config 를 바꿨을 수 있다(캐릭터 활성화·
-            // 음성 모델 전환). 다시 읽지 않으면 낡은 사본이 다음 저장에 실려
-            // 그 변경을 통째로 되돌린다.
-            loadAndFill();
+            activate();          // 다시 읽기는 __onPaneChange 훅이 한다(아래 bindPaneHook)
         });
         close.addEventListener('click', function (ev) {
             ev.stopPropagation();
@@ -168,6 +164,7 @@
         var a = api();
         if (!a) { setStatus('설정 API 준비 중…', 'warn'); return; }
 
+        _formDirty = false;               // 폼을 디스크 값으로 다시 채운다
         // 다시 불러올 때마다 '둘 다 도착' 을 처음부터 센다(_maybeFillTts — 파일 범위).
         _gotConfig = false;
         _gotTtsModels = false;
@@ -391,6 +388,12 @@
     // (TTS 는 voice 하위가 아니라 최상위 tts. 저장 변환 규칙은 _on_settings_save 와 일치.)
 
     function _setChecked(id, val) { var el = $(id); if (el) el.checked = !!val; }
+    function _ttsMissingSelected() {
+        var s = $('set-tts-model');
+        var o = s && s.selectedOptions && s.selectedOptions[0];
+        return !!(o && o.dataset.missing);
+    }
+
     function _setVal(id, val) {
         var el = $(id);
         if (!el) return;
@@ -437,7 +440,18 @@
             mSel.appendChild(o);
         });
         var want = tts.model || (_ttsCurrent && _ttsCurrent.model) || _ttsModels[0].name;
-        mSel.value = _ttsModels.some(function (m) { return m.name === want; }) ? want : _ttsModels[0].name;
+        var known = _ttsModels.some(function (m) { return m.name === want; });
+        if (!known && tts.model) {
+            // 설정에 적힌 모델이 서버 목록에 없다(다른 서버·이름 바뀜). 첫 항목으로 떨어뜨리면 무관한 칸만 고쳐
+            // 저장해도 tts.model 이 덮이고 서버 목소리까지 바뀌었다(감사) — 그대로 들고 있다가 그대로 저장한다.
+            var keep = document.createElement('option');
+            keep.value = tts.model; keep.textContent = '(목록에 없음) ' + tts.model;
+            keep.dataset.missing = '1';
+            mSel.insertBefore(keep, mSel.firstChild);
+            mSel.value = tts.model;
+        } else {
+            mSel.value = known ? want : _ttsModels[0].name;
+        }
         fillTtsSubOptions(tts);
     }
 
@@ -872,9 +886,11 @@
     // TTS 모델 콤보/파일 리셋은 건드리지 않는다 → 로드 시 호출해도 저장된 체크포인트·스타일 선택이 안전.
     function fillCharMetaAndBaseline(preset) {
         if (!preset) return;
-        if ($('set-char-displayname')) $('set-char-displayname').value = preset.displayName || '';
-        if ($('set-char-role')) $('set-char-role').value = preset.role || '';
-        if ($('set-char-systemprompt')) $('set-char-systemprompt').value = preset.systemPrompt || '';
+        // _setVal — 지금 쓰고 있는 칸은 건드리지 않는다. 직접 .value 로 덮던 동안, 저장하고 계속 치면 몇 초 뒤
+        // 저장 완료 재조회가 그 뒤에 친 글자와 조합 중인 한글을 지웠다(감사). baseline 은 디스크 값 그대로.
+        _setVal('set-char-displayname', preset.displayName || '');
+        _setVal('set-char-role', preset.role || '');
+        _setVal('set-char-systemprompt', preset.systemPrompt || '');
         // 프롬프트(파일) 이름 콤보 + 읽기전용 미리보기 — 본문 없을 때의 폴백 경로.
         if (!preset.systemPrompt && preset.prompt && $('set-prompt')) {
             $('set-prompt').value = preset.prompt;
@@ -887,9 +903,7 @@
         //   그래서 비었어도 그대로 반영한다.
         //   ⚠ 그러면 config.tts.system_prompt 가 ''로 덮일 수 있는데, 그건 여기가 아니라
         //     collect 에서 막는다(빈 칸이면 config 값을 건드리지 않는다).
-        if ($('set-tts-prompt')) {
-            $('set-tts-prompt').value = preset.ttsSystemPrompt || '';
-        }
+        _setVal('set-tts-prompt', preset.ttsSystemPrompt || '');
         applyPromptGate();
         // 저장 시 '바뀐 것만 preset.json 에 쓰기' 위해 디스크 기준값을 기록.
         _charBaseline = {
@@ -1065,8 +1079,8 @@
         };
         // 본문이 있으면 prompt(이름)는 비워 본문 우선; 없으면 선택된 이름을 유지.
         fields.prompt = body ? '' : (_value('set-prompt') || '');
-        // 캐릭터의 음성 모델 = 엔진 서버의 모델 이름.
-        if (_value('set-tts-model')) fields.ttsModel = _value('set-tts-model');
+        // 캐릭터의 음성 모델 = 엔진 서버의 모델 이름. '(목록에 없음)' 자리표시는 고른 것이 아니다.
+        if (_value('set-tts-model') && !_ttsMissingSelected()) fields.ttsModel = _value('set-tts-model');
 
         var b = _charBaseline;
         var changed =
@@ -1161,7 +1175,7 @@
                     var a2 = api();
                     if (!a2 || !a2.tts_set_model || !_ttsModels.length) return;
                     var m = _value('set-tts-model'), c = _value('set-tts-ckpt'), st = _value('set-tts-style');
-                    if (!m) return;
+                    if (!m || _ttsMissingSelected()) return;    // 목록에 없는 모델로 서버를 흔들지 않는다
                     var same = _ttsCurrent && _ttsCurrent.model === m
                             && _ttsCurrent.checkpoint === c && (_ttsCurrent.style || '') === (st || '');
                     if (same) return;                      // 바뀐 게 없으면 서버를 흔들지 않는다
@@ -1239,13 +1253,33 @@
     // ─── 외부 진입점 ─────────────────────────────────────────────────────────
     function openSettingsTab() {
         ensureTab();
-        activate();
-        loadAndFill();
+        activate();          // → __onPaneChange 훅이 다시 읽는다
+    }
+
+    // 설정 화면에 들어올 때마다(탭 머리·빅픽처 타일·메뉴 어느 길이든) 다시 읽는다 — 탭을 떠나 있는 동안 다른
+    // 화면이 config 를 바꿨을 수 있고(캐릭터 활성화·음성 모델 전환), 낡은 사본이 다음 저장에 실려 그 변경을
+    // 되돌렸다. 예전엔 탭 머리 클릭에만 붙어 있었다(감사). 저장 안 한 편집이 있으면 폼은 두고 기준만 새로 받는다
+    // — 탭 머리를 다시 누르면 방금 고친 것이 말없이 사라지던 것.
+    var _formDirty = false;
+    function bindPaneHook() {
+        var prev = window.__onPaneChange;
+        window.__onPaneChange = function (pid) {
+            if (prev) { try { prev(pid); } catch (e) { /* noop */ } }
+            if (pid !== SETTINGS_PANE) return;
+            if (_formDirty) invalidateConfig(); else loadAndFill();
+        };
+        var pane = $(SETTINGS_PANE);
+        if (pane) {
+            var mark = function () { _formDirty = true; };
+            pane.addEventListener('input', mark, true);
+            pane.addEventListener('change', mark, true);
+        }
     }
     window.openSettingsTab = openSettingsTab;
 
     // ─── 이벤트 바인딩(패널은 정적이라 DOM 로드 후 한 번) ─────────────────────
     document.addEventListener('DOMContentLoaded', function () {
+        bindPaneHook();
         if ($('settings-save-btn')) $('settings-save-btn').addEventListener('click', save);
         if ($('set-character')) $('set-character').addEventListener('change', onCharacterChange);
         if ($('set-prompt')) $('set-prompt').addEventListener('change', refreshPromptPreview);

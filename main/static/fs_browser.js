@@ -13,6 +13,7 @@
     var favorites = [];    // 즐겨찾는 폴더 [{ path, name }] — localStorage 영속
     var FAV_KEY = 'mivis.fs.favorites';
     var tabs = {};       // path → { id, tab, pane, ta, status, dirty }
+    var opening = {};    // 읽는 중인 path → true (같은 파일 두 번 열기 막기)
     var mediaTabs = {};  // 미디어(이미지/오디오/비디오) 탭: path → { id, tab, pane }
     var paneSeq = 0;
 
@@ -259,12 +260,18 @@
             return;
         }
         if (tabs[path]) { activatePane(tabs[path].id); return; }   // 이미 열림 → 활성화
+        // 읽는 중인 것도 '열림'으로 친다 — tabs 는 읽기가 끝난 뒤에야 등록돼서, 더블클릭(click 두 번)이면
+        // 같은 파일 편집 탭이 둘 생겨 서로의 저장을 덮었고 하나는 목록 밖 고아가 됐다(감사).
+        if (opening[path]) return;
         var a = api();
         if (!a || !a.fs_read) return;
+        opening[path] = true;
         a.fs_read(path).then(function (res) {
+            delete opening[path];
             if (!res || !res.ok) { alert((res && res.error) || '파일을 열 수 없습니다.'); return; }
+            if (tabs[res.path]) { activatePane(tabs[res.path].id); return; }
             createFileTab(res);
-        }).catch(function () { /* noop */ });
+        }).catch(function () { delete opening[path]; });
     }
 
     // 미디어(이미지/오디오/비디오) — 텍스트로 읽지 않고 file:// 로 직접 표시/재생.
@@ -551,7 +558,7 @@
         var wasActive = entry.tab.classList.contains('active');
         entry.tab.remove();
         entry.pane.remove();
-        delete tabs[entry.path];
+        if (tabs[entry.path] === entry) delete tabs[entry.path];   // 남의 등록은 지우지 않는다
         if (wasActive) activatePane('pane-shell');   // 활성 탭이었으면 채팅으로 복귀
         fsLoad(fs.path || '');                        // 크기 등 갱신
     }
@@ -754,6 +761,7 @@
                 renderGrid();
             });
             searchEl.addEventListener('keydown', function (ev) {
+                if (ev.isComposing || ev.keyCode === 229) return;   // 한글 조합 중의 Enter/Esc 는 IME 몫
                 if (ev.key === 'Escape') {
                     searchEl.value = '';
                     filterText = '';

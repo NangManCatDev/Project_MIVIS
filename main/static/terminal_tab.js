@@ -105,6 +105,8 @@
         }
 
         input.addEventListener('keydown', function (ev) {
+            // 조합 중 Enter 에 칸을 비우면 확정되는 음절이 빈 칸에 다시 들어가 다음 명령 앞에 붙었다(감사).
+            if (ev.isComposing || ev.keyCode === 229) return;   // 한글 조합 중의 Enter/Esc 는 IME 몫
             if (ev.key === 'Enter') {
                 ev.preventDefault();
                 if (running) return;

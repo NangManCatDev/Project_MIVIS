@@ -122,6 +122,10 @@
                 toggleDetails();
                 return;
             }
+            // '아무 키로 건너뛰기'의 키는 여기서 끝낸다 — 그대로 흘려보내면 건너뛰려고 누른 Space 두 번이
+            // 음성 인식을, F 가 집중 모드를, Ctrl+T 가 새 대화를 켰다(감사). 인트로 안의 단추 조작은 그대로 둔다.
+            var t = e.target;
+            if (!(t && t.closest && t.closest('button, a, input, textarea, select'))) e.stopPropagation();
             skip();
         }, true);
         el.addEventListener('click', skip);

@@ -13,8 +13,10 @@
 (function () {
     var mounts = [];
     var st = null, loading = false, lastAt = 0;
+    var again = false, inflight = null;           // 조회 중에 들어온 강제 갱신 — 끝나면 한 번 더
     var scan = { wifi: null, bt: null, wifiBusy: false, btBusy: false };
     var pwFor = '';                               // 비밀번호를 묻는 중인 SSID
+    var pwVal = '';                               // 쓰던 비밀번호 — 다시 그려도 남게
     var subs = [];
 
     function api() { return (window.pywebview && window.pywebview.api) || null; }
@@ -53,18 +55,22 @@
 
     // ════════════════════ 상태 ════════════════════
     function refresh(force) {
-        if (loading) return Promise.resolve(st);
+        // 조회 중에 온 강제 갱신(명령 직후)은 버리지 않고 끝난 뒤 한 번 더 — 버리면 먼저 시작한 조회의 옛 상태가
+        // 그려져 음소거 단추가 반대로 보이고, 다시 누르면 같은 값을 또 보내 '안 눌리는' 단추가 됐다(감사).
+        if (loading) { if (force) again = true; return inflight || Promise.resolve(st); }
         if (!force && st && Date.now() - lastAt < 4000) { renderAll(); return Promise.resolve(st); }
         loading = true;
         renderAll();
-        return call('device_status').then(function (r) {
+        inflight = call('device_status').then(function (r) {
             loading = false;
             st = r;
             lastAt = Date.now();
             renderAll();
             subs.forEach(function (f) { try { f(st); } catch (e) { /* noop */ } });
+            if (again) { again = false; return refresh(true); }
             return st;
         });
+        return inflight;
     }
 
     // ════════════════════ 그리기 ════════════════════
@@ -241,7 +247,7 @@
             r.appendChild(nm);
             r.appendChild(el('span', 'st', barsFor(n.signal)));
             if (!cur) r.appendChild(btn('연결', '', function () {
-                if (n.secure) { pwFor = n.ssid; renderAll(); focusPw(); }
+                if (n.secure) { pwFor = n.ssid; pwVal = ''; renderAll(); focusPw(r.closest('.dv-panel')); }
                 else wifiConnect(n.ssid, '');
             }));
             list.appendChild(r);
@@ -256,17 +262,26 @@
         i.placeholder = "'" + ssid + "' 비밀번호";
         i.autocomplete = 'off';
         i.setAttribute('aria-label', ssid + ' 비밀번호');
+        i.value = pwVal;
+        i.addEventListener('input', function () { pwVal = i.value; });
         i.addEventListener('keydown', function (e) {
             if (e.isComposing || e.keyCode === 229) return;           // 한글 조합 중 Enter/Esc 는 가로채지 않는다
             if (e.key === 'Enter') { e.preventDefault(); wifiConnect(ssid, i.value); }
-            else if (e.key === 'Escape') { e.preventDefault(); pwFor = ''; renderAll(); }
+            else if (e.key === 'Escape') { e.preventDefault(); pwFor = ''; pwVal = ''; renderAll(); }
         });
         row.appendChild(i);
         row.appendChild(btn('연결', 'ok', function () { wifiConnect(ssid, i.value); }));
-        row.appendChild(btn('취소', '', function () { pwFor = ''; renderAll(); }));
+        row.appendChild(btn('취소', '', function () { pwFor = ''; pwVal = ''; renderAll(); }));
         return row;
     }
-    function focusPw() { setTimeout(function () { var i = document.querySelector('.dv-pw .dv-in'); if (i) i.focus(); }, 30); }
+    // 그 패널의 칸에 — 빅픽처·설정 두 곳에 붙어 있으면 문서 첫 칸(숨은 쪽일 수 있다)에 가던 것.
+    function focusPw(panel) {
+        setTimeout(function () {
+            var scope = (panel && panel.isConnected) ? panel : document;
+            var i = scope.querySelector('.dv-pw .dv-in');
+            if (i) i.focus();
+        }, 30);
+    }
 
     function wifiScan() {
         if (scan.wifiBusy) return;
@@ -281,7 +296,7 @@
     }
     function wifiConnect(ssid, password) {
         toast("'" + ssid + "' 에 연결하는 중…");
-        pwFor = '';
+        pwFor = ''; pwVal = '';                       // 비밀번호를 화면 상태에 남겨 두지 않는다
         renderAll();
         cmd('wifi_connect', { ssid: ssid, password: password || '' }, "'" + ssid + "' 에 연결했습니다")
             .then(function () { setTimeout(function () { refresh(true); }, 1500); });
@@ -315,7 +330,14 @@
 
     function renderAll() {
         mounts = mounts.filter(function (m) { return m.isConnected; });
+        // 비밀번호를 치던 중이면 다시 그린 뒤 그 칸으로 돌려놓는다 — 검색이 끝나며 칸째 새로 만들어 값·포커스가 사라졌다.
+        var ae = document.activeElement;
+        var typingIn = (ae && ae.closest && ae.closest('.dv-pw')) ? ae.closest('.dv-panel') : null;
         mounts.forEach(render);
+        if (typingIn) {
+            var i = typingIn.querySelector('.dv-pw .dv-in');
+            if (i) { i.focus(); try { i.setSelectionRange(i.value.length, i.value.length); } catch (e) { /* noop */ } }
+        }
     }
 
     window.MivisDevice = {

@@ -669,6 +669,11 @@
         var pane = $(BDI_PANE);
         if (!pane || !pane.classList.contains('active')) return;   // 안 보이면 갱신 불필요(열 때 새로 로드)
         if (_cid != null && state && state.conversation_id && state.conversation_id !== _cid) return;
+        // 기억 카드를 쓰는 중이면 지금은 다시 그리지 않는다 — 카드가 통째로 새로 만들어져 포커스·커서가 날아가고
+        // 한글 조합이 끊겼다(감사). 저장·되돌리기 뒤에 탭을 다시 열면 새 상태가 온다.
+        var ae = document.activeElement;
+        var box = $('bdi-beliefs');
+        if (box && ae && box.contains(ae) && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT')) return;
         try { renderState(state); } catch (e) { /* noop */ }
     };
 

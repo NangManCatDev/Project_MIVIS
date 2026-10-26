@@ -62,6 +62,9 @@
     function renderTasks() {
         var box = $('task-body');
         if (!box) return;
+        // 할 일을 쓰는 중이면 지금은 다시 그리지 않는다 — 5분 주기 갱신이 입력 칸째 지워 쓰던 글이 사라지거나
+        // (지우는 순간 blur 로) 반쯤 쓴 채 저장됐다(감사). 입력이 끝나면 inlineAdd 가 다시 그리게 한다.
+        if (box.querySelector('.inline-add')) { box.__renderLater = true; return; }
         box.textContent = '';
 
         Array.prototype.forEach.call(document.querySelectorAll('.ttab [data-tt]'), function (b) {
@@ -329,13 +332,15 @@
             var v = inp.value;
             wrap.remove();
             if (save) commit(v);
+            if (host.__renderLater) { host.__renderLater = false; if (host.id === 'task-body') renderTasks(); }
         }
         inp.addEventListener('keydown', function (e) {
             if (composing(e)) return;               // 한글 조합 중에는 확정하지 않는다
             if (e.key === 'Enter') { e.preventDefault(); done(true); }
             else if (e.key === 'Escape') { e.preventDefault(); done(false); }
         });
-        inp.addEventListener('blur', function () { done(true); });
+        // blur 는 한 틱 뒤에 — 조합 중에 칸을 벗어나면 조합이 확정(compositionend)되기 전 값이 저장됐다.
+        inp.addEventListener('blur', function () { setTimeout(function () { done(true); }, 0); });
     }
 
     // ════════════════════ MEMORY (§3.10 FR-MEM) ════════════════════
@@ -671,7 +676,11 @@
         }
     }
 
+    var _calRetry = null;
     function loadCalendar() {
+        // 재시도 타이머는 하나만 — 예전엔 '동기화 중' 3초 재시도가 5분 주기·인증 완료 때마다 하나씩 더 생겨
+        // 동기화가 안 끝나는 동안 폴링이 계속 불었다(감사).
+        if (_calRetry) { clearTimeout(_calRetry); _calRetry = null; }
         var st = $('cal-state'), list = $('agenda-list'), cnt = $('agenda-count');
         var a = api();
         if (!a || typeof a.calendar_today !== 'function') {
@@ -688,7 +697,7 @@
                 if (st) st.textContent = '동기화 중';
                 if (cnt) cnt.textContent = '—';
                 if (list) { list.textContent = ''; list.appendChild(el('div', 'empty', '캘린더 동기화 중…')); }
-                setTimeout(loadCalendar, 3000);
+                _calRetry = setTimeout(loadCalendar, 3000);
                 return;
             }
             if (!r.ok) {
