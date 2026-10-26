@@ -747,6 +747,24 @@
                             </div>
                         </section>
 
+                        <!-- AI 웹 작업 (AI 브라우저 로그인 유지 — agent_tools 원칙 3-d) -->
+                        <section class="settings-section settings-acc">
+                            <button type="button" class="settings-acc-head" data-acc="acc-agentweb" aria-expanded="false">
+                                <span class="settings-acc-caret">▶</span>
+                                <span class="settings-section-title">AI 웹 작업</span>
+                            </button>
+                            <div id="acc-agentweb" class="settings-acc-body" hidden>
+                                <p class="settings-hint">AI 탭(AI 브라우저)에서 <b>직접</b> 로그인한 사이트를 AI 가 기억해, 메일·쇼핑몰처럼 로그인해야 보이는 곳에서도 일합니다. 로그인은 늘 사람이 합니다 — AI 는 비밀번호를 보거나 입력하지 않습니다. 보내기·답장·삭제·주문 같은 버튼은 매번 승인 카드가 뜹니다.</p>
+                                <p class="settings-hint">AI 브라우저는 내가 쓰는 MIVIS 브라우저와 <b>별개의 프로필</b>입니다 — 여기서 로그인한 사이트만 AI 가 씁니다.</p>
+                                <label class="settings-field"><span class="settings-label">로그인 유지</span>
+                                    <input id="set-agentweb-keep" class="settings-check" type="checkbox"></label>
+                                <p class="settings-hint">끄면 MIVIS 를 끌 때마다 AI 브라우저의 로그인·쿠키가 사라집니다(예전 방식).</p>
+                                <div class="settings-field">
+                                    <button type="button" id="set-agentweb-clear" class="toolbar-btn">AI 브라우저 로그인 지우기</button>
+                                </div>
+                            </div>
+                        </section>
+
                     </div>
                 </div>
 

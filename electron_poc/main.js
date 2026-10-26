@@ -262,11 +262,28 @@ app.on('web-contents-created', (event, contents) => {
   try {
     const type = contents.getType && contents.getType();
     if (type === 'webview') {
-      contents.setWindowOpenHandler(({ url }) => {
+      contents.setWindowOpenHandler(({ url, disposition }) => {
+        // AI 브라우저의 **스크립트 팝업**(window.open + 창 크기 — 'Google 로 로그인' 같은 OAuth 창)은 진짜
+        // 작은 창으로 연다. 같은 웹뷰로 열면 opener 가 사라져 로그인이 끝나도 원래 사이트로 결과가 안 돌아온다.
+        // 팝업은 opener 의 session 을 물려받으므로 로그인은 AI 프로필에 남는다. 사람이 로그인하는 창이다.
+        if (disposition === 'new-window' && isAgentWebContents(contents) && /^https?:\/\//i.test(url || '')) {
+          return { action: 'allow', overrideBrowserWindowOptions: {
+            width: 520, height: 720, autoHideMenuBar: true, title: '로그인',
+            parent: (mainWin && !mainWin.isDestroyed()) ? mainWin : undefined } };
+        }
         webviewOpenWindow(contents, url);
         return { action: 'deny' };
       });
       contents.on('before-input-event', (e, input) => webviewShortcut(contents, e, input));
+      return;
+    }
+    if (type === 'window' && isAgentWebContents(contents)) {
+      // 위에서 허용한 AI 브라우저 로그인 팝업. MIVIS 문서가 아니고 preload 도 없다 — 아래의 창 이탈 가드를
+      // 걸면 로그인 도중 리디렉션이 전부 막힌다. 그 안에서 또 여는 창은 같은 창으로.
+      contents.setWindowOpenHandler(({ url }) => {
+        if (/^https?:\/\//i.test(url || '')) { try { contents.loadURL(url); } catch (e) { /* noop */ } }
+        return { action: 'deny' };
+      });
       return;
     }
     // ── MIVIS UI 자체(메인 창·세컨드 창)의 이탈 방지 ──
@@ -335,6 +352,15 @@ app.on('web-contents-created', (event, contents) => {
   } catch (e) {}
 });
 
+// AI 브라우저의 partition(agent_browser.js partitionOf). 로그인 유지면 persist:, 끄면 메모리 전용.
+const AGENT_PARTITIONS = ['persist:mivis-agent', 'mivis-agent'];
+function isAgentWebContents(contents) {
+  try {
+    const { session } = require('electron');
+    return AGENT_PARTITIONS.some((p) => contents.session === session.fromPartition(p));
+  } catch (e) { return false; }
+}
+
 // 웹 탭(<webview>) 안의 팝업·target=_blank 는 크롬처럼 **여는 쪽 브라우저의 새 페이지 탭**으로
 // 연다(browser.js openBrowserPopup). 그 브라우저의 웹뷰가 아니면(AI 에이전트 브라우저 등) 새 MIVIS
 // 탭으로, 메인 창이 없으면(세컨드 등) 예전처럼 같은 웹뷰로.
@@ -344,6 +370,9 @@ app.on('web-contents-created', (event, contents) => {
 function webviewOpenWindow(contents, url) {
   if (!url || !/^https?:\/\//i.test(url)) return;
   const sameView = () => { try { contents.loadURL(url); } catch (e) { /* noop */ } };
+  // AI 브라우저(agent_browser.js)의 새 탭 링크는 **같은 웹뷰**로 — 사용자의 MIVIS 브라우저 탭으로 새면
+  // AI 는 그 탭을 조작할 수 없고, 거기서 한 로그인은 AI 프로필이 아니라 사용자 프로필에 남는다.
+  if (isAgentWebContents(contents)) return sameView();
   if (!mainWin || mainWin.isDestroyed()) return sameView();
   const js = '(function (id, u) {'
     + 'if (typeof window.openBrowserPopup === "function" && window.openBrowserPopup(id, u)) return true;'
@@ -1112,6 +1141,23 @@ ipcMain.handle('api:vscode_web', async () => {
   }
 });
 app.on('before-quit', stopVscodeWeb);
+
+// AI 브라우저의 로그인·쿠키를 지운다(agent_browser.js '로그인 지우기', 설정 → AI 웹 작업).
+// 사용자의 MIVIS 브라우저(persist:mivis-browser)는 건드리지 않는다.
+ipcMain.handle('api:agent_login_clear', async () => {
+  try {
+    const { session } = require('electron');
+    for (const p of AGENT_PARTITIONS) {
+      const s = session.fromPartition(p);
+      await s.clearStorageData();
+      await s.clearCache();
+      await s.clearAuthCache();
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
 ipcMain.handle('api:open_url_external', (e, url) => {
   const u = String(url || '').trim();
   if (!u) return { ok: false, error: 'empty url' };

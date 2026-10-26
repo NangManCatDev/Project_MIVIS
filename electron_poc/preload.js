@@ -52,6 +52,7 @@ const WS_RETURN_METHODS = ['settings_get_config', 'settings_save', 'settings_sav
 const IPC_METHODS = ['list_displays', 'fs_list', 'fs_read', 'fs_save',
   'term_init', 'term_run', 'term_complete', 'open_app', 'open_url_external', 'sys_stats',
   'vscode_web',       // 빠른 도구 VS Code — code serve-web 을 띄우고 탭에서 열 주소를 돌려준다
+  'agent_login_clear', // AI 브라우저(persist:mivis-agent) 로그인·쿠키 지우기
   'os_notify',        // FR-NTF-06 창 비활성 시 OS 알림
   'boot_log_dir',    // 부팅 로그 저장 폴더(%APPDATA%/MIVIS/logs) — 만들고 경로를 돌려준다
   'pick_path'];      // 건강 데이터 가져오기 — OS 파일/폴더 선택창(경로 문자열만 반환)

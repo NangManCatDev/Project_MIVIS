@@ -93,8 +93,9 @@ class App:
         self.gui, self.answer, self.asked = Gui(), answer, []
         self.config = {"agent_fs": {}}
 
-    def request_approval(self, action, summary, preview=""):
+    def request_approval(self, action, summary, preview="", **card):
         self.asked.append((action, summary, preview))
+        self.card = card
         return (True, "") if self.answer else (False, "사용자가 거부했습니다")
 
 
@@ -111,8 +112,9 @@ def tools(app):
 print("=== 등록 ===")
 app = App()
 llm, names = tools(app)
-check("도구 9개(화면 보기·좌표 클릭 포함)", names == ["browser_snapshot", "browser_click", "browser_type", "browser_select",
-                          "browser_scroll", "browser_press", "browser_back", "browser_screenshot", "browser_click_xy"], names)
+check("도구 10개(화면 보기·좌표 클릭·로그인 부탁 포함)", names == ["browser_snapshot", "browser_click", "browser_type",
+      "browser_select", "browser_scroll", "browser_press", "browser_back", "browser_screenshot", "browser_click_xy",
+      "browser_ask_login"], names)
 check("전용 그룹 web_act(턴별 노출을 따로 다룰 수 있다)", all(llm.function_meta[n]["group"] == "web_act" for n in names))
 check("도구 단위 requires_approval 는 아니다 — 승인은 **동작마다** 판정",
       not any(llm.requires_approval(n) for n in names))
@@ -138,6 +140,7 @@ app.gui.inspect = {"6": dict(BUY, url="https://shop.example/", title="테스트 
 llm.functions["browser_click"]("6")
 check("승인: 카드를 띄우고 승인되면 누른다", len(app.asked) == 1 and len(app.gui.acts()) == 1, app.asked)
 check("카드에 페이지와 대상이 보인다", "shop.example" in app.asked[0][2] and "구매하기" in app.asked[0][2])
+check("웹 조작 카드는 kind=web — AI 탭 위에도 뜬다", app.card.get("kind") == "web", app.card)
 
 app = App(answer=False)
 llm, _ = tools(app)

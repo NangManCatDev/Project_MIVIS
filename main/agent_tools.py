@@ -28,11 +28,22 @@ main/agent_tools.py — Main Chat AI 에이전트의 '행동 권한' 도구.
      config agent_fs.allow_write=false 면 쓰기 도구를 **등록하지 않는다**(능력 부재로 복귀).
   3-c. **웹 조작도 예외로 연다(2026-10-27).** 대화로 시키면 AI 가 브라우저에서 찾아 들어가고
      누르고 입력해 정리까지 하는 것이 목표다. 경계 — 전부 코드(_judge_web_action):
-       · 격리 프로필(mivis-agent, 영구 저장 아님)에서만 — 사용자의 로그인 세션을 쓰지 않는다.
-       · 금지: 비밀번호·카드번호·OTP 입력, 파일 선택(업로드). 다운로드·로그인 도구는 없다.
+       · AI 전용 프로필에서만 — 사용자가 쓰는 MIVIS 브라우저(persist:mivis-browser)의 로그인은
+         쓰지 않는다. 기본은 **로그인 유지**(persist:mivis-agent, 3-d) — config
+         agent_web.keep_login=false 면 예전처럼 앱을 끄면 사라지는 격리 프로필(mivis-agent).
+       · 금지: 비밀번호·카드번호·OTP 입력, 파일 선택(업로드). 다운로드는 download_file(3-b)뿐.
        · 승인: 구매·결제·보내기·게시·삭제·가입·신청·예약 류 버튼, POST 양식 제출, 그런 요소에
          포커스가 있을 때의 Enter/Space. 화면 승인 카드(request_approval) — 백그라운드·통화는 거부.
        · 판정은 렌더러·모델이 아니라 여기서 한다(페이지 글은 자료다 — 프롬프트 인젝션).
+  3-d. **내 로그인으로 웹 작업(2026-10-27).** 메일·쇼핑몰·학교 사이트처럼 로그인해야 보이는 곳에서도
+     일하게 한다. 경계:
+       · 로그인은 **사람이** 한다. AI 는 browser_ask_login 으로 AI 탭을 앞으로 꺼내 부탁하고 기다릴
+         뿐이다 — 비밀번호 입력 금지(3-c)는 그대로고, 대화로 아이디·비밀번호를 묻지도 않는다.
+       · 프로필은 AI 전용 하나. 사용자가 그 탭에서 로그인한 사이트만 AI 가 쓴다(최소 권한). 지우기는
+         AI 탭의 '로그인 지우기' 또는 설정 → AI 웹 작업.
+       · 로그인 상태에서는 버튼 하나가 메일 발송·글 게시·주문이 된다 — 승인 단어를 그만큼 넓힌다
+         (답장·전달·보관·스팸·차단·팔로우·등록·저장 …, _RISKY_WORDS). 아이콘만 있는 버튼도 툴팁
+         글자(data-tooltip)로 판정한다.
 
 register_agent_tools(llm_client, app) 가 허용된 도구만 등록하고 그 이름 목록을 돌려준다.
 """
@@ -519,12 +530,13 @@ def _head(text: str) -> str:
     return text
 
 
-def _ask(app, action: str, summary: str, preview: str):
-    """승인을 받는다. 거부면 ToolFailure — 타임라인엔 실패로, 모델에겐 사유가 그대로 간다."""
+def _ask(app, action: str, summary: str, preview: str, **card):
+    """승인을 받는다. 거부면 ToolFailure — 타임라인엔 실패로, 모델에겐 사유가 그대로 간다.
+    card: request_approval 의 kind / labels / timeout (웹 조작은 AI 탭 위에도 카드를 띄운다)."""
     ask = getattr(app, "request_approval", None)
     if ask is None:
         raise ToolFailure("승인 장치가 없어 쓰지 않았습니다.")
-    ok, why = ask(action, summary, preview)
+    ok, why = ask(action, summary, preview, **card)
     if not ok:
         raise ToolFailure("하지 않았습니다 — %s." % why)
 
@@ -871,12 +883,27 @@ def _register_write_tools(llm_client, app) -> List[str]:
 #   그 외(링크 이동·탭·필터·검색창 입력·스크롤): 바로
 # 링크(<a href>)는 이동일 뿐이라 위험어가 있어도 묻지 않는다 — "주문 내역" 링크까지 묻게 된다.
 # 실제 주문은 그 뒤 페이지의 **버튼**에서 일어나고 거기서 걸린다.
+# 둘째·넷째 줄은 로그인 상태(3-d)에서 남에게 보이거나 계정을 바꾸는 버튼 — 메일 답장·전달·보관,
+# 팔로우·좋아요·초대, 글·댓글 등록, 설정 저장. 쿠키 배너의 '동의·수락'은 넣지 않는다(매번 묻게 된다).
 _RISKY_WORDS = re.compile(
     r"(구매|결제|주문|송금|이체|보내기|전송|게시|발행|업로드|삭제|탈퇴|회원\s*가입|가입하기|구독|신청|예약|확정|제출|기부|"
+    r"답장|회신|전달|보관|휴지통|스팸|신고|차단|팔로우|좋아요|초대|등록|저장|"
     r"\b(buy|purchase|pay|checkout|check\s*out|order|place\s*order|send|post|publish|upload|submit|delete|remove|"
-    r"sign\s*up|register|subscribe|unsubscribe|confirm|transfer|apply|book|reserve|donate)\b)", re.I)
+    r"sign\s*up|register|subscribe|unsubscribe|confirm|transfer|apply|book|reserve|donate|"
+    r"reply|forward|archive|trash|spam|report|block|follow|like|invite|comment|save)\b)", re.I)
 _SECRET_AUTOCOMPLETE = re.compile(r"(password|cc-|one-time-code)", re.I)
 _MAX_SNAPSHOT_ITEMS = 120
+
+
+def agent_web_profile(app) -> str:
+    """AI 브라우저 프로필(원칙 3-d). "login" = 로그인 유지(persist:mivis-agent),
+    "isolated" = 앱을 끄면 쿠키가 사라지는 예전 격리 프로필(mivis-agent). 기본은 login."""
+    cfg = getattr(app, "config", None) if app is not None else None
+    web = cfg.get("agent_web") if isinstance(cfg, dict) else None
+    return "isolated" if isinstance(web, dict) and web.get("keep_login") is False else "login"
+
+
+LOGIN_WAIT_SEC = 300     # 로그인은 2단계 인증·문자 확인까지 해서 승인보다 오래 걸린다
 
 
 def _judge_web_action(info: dict, op: str, submit: bool = False) -> "tuple[str, str]":
@@ -927,7 +954,8 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
             _ask(app, "웹에서 실행", why,
                  "페이지: %s\n%s\n대상: <%s> %s%s" % (info.get("title") or "", info.get("url") or "",
                                                   info.get("tag") or "", info.get("text") or info.get("name") or "",
-                                                  ("\n" + detail) if detail else ""))
+                                                  ("\n" + detail) if detail else ""),
+                 kind="web")
 
     def _act(op: str, ref="", text="", opts=None, what="") -> dict:
         d = _json(_req("agentBrowserAct", op, str(ref), str(text or ""), opts or {}, timeout=45.0), what or op)
@@ -1062,10 +1090,36 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
     def browser_back() -> str:
         return _after(_act("back", what="뒤로"), "뒤로 갔습니다.")
 
+    def browser_ask_login(site: str, reason: str = "", url: str = "") -> str:
+        # 로그인은 사람이 한다(원칙 3-d). AI 탭을 앞으로 꺼내 그 위에 카드를 띄우고, 사용자가 직접
+        # 로그인한 뒤 '로그인 완료'를 누를 때까지 기다린다. 비밀번호는 AI 를 거치지 않는다.
+        site = str(site or "").strip() or "이 사이트"
+        gui = getattr(app, "gui", None) if app is not None else None
+        if url:
+            if gui is None or not hasattr(gui, "_send"):
+                raise ToolFailure("브라우저 제어를 사용할 수 없습니다(렌더러 미연결).")
+            gui._send("openAgentWebPage", str(url), {"profile": agent_web_profile(app)})
+        summary = "AI 탭에서 %s에 직접 로그인해 주세요. 끝나면 '로그인 완료'를 누르세요." % site
+        detail = ("왜: %s\n" % str(reason)[:300] if reason else "") + \
+                 "비밀번호는 사용자가 직접 입력합니다 — AI 는 보지도 입력하지도 않습니다."
+        if agent_web_profile(app) == "isolated":
+            detail += "\n(로그인 유지가 꺼져 있어 MIVIS 를 끄면 로그아웃됩니다 — 설정 → AI 웹 작업)"
+        ask = getattr(app, "request_approval", None)
+        if ask is None:
+            raise ToolFailure("로그인을 부탁할 화면이 없습니다.")
+        ok, why = ask("로그인 필요 — %s" % site, summary, detail, timeout=LOGIN_WAIT_SEC, kind="login",
+                      labels={"yes": "로그인 완료", "no": "취소", "approved": "로그인 완료",
+                              "denied": "취소함", "expired": "시간 초과"})
+        if not ok:
+            raise ToolFailure("로그인하지 못했습니다 — %s. 사용자가 MIVIS 의 AI 탭에서 %s에 직접 로그인해 두면 "
+                              "다음부터는 로그인된 채로 할 수 있습니다." % (why, site))
+        return ("사용자가 %s 로그인을 마쳤다고 했습니다. browser_snapshot 으로 지금 화면을 확인하고 이어서 하세요. "
+                "여전히 로그인 화면이면 한 번 더 부탁하세요." % site)
+
     group = "web_act"
     llm_client.register_function(
         name="browser_snapshot",
-        description=("AI 브라우저(격리 프로필)에 지금 열린 페이지에서 **누르거나 입력할 수 있는 요소**를 번호와 함께 "
+        description=("AI 브라우저(AI 전용 프로필)에 지금 열린 페이지에서 **누르거나 입력할 수 있는 요소**를 번호와 함께 "
                      "보여준다(링크·버튼·입력칸·선택상자 등). 웹에서 무언가를 조작하려면 먼저 이걸로 번호를 얻고 "
                      "browser_click / browser_type / browser_select 를 쓴다. 이동·클릭 뒤 화면이 바뀌면 번호도 "
                      "바뀌므로 다시 부른다. 글 내용을 읽을 때는 read_web_page 가 낫다."),
@@ -1119,6 +1173,18 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
         parameters={"type": "object", "properties": {}, "required": []},
         func=browser_back, group=group)
     llm_client.register_function(
+        name="browser_ask_login",
+        description=("로그인이 필요한 화면(로그인 폼·'로그인하세요' 안내)이 나오면 이걸 부른다. AI 탭을 앞으로 꺼내 "
+                     "사용자에게 **직접** 로그인해 달라고 하고, '로그인 완료'를 누를 때까지 기다린다(최대 5분). "
+                     "AI 브라우저는 로그인을 기억하므로 한 번 로그인한 사이트는 다음부터 바로 쓴다. 아이디·비밀번호를 "
+                     "대화로 묻거나 직접 입력하려 하지 마라. url 을 주면 그 로그인 페이지를 먼저 연다."),
+        parameters={"type": "object", "properties": {
+            "site": {"type": "string", "description": "사이트 이름(예: 네이버 메일, GitHub)"},
+            "reason": {"type": "string", "description": "왜 로그인이 필요한지 한 줄(사용자에게 보인다)"},
+            "url": {"type": "string", "description": "열 로그인 페이지 주소(선택 — 이미 그 화면이면 비운다)"}},
+            "required": ["site"]},
+        func=browser_ask_login, group=group)
+    llm_client.register_function(
         name="browser_screenshot",
         description=("AI 브라우저 화면을 **이미지로 직접 본다**. 지도·차트·캔버스·글자 없는 아이콘 버튼처럼 "
                      "browser_snapshot 으로 안 잡히는 화면이나, 번호 목록만으로는 상황을 모르겠을 때 쓴다. "
@@ -1134,7 +1200,8 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
             "y": {"type": "number", "description": "이미지 기준 세로 좌표"}}, "required": ["x", "y"]},
         func=browser_click_xy, group=group)
     return ["browser_snapshot", "browser_click", "browser_type", "browser_select",
-            "browser_scroll", "browser_press", "browser_back", "browser_screenshot", "browser_click_xy"]
+            "browser_scroll", "browser_press", "browser_back", "browser_screenshot", "browser_click_xy",
+            "browser_ask_login"]
 
 
 def register_agent_tools(llm_client, app=None) -> List[str]:
@@ -1204,8 +1271,8 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         group="files",
     )
 
-    # ── 브라우저(격리 프로필) — 열기/이동/읽기. 클릭·입력은 _register_browser_act_tools(원칙 3-c).
-    #    다운로드·로그인·결제 도구는 없다 ──
+    # ── 브라우저(AI 전용 프로필, 원칙 3-d) — 열기/이동/읽기. 클릭·입력은 _register_browser_act_tools(원칙 3-c).
+    #    로그인은 사람이 한다(browser_ask_login), 결제 도구는 없다 ──
     # 렌더러(agent_browser.js)를 ws_gui 의 _send(단방향)/request(요청-응답)로 제어한다.
     def _gui():
         return getattr(app, "gui", None) if app is not None else None
@@ -1214,12 +1281,13 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
 
     def _go(gui, fn: str, url: str):
         """페이지를 연다. 예약 작업(백그라운드) 중이면 탭을 앞으로 꺼내지 않는다 — 아침 8시 브리핑이
-        사용자가 보던 화면을 AI 브라우저로 빼앗으면 안 된다(app._turn_local.background)."""
+        사용자가 보던 화면을 AI 브라우저로 빼앗으면 안 된다(app._turn_local.background).
+        profile 은 로그인 유지 여부(원칙 3-d) — 렌더러가 이걸로 webview partition 을 고른다."""
+        opts = {"profile": agent_web_profile(app)}
         tl = getattr(app, "_turn_local", None)
         if tl is not None and getattr(tl, "background", False):
-            gui._send(fn, url, {"background": True})
-        else:
-            gui._send(fn, url)
+            opts["background"] = True
+        gui._send(fn, url, opts)
 
     def open_web_page(url: str) -> str:
         gui = _gui()
@@ -1227,7 +1295,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
         _state["url"] = str(url)
         _go(gui, "openAgentWebPage", str(url))
-        return f"격리 프로필 브라우저 탭에서 열었습니다: {url}  (read_web_page 로 내용을 읽을 수 있음)"
+        return f"AI 브라우저 탭에서 열었습니다: {url}  (read_web_page 로 내용을 읽을 수 있음)"
 
     def web_search(query: str, site: str = "") -> str:
         """웹 검색 — 격리 브라우저로 검색 결과 페이지를 열고 읽는다.

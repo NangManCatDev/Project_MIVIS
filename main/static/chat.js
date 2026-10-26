@@ -1255,7 +1255,29 @@ function approvalPreview(text) {
 
 window.approvalRequest = function (req) {
     if (!req || !req.id) return;
+    var L = req.labels || {};
     var area = chatAreaOf(req.cid || activeCid());
+    // 웹 조작·로그인(kind web/login)은 AI 브라우저 탭 위에도 같은 카드를 띄운다 — 그때 사용자는 그 탭을
+    // 보고 있다(agent_browser.js). 대화 탭이 없어도 그쪽은 뜬다. 어느 쪽을 눌러도 같은 reply 다.
+    var mirrored = false;
+    function reply(ok) {
+        var api = window.pywebview && window.pywebview.api;
+        var c = _approvalCards[req.id];
+        if (!api || typeof api.approval_reply !== 'function') {
+            if (c) c.status.textContent = '승인 API 준비 중 — 잠시 뒤 다시 눌러 주세요';
+            return;
+        }
+        if (c) {
+            c.yes.disabled = c.no.disabled = true;
+            c.status.textContent = ok ? '보내는 중…' : '거부 보내는 중…';
+        }
+        Promise.resolve(api.approval_reply(req.id, ok)).then(function (r) {
+            if (c && r && r.ok === false && r.error) c.status.textContent = r.error;
+        }).catch(function () { /* 결말은 approvalResolve 가 알려 준다 */ });
+    }
+    if ((req.kind === 'web' || req.kind === 'login') && typeof window.agentApprovalBanner === 'function') {
+        try { mirrored = !!window.agentApprovalBanner(req, reply); } catch (e) { /* noop */ }
+    }
     if (!area) return;
     var card = el('div', 'approval-card');
     var head = el('div', 'ap-head');
@@ -1265,9 +1287,10 @@ window.approvalRequest = function (req) {
     card.appendChild(head);
     card.appendChild(el('div', 'ap-summary', req.summary || ''));
     if (req.preview) card.appendChild(approvalPreview(req.preview));
+    if (mirrored) card.appendChild(el('div', 'ap-hint', 'AI 탭 화면 위에도 같은 카드가 떠 있습니다.'));
     var actions = el('div', 'ap-actions');
-    var yes = el('button', 'ap-btn ap-yes', '승인');
-    var no = el('button', 'ap-btn ap-no', '거부');
+    var yes = el('button', 'ap-btn ap-yes', L.yes || '승인');
+    var no = el('button', 'ap-btn ap-no', L.no || '거부');
     actions.appendChild(yes);
     actions.appendChild(no);
     card.appendChild(actions);
@@ -1282,30 +1305,21 @@ window.approvalRequest = function (req) {
     tick();
     var iv = setInterval(function () { left -= 1; tick(); if (left <= 0) clearInterval(iv); }, 1000);
 
-    function reply(ok) {
-        var api = window.pywebview && window.pywebview.api;
-        if (!api || typeof api.approval_reply !== 'function') {
-            status.textContent = '승인 API 준비 중 — 잠시 뒤 다시 눌러 주세요';
-            return;
-        }
-        yes.disabled = no.disabled = true;
-        status.textContent = ok ? '승인 보내는 중…' : '거부 보내는 중…';
-        Promise.resolve(api.approval_reply(req.id, ok)).then(function (r) {
-            if (r && r.ok === false && r.error) status.textContent = r.error;
-        }).catch(function () { /* 결말은 approvalResolve 가 알려 준다 */ });
-    }
     yes.addEventListener('click', function () { reply(true); });
     no.addEventListener('click', function () { reply(false); });
-    _approvalCards[req.id] = { card: card, yes: yes, no: no, status: status, timer: timer, iv: iv };
+    _approvalCards[req.id] = { card: card, yes: yes, no: no, status: status, timer: timer, iv: iv, labels: L };
 };
 
 window.approvalResolve = function (r) {
+    if (r && typeof window.agentApprovalBannerDone === 'function') {
+        try { window.agentApprovalBannerDone(r.id, r.status); } catch (e) { /* noop */ }
+    }
     var c = r && _approvalCards[r.id];
     if (!c) return;
     clearInterval(c.iv);
     c.yes.disabled = c.no.disabled = true;
     c.timer.textContent = '';
-    c.status.textContent = ({ approved: '승인됨', denied: '거부됨',
+    c.status.textContent = (c.labels && c.labels[r.status]) || ({ approved: '승인됨', denied: '거부됨',
                               expired: '시간 초과 — 하지 않았습니다' })[r.status] || r.status;
     c.card.classList.add('ap-' + r.status);
     delete _approvalCards[r.id];

@@ -2583,7 +2583,7 @@ button:active { transform: scale(.92); }
 .browser-menu .bm-zbtn:hover { background: var(--s0); }
 .browser-menu .bm-zlabel { min-width: 3rem; text-align: center; font-variant-numeric: tabular-nums; cursor: pointer; }
 
-/* AI 에이전트 브라우저 배지 (격리 프로필 — browser.js 와 구분) */
+/* AI 에이전트 브라우저 배지 (AI 전용 프로필 — browser.js 와 구분) */
 .agent-badge {
     flex-shrink: 0;
     font-family: var(--font-mono);
@@ -2595,6 +2595,49 @@ button:active { transform: scale(.92); }
     padding: 0.1rem 0.4rem;
     white-space: nowrap;
 }
+
+/* AI 브라우저 '로그인 지우기' — 두 번 눌러야 지운다(agent_browser.js). */
+.agent-login-clear {
+    flex-shrink: 0;
+    font: inherit;
+    font-size: 0.7rem;
+    background: transparent;
+    color: var(--text-dim);
+    border: 1px solid var(--glass-bdr);
+    border-radius: var(--radius-sm);
+    padding: 0.2rem 0.55rem;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.agent-login-clear:hover:not(:disabled) { color: var(--coral); border-color: rgba(var(--coral-rgb), .55); }
+.agent-login-clear.armed { color: var(--coral); border-color: var(--coral); }
+
+/* 승인·로그인 카드를 AI 탭 위에도(chat.js approvalRequest → agentApprovalBanner). 결정할 것이라 coral. */
+.agent-approval {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0.35rem 0;
+    padding: 0.55rem 0.7rem;
+    border: 1px solid rgba(var(--coral-rgb), .6);
+    border-radius: 0.7rem;
+    background: rgba(var(--bg-rgb), 0.85);
+}
+.agent-approval.login { border-color: rgba(var(--ai-rgb), .7); }
+.agent-approval-msg { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.8rem; }
+.agent-approval-msg b { color: var(--coral); font-weight: 600; letter-spacing: 0.046rem; }
+.agent-approval.login .agent-approval-msg b { color: var(--teal); }
+.agent-approval-preview {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    color: var(--text-dim);
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 4.5rem;
+    overflow: auto;
+}
+.ap-hint { font-size: 0.7rem; color: var(--text-dim); }
 
 /* ─── AGENT WORKSPACE: 상단 격리 브라우저 + 하단 활동 패널 ─── */
 /* display/flex 방향은 .pane.active 가 정함(여기서 지정하면 비활성 탭이 안 숨겨짐). */

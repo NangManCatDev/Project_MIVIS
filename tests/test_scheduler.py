@@ -236,9 +236,11 @@ try:
     llm.functions["navigate_web_page"]("https://example.com/b")
 finally:
     MivisApp._turn_local.background = False
-check("평소엔 탭을 앞으로 꺼낸다(옵션 없음)", c.gui.sent[0] == ("openAgentWebPage", "https://example.com"), c.gui.sent[0])
+check("평소엔 탭을 앞으로 꺼낸다(background 없음, 프로필만)",
+      c.gui.sent[0] == ("openAgentWebPage", "https://example.com", {"profile": "login"}), c.gui.sent[0])
 check("예약 실행 중엔 {background: true} — 화면을 빼앗지 않는다",
-      c.gui.sent[1] == ("navigateAgentWebPage", "https://example.com/b", {"background": True}), c.gui.sent[1])
+      c.gui.sent[1] == ("navigateAgentWebPage", "https://example.com/b", {"profile": "login", "background": True}),
+      c.gui.sent[1])
 css = open("main/static/style.css", encoding="utf-8").read()
 blk = css[css.index(".pane.agent-workspace:not(.active)"):]
 blk = blk[:blk.index("}")]

@@ -176,6 +176,7 @@
             fillLocation(_fullConfig);
             fillUi(_fullConfig);
             fillAgentFs(_fullConfig);
+            fillAgentWeb(_fullConfig);
             fillUserProfile(_fullConfig);
             applyKakaoGate();
             applyPromptGate();
@@ -630,6 +631,28 @@
         }).catch(fallback);
     }
 
+    // ─── AI 웹 작업(로그인 유지) — agent_tools 원칙 3-d ─────────────────────────
+    // ⚠ fill 과 collect 는 짝이다. 기본이 켜짐이라 값이 없으면(옛 config) 켜진 것으로 보인다.
+    function fillAgentWeb(cfg) {
+        _setChecked('set-agentweb-keep', (cfg.agent_web || {}).keep_login !== false);
+    }
+
+    // AI 브라우저의 로그인·쿠키를 지운다. 사용자의 MIVIS 브라우저는 그대로다(main.js agent_login_clear).
+    function clearAgentLogin() {
+        var api = window.pywebview && window.pywebview.api;
+        if (!api || typeof api.agent_login_clear !== 'function') {
+            setStatus('이 환경(pywebview)에서는 AI 브라우저 로그인을 지울 수 없습니다', 'warn');
+            return;
+        }
+        var btn = $('set-agentweb-clear');
+        if (btn) btn.disabled = true;
+        Promise.resolve(api.agent_login_clear()).then(function (r) {
+            if (r && r.ok) setStatus('AI 브라우저의 로그인을 모두 지웠습니다', 'ok');
+            else setStatus('지우지 못했습니다: ' + ((r && r.error) || ''), 'err');
+        }).catch(function (e) { setStatus('지우지 못했습니다: ' + e, 'err'); })
+          .then(function () { if (btn) btn.disabled = false; });
+    }
+
     // ─── AI 파일 접근(읽기 화이트리스트) ──────────────────────────────────────
     function fillAgentFs(cfg) {
         var af = cfg.agent_fs || {};
@@ -884,6 +907,12 @@
         next.agent_fs = next.agent_fs || {};
         next.agent_fs.allowed_roots = _agentRoots.slice();
 
+        // agent_web — 체크 상자가 있을 때만(fillAgentWeb 과 짝).
+        if ($('set-agentweb-keep')) {
+            next.agent_web = next.agent_web || {};
+            next.agent_web.keep_login = _checked('set-agentweb-keep');
+        }
+
         // 사용자 정보 — 양끝 공백만 털고 줄바꿈은 살린다(사용자가 쓴 서식이 곧 내용이다).
         // ⚠ 이 블록과 fillUserProfile 은 **짝** 이다. 채우기 없이 이것만 있으면 설정 탭을
         //   열고 아무거나 저장하는 순간 빈 textarea 값이 프로필을 덮어써 사라진다.
@@ -1098,6 +1127,7 @@
         if ($('set-character')) $('set-character').addEventListener('change', onCharacterChange);
         if ($('set-prompt')) $('set-prompt').addEventListener('change', refreshPromptPreview);
         if ($('set-agentfs-add')) $('set-agentfs-add').addEventListener('click', addAgentRoot);
+        if ($('set-agentweb-clear')) $('set-agentweb-clear').addEventListener('click', clearAgentLogin);
         // 길찾기를 켜고 끄면 종속 필드(키·위치)를 즉시 흐리게/되살린다.
         if ($('set-kakao-enabled')) $('set-kakao-enabled').addEventListener('change', applyKakaoGate);
         // 본문을 지우거나 채우면 프롬프트 콤보의 유효/무효가 즉시 바뀐다.

@@ -4,8 +4,11 @@
  * 한 탭에 위=격리 프로필 webview(에이전트가 연 페이지), 아래=활동 패널.
  * 에이전트가 페이지를 열고(🌐) 빠르게 훑고(🔍 — 화면 스캔) 핵심 근거 문장을 강조(🖍 —
  * 화면이 각 문장으로 스크롤되며 색으로 표시)한 뒤 응답을 작성(✍ — 실시간)하는 과정이
- * 이 탭 안에서 가시적으로 흐른다. 격리 partition("mivis-agent", persist 아님)이라
- * 기존 로그인·쿠키와 분리.
+ * 이 탭 안에서 가시적으로 흐른다. partition 은 AI 전용 — 사용자가 쓰는 MIVIS 브라우저
+ * (persist:mivis-browser)의 로그인·쿠키와 늘 분리된다. 기본은 로그인 유지(persist:mivis-agent):
+ * 사용자가 이 탭에서 직접 로그인한 사이트를 AI 가 다음에도 쓴다(agent_tools 원칙 3-d).
+ * config agent_web.keep_login=false 면 백엔드가 profile:'isolated' 를 보내 예전 격리
+ * partition("mivis-agent", 앱을 끄면 사라짐)으로 바꾼다.
  * 조작(클릭·입력·선택·스크롤·키)은 agentBrowserSnapshot/Inspect/Act 로 한다 — 무엇을 해도
  * 되는지(위험 버튼·비밀번호·결제)는 **백엔드(agent_tools)가 판정**하고 여기는 실행만 한다.
  *
@@ -25,6 +28,18 @@
     // 읽고 그걸 근거로 답한다.** 반대 방향도 대칭으로 나쁘다 — 사용자가 읽던 페이지를
     // 다음 턴의 에이전트가 예고 없이 갈아치운다.
     var uws = null;
+
+    // AI 브라우저 프로필. 백엔드가 페이지를 열 때마다 opts.profile 로 알려 준다('login' | 'isolated').
+    // 렌더러가 새로 떠서 아직 못 들은 경우(대화 속 링크를 먼저 누름)를 위해 마지막 값을 기억한다.
+    var PROFILE_KEY = 'mivis.agent.profile';
+    var profile = 'login';
+    try { if (localStorage.getItem(PROFILE_KEY) === 'isolated') profile = 'isolated'; } catch (e) { /* noop */ }
+    function partitionOf(p) { return p === 'isolated' ? 'mivis-agent' : 'persist:mivis-agent'; }
+    function setProfile(p) {
+        if (p !== 'login' && p !== 'isolated') return;
+        profile = p;
+        try { localStorage.setItem(PROFILE_KEY, p); } catch (e) { /* noop */ }
+    }
 
     // 페이지를 위→아래로 빠르게 스크롤하며 훑은 뒤 맨 위로 돌아오는 '빠른 스캔'(Promise).
     // 화면이 에이전트의 읽기에 따라 실제로 움직인다(이후 강조 단계에서 다시 아래로 내려감).
@@ -203,7 +218,12 @@
     function ensureWorkspace(initialUrl, kind) {
         kind = kind === 'user' ? 'user' : 'agent';
         var cur = slotOf(kind);
-        if (cur && document.getElementById(cur.pid)) return cur;
+        if (cur && document.getElementById(cur.pid)) {
+            if (cur.partition === partitionOf(profile)) return cur;
+            // 프로필이 바뀌었다(설정에서 로그인 유지를 껐다 켬). webview 의 partition 은 붙은 뒤엔 못 바꾼다
+            // — 탭을 닫고 새로 만든다.
+            closeSlot(kind);
+        }
         seq += 1;
         var pid = 'pane-' + kind + '-' + seq;
 
@@ -220,9 +240,22 @@
         var addr = document.createElement('input');
         addr.className = 'browser-addr';
         addr.type = 'text';
-        addr.readOnly = true;
+        addr.spellcheck = false;
+        addr.title = '주소를 고쳐 Enter — 로그인할 사이트로 직접 갈 때';
         bar.appendChild(badge);
         bar.appendChild(addr);
+        var partition = partitionOf(profile);
+        var clearBtn = null;
+        if (partition.indexOf('persist:') === 0) {
+            badge.textContent += ' · 로그인 유지';
+            badge.title = '이 탭에서 로그인한 사이트를 AI 가 기억합니다(사용자의 MIVIS 브라우저와는 별개)';
+            clearBtn = document.createElement('button');
+            clearBtn.type = 'button';
+            clearBtn.className = 'agent-login-clear';
+            clearBtn.textContent = '로그인 지우기';
+            clearBtn.title = 'AI 브라우저에 저장된 로그인·쿠키를 모두 지웁니다';
+            bar.appendChild(clearBtn);
+        }
 
         var wv = document.createElement('webview');
         setTimeout(function () {
@@ -230,7 +263,10 @@
             if (window.MivisAudio) window.MivisAudio.register(wv, 'web', '에이전트 브라우저');
         }, 0);
         wv.className = 'browser-webview';
-        wv.setAttribute('partition', 'mivis-agent');           // persist 아님 → 격리
+        wv.setAttribute('partition', partition);               // AI 전용(로그인 유지면 persist:)
+        // 새 탭 링크(target=_blank)·로그인 팝업. 이게 없으면 웹뷰가 **조용히 삼켜** 눌러도 아무 일이 없다.
+        // 어디로 열지는 main.js 가 정한다 — 새 탭 링크는 같은 AI 탭, 'OO 로 로그인' 팝업은 같은 프로필의 작은 창.
+        wv.setAttribute('allowpopups', '');
         wv.setAttribute('webpreferences', 'autoplayPolicy=no-user-gesture-required');  // 유튜브 자동재생
         wv.setAttribute('src', initialUrl || 'about:blank');    // 초기 src 로 로드
 
@@ -288,9 +324,62 @@
         stab.appendChild(close);
         document.getElementById('shell-tabs').appendChild(stab);
 
-        var w = { pid: pid, wv: wv, addr: addr, lbl: lbl, log: log, lastEl: last,
-                  kind: kind, ready: false, taskActive: false, writeBody: null };
+        var w = { pid: pid, wv: wv, addr: addr, lbl: lbl, log: log, lastEl: last, pane: pane, tab: stab,
+                  bar: bar, kind: kind, partition: partition, ready: false, taskActive: false, writeBody: null };
         setSlot(kind, w);
+
+        // 사용자가 직접 주소를 넣어 이동한다 — 로그인할 사이트로 가거나, AI 가 멈춘 곳에서 이어 볼 때.
+        addr.addEventListener('keydown', function (ev) {
+            if (ev.isComposing || ev.keyCode === 229) return;       // 한글 조합 중 Enter 는 조합 확정이다
+            if (ev.key === 'Enter') {
+                ev.preventDefault();
+                // 브라우저 탭(browser.js toUrl)과 같은 규칙: 주소처럼 생기면 이동, 아니면 검색.
+                var t = addr.value.trim();
+                if (!t) return;
+                var local = /^(localhost|127(\.\d{1,3}){3}|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(t);
+                var host = !/\s/.test(t) && /^[^\/\s?#]+\.[a-z]{2,}(:\d+)?([\/?#].*)?$/i.test(t);
+                var u = /^https?:\/\//i.test(t) ? t : local ? 'http://' + t : host ? 'https://' + t
+                      : 'https://www.google.com/search?q=' + encodeURIComponent(t);
+                try { wv.loadURL(u); } catch (e) { try { wv.src = u; } catch (e2) {} }
+                addr.blur();
+            } else if (ev.key === 'Escape') {
+                try { addr.value = wv.getURL(); } catch (e) { /* noop */ }
+                addr.blur();
+            }
+        });
+        addr.addEventListener('focus', function () { addr.select(); });
+        if (clearBtn) {
+            // 두 번 눌러야 지운다(실수 방지). 3초 안에 다시 누르지 않으면 원래대로.
+            var armed = 0;
+            clearBtn.addEventListener('click', function () {
+                var api = window.pywebview && window.pywebview.api;
+                if (!api || typeof api.agent_login_clear !== 'function') {
+                    clearBtn.textContent = '이 환경에선 못 지웁니다';
+                    return;
+                }
+                if (!armed) {
+                    clearBtn.textContent = '정말 지울까요? 한 번 더';
+                    clearBtn.classList.add('armed');
+                    armed = setTimeout(function () {
+                        armed = 0; clearBtn.textContent = '로그인 지우기'; clearBtn.classList.remove('armed');
+                    }, 3000);
+                    return;
+                }
+                clearTimeout(armed); armed = 0;
+                clearBtn.classList.remove('armed');
+                clearBtn.disabled = true;
+                clearBtn.textContent = '지우는 중…';
+                Promise.resolve(api.agent_login_clear()).then(function (r) {
+                    var ok = r && r.ok;
+                    clearBtn.textContent = ok ? '지웠습니다' : '실패: ' + ((r && r.error) || '');
+                    if (ok) { try { wv.reload(); } catch (e) { /* noop */ } }
+                    if (ok && kind !== 'user') addStep('🔑', 'AI 브라우저의 로그인을 모두 지웠습니다');
+                }).catch(function () { clearBtn.textContent = '실패'; })
+                  .then(function () {
+                      setTimeout(function () { clearBtn.disabled = false; clearBtn.textContent = '로그인 지우기'; }, 2500);
+                  });
+            });
+        }
 
         stab.addEventListener('click', function (ev) {
             if (ev.target === close) return;
@@ -298,17 +387,25 @@
         });
         close.addEventListener('click', function (ev) {
             ev.stopPropagation();
-            try { stab.remove(); pane.remove(); } catch (e) {}
-            setSlot(kind, null);
+            closeSlot(kind);
             window.activatePane('pane-shell');
         });
         wv.addEventListener('dom-ready', function () {
             w.ready = true;
             if (kind !== 'user') ensureHL();     // 강조 스타일은 에이전트 읽기 전용
         });
-        wv.addEventListener('did-navigate', function (e) { if (e.url) addr.value = e.url; });
+        wv.addEventListener('did-navigate', function (e) { if (e.url && document.activeElement !== addr) addr.value = e.url; });
         wv.addEventListener('page-title-updated', function (e) { if (e.title) lbl.textContent = e.title; });
         return w;
+    }
+
+    function closeSlot(kind) {
+        var w = slotOf(kind);
+        if (!w) return;
+        var wasActive = w.pane && w.pane.classList.contains('active');
+        try { w.tab.remove(); w.pane.remove(); } catch (e) { /* noop */ }
+        setSlot(kind, null);
+        if (wasActive && window.activatePane) window.activatePane('pane-shell');
     }
 
     // ── 백엔드가 호출하는 함수들 ──
@@ -322,7 +419,9 @@
         var kind = opts.user ? 'user' : 'agent';
         var u = normalize(url);
         if (!u) return false;
+        if (opts.profile) setProfile(opts.profile);
         var w = slotOf(kind);
+        if (w && w.partition !== partitionOf(profile)) { closeSlot(kind); w = null; }
         if (w && document.getElementById(w.pid)) {
             // 이미 그 페이지면 다시 로드하지 않는다 — 읽던 스크롤 위치를 잃는다.
             if (w.addr.value !== u) {
@@ -540,7 +639,7 @@
             return r;
         }
         function label(el) {
-            var t = el.getAttribute('aria-label') || el.getAttribute('title') || '';
+            var t = el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('data-tooltip') || '';
             if (!t && el.id) {
                 try { var l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) t = l.innerText; } catch (e) {}
             }
@@ -600,7 +699,8 @@
             el.style.outlineOffset = '2px';
             setTimeout(function () { el.style.outline = prev; el.style.outlineOffset = prevOff; }, 900);
         }
-        var text = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+        var text = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('title') ||
+                    el.getAttribute('data-tooltip') || '').replace(/\s+/g, ' ').trim();
         return JSON.stringify({
             url: location.href, title: document.title,
             tag: tag, type: type, role: el.getAttribute('role') || '',
@@ -703,7 +803,7 @@
             'var dot=document.createElement("div");dot.style.cssText="position:fixed;z-index:2147483647;pointer-events:none;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;border:3px solid #FF7EB6;left:"+x+"px;top:"+y+"px";' +
             'document.documentElement.appendChild(dot);setTimeout(function(){dot.remove()},900);' +
             'return JSON.stringify({url:location.href,title:document.title,tag:tag,type:type,role:el.getAttribute("role")||"",' +
-            'text:(el.getAttribute("aria-label")||el.innerText||el.value||el.getAttribute("title")||"").replace(/\\s+/g," ").trim().slice(0,120),' +
+            'text:(el.getAttribute("aria-label")||el.innerText||el.value||el.getAttribute("title")||el.getAttribute("data-tooltip")||"").replace(/\\s+/g," ").trim().slice(0,120),' +
             'name:el.getAttribute("name")||"",id:el.id||"",autocomplete:(el.getAttribute("autocomplete")||"").toLowerCase(),href:el.href||"",' +
             'inForm:!!f,formMethod:f?String(f.getAttribute("method")||"get").toLowerCase():"",' +
             'isSubmit:(tag==="button"&&(type===""||type==="submit")&&!!f)||(tag==="input"&&(type==="submit"||type==="image"))});})(' +
@@ -717,7 +817,7 @@
         return wv.executeJavaScript('(function(){var el=document.activeElement;if(!el||el===document.body)return JSON.stringify({none:true});' +
             'var f=el.form||(el.closest&&el.closest("form"));var tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")||"").toLowerCase();' +
             'return JSON.stringify({url:location.href,title:document.title,tag:tag,type:type,' +
-            'text:(el.getAttribute("aria-label")||el.innerText||el.value||"").replace(/\\s+/g," ").trim().slice(0,120),' +
+            'text:(el.getAttribute("aria-label")||el.innerText||el.value||el.getAttribute("title")||el.getAttribute("data-tooltip")||"").replace(/\\s+/g," ").trim().slice(0,120),' +
             'name:el.getAttribute("name")||"",id:el.id||"",autocomplete:(el.getAttribute("autocomplete")||"").toLowerCase(),href:el.href||"",' +
             'inForm:!!f,formMethod:f?String(f.getAttribute("method")||"get").toLowerCase():"",' +
             'isSubmit:(tag==="button"&&(type===""||type==="submit")&&!!f)||(tag==="input"&&(type==="submit"||type==="image"))});})()', false)
@@ -834,6 +934,64 @@
             return Promise.resolve(fail(String(e && e.message || e)));
         }
         return Promise.resolve(fail('알 수 없는 동작: ' + op));
+    };
+
+    // ── 승인·로그인 카드를 AI 탭 위에도 띄운다 ─────────────────────────────────
+    // AI 가 웹에서 일할 때 사용자는 이 탭을 보고 있다. 승인 카드가 대화 탭에만 뜨면 탭을 오가야 하고,
+    // 로그인은 아예 이 탭에서 해야 한다. chat.js 의 approvalRequest 가 kind 가 web·login 인 요청을
+    // 여기로도 넘기고, 같은 reply 를 쓴다 — 어느 쪽을 눌러도 같은 요청 하나가 끝난다.
+    var banners = {};
+    window.agentApprovalBanner = function (req, reply) {
+        if (!req || !req.id) return false;
+        var w = slotOf('agent');
+        if (req.kind === 'login' && !(w && document.getElementById(w.pid))) w = ensureWorkspace('about:blank', 'agent');
+        if (!w || !document.getElementById(w.pid)) return false;
+        var L = req.labels || {};
+        var box = document.createElement('div');
+        box.className = 'agent-approval' + (req.kind === 'login' ? ' login' : '');
+        var msg = document.createElement('div');
+        msg.className = 'agent-approval-msg';
+        var t = document.createElement('b');
+        t.textContent = (req.kind === 'login' ? '🔑 ' : '✋ ') + (req.action || '승인');
+        var sm = document.createElement('span');
+        sm.textContent = req.summary || '';
+        msg.appendChild(t);
+        msg.appendChild(sm);
+        if (req.preview) {
+            var pv = document.createElement('div');
+            pv.className = 'agent-approval-preview';
+            pv.textContent = String(req.preview).slice(0, 600);
+            msg.appendChild(pv);
+        }
+        var yes = document.createElement('button');
+        yes.type = 'button';
+        yes.className = 'ap-btn ap-yes';
+        yes.textContent = L.yes || '승인';
+        var no = document.createElement('button');
+        no.type = 'button';
+        no.className = 'ap-btn ap-no';
+        no.textContent = L.no || '거부';
+        box.appendChild(msg);
+        box.appendChild(yes);
+        box.appendChild(no);
+        w.bar.parentNode.insertBefore(box, w.bar.nextSibling);
+        yes.addEventListener('click', function () { yes.disabled = no.disabled = true; reply(true); });
+        no.addEventListener('click', function () { yes.disabled = no.disabled = true; reply(false); });
+        banners[req.id] = box;
+        addStep(req.kind === 'login' ? '🔑' : '✋', (req.action || '승인') + ' — ' + (req.summary || ''));
+        if (req.kind === 'login') {
+            // 로그인은 이 탭에서 사람이 한다 — 앞으로 꺼내고 주소창 대신 페이지에 손이 가게 둔다.
+            window.activatePane(w.pid);
+        }
+        return true;
+    };
+    window.agentApprovalBannerDone = function (id, status) {
+        var box = banners[id];
+        if (!box) return;
+        delete banners[id];
+        try { box.remove(); } catch (e) { /* noop */ }
+        if (status) addStep(status === 'approved' ? '✔' : '✖', status === 'approved' ? '승인됨' :
+                            status === 'denied' ? '거부됨' : '시간 초과');
     };
 
     // 새 메시지 시작 — 활동 패널 초기화 (백엔드가 호출). 탭 없으면 no-op.
