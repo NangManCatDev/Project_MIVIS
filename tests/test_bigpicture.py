@@ -61,6 +61,21 @@ check("레이아웃이 바뀌면 resize 를 쏜다(Live2D 캔버스가 크기를
 check("body 상태 클래스와 부품 클래스가 겹치지 않는다(bp-sw = 열린 창 덮개)",
       not re.search(r"(^|[\s,}])\.bp-sw\s*[{:]", css))
 
+print("=== 대화 화면 ===")
+check("대화 열은 캐릭터 몫을 뺀 자리의 가운데(데스크톱은 1100px 상한으로 왼쪽에 붙어 가운데가 빈다)",
+      "body.bp #chat-scroll, body.bp .chat-scroll { inset: 70px var(--char-w) 118px 0;" in css
+      and "max-width: var(--bp-readw); margin: 0 auto;" in css)
+check("글씨는 화면을 따라 큰다(--fs-7 은 말풍선 전용 토큰)", "--fs-7: clamp(23px, 1.2vw, 30px);" in css)
+check("열 상한은 읽기 폭 기준(약 50자)", "--bp-readw: 1500px;" in css)
+check("화자명·시각·입력도 본문에 비례", "calc(var(--fs-7) * .66)" in css and "calc(var(--fs-7) * .8)" in css)
+check("입력바는 대화 열과 같은 축", "body.bp #input-area { left: 0; width: calc(100% - var(--char-w));" in css
+      and re.search(r"body\.bp \.inp \{[^}]*max-width: var\(--bp-readw\); margin: 0 auto;", css) is not None)
+check("듣는 중 표시는 빅픽처 마이크 색에 가려지지 않는다",
+      'body.bp #btn-voice[aria-pressed="true"], body.bp #btn-voice.listening { background: var(--me);' in css)
+check("rem 카드(승인·작업 흐름)는 zoom 으로, 지도는 확대하지 않는다",
+      "body.bp .chat-area .approval-card" in css and "zoom: 1.3" in css and "leaflet" not in css.split("zoom: 1.3")[0].split("\n")[-1])
+check("표정 스트립은 집중 모드처럼 내린다", "body.bp .tools { display: none; }" in css)
+
 print("=== 마우스 전용 ===")
 check("새 단축키 없음(keydown 을 듣지 않는다)", "keydown" not in js and "keyup" not in js)
 check("덮개(scrim)·열린 창 빈 곳을 누르면 닫힌다", "scrim.addEventListener('click', closeAll)" in js

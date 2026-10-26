@@ -24,8 +24,12 @@ body:not(.bp) .bp-only { display: none !important; }
 body.bp {
     --bp-bar-h: 68px;
     --bp-pad: 18px;
-    --fs-7: 23px;                         /* 대화 말풍선 한 단계 크게 */
-    --char-w: min(480px, 30vw);           /* 캐릭터 몫도 넓게 — live2d.js 는 resize 로 맞춘다 */
+    /* 대화 본문 — 화면 폭을 따라 큰다(1920 → 23px, 2560 → 30px). --fs-7 은 말풍선 전용 토큰이다. */
+    --fs-7: clamp(23px, 1.2vw, 30px);
+    /* 캐릭터 몫도 화면을 따라(1920 → 500, 2560 → 665) — live2d.js 는 resize 로 맞춘다 */
+    --char-w: clamp(380px, 26vw, 700px);
+    /* 대화 열 상한 — 30px 한글 약 50자. 넘으면 줄 끝에서 다음 줄 첫 글자로 시선이 못 돌아온다(P-9) */
+    --bp-readw: 1500px;
     background:
         radial-gradient(ellipse 70% 55% at 80% -10%, rgba(var(--lav-rgb), .16), transparent 60%),
         radial-gradient(ellipse 50% 50% at -5% 105%, rgba(var(--mint-rgb), .07), transparent 60%),
@@ -44,10 +48,80 @@ body.bp .stack { grid-column: 1; grid-template-rows: minmax(0, 1fr); }
 body.bp .main  { grid-template-columns: minmax(0, 1fr); }
 body.bp .main > .stage { grid-column: 1; }
 
-/* 입력창 — 데스크톱의 400px 상한은 좁은 대화 열 기준이다. 넓어진 대화 열을 따라 늘린다
-   (left 는 표정 스트립 폭 — style.css #input-area 주석). */
-body.bp #input-area { width: min(1040px, calc(100% - var(--char-w) - 110px)); padding-bottom: 14px; }
-body.bp #chat-input { font-size: 18px; }
+/* ════════════════════ 대화 화면 ════════════════════
+   데스크톱 대화 열은 1100px 상한으로 **왼쪽에 붙고** 캐릭터는 오른쪽 끝이라, 넓은 빅픽처 무대에선
+   가운데가 통째로 빈다. 여기선 캐릭터 몫을 뺀 자리의 **가운데에** 큰 글씨 열을 세운다 —
+   말풍선·입력바가 같은 축을 쓴다. 표정 스트립은 집중 모드처럼 내린다(열이 왼쪽으로 밀리지 않게).
+   크기는 전부 --fs-7 에 비례한다 — 화면이 커지면 같이 큰다. */
+body.bp .tools { display: none; }
+/* 캐릭터 발밑에 은은한 조명 — 빅픽처 화면의 '배경으로 번지는 빛' */
+body.bp .main > .stage {
+    background:
+        radial-gradient(ellipse 30% 55% at calc(100% - var(--char-w) / 2) 78%, rgba(var(--lav-rgb), .13), transparent 70%),
+        radial-gradient(ellipse 45% 40% at 40% 0%, rgba(var(--mint-rgb), .04), transparent 70%),
+        linear-gradient(180deg, var(--s0), color-mix(in srgb, var(--s0) 80%, var(--bg)));
+}
+body.bp #chat-scroll, body.bp .chat-scroll { inset: 70px var(--char-w) 118px 0; padding: 0 32px; }
+body.bp #chat-area, body.bp .chat-area { max-width: var(--bp-readw); margin: 0 auto; gap: 26px; padding-bottom: 12px; }
+
+body.bp .mivis-row { max-width: 100%; }
+body.bp .user-row  { max-width: 80%; }
+body.bp .message-row { gap: 14px; }
+body.bp .bubble {
+    padding: calc(var(--fs-7) * .72) calc(var(--fs-7) * .95);
+    border-radius: 28px; line-height: 1.72;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, .28);
+}
+body.bp .mivis-bubble {
+    background: linear-gradient(180deg, rgba(var(--s1-rgb), .94), rgba(var(--s0-rgb), .94));
+    border-bottom-left-radius: 10px;
+}
+body.bp .user-bubble {
+    background: linear-gradient(160deg, rgba(var(--lav-rgb), .24), rgba(var(--lav-rgb), .12));
+    border-bottom-right-radius: 10px;
+}
+body.bp .avatar { width: 54px; height: 54px; font-size: calc(var(--fs-7) * .7); }
+body.bp .bubble-head { gap: 14px; padding-bottom: 12px; margin-bottom: 14px; }
+body.bp .head-face-frame { width: 58px; height: 58px; }
+body.bp .head-name  { font-size: calc(var(--fs-7) * .66); font-weight: 600; }
+body.bp .head-role,
+body.bp .head-status,
+body.bp .timestamp  { font-size: calc(var(--fs-7) * .5); }
+body.bp .head-status { padding: 3px 12px; }
+body.bp .timestamp { margin-top: 6px; }
+body.bp .page-body { max-height: 62vh; }
+body.bp .read-more, body.bp .history-divider { font-size: calc(var(--fs-7) * .55); padding: 7px 16px; }
+/* 대화 속 카드(승인 카드·작업 흐름)는 rem 으로 크기를 잡는다 — 글자 크기로는 안 커져서 통째로 키운다.
+   지도(Leaflet)는 확대하지 않는다 — 좌표 계산이 어긋난다. */
+body.bp .chat-area .approval-card, body.bp .chat-area .flow,
+body.bp #chat-area .approval-card, body.bp #chat-area .flow { zoom: 1.3; }
+
+/* 무대 위 줄(뷰 탭·세션·상태 칩)도 한 단계 크게 */
+body.bp .stage-top { padding: 12px 16px; gap: 10px; }
+body.bp .vtab { padding: 7px 18px; font-size: 16px; }
+body.bp .dd { padding: 7px 16px; font-size: 16px; max-width: 460px; }
+body.bp .chip { padding: 7px 14px; font-size: 14px; }
+body.bp .stage-top .tg button { width: 44px; height: 44px; }
+body.bp .stbar { top: 70px; }
+
+/* 입력바 — 대화 열과 같은 폭·같은 축, 크게. 마이크는 눈에 띄게(말로 하는 화면) */
+body.bp #input-area { left: 0; width: calc(100% - var(--char-w)); padding: 0 32px 22px; }
+body.bp .inp {
+    max-width: var(--bp-readw); margin: 0 auto; gap: 10px;
+    padding: 10px 10px 10px 14px; border-radius: 26px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, .35);
+}
+body.bp #chat-input { font-size: calc(var(--fs-7) * .8); line-height: 1.45; height: 52px; padding: 12px 6px; }
+body.bp .ctxb { height: 52px; padding: 0 16px; }
+body.bp .ctxb svg { width: 18px; height: 18px; }
+body.bp .ctxb b { font-size: 14px; }
+body.bp .inp .ib { width: 52px; height: 52px; }
+body.bp .inp .ib svg { width: 22px; height: 22px; }
+body.bp #btn-voice { width: 62px; height: 62px; background: rgba(var(--lav-rgb), .16); color: var(--lav); }
+body.bp #btn-voice svg { width: 26px; height: 26px; }
+body.bp #btn-voice[aria-pressed="true"], body.bp #btn-voice.listening { background: var(--me); color: var(--ink); }
+body.bp .qpop { bottom: 96px; left: max(32px, calc((100% - var(--bp-readw)) / 2)); }
+body.bp .qpop .q { font-size: 16px; padding: 10px 16px; }
 
 /* ── 상단바 ── */
 body.bp .bar {
