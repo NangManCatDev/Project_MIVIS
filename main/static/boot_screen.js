@@ -371,6 +371,14 @@
         els.cstat.style.color = color || '';
     }
 
+    /** 위에 덮인 인트로(boot_intro.js)에 알린다. 인트로가 없거나 터져도 부팅은 계속된다. */
+    function intro(method, arg) {
+        try {
+            var I = window.MivisBootIntro;
+            if (I && typeof I[method] === 'function') I[method](arg);
+        } catch (e) { /* 연출 때문에 부팅이 막히면 안 된다 */ }
+    }
+
     /* ── 공개 API ───────────────────────────────────────────────────────────── */
 
     window.bootLog = function (rec) {
@@ -392,6 +400,7 @@
 
         if (step.state === 'run' && s.gate) {
             setStat(s.n.toUpperCase().replace(/ · /g, ' ') + '…');
+            intro('step', s.n);
             if (prev !== 'run') addLog('INFO', s.k, s.d + ' 시작');
         } else if (step.state === 'ok' && prev !== 'ok') {
             addLog('OK', s.k, '완료' + (s.det ? ' · ' + s.det : '') + (s.ms != null ? ' (' + fmtMs(s.ms) + ')' : ''));
@@ -468,6 +477,7 @@
         if (rest.length && !force) {
             // 아직 기다린다 — **무엇을** 기다리는지 말한다. 침묵하면 멈춘 것처럼 보인다.
             setStat(rest[0].n.toUpperCase().replace(/ · /g, ' ') + ' 대기…');
+            intro('step', rest[0].n);
             return;
         }
         done = true;
@@ -485,6 +495,7 @@
             setStat('FAILED', 'var(--coral)');
             addLog('ERROR', 'sys', '필수 단계 실패 · 진입 차단 — ' + names(hard));
             showActs(hard);
+            intro('reveal', names(hard) + ' 실패');      // 인트로를 걷고 진단 화면(다시 시도)을 보인다
             return;
         }
         if (soft.length) {
@@ -586,6 +597,7 @@
 
     function enter() {
         if (entered) return;
+        intro('leave');         // 인트로가 덮고 있으면 로고가 다가오며 사라진다(부모와 같이 걷힌다)
         snapFill();             // 링이 덜 찬 채로 사라지지 않게
         markPending();          // entered=true 전에 — 이후 도착분을 알림으로 넘기기 위해
         entered = true;
@@ -785,7 +797,10 @@
         els.fverb.dataset.tipText = '<div class="h"><b>verbose</b></div><p>DEBUG 레벨까지 표시합니다. 문제를 재현해 보고할 때 켜세요.</p>';
 
         setTimeout(function () {
-            if (!entered && !done) els.acts.hidden = false;
+            if (!entered && !done) {
+                els.acts.hidden = false;
+                intro('reveal', '오래 걸리고 있습니다');   // 무엇이 멎었는지 진단 화면에서 보이게
+            }
         }, ESCAPE_MS);
 
         /* 화면 단계는 여기서 확정한다 — 스크립트·스타일·폰트가 다 붙은 시점. */
