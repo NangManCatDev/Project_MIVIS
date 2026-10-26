@@ -42,7 +42,9 @@ async function has(cmd) {
   if (_has[cmd] === undefined) _has[cmd] = (await run('sh', ['-c', 'command -v ' + cmd], 3000)).code === 0;
   return _has[cmd];
 }
-function psq(s) { return "'" + String(s).replace(/'/g, "''") + "'"; }   // PowerShell 작은따옴표 문자열
+// PowerShell 작은따옴표 문자열. ' 만이 아니라 ’ ‘ ‚ ‛ 도 PowerShell 에겐 따옴표다 — 사용자 이름에 ’ 가 있으면
+// DLL 경로가 깨져 음량 조절이 늘 실패했다. 따옴표류는 전부 두 번 써서 이스케이프한다.
+function psq(s) { return "'" + String(s).replace(/['‘’‚‛]/g, '$&$&') + "'"; }
 
 // ════════════════════ 파싱(순수) ════════════════════
 const parse = {

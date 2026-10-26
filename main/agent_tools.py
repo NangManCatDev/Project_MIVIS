@@ -98,6 +98,17 @@ _DENY_NAME_RE = re.compile(
     r"(^id_(rsa|dsa|ecdsa|ed25519))|(\.env(\.|$))",
     re.IGNORECASE,
 )
+# 위 이름의 **사본·백업**도 같은 것이다 — config.json.bak · config.json.corrupt-… · token.json.disabled-leak.
+# 정확 일치만 보던 동안 레포 루트의 키 백업 4개와 .mobile_token 이 통과했다(감사 실측). 이름 뒤에
+# 구분자(. - _ ~ 공백)로 무엇이 붙어도 막는다. config.json5 처럼 글자가 바로 이어지면 다른 파일이다.
+_DENY_PREFIX_SEP = (".", "-", "_", "~", " ")
+# 낱말 경계(처음·끝 또는 . _ -)로 붙은 token·secret·credential·password·api key — tokenizer.py 같은
+# 낱말 속 우연한 일치는 막지 않는다. (예전엔 'secret' 이 든 메모도 허용했지만, 키 파일이 이름 규칙 하나로
+# 새는 쪽이 더 비싸다 — secret_santa.md 같은 오차단은 감수한다.)
+_DENY_WORD_RE = re.compile(
+    r"(^|[._-])(tokens?|secrets?|credentials?|passwords?|passwd|api[_-]?keys?)([._-]|$)",
+    re.IGNORECASE,
+)
 # 경로 어딘가에 이 디렉터리명이 한 세그먼트로 들어가면 그 하위 전체 거부(자격증명 폴더).
 _DENY_DIR_SEGMENTS = {
     ".ssh", ".aws", ".azure", ".gnupg", ".gcloud", ".config/gcloud",
@@ -110,7 +121,13 @@ def _is_denied(rp: Path) -> bool:
     파일명/확장자/이름패턴/상위 디렉터리 세그먼트를 모두 본다."""
     name = rp.name
     lower = name.lower()
-    if lower in {n.lower() for n in _DENY_FILENAMES}:
+    for n in _DENY_FILENAMES:
+        nl = n.lower()
+        if lower == nl or (lower.startswith(nl) and lower[len(nl)] in _DENY_PREFIX_SEP):
+            if nl.startswith("id_") and lower.endswith(".pub"):
+                continue                     # id_rsa.pub — 공개키는 비밀이 아니다
+            return True
+    if _DENY_WORD_RE.search(lower):
         return True
     if rp.suffix.lower() in _DENY_SUFFIXES:
         return True
@@ -130,6 +147,33 @@ def _is_denied(rp: Path) -> bool:
         elif seg.lower() in parts:
             return True
     return False
+
+
+# ── 읽은 글에서 키 모양 가리기(두 번째 금지선) ─────────────────────────────────
+# 이름 규칙(_is_denied)을 빠져나간 파일(메모에 붙여 둔 키, 로그에 찍힌 토큰)에서도 키가 모델로 가지 않게,
+# **모델에게 돌려주는 글**에서만 가린다(화면 '파일' 탭은 사람이 보는 것이라 원문). 모델이 키를 봐야 할
+# 정당한 일은 없다 — 그리고 본 키는 승인 없는 open_web_page 주소에 실려 밖으로 나갈 수 있다.
+_SECRET_PATTERNS = [
+    re.compile(r"sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{20,}"),           # OpenAI · Anthropic
+    re.compile(r"AIza[0-9A-Za-z_\-]{35}"),                           # Google API key
+    re.compile(r"GOCSPX-[0-9A-Za-z_\-]{20,}"),                       # Google OAuth client secret
+    re.compile(r"1//0[0-9A-Za-z_\-]{30,}"),                          # Google refresh token
+    re.compile(r"ya29\.[0-9A-Za-z_\-.]{20,}"),                       # Google access token
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}"),                       # GitHub
+    re.compile(r"xox[abprs]-[A-Za-z0-9\-]{10,}"),                    # Slack
+]
+# "api_key": "…" 처럼 이름으로 드러난 값(카카오 REST 키 같은 32자 hex 는 모양만으로는 해시와 구별이 안 된다).
+_SECRET_FIELD_RE = re.compile(
+    r'("?(?:[A-Za-z_]*(?:api[_-]?key|apikey|secret|token|password|passwd|credential)[A-Za-z_]*)"?\s*[:=]\s*"?)'
+    r'([^"\s,}]{8,})', re.IGNORECASE)
+
+
+def _redact_secrets(text: str) -> str:
+    if not text:
+        return text
+    for p in _SECRET_PATTERNS:
+        text = p.sub("[가림:키]", text)
+    return _SECRET_FIELD_RE.sub(lambda m: m.group(1) + "[가림:키]", text)
 
 
 def _allowed_roots(app=None) -> List[Path]:
@@ -461,6 +505,8 @@ def read_file(path: str, app=None, gui=None, query: str = "") -> str:
                 tracker.note("agent_read", str(rp), rp.name)
         except Exception:
             pass
+        # 여기서부터는 **모델에게 주는 글** — 키 모양은 가린다(_redact_secrets). 화면은 위에서 원문으로 보냈다.
+        content = _redact_secrets(content)
         # LLM 에게 주는 텍스트만 상한을 건다. read_web_page 는 6000자로 자르는데
         # read_file 은 1MB 까지 그대로 흘려보내고 있었다 — 그 값이 **도구 루프의 매
         # 라운드마다 다시 전송**된다. 실측 사고: 20.7KB README 한 번 읽고 6라운드를
@@ -918,8 +964,20 @@ def _judge_web_action(info: dict, op: str, submit: bool = False) -> "tuple[str, 
     tag, typ = str(info.get("tag") or ""), str(info.get("type") or "")
     if (tag == "input" and typ in ("password", "file")) or _SECRET_AUTOCOMPLETE.search(str(info.get("autocomplete") or "")):
         return "block", ("비밀번호·카드번호·인증코드 입력과 파일 선택은 하지 않습니다 — 사용자가 직접 해야 합니다")
-    is_link = tag == "a" and str(info.get("href") or "").lower().startswith(("http://", "https://"))
-    words = " ".join(str(info.get(k) or "") for k in ("text", "name", "id"))
+    # 페이지 안에 끼워진 창(결제창 등 iframe) — elementFromPoint·activeElement 가 iframe 자체를 돌려줘
+    # 안의 단추가 무엇인지 MIVIS 가 볼 수 없다. 모르는 것은 위험한 쪽으로: 누르기는 묻고, 입력은 하지 않는다.
+    if tag in ("iframe", "frame", "embed", "object"):
+        if op == "type" or (op == "key" and submit):
+            return "block", "페이지 안에 끼워진 창(결제창 등)에는 입력하지 않습니다 — 사용자가 직접 해야 합니다"
+        return "ask", "페이지 안에 끼워진 창(결제창 등)을 누르려 합니다 — 안의 단추가 무엇인지 볼 수 없습니다"
+    # '진짜 링크'만 안전 예외 — href 는 절대 URL 로 풀린 값이라 href="#" · "javascript:" 도 http… 로 보인다.
+    # 원래 속성(hrefAttr)과 onclick·role=button 을 같이 본다(<a href="#none" onclick=…>바로구매</a> 패턴).
+    href_attr = str(info.get("hrefAttr") if "hrefAttr" in info else info.get("href") or "").strip().lower()
+    is_link = (tag == "a" and str(info.get("href") or "").lower().startswith(("http://", "https://"))
+               and bool(href_attr) and not href_attr.startswith(("#", "javascript:"))
+               and not info.get("onclick") and str(info.get("role") or "").lower() != "button")
+    # 위험어는 보이는 글자 하나가 아니라 aria·글자·값·title·alt 전부에서 찾는다(words) — 이미지 버튼의 '구매'는 alt 에만 있다.
+    words = " ".join(str(info.get(k) or "") for k in ("words", "text", "name", "id"))
     post_submit = bool(info.get("isSubmit")) and info.get("formMethod") == "post"
     if op in ("click", "key"):
         if not is_link and _RISKY_WORDS.search(words):
@@ -1190,7 +1248,7 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
             "reason": {"type": "string", "description": "왜 로그인이 필요한지 한 줄(사용자에게 보인다)"},
             "url": {"type": "string", "description": "열 로그인 페이지 주소(선택 — 이미 그 화면이면 비운다)"}},
             "required": ["site"]},
-        func=browser_ask_login, group=group)
+        func=browser_ask_login, group=group, side_effect=True)
     llm_client.register_function(
         name="browser_screenshot",
         description=("AI 브라우저 화면을 **이미지로 직접 본다**. 지도·차트·캔버스·글자 없는 아이콘 버튼처럼 "
@@ -1314,7 +1372,7 @@ def _register_ui_remote_tools(llm_client, app) -> List[str]:
             "target": {"type": "string", "enum": list(UI_OPEN_TARGETS)},
             "section": {"type": "string", "description": "target=settings 일 때 펼칠 칸 이름(선택)"}},
             "required": ["target"]},
-        func=ui_open, group=group)
+        func=ui_open, group=group, side_effect=True)
     reg(name="ui_tab",
         description=("열린 탭으로 옮기거나(switch) 닫는다(close). tab 은 ui_state 의 번호나 이름 일부. **닫을 수 있는 것은 "
                      "브라우저·터미널·AI 브라우저·웹·미디어·Health·BDI·PDF 탭뿐**이다 — 대화·통화·설정·캐릭터 탭은 닫지 "
@@ -1323,7 +1381,7 @@ def _register_ui_remote_tools(llm_client, app) -> List[str]:
             "action": {"type": "string", "enum": ["switch", "close"]},
             "tab": {"type": "string", "description": "ui_state 의 탭 번호 또는 이름 일부"}},
             "required": ["action", "tab"]},
-        func=ui_tab, group=group)
+        func=ui_tab, group=group, side_effect=True)
     reg(name="ui_music",
         description=("배경 음악 플레이어(YouTube Music)와 전체 음량을 조작한다: play · pause · next · prev · mute · unmute · "
                      "volume(value 0~100). 특정 곡을 찾아 틀 때는 play_youtube 를 쓴다."),
@@ -1331,12 +1389,12 @@ def _register_ui_remote_tools(llm_client, app) -> List[str]:
             "action": {"type": "string", "enum": ["play", "pause", "next", "prev", "mute", "unmute", "volume"]},
             "value": {"type": "integer", "description": "volume 일 때 0~100"}},
             "required": ["action"]},
-        func=ui_music, group=group)
+        func=ui_music, group=group, side_effect=True)
     reg(name="ui_mode",
         description="화면 모드를 바꾼다: main(기본 대화 화면) · edu(공부 모드, BDI_edu) · toggle_view(한 모니터일 때 화면 전환).",
         parameters={"type": "object", "properties": {
             "mode": {"type": "string", "enum": ["main", "edu", "toggle_view"]}}, "required": ["mode"]},
-        func=ui_mode, group=group)
+        func=ui_mode, group=group, side_effect=True)
     return ["ui_state", "ui_open", "ui_tab", "ui_music", "ui_mode"]
 
 
@@ -1760,6 +1818,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         },
         func=play_youtube,
         group="media",
+        side_effect=True,    # 백그라운드(예약·BDI)에선 틀지 않는다 — llm_client side_effect
     )
 
     registered = ["list_directory", "read_file", "highlight_file_evidence",

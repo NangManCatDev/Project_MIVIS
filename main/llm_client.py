@@ -334,7 +334,7 @@ class LLMClient:
     
     def register_function(self, name: str, description: str, parameters: Dict[str, Any],
                          func: Callable, *, group: str = "core",
-                         requires_approval: bool = False):
+                         requires_approval: bool = False, side_effect: bool = False):
         """
         함수 등록 (Function Calling)
 
@@ -346,6 +346,10 @@ class LLMClient:
             group: 도구 그룹. Agent 에게 노출 범위를 좁힐 때 쓴다(_defs_for).
             requires_approval: 쓰기·전송·삭제 등 사람 확인이 필요한 동작인가.
                                백그라운드 실행에서 이런 도구는 실행하지 않는다.
+            side_effect: 승인 카드는 없지만 **세상을 바꾸는** 동작인가(예약 취소·설정 쓰기·화면 조작·
+                         재생·의도 조작). 사람이 대화로 시키면 그냥 하지만, 사람이 없는 백그라운드
+                         (예약 작업·BDI 작업)에서는 승인 필요 도구처럼 실행하지 않는다 — 읽은 페이지의
+                         문장이 이런 도구를 부르게 만드는 길을 막는다.
 
         ⚠ **같은 이름을 다시 등록하면 덮어쓴다(append 하지 않는다).**
            예전에는 functions(dict)만 덮어쓰고 function_definitions(list)에는 append 해서,
@@ -353,7 +357,8 @@ class LLMClient:
            실렸다. 정의가 중복되면 tools= 해시가 흔들려 계측이 성립하지 않는다.
         """
         self.functions[name] = func
-        self.function_meta[name] = {"group": group, "requires_approval": requires_approval}
+        self.function_meta[name] = {"group": group, "requires_approval": requires_approval,
+                                    "side_effect": side_effect}
         entry = {"name": name, "description": description, "parameters": parameters}
         for i, d in enumerate(self.function_definitions):
             if d.get("name") == name:
@@ -453,6 +458,11 @@ class LLMClient:
             return _fail("needs_approval",
                          f"'{function_name}' 은(는) 사용자 확인이 필요한 동작이라 "
                          f"백그라운드에서 실행하지 않았습니다. 사용자에게 물어보세요.")
+        if background and self.function_meta.get(function_name, {}).get("side_effect"):
+            logger.info("부작용 도구는 백그라운드에서 실행하지 않음: %s", function_name)
+            return _fail("background_side_effect",
+                         f"'{function_name}' 은(는) 화면·설정·예약을 바꾸는 동작이라 사람이 없는 "
+                         f"백그라운드 작업에서는 하지 않습니다. 결과에 '사용자가 직접 할 일'로 적으세요.")
 
         try:
             result = self.functions[function_name](**arguments)

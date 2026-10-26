@@ -287,6 +287,15 @@ function materializeMaps(el) {
     });
 }
 
+// Leaflet 팝업에 넣을 **글자 노드**. bindPopup(문자열)은 innerHTML 로 들어간다 — [[MAP:…,제목]] 의 제목은
+// LLM 이 쓰고(웹 페이지 글이 유도할 수 있다), data-title 은 꺼낼 때 이스케이프가 풀린다. 이 창엔 term_run 이
+// 붙어 있어 HTML 실행은 명령 실행까지 닿는다. 경로 카드의 출발·도착 이름도 같은 길이다.
+function popupText(s) {
+    var d = document.createElement('div');
+    d.textContent = String(s == null ? '' : s);
+    return d;
+}
+
 function escapeHtml(text) {
     return String(text)
         .replace(/&/g, '&amp;')
@@ -428,8 +437,8 @@ function drawRouteLeaflet(mapId, coords, o, d) {
             L.polyline(pts, { color: '#4dd0c7', weight: 5, opacity: 0.9 }).addTo(map);
         }
 
-        L.marker([o.lat, o.lng]).addTo(map).bindPopup('출발: ' + o.label);
-        L.marker([d.lat, d.lng]).addTo(map).bindPopup('도착: ' + d.label);
+        L.marker([o.lat, o.lng]).addTo(map).bindPopup(popupText('출발: ' + o.label));
+        L.marker([d.lat, d.lng]).addTo(map).bindPopup(popupText('도착: ' + d.label));
 
         var all = pts.concat([[o.lat, o.lng], [d.lat, d.lng]]);
         requestAnimationFrame(function () {
@@ -456,7 +465,7 @@ function initLeafletMap(mapId, info) {
         }).addTo(map);
         L.marker([info.lat, info.lng])
             .addTo(map)
-            .bindPopup(info.title)
+            .bindPopup(popupText(info.title))
             .openPopup();
     } catch (e) {
         container.innerHTML = '<div class="map-loading">지도를 불러올 수 없습니다.</div>';

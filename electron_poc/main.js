@@ -59,6 +59,24 @@ if (process.platform === 'win32') app.setAppUserModelId('com.mivis.app');
 _migrateUserData();
 app.setPath('userData', USER_DATA);
 
+// ① 두 번째 실행 막기(아래 killPortOwner 주석의 ①) — 주석으로만 약속돼 있고 구현이 없었다. 그래서 바로가기를
+//   두 번 누르면 두 번째가 첫 실행의 백엔드를 죽이고 새 토큰으로 띄워, 첫 창이 재접속을 영영 거절당하는 먹통이 됐다
+//   (같은 userData 의 LevelDB 잠금 충돌도). 잠금은 userData 기준이라 setPath 바로 뒤에 둔다.
+//   두 번째 실행은 첫 창을 앞으로 꺼내 주고 아무것도 띄우지 않고 끝난다.
+if (!app.requestSingleInstanceLock()) {
+  app.exit(0);
+  return;   // CommonJS 모듈 최상위 — 백엔드 기동·창 생성을 아예 돌리지 않는다
+}
+app.on('second-instance', () => {
+  try {
+    if (mainWin && !mainWin.isDestroyed()) {
+      if (mainWin.isMinimized()) mainWin.restore();
+      mainWin.show();
+      mainWin.focus();
+    }
+  } catch (_) { /* noop */ }
+});
+
 function primaryIPv4() {
   const ifs = os.networkInterfaces();
   for (const name of Object.keys(ifs)) {
@@ -1188,6 +1206,11 @@ ipcMain.handle('api:agent_login_clear', async () => {
 ipcMain.handle('api:open_url_external', (e, url) => {
   const u = String(url || '').trim();
   if (!u) return { ok: false, error: 'empty url' };
+  // http(s) 만 — 그리고 셸을 거치지 않는다. 예전 폴백 `cmd /c start "" <url>` 은 URL 의 & 뒤를 **명령으로 실행**했다
+  // (예: ?a&\\evil\s\x.exe — echo 로 실측). 정상 URL 의 &t=10 도 잘렸고, 리눅스엔 cmd 가 없어 예외가 났다.
+  let parsed = null;
+  try { parsed = new URL(u); } catch (_) { parsed = null; }
+  if (!parsed || !/^https?:$/.test(parsed.protocol)) return { ok: false, error: 'http(s) 주소만 열 수 있습니다' };
   const candidates = [
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
@@ -1200,8 +1223,10 @@ ipcMain.handle('api:open_url_external', (e, url) => {
       }
     } catch (_) {}
   }
-  try { spawn('cmd', ['/c', 'start', '', u], { detached: true, stdio: 'ignore' }).unref(); return { ok: true }; }
-  catch (e2) { return { ok: false, error: String(e2) }; }
+  // 기본 브라우저로 — Electron 이 OS 에 직접 넘긴다(셸 해석 없음, 리눅스·사용자별 설치 Chrome·Edge 도 된다).
+  return require('electron').shell.openExternal(parsed.href)
+    .then(() => ({ ok: true }))
+    .catch((e2) => ({ ok: false, error: String((e2 && e2.message) || e2) }));
 });
 
 // 파일탐색 — Node fs 로 직접 (Python 불필요)
@@ -1234,7 +1259,12 @@ ipcMain.handle('api:fs_read', (e, p) => {
       return { ok: false, error: '편집기 한도 초과 (' + (st.size / 1048576).toFixed(1)
         + 'MB / 최대 ' + (FS_MAX_EDIT_BYTES / 1048576) + 'MB)' };
     }
-    return { ok: true, path: p, name: path.basename(p), content: fs.readFileSync(p, 'utf8'), size: st.size };
+    // UTF-8 이 아니면 편집기로 열지 않는다 — 'utf8' 로 그냥 읽으면 깨진 글자(U+FFFD)로 바뀐 내용이 열리고,
+    // Ctrl+S 한 번에 원본(cp949 .txt · .hwp · .docx …)이 되돌릴 수 없게 덮였다. pywebview 판에 있던 거절이 이식 때 빠졌다.
+    let content;
+    try { content = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(p)); }
+    catch (_) { return { ok: false, error: 'UTF-8 텍스트 파일이 아니어서 편집기로 열 수 없습니다(저장하면 원본이 깨집니다).' }; }
+    return { ok: true, path: p, name: path.basename(p), content, size: st.size };
   } catch (err) { return { ok: false, error: String(err) }; }
 });
 ipcMain.handle('api:fs_save', (e, p, content) => {
@@ -1331,15 +1361,38 @@ ipcMain.handle('api:os_notify', (e, title, body) => {
 
 // 콘솔 — Node child_process(PowerShell) 로 직접
 ipcMain.handle('api:term_init', () => ({ ok: true, cwd: PROJECT_ROOT }));
+// ── 콘솔(PowerShell) ──
+// 사용자 값(작업 폴더·자동완성 줄)은 **스크립트 글자에 끼우지 않고 환경변수로** 넘긴다. 예전엔 ASCII ' 만 두 배로
+// 이스케이프했는데 PowerShell 은 ’ ‘ ‚ ‛ 도 따옴표로 읽어서, 이름에 ’ 가 든 폴더에선 모든 명령이 파스 오류가 났고
+// x’;calc;’ 같은 폴더·붙여넣은 줄에서는 Tab(자동완성)만 눌러도 그 안의 명령이 실행됐다(실측).
+// 명령은 -EncodedCommand 로 — 명령줄 인용에서 큰따옴표가 깨지지 않게. 그러면 stderr 가 CLIXML 로 와서 decodeClixml 로 푼다.
+function decodeClixml(s) {
+  const t = String(s || '');
+  if (!/^#< CLIXML/.test(t)) return t;
+  const unx = (x) => x.replace(/_x([0-9A-Fa-f]{4})_/g, (m, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+  return (t.match(/<S S="Error">[\s\S]*?<\/S>/g) || [])
+    .map((m) => unx(m.replace(/^<S S="Error">/, '').replace(/<\/S>$/, ''))).join('').replace(/\s+$/, '');
+}
+const TERM_TIMEOUT_MS = 60000;
 ipcMain.handle('api:term_run', (e, command, cwd) => new Promise((resolve) => {
   const base = (cwd && fs.existsSync(cwd)) ? cwd : PROJECT_ROOT;
-  const q = base.replace(/'/g, "''");
-  const ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-    + "$ErrorActionPreference='Continue'; Set-Location -LiteralPath '" + q + "'; "
-    + command + " ; Write-Output ('<<<JVCWD>>>' + (Get-Location).Path)";
-  execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
-    { timeout: 60000, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 },
+  // 표식은 **줄을 바꿔** 붙인다 — 같은 줄이면 `cd D:\x  # 메모` 의 주석이 표식까지 먹어 작업 폴더가 안 바뀌었다.
+  const ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; "
+    + "$ErrorActionPreference='Continue'; Set-Location -LiteralPath $env:MIVIS_TERM_CWD\n"
+    + String(command == null ? '' : command) + "\n"
+    + "Write-Output ('<<<JVCWD>>>' + (Get-Location).Path)";
+  let timedOut = false, killer = null;
+  const cp = execFile('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(ps, 'utf16le').toString('base64')],
+    { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, windowsHide: true,
+      env: Object.assign({}, process.env, { MIVIS_TERM_CWD: base }) },
     (err, stdout, stderr) => {
+      clearTimeout(killer);
+      if (err && err.code === 'ENOENT') {
+        resolve({ ok: true, cwd: base, output: 'PowerShell 이 없는 기기입니다 — 이 콘솔은 아직 윈도우 전용입니다.' });
+        return;
+      }
       let out = stdout || '', newCwd = base;
       const idx = out.lastIndexOf('<<<JVCWD>>>');
       if (idx !== -1) {
@@ -1347,24 +1400,34 @@ ipcMain.handle('api:term_run', (e, command, cwd) => new Promise((resolve) => {
         if (tail) newCwd = tail.split(/\r?\n/)[0].trim();
         out = out.slice(0, idx).replace(/\r?\n+$/, '');
       }
-      if (stderr && stderr.trim()) out += (out ? '\n' : '') + stderr.trim();
+      const errText = decodeClixml(stderr).trim();
+      if (errText) out += (out ? '\n' : '') + errText;
+      // 실패를 '정상 출력'으로 감추지 않는다 — 잘린 출력이 다 된 것처럼 보였다.
+      if (timedOut) out += (out ? '\n' : '') + '[' + (TERM_TIMEOUT_MS / 1000) + '초 안에 끝나지 않아 멈췄습니다 — 그 명령이 띄운 프로그램까지 정리했습니다]';
+      else if (err && /maxBuffer/i.test(String(err.message || ''))) out += '\n[출력이 너무 길어 뒤를 잘랐습니다]';
       resolve({ ok: true, cwd: newCwd, output: out });
     });
+  // 시간 초과는 직접 — execFile 의 timeout 은 powershell.exe 만 죽여서 그 명령이 띄운 손자 프로세스
+  // (python -m http.server, npm run dev …)가 포트를 쥔 채 고아로 남았다. 트리째 끈다.
+  killer = setTimeout(() => {
+    timedOut = true;
+    try { spawn('taskkill', ['/PID', String(cp.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); }
+    catch (_) { try { cp.kill(); } catch (_2) { /* noop */ } }
+  }, TERM_TIMEOUT_MS);
 }));
 
-// 콘솔 Tab 자동완성 — PowerShell CommandCompletion (경로/cmdlet/파라미터)
+// 콘솔 Tab 자동완성 — PowerShell CommandCompletion (경로/cmdlet/파라미터). 줄·폴더는 환경변수로(위 주석).
 ipcMain.handle('api:term_complete', (e, line, cwd) => new Promise((resolve) => {
   const base = (cwd && fs.existsSync(cwd)) ? cwd : PROJECT_ROOT;
-  const q = base.replace(/'/g, "''");
-  const lineLit = String(line == null ? '' : line).replace(/'/g, "''");
   const ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-    + "Set-Location -LiteralPath '" + q + "'; "
-    + "$l='" + lineLit + "'; "
+    + "Set-Location -LiteralPath $env:MIVIS_TERM_CWD; "
+    + "$l=[string]$env:MIVIS_TERM_LINE; "
     + "$r=[System.Management.Automation.CommandCompletion]::CompleteInput($l,$l.Length,$null); "
     + "$m=@($r.CompletionMatches | ForEach-Object { $_.CompletionText }); "
     + "(@{ ri=$r.ReplacementIndex; rl=$r.ReplacementLength; matches=$m } | ConvertTo-Json -Compress)";
   execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
-    { timeout: 8000, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+    { timeout: 8000, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, windowsHide: true,
+      env: Object.assign({}, process.env, { MIVIS_TERM_CWD: base, MIVIS_TERM_LINE: String(line == null ? '' : line) }) },
     (err, stdout) => {
       try {
         const data = JSON.parse((stdout || '').trim());

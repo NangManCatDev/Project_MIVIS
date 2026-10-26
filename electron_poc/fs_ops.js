@@ -39,12 +39,27 @@ function inside(child, parent) {
 }
 function isRoot(p) { const r = path.resolve(p); return same(path.parse(r).root, r); }
 
-/** 옮기거나 지우거나 이름을 바꾸면 안 되는 곳. extra = MIVIS 폴더 등. */
+/** 실제 경로 — \\?\ 접두·8.3 짧은 이름(PROJEC~1)·정션을 풀어 같은 곳은 같은 글자가 되게. 없으면 resolve. */
+function canon(p) {
+  try { return fs.realpathSync.native(p); } catch (_) { return path.resolve(p); }
+}
+
+/** 옮기거나 지우거나 이름을 바꾸면 안 되는 곳. extra = MIVIS 폴더 등.
+ *  글자 그대로만 비교하던 동안 \\?\C:\…\Project_Javis · PROJEC~1 · 상위 폴더 C:\vscode_prj 가 통과했다 —
+ *  상위 폴더를 휴지통으로 보내면 MIVIS 폴더째 사라진다(감사 실측). 실제 경로로 비교하고 **품은 폴더**도 막는다. */
 function protectedReason(p, extra) {
   if (!p) return '경로가 없습니다';
-  if (isRoot(p)) return '드라이브 자체는 다룰 수 없습니다';
-  if (same(p, os.homedir())) return '홈 폴더 자체는 다룰 수 없습니다';
-  for (const x of (extra || [])) { if (x && same(p, x)) return 'MIVIS 폴더 자체는 다룰 수 없습니다'; }
+  const c = canon(p);
+  if (isRoot(c)) return '드라이브 자체는 다룰 수 없습니다';
+  const home = canon(os.homedir());
+  if (same(c, home)) return '홈 폴더 자체는 다룰 수 없습니다';
+  if (inside(home, c)) return '홈 폴더를 품은 폴더는 다룰 수 없습니다';
+  for (const x of (extra || [])) {
+    if (!x) continue;
+    const cx = canon(x);
+    if (same(c, cx)) return 'MIVIS 폴더 자체는 다룰 수 없습니다';
+    if (inside(cx, c)) return 'MIVIS 폴더를 품은 폴더는 다룰 수 없습니다';
+  }
   return '';
 }
 

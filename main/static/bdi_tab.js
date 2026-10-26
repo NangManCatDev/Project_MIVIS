@@ -153,7 +153,14 @@
         state = state || {};
         // Belief(메모리) — 카드 UI 로. facts 는 [{text,category,source}] (백엔드가 정규화해 보냄).
         var beliefs = state.beliefs || {};
-        _memCid = state.conversation_id || _cid || null;
+        var nextCid = state.conversation_id || _cid || null;
+        // 편집 작업본은 **그 대화의 것**이다. 다른 대화의 상태가 들어왔는데 작업본을 남기면, 저장 대상(_memCid)만
+        // 새 대화로 바뀌어 A 의 카드로 B 의 기억을 덮었다(되돌리기 없음 — 감사 실측). 옛 편집은 버리고 알린다.
+        if (_dirty && _memCid && nextCid && nextCid !== _memCid) {
+            _dirty = false;
+            setStatus('다른 대화로 바뀌어, 저장하지 않은 기억 편집을 버렸습니다', 'warn');
+        }
+        _memCid = nextCid;
         // 라이브 푸시로 갱신될 때, 사용자가 편집 중인 작업본을 함부로 덮지 않는다:
         // 현재 화면 _facts 와 들어온 facts 가 다를 때만 새로 로드(초기/세션전환/실제 변경).
         var incoming = (beliefs.facts || []).map(function (f) {
@@ -668,7 +675,17 @@
     // ─── 외부 진입점 ─────────────────────────────────────────────────────────
     // cid: 이 BDI 탭이 볼 세션(null=활성). 무대 🧠 버튼이 그 탭의 cid 를 넘긴다.
     function openBdiTab(cid) {
-        _cid = (cid == null) ? null : cid;
+        var next = (cid == null) ? null : cid;
+        if (_dirty && next !== _cid) {
+            // 다른 대화의 BDI 로 옮기면 지금 편집은 그 대화에 저장할 수 없다(renderState 주석).
+            if (!confirm('저장하지 않은 기억 편집이 있습니다. 버리고 다른 대화의 BDI 를 볼까요?')) {
+                ensureTab();
+                activate();
+                return;
+            }
+            _dirty = false;
+        }
+        _cid = next;
         // 돌아갈 채팅 pane = BDI 를 연 그 대화의 pane(없으면/기본은 MAIN CHAT).
         _returnPane = _cid ? ('pane-chat-' + _cid) : 'pane-shell';
         if (!$(_returnPane)) _returnPane = 'pane-shell';   // 그 탭이 닫혔으면 MAIN CHAT 으로

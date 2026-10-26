@@ -349,6 +349,9 @@ class MivisApp:
         # config.json 을 쓰는 경로가 여럿이고(설정 저장·캐릭터 활성화·음성 모델 전환)
         # 설정 저장은 매번 새 스레드에서 돈다 — 락 없이는 서로를 덮어쓴다.
         self._config_write_lock = threading.Lock()
+        # 설정 파일을 못 읽은 실행에서는 config.json 을 쓰지 않는다(_load_config · _write_config 참고).
+        self._config_load_error: Optional[str] = None
+        self._config_load_backup: Optional[str] = None
         self.config = self._load_config()
 
         # 캐릭터 프리셋 관리자(이미지+프롬프트+TTS 묶음). config 의 ui.character 가 활성 캐릭터.
@@ -365,6 +368,9 @@ class MivisApp:
                 ]
             )
         self.logger = logging.getLogger(__name__)
+        if self._config_load_error:
+            self.logger.error("설정 파일을 읽지 못해 기본값으로 시작합니다 — 이 실행에서는 config.json 을 쓰지 않습니다: %s (원본 사본: %s)",
+                              self._config_load_error, self._config_load_backup or "만들지 못함")
 
         # 사용 기록 추적기 — 로거 준비 직후, **서비스 초기화 전에** 만든다.
         # 서비스 초기화까지 미루면 그 사이 렌더러가 보낸 관측이 전부 버려진다(실측).
@@ -648,8 +654,11 @@ class MivisApp:
 
         try:
             if self.config_path.exists():
-                with open(self.config_path, 'r', encoding='utf-8') as f:
+                # utf-8-sig — 메모장·PowerShell 5.1 로 고치면 붙는 BOM 도 읽는다(utf-8 로는 첫 글자에서 파싱이 깨진다).
+                with open(self.config_path, 'r', encoding='utf-8-sig') as f:
                     saved_config = json.load(f)
+                if not isinstance(saved_config, dict):
+                    raise ValueError("최상위가 객체({})가 아닙니다")
                 # 기본값에 저장된 값을 덮어써서 병합 (누락된 중첩 키도 기본값으로 채워짐)
                 return deep_merge(default_config, saved_config)
             else:
@@ -658,7 +667,21 @@ class MivisApp:
                     json.dump(default_config, f, indent=4, ensure_ascii=False)
                 return default_config
         except Exception as e:
-            logging.error(f"설정 파일 로드 실패: {e}")
+            # ⚠ 기본값으로 켜되 **이 실행에서는 config.json 을 쓰지 않는다**(_write_config 가 거절).
+            # 예전엔 기본값으로 켠 뒤 부팅 중 캐릭터 적용(_tts_set_model)이 _write_config 를 불러,
+            # 사용자가 아무것도 안 해도 API 키·카카오 키·폰 토큰이 든 원본이 기본값으로 덮였다(git 미추적 → 복구 불가).
+            # 원본은 사본으로도 남긴다. 여기선 logging.error 를 부르지 않는다 — 모듈 함수 logging.error 는 루트 로거를
+            # stderr·WARNING 으로 자동 설정해 버려, 뒤의 basicConfig(mivis.log)가 건너뛰어진다. 로거 준비 뒤 __init__ 이 남긴다.
+            self._config_load_error = "%s: %s" % (type(e).__name__, e)
+            try:
+                if self.config_path.exists():
+                    import shutil
+                    bak = self.config_path.with_name(
+                        self.config_path.name + ".corrupt-" + time.strftime("%Y%m%d-%H%M%S"))
+                    shutil.copy2(self.config_path, bak)
+                    self._config_load_backup = str(bak)
+            except Exception:
+                pass
             return default_config
     
     def initialize_gui(self) -> bool:
@@ -4836,6 +4859,10 @@ class MivisApp:
 
     # ─── 예약·반복 작업 ─────────────────────────────────────────────────────
     _SCHEDULE_GROUPS = ["core", "daily", "web", "web_act", "files", "calendar", "health", "transport"]
+    # BDI 작업(사람 없이 도는 조사)에 그룹을 정하지 않은 에이전트가 받는 범위 — 읽기 위주.
+    # None(전 그룹)을 주면 화면 리모컨·재생·의도 조작·웹 클릭까지 열린다(감사 실측). 부작용 도구는
+    # 여기 들어 있어도 llm_client 의 side_effect 검사가 백그라운드에서 막는다(두 겹).
+    _BDI_BACKGROUND_GROUPS = ["core", "web", "files", "calendar", "daily", "health", "transport"]
     _SCHEDULE_SYSTEM = (
         "너는 MIVIS 의 예약 작업 실행기다. 사용자가 미리 맡겨 둔 일을 지금 백그라운드에서 한다.\n"
         "규칙:\n"
@@ -5103,7 +5130,7 @@ class MivisApp:
         reg(name="morning_briefing",
             description=("사용자가 '브리핑해 줘'·'오늘 뭐 있어?'처럼 하루 요약을 원하면 부른다. 날씨·오늘 일정·할 일을 "
                          "모아 말할 문장으로 돌려준다(못 본 항목은 못 봤다고 적혀 있다)."),
-            parameters={"type": "object", "properties": {}, "required": []}, func=morning_briefing, group="daily")
+            parameters={"type": "object", "properties": {}, "required": []}, func=morning_briefing, group="daily", side_effect=True)
         reg(name="set_morning_briefing",
             description=("매일 아침 브리핑을 켜고 끄거나 시각·요일을 바꾼다. time 'HH:MM', days '매일'·'평일'·'주말'·"
                          "'월,수,금'. 사용자가 '브리핑 7시로', '주말엔 브리핑 하지 마', '브리핑 꺼' 라고 하면 쓴다."),
@@ -5112,7 +5139,7 @@ class MivisApp:
                 "time": {"type": "string", "description": "HH:MM (비우면 그대로)"},
                 "days": {"type": "string", "description": "매일 · 평일 · 주말 · '월,수,금' (비우면 그대로)"}},
                 "required": ["enabled"]},
-            func=set_morning_briefing, group="daily")
+            func=set_morning_briefing, group="daily", side_effect=True)
 
     def _register_schedule_tools(self):
         """예약 도구 4개. LLM 클라이언트가 새로 만들어질 때(설정 저장)도 다시 불린다."""
@@ -5203,11 +5230,11 @@ class MivisApp:
             func=list_scheduled_tasks, group="schedule")
         reg(name="cancel_scheduled_task", description="예약된 작업을 지운다(번호는 list_scheduled_tasks 로).",
             parameters={"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
-            func=cancel_scheduled_task, group="schedule")
+            func=cancel_scheduled_task, group="schedule", side_effect=True)
         reg(name="run_scheduled_task_now",
             description="예약된 작업을 지금 한 번 돌려 본다(시험용). 결과는 끝나는 대로 말로 알려 준다.",
             parameters={"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
-            func=run_scheduled_task_now, group="schedule")
+            func=run_scheduled_task_now, group="schedule", side_effect=True)
 
     def request_approval(self, action: str, summary: str, preview: str = "",
                          timeout: Optional[float] = None, kind: str = "",
@@ -5417,6 +5444,10 @@ class MivisApp:
         """
         import json
         import os
+        if getattr(self, "_config_load_error", None):
+            # 못 읽은 원본을 기본값으로 덮지 않는다(_load_config 참고). 사람이 파일을 고치고 다시 켜야 풀린다.
+            raise RuntimeError("설정 파일(config.json)을 읽지 못한 채 켜져 있어 저장하지 않습니다 — "
+                               "파일을 고친 뒤 MIVIS 를 다시 켜 주세요 (%s)" % self._config_load_error)
         with self._config_write_lock:
             path = Path(self.config_path)
             tmp = path.with_name(path.name + ".tmp")
@@ -5982,6 +6013,18 @@ class MivisApp:
     def _startup_service_check(self):
         """기동 직후 한 번. **같은 문제는 한 번만** 알린다 — 일부러 비워 둔 OpenAI 크레딧 같은 것을
         켤 때마다 듣게 하면 결국 알림 자체를 안 읽게 된다. 문제가 바뀌거나 새로 생기면 다시 알린다."""
+        if getattr(self, "_config_load_error", None) and self.gui:
+            # 이것만은 매번 알린다 — 고칠 때까지 설정 저장이 막혀 있다(_write_config).
+            try:
+                self.gui.add_mivis_message(
+                    "⚠ 설정 파일(config.json)을 읽지 못해 기본값으로 켰습니다. 원본은 그대로 두었고"
+                    + (" 사본도 남겼습니다(%s)" % Path(self._config_load_backup).name if self._config_load_backup else "")
+                    + ". 파일을 고칠 때까지 설정을 저장하지 않습니다.\n사유: %s" % self._config_load_error)
+                fn = getattr(self.gui, "push_js", None)
+                if fn:
+                    fn("MivisNotify", "err", "설정 파일을 읽지 못했습니다", self._config_load_error)
+            except Exception:
+                pass
         try:
             vs = getattr(self, "voice_synthesis", None)
             ev = getattr(vs, "_ready_event", None)
@@ -6393,6 +6436,10 @@ class MivisApp:
         except Exception as e:
             self.logger.debug("needs_user 질문 요청 실패(무시): %s", e)
 
+    def _turn_cid(self):
+        """지금 이 스레드가 처리 중인 턴의 대화 id. 턴 문맥이 없으면(시작 직후 등) 앞에 떠 있는 탭."""
+        return getattr(self._turn_local, "cid", None) or self._active_cid
+
     def start_intention_run(self, intention) -> bool:
         """capability 있는 의도를 백그라운드로 띄운다. **join 하지 않는다**(ORC-209-a).
 
@@ -6421,6 +6468,11 @@ class MivisApp:
             cfg = (self.config.get("proactive", {}) or {}).get("bdi", {}) or {}
 
             def ctx_factory(handle):
+                # 이건 run 스레드 안에서 불린다(runner._body). 이 스레드의 도구는 '사람이 없다'를 알아야 한다 —
+                # AI 브라우저는 뒤에서 열고(화면을 빼앗지 않음), 화면 리모컨은 거절하고, 의도 도구는 앞에 떠 있는
+                # 탭이 아니라 이 의도의 대화를 본다. 예약 작업(_run_scheduled_task)과 같은 문맥이다.
+                self._turn_local.background = True
+                self._turn_local.cid = intention.conversation_id
                 return AgentContext(
                     intention_id=intention.id,
                     conversation_id=intention.conversation_id,
@@ -6433,7 +6485,7 @@ class MivisApp:
                         max_tool_calls=int(cfg.get("max_tool_calls", 12)),
                         max_seconds=float(cfg.get("max_seconds", 180)),
                         max_llm_rounds=int(cfg.get("max_llm_rounds", 6))),
-                    tool_groups=getattr(agent, "tool_groups", None))
+                    tool_groups=getattr(agent, "tool_groups", None) or list(self._BDI_BACKGROUND_GROUPS))
 
             return runner.start(intention, agent, ctx_factory) is not None
         except Exception as e:
@@ -6465,9 +6517,11 @@ class MivisApp:
             from .bdi.tools import register_intention_tools
             register_intention_tools(
                 self.llm_client, self.intention_store,
-                get_cid=lambda: self._active_cid,
+                # 그 턴의 대화 — 앞에 떠 있는 탭(_active_cid)이 아니다. A 에서 보낸 긴 턴 도중 B 탭으로 옮기면
+                # start_intention 이 B 에 의도를 만들었다(감사 실측). 턴 문맥이 없는 경로만 활성 탭으로.
+                get_cid=self._turn_cid,
                 on_change=self._push_bdi_update,
-                get_turn_tools=lambda: (self._session(self._active_cid) or {}).get("turn_tools"),
+                get_turn_tools=lambda: (self._session(self._turn_cid()) or {}).get("turn_tools"),
                 capabilities=(self.agent_registry.capabilities()
                               if getattr(self, "agent_registry", None) else None),
                 start_run=self.start_intention_run,

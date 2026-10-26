@@ -718,12 +718,19 @@
         }
         var text = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('title') ||
                     el.getAttribute('data-tooltip') || '').replace(/\s+/g, ' ').trim();
+        // 위험어 판정용 — 앞의 것 하나만이 아니라 전부(aria·글자·값·title·alt·이미지 alt). 이미지 버튼의 '구매'는 alt 에만 있다.
+        var img = el.querySelector && el.querySelector('img[alt]');
+        var words = [el.getAttribute('aria-label'), el.innerText, el.value, el.getAttribute('title'), el.getAttribute('alt'),
+                     el.getAttribute('data-tooltip'), img ? img.getAttribute('alt') : ''].filter(Boolean).join(' ')
+                     .replace(/\s+/g, ' ').trim().slice(0, 300);
         return JSON.stringify({
             url: location.href, title: document.title,
             tag: tag, type: type, role: el.getAttribute('role') || '',
-            text: text.slice(0, 120), name: el.getAttribute('name') || '', id: el.id || '',
+            text: text.slice(0, 120), words: words, name: el.getAttribute('name') || '', id: el.id || '',
             autocomplete: (el.getAttribute('autocomplete') || '').toLowerCase(),
-            href: el.href || '', isSubmit: isSubmit, inForm: !!form,
+            // href 는 절대 URL 로 풀린 값이라 href="#" 도 http… 로 보인다 — 원래 속성·onclick 을 따로 보낸다.
+            href: el.href || '', hrefAttr: el.getAttribute('href') || '', onclick: !!el.getAttribute('onclick'),
+            isSubmit: isSubmit, inForm: !!form,
             formMethod: form ? String(form.getAttribute('method') || 'get').toLowerCase() : '',
             formAction: form ? String(form.action || '') : '',
             editable: tag === 'textarea' || (tag === 'input' && !/^(submit|button|reset|image|checkbox|radio|file)$/.test(type))
@@ -809,6 +816,11 @@
         }).catch(function () { return null; });
     };
 
+    // 위험어 판정용 낱말(INSPECT_IN_PAGE 의 words 와 같다) — 문자열로 페이지 안에서 돈다.
+    var WORDS_JS = 'words:[el.getAttribute("aria-label"),el.innerText,el.value,el.getAttribute("title"),el.getAttribute("alt"),' +
+        'el.getAttribute("data-tooltip"),(el.querySelector&&el.querySelector("img[alt]"))?el.querySelector("img[alt]").getAttribute("alt"):""]' +
+        '.filter(Boolean).join(" ").replace(/\\s+/g," ").trim().slice(0,300),';
+
     /** CSS 좌표(x,y)에 있는 요소가 무엇인지(JSON) — 좌표 클릭도 같은 위험 판정을 받게 한다.
      *  누를 자리에 잠깐 점을 찍어 사람이 본다. */
     window.agentBrowserInspectAt = function (x, y) {
@@ -821,7 +833,9 @@
             'document.documentElement.appendChild(dot);setTimeout(function(){dot.remove()},900);' +
             'return JSON.stringify({url:location.href,title:document.title,tag:tag,type:type,role:el.getAttribute("role")||"",' +
             'text:(el.getAttribute("aria-label")||el.innerText||el.value||el.getAttribute("title")||el.getAttribute("data-tooltip")||"").replace(/\\s+/g," ").trim().slice(0,120),' +
+            WORDS_JS +
             'name:el.getAttribute("name")||"",id:el.id||"",autocomplete:(el.getAttribute("autocomplete")||"").toLowerCase(),href:el.href||"",' +
+            'hrefAttr:el.getAttribute("href")||"",onclick:!!el.getAttribute("onclick"),' +
             'inForm:!!f,formMethod:f?String(f.getAttribute("method")||"get").toLowerCase():"",' +
             'isSubmit:(tag==="button"&&(type===""||type==="submit")&&!!f)||(tag==="input"&&(type==="submit"||type==="image"))});})(' +
             Number(x) + ',' + Number(y) + ')', false).catch(function () { return null; });
@@ -835,7 +849,9 @@
             'var f=el.form||(el.closest&&el.closest("form"));var tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")||"").toLowerCase();' +
             'return JSON.stringify({url:location.href,title:document.title,tag:tag,type:type,' +
             'text:(el.getAttribute("aria-label")||el.innerText||el.value||el.getAttribute("title")||el.getAttribute("data-tooltip")||"").replace(/\\s+/g," ").trim().slice(0,120),' +
+            WORDS_JS +
             'name:el.getAttribute("name")||"",id:el.id||"",autocomplete:(el.getAttribute("autocomplete")||"").toLowerCase(),href:el.href||"",' +
+            'hrefAttr:el.getAttribute("href")||"",onclick:!!el.getAttribute("onclick"),' +
             'inForm:!!f,formMethod:f?String(f.getAttribute("method")||"get").toLowerCase():"",' +
             'isSubmit:(tag==="button"&&(type===""||type==="submit")&&!!f)||(tag==="input"&&(type==="submit"||type==="image"))});})()', false)
             .catch(function () { return null; });

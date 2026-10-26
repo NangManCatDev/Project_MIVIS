@@ -427,14 +427,14 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
             "proactive": {"type": "boolean", "description": "끝나면 먼저 알려야 하는가."},
             "reason": _str("왜 이 작업이 필요한지 짧게."),
         }, ["goal"]),
-        start_intention, group=GROUP_ALWAYS)
+        start_intention, group=GROUP_ALWAYS, side_effect=True)
 
     llm_client.register_function(
         "resume_intention",
         "이전에 멈춰 둔 작업을 다시 진행 상태로 되돌린다. 사용자가 예전 화제로 "
         "돌아온 것 같으면 id 없이 호출해 멈춘 작업 목록을 먼저 확인하라.",
         _obj({"id": _str("재개할 작업 id. 없으면 멈춘 작업 목록을 돌려준다.")}, []),
-        resume_intention, group=GROUP_ALWAYS)
+        resume_intention, group=GROUP_ALWAYS, side_effect=True)
 
     llm_client.register_function(
         "advance_intention",
@@ -447,7 +447,7 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
             "findings": {"type": "array", "items": {"type": "string"},
                          "description": "알아낸 사실들. 최대 5개."},
         }, ["id"]),
-        advance_intention, group=GROUP_ACTIVE)
+        advance_intention, group=GROUP_ACTIVE, side_effect=True)
 
     llm_client.register_function(
         "finish_intention",
@@ -455,14 +455,14 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         "마무리하는 말을 했거나, 요청한 결과를 다 내놓았을 때다.",
         _obj({"id": _str("작업 id. 필수."),
               "summary": _str("결과 요약 한두 줄.")}, ["id"]),
-        finish_intention, group=GROUP_ACTIVE)
+        finish_intention, group=GROUP_ACTIVE, side_effect=True)
 
     llm_client.register_function(
         "fail_intention",
         "작업을 더는 할 수 없다고 판단될 때 호출한다(자료가 없다, 권한이 없다 등).",
         _obj({"id": _str("작업 id. 필수."),
               "reason": _str("왜 못 하는지. 필수.")}, ["id", "reason"]),
-        fail_intention, group=GROUP_ACTIVE)
+        fail_intention, group=GROUP_ACTIVE, side_effect=True)
 
     llm_client.register_function(
         "update_intention",
@@ -474,6 +474,6 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
             "capability": _str("새 능력."),
             "done_when": _str("새 완료 조건."),
         }, ["id"]),
-        update_intention, group=GROUP_ACTIVE)
+        update_intention, group=GROUP_ACTIVE, side_effect=True)
 
     logger.info("의도 도구 6개 등록 (%s: 2, %s: 4)", GROUP_ALWAYS, GROUP_ACTIVE)

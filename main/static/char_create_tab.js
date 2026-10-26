@@ -156,10 +156,15 @@
             displayName: $('cc-displayname').value.trim(),
             role: $('cc-role').value.trim() || 'OPERATOR',
             systemPrompt: $('cc-systemprompt').value,
-            ttsSystemPrompt: $('cc-ttssystemprompt').value,
-            prompt: '',
-            ttsModel: name
+            ttsSystemPrompt: $('cc-ttssystemprompt').value
         };
+        if (_mode !== 'edit') {
+            // 새 캐릭터의 기본값. **편집에서는 보내지 않는다** — save_preset 은 받은 키를 그대로 덮어써서,
+            // 표시이름만 고쳐 저장해도 prompt 파일 연결이 ''로, 설정에서 고른 음성 모델이 캐릭터 이름으로
+            // 되돌아갔다(characters/* 는 git 미추적 — 복구 불가). 화면에 있는 칸만 보낸다.
+            fields.prompt = '';
+            fields.ttsModel = name;
+        }
         if (_mode === 'edit') {
             if (!a.settings_save_character) { setStatus('편집 API 없음', 'err'); return; }
             a.settings_save_character(name, fields).then(function (r) {

@@ -104,11 +104,15 @@
             scrim.addEventListener('mousedown', function (e) { if (e.target === scrim) finish(null); });
             box.addEventListener('keydown', function (e) {
                 if (e.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Enter') { e.preventDefault(); accept(); }
+                // Enter 는 **이름 칸에서만** 확인이다. 단추에 포커스가 있으면 그 단추가 눌리게 둔다 — 예전엔 상자 어디서든
+                // Enter 가 accept 였고 preventDefault 로 단추 클릭까지 막아서, '취소'에 포커스를 두고 Enter 를 쳐도
+                // 전원이 꺼지고 휴지통으로 갔다(감사 실측).
+                if (e.key === 'Enter' && e.target === input) { e.preventDefault(); accept(); }
                 else if (e.key === 'Escape') { e.preventDefault(); finish(null); }
             });
             setTimeout(function () {
-                if (!input) { yes.focus(); return; }
+                // 위험한 확인(전원·휴지통)은 처음 포커스를 '취소'에 둔다 — 무심코 친 Enter 가 실행이 되지 않게.
+                if (!input) { (o.danger ? no : yes).focus(); return; }
                 input.focus();
                 // 이름 바꾸기는 확장자 앞까지만 고른다(탐색기와 같다) — 확장자를 실수로 지우지 않게.
                 var dot = o.selectStem ? input.value.lastIndexOf('.') : -1;
