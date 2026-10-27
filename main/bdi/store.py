@@ -195,7 +195,16 @@ class IntentionStore:
                 raise
             else:
                 if not nested:
-                    self._conn.execute("COMMIT")
+                    # COMMIT 이 실패하면(SQLITE_BUSY 등) 되돌린다 — 그대로 두면 연결이 트랜잭션 안에 남아 이후의
+                    # _tx 가 전부 '중첩'으로 보고 영영 커밋하지 않고, 쓰기 락을 쥔 채 state.db 를 막았다(감사).
+                    try:
+                        self._conn.execute("COMMIT")
+                    except BaseException:
+                        try:
+                            self._conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        raise
 
     def _q(self, sql: str, params=()) -> List[sqlite3.Row]:
         with self._lock:

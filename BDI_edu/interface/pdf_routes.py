@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
@@ -662,7 +663,9 @@ def _student_db(email: str) -> Path:
     return settings.students_db_dir / f"{safe}.db"
 
 
-def _user_context_snippet(email: str) -> str:
+def _user_context_snippet(email: str, intention: str = "pdf_study") -> str:
+    """최근 숙련도 + **같은 갈래(intention)의** 최근 대화. 갈래를 거르지 않아 PDF A 답변에 PDF B·튜터·기출 대화가
+    섞였다 — 대화를 intention 으로 나눈다는 설계에 어긋났다(감사)."""
     db = _student_db(email)
     if not db.exists():
         return ""
@@ -671,7 +674,8 @@ def _user_context_snippet(email: str) -> str:
         conn.row_factory = sqlite3.Row
         try:
             recent = conn.execute(
-                "SELECT question, answer FROM conversations ORDER BY id DESC LIMIT 5"
+                "SELECT question, answer FROM conversations WHERE intention = ? ORDER BY id DESC LIMIT 5",
+                (intention,)
             ).fetchall()
             units = conn.execute(
                 "SELECT unit_name, mastery_level FROM unit_progress "
@@ -731,6 +735,14 @@ async def upload_pdf(
     data = await file.read()
     if len(data) > MAX_PDF_BYTES:
         raise HTTPException(status_code=413, detail=f"20MB 이하 PDF만 허용됩니다. (현재 {len(data)//1024}KB)")
+    # 파싱·레이아웃·임베딩(수십 초)은 스레드에서 — async 핸들러에서 그대로 돌리면 그동안 이벤트 루프가 멈춰
+    # 다른 사용자의 /ask 와 EDU 화면 전체가 멈췄다(감사).
+    return await run_in_threadpool(_ingest_pdf, email, pdf_id, paths, data, file.filename, title)
+
+
+def _ingest_pdf(email: str, pdf_id: str, paths: Dict[str, Any], data: bytes,
+                filename: str, title: str) -> Dict[str, Any]:
+    """업로드한 PDF 를 저장하고 본문·좌표·검색 색인을 만든다(막는 일 — 스레드에서 부른다)."""
     paths["pdf"].write_bytes(data)
 
     # 텍스트 추출
@@ -752,8 +764,8 @@ async def upload_pdf(
 
     meta = {
         "pdf_id": pdf_id,
-        "filename": file.filename,
-        "title": title.strip() or file.filename.rsplit(".", 1)[0],
+        "filename": filename,
+        "title": title.strip() or filename.rsplit(".", 1)[0],
         "pages": page_count,
         "size": len(data),
         "uploaded_at": datetime.now(timezone.utc).isoformat(),
@@ -767,7 +779,7 @@ async def upload_pdf(
     if is_scanned:
         logger.warning(f"[{email}] 스캔(이미지) PDF로 추정 — 본문 {content_chars}자만 추출됨. 내용 기반 Q&A 제한.")
     logger.info(
-        f"[{email}] PDF 업로드: {file.filename} ({len(data)//1024}KB, {page_count}p, "
+        f"[{email}] PDF 업로드: {filename} ({len(data)//1024}KB, {page_count}p, "
         f"chunks={meta['rag_chunks']}, emb={meta['rag_has_embeddings']})"
     )
     return meta
@@ -2059,7 +2071,7 @@ function renderQuiz(questions) {
   quizState = { questions: questions, answered: 0, correct: 0 };
   const html = questions.map((q, i) => {
     const choices = (q.choices || []).map((c, j) =>
-      '<div class="choice" data-q="' + i + '" data-c="' + j + '" onclick="pickChoice(' + i + ',' + j + ',' + q.answer_index + ')">' + (j+1) + '. ' + escapeHtml(c) + '</div>'
+      '<div class="choice" data-q="' + i + '" data-c="' + j + '" onclick="pickChoice(' + i + ',' + j + ',' + (parseInt(q.answer_index, 10) || 0) + ')">' + (j+1) + '. ' + escapeHtml(c) + '</div>'
     ).join('');
     let srcHtml = '';
     if (q.source && q.source.page) {

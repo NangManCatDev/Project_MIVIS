@@ -43,7 +43,9 @@ class EventBasedTrigger:
         proactive_config = config.get("proactive", {})
         events_config = proactive_config.get("events", {})
         
-        self.enabled = proactive_config.get("enabled", True) and events_config.get("calendar_alerts", True)
+        # 둘 중 하나라도 켜져 있으면 돈다 — calendar_alerts 만 보던 동안 일정 알림을 끄면 시간대 인사도 같이 꺼졌다.
+        self.enabled = proactive_config.get("enabled", True) and (
+            events_config.get("calendar_alerts", True) or events_config.get("time_based_greetings", True))
         self.calendar_alerts_enabled = events_config.get("calendar_alerts", True)
         self.calendar_alert_minutes_before = events_config.get("calendar_alert_minutes_before", 30)
         self.time_based_greetings_enabled = events_config.get("time_based_greetings", True)

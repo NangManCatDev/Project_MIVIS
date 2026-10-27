@@ -1086,6 +1086,13 @@ class PdfStudy:
                             txt = ""
                     except Exception as e:
                         logger.warning("[pdf] OCR p.%d 실패: %s", i, e)
+                        # 키가 틀렸거나 한도·크레딧이 다 됐으면 나머지 쪽도 똑같이 실패한다 — 30번 더 부르고
+                        # 'OCR 로도 추출하지 못했습니다'로 진짜 원인을 가리던 것(감사). 바로 멈추고 사유를 돌려준다.
+                        code = getattr(e, "status_code", None)
+                        if code in (401, 403, 429) or type(e).__name__ in (
+                                "AuthenticationError", "PermissionDeniedError", "RateLimitError"):
+                            raise PdfStudyError("OCR 을 멈췄습니다 — OpenAI 가 거절했습니다(%s). "
+                                                "API 키·사용 한도를 확인해 주세요." % (code or type(e).__name__))
                     pages_out.append("[페이지 %d]\n%s" % (i, txt))
                     if on_progress:
                         try:

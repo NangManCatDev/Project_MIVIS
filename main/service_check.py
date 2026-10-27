@@ -58,7 +58,10 @@ def check_llm(app) -> Result:
             return "ok", "Claude 구독 로그인(%s)" % (st.get("subscription") or "확인됨"), ""
         fix = ("이 PC 에서 터미널로 claude 를 실행해 /login 으로 **본인 구독 계정**에 로그인하세요"
                if st.get("auth") else "네트워크와 Claude Code 설치(claude-agent-sdk)를 확인하세요")
-        return "err", "Claude 구독을 쓸 수 없습니다 — %s" % st.get("error", ""), fix
+        # 사유의 머리만 첫 줄에 — 끝에 붙는 stderr 꼬리는 켤 때마다 달라 '같은 문제'를 다른 문제로 만들었다(아래 서명).
+        err = str(st.get("error", ""))
+        head, _, tail = err.partition(" — ")
+        return "err", "Claude 구독을 쓸 수 없습니다 — %s" % head + ("\n" + tail if tail else ""), fix
     if provider == "openai":
         state, detail, fix = _probe_openai(str(llm.get("api_key") or ""))
         return state, ("OpenAI(%s) — %s" % (llm.get("model") or "gpt-4o", detail)), fix
@@ -241,7 +244,8 @@ def check_scheduler(app) -> Result:
               or "건너뜀" in str(t.get("last_result") or "")]
     if failed:
         t = failed[0]
-        return ("warn", "예약 %d개 중 %d개가 최근에 실패 — '%s': %s"
+        # 마지막 결과 글은 둘째 줄에 — 실행마다 바뀌어 서명(첫 줄)에 넣으면 같은 고장도 매번 다시 알렸다.
+        return ("warn", "예약 %d개 중 %d개가 최근에 실패 — '%s'\n%s"
                 % (len(tasks), len(failed), t.get("title", ""), str(t.get("last_result"))[:80]),
                 "대화로 '예약 작업 보여줘' 하거나 그 작업을 지금 다시 돌려 보세요")
     return "ok", "예약 %d개 정상" % len(tasks), ""
@@ -290,8 +294,11 @@ def run_checks(app, use_cache: bool = True) -> Dict[str, Any]:
 
 
 def problem_signature(result: Dict[str, Any]) -> str:
-    """'같은 문제'인지 — 매번 켤 때마다 같은 잔소리를 하지 않으려고. 상태와 내용이 같으면 같다."""
-    probs = sorted("%s:%s:%s" % (i["key"], i["state"], i["detail"])
+    """'같은 문제'인지 — 매번 켤 때마다 같은 잔소리를 하지 않으려고. 상태와 내용(첫 줄)이 같으면 같다.
+
+    detail 의 둘째 줄부터는 켤 때마다 바뀌는 덧붙임(예약 작업의 마지막 결과, stderr 끝줄)이라 서명에서 뺀다.
+    """
+    probs = sorted("%s:%s:%s" % (i["key"], i["state"], str(i["detail"]).split("\n", 1)[0])
                    for i in result.get("items", []) if i["state"] in ("err", "warn"))
     return json.dumps(probs, ensure_ascii=False)
 
@@ -303,7 +310,7 @@ def summary_text(result: Dict[str, Any], only_problems: bool = True) -> str:
     for i in result.get("items", []):
         if only_problems and i["state"] not in ("err", "warn"):
             continue
-        s = "%s %s — %s" % (mark.get(i["state"], "•"), i["label"], i["detail"])
+        s = "%s %s — %s" % (mark.get(i["state"], "•"), i["label"], str(i["detail"]).replace("\n", "\n   "))
         if i.get("fix"):
             s += "\n   → " + i["fix"]
         lines.append(s)

@@ -289,7 +289,9 @@ function toast(msg) {{
   setTimeout(()=>t.classList.remove('show'), 2500);
 }}
 function escapeHtml(s) {{
-  return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  // title="…" 속성에도 쓰인다 — 따옴표까지(빠뜨려 질문 글이 속성을 깨고 스크립트가 됐다)
+  return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }}
 </script>
 </body>

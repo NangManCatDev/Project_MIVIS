@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
@@ -111,6 +112,14 @@ async def upload_textbook(
     data = await file.read()
     if len(data) > P.MAX_PDF_BYTES:
         raise HTTPException(status_code=413, detail=f"20MB 이하 PDF만 허용됩니다. (현재 {len(data)//1024}KB)")
+    # 파싱·레이아웃·임베딩은 스레드에서 — 이벤트 루프에서 돌리면 그동안 EDU 화면 전체가 멈췄다(감사).
+    return await run_in_threadpool(_ingest_textbook, email, ns, pdf_id, paths, data,
+                                   file.filename, title, scope, subcategory)
+
+
+def _ingest_textbook(email: str, ns: str, pdf_id: str, paths: Dict[str, Any], data: bytes,
+                     filename: str, title: str, scope: str, subcategory: str) -> Dict[str, Any]:
+    """올린 교재를 저장하고 본문·좌표·검색 색인을 만든다(막는 일 — 스레드에서 부른다)."""
     paths["pdf"].write_bytes(data)
 
     text, page_count = P._extract_pdf_text(paths["pdf"])
@@ -127,8 +136,8 @@ async def upload_textbook(
     store = P._build_vector_store(ns, pdf_id, text)
     meta = {
         "pdf_id": pdf_id,
-        "filename": file.filename,
-        "title": title.strip() or file.filename.rsplit(".", 1)[0],
+        "filename": filename,
+        "title": title.strip() or filename.rsplit(".", 1)[0],
         "pages": page_count,
         "size": len(data),
         "uploaded_at": datetime.now(timezone.utc).isoformat(),
@@ -142,7 +151,7 @@ async def upload_textbook(
         "owner": email,
     }
     P._save_meta(paths["meta"], meta)
-    logger.info(f"[교재][{email}] 업로드: {file.filename} scope={scope} sub={subcategory} ({page_count}p, chunks={meta['rag_chunks']})")
+    logger.info(f"[교재][{email}] 업로드: {filename} scope={scope} sub={subcategory} ({page_count}p, chunks={meta['rag_chunks']})")
     return meta
 
 
@@ -320,7 +329,8 @@ async def parse_exam_key(file: UploadFile = File(...), authorization: Optional[s
         tf.write(data)
         tmp = Path(tf.name)
     try:
-        answers, warnings = _vision_parse_answer_key(tmp, client)
+        # 비전 호출(쪽마다 최대 90초·재시도)은 스레드에서 — 이벤트 루프를 막지 않게.
+        answers, warnings = await run_in_threadpool(_vision_parse_answer_key, tmp, client)
     finally:
         try:
             tmp.unlink()
@@ -455,7 +465,7 @@ def ask_textbook(pdf_id: str, body: P.AskRequest, authorization: Optional[str] =
     emb = bool(store.get("has_embeddings"))
     relevant = [h for h in hits if h["score"] >= P.RAG_MIN_SCORE] if emb else [h for h in hits if h["score"] > 0]
     rag_context = P._format_rag_context(relevant)
-    user_ctx = P._user_context_snippet(email)
+    user_ctx = P._user_context_snippet(email, "textbook_study")
     kb_ctx = P._kb_context_snippet(question)
 
     if rag_context:

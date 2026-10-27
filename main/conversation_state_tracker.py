@@ -669,7 +669,9 @@ class ConversationStateTracker:
             facts = beliefs.get("facts") or []
             if isinstance(facts, list):
                 out["belief_count"] = len(facts)
-                out["belief_facts"] = [str(f) for f in facts[:max_facts]]
+                # 마이그레이션 뒤 사실은 dict({text, category, source}) 다 — str() 하면 미리보기·검색에 원문이 그대로 나왔다.
+                out["belief_facts"] = [str(f.get("text") or "") if isinstance(f, dict) else str(f)
+                                       for f in facts[:max_facts]]
         except Exception as e:
             logger.debug(f"대화 요약(belief) 실패(무시): {e}")
         return out

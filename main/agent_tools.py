@@ -1173,6 +1173,10 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
         # 로그인한 뒤 '로그인 완료'를 누를 때까지 기다린다. 비밀번호는 AI 를 거치지 않는다.
         site = str(site or "").strip() or "이 사이트"
         gui = getattr(app, "gui", None) if app is not None else None
+        # 사람이 없는 작업(예약·BDI)에서는 부탁할 사람이 없다 — 예전엔 승인 확인 전에 AI 탭을 앞으로 꺼내 보던 화면을
+        # 빼앗고, 승인은 어차피 거부됐다(감사).
+        if getattr(getattr(app, "_turn_local", None), "background", False):
+            raise ToolFailure("지금은 사람이 없는 작업이라 로그인을 부탁할 수 없습니다. 로그인이 필요하다고 결과에 적으세요.")
         if url:
             if gui is None or not hasattr(gui, "_send"):
                 raise ToolFailure("브라우저 제어를 사용할 수 없습니다(렌더러 미연결).")

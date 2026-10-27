@@ -1388,8 +1388,9 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
 
     add_to_conversation_history(user_id, question, answer, intention=intention, topic=unit_key)
     if unit_key and is_student:
-        save_unit_progress(user_id, unit_key, unit_name or "미분류",
-                           is_quiz=(desire == "take_quiz"))
+        # 퀴즈는 '푼' 때(save_quiz_result)만 센다 — 문제를 내 달라고 한 것까지 quiz_count 로 세면 정답 없는 시도가
+        # 하나 더 붙어, 한 문제만 맞혀도 50% 'fair'·취약 단원이 됐다(감사). 문제 생성은 학습으로 센다.
+        save_unit_progress(user_id, unit_key, unit_name or "미분류", is_quiz=False)
 
     # Belief 영속(턴 후) — visit_unit 등 process 내부 변경 저장
     if is_student:
@@ -1747,7 +1748,8 @@ def run_bdi_pipeline(question: str, user_id: str = "default",
             # 단원별 학습 진행 자동 추적 (로그인 사용자만)
             if "@" in user_id and user_id != "default" and detected_unit_id:
                 is_quiz = (intention == "quiz")
-                save_unit_progress(user_id, detected_unit_id, detected_unit_name, is_quiz=is_quiz)
+                # 퀴즈 요청은 학습으로만 센다 — 채점(save_quiz_result)이 따로 센다(위와 같은 이유).
+                save_unit_progress(user_id, detected_unit_id, detected_unit_name, is_quiz=False)
                 unit_saved = True
                 logger.info(f"[BDI STEP 6] DB 저장 완료: {user_id} → {detected_unit_id}단원 ({detected_unit_name}) | is_quiz={is_quiz}")
             elif "@" not in user_id:
@@ -4730,6 +4732,12 @@ def chat_page():
 
 
             // 퀴즈 HTML 생성 함수
+            // 퀴즈 글은 모델이 만든 것이다 — 사용자 입력·PDF 본문의 '<img onerror=…>' 를 되풀이하면 그대로 실행됐고,
+            // 'A<B' 같은 글만 있어도 화면이 깨졌다(감사). 문제·선지·정답·속성값은 모두 이것을 거친다.
+            function quizEsc(s) {
+                return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+            }
             function createQuizHTML(quizContent, quizData, idx) {
                 var question = '';
                 var answer = '';
@@ -4804,9 +4812,9 @@ def chat_page():
                 }
                 var unitId = (quizData && quizData.unit_id) ? quizData.unit_id : '';
 
-                var quizHTML = '<div class="quiz-container" data-quiz-type="' + quizType + '" data-unit-id="' + unitId + '" data-correct-answer="' + correctAnswerNumber + '" data-reference="' + (reference ? encodeURIComponent(reference) : '') + '">';
+                var quizHTML = '<div class="quiz-container" data-quiz-type="' + quizEsc(quizType) + '" data-unit-id="' + quizEsc(unitId) + '" data-correct-answer="' + quizEsc(correctAnswerNumber) + '" data-reference="' + (reference ? encodeURIComponent(reference) : '') + '">';
                 quizHTML += '<div class="quiz-title">문제 ' + (idx || 1) + (quizType === 'subjective' ? ' (주관식)' : '') + '</div>';
-                quizHTML += '<div class="quiz-question">' + (question || '다음 중 올바른 답을 선택하세요.') + '</div>';
+                quizHTML += '<div class="quiz-question">' + quizEsc(question || '다음 중 올바른 답을 선택하세요.') + '</div>';
                 
                 if (quizType === 'subjective') {
                     // 주관식 문제 렌더링
@@ -4835,7 +4843,7 @@ def chat_page():
                         var optionNumber = j + 1;
                         quizHTML += '<div class="quiz-option" data-option="' + optionNumber + '" onclick="selectQuizOption(this)">';
                         quizHTML += '<div class="quiz-option-number">' + optionNumber + '</div>';
-                        quizHTML += '<span>' + optionText + '</span>';
+                        quizHTML += '<span>' + quizEsc(optionText) + '</span>';
                         quizHTML += '</div>';
                     }
                     
@@ -4847,7 +4855,7 @@ def chat_page():
                 quizHTML += '<div class="quiz-feedback"></div>';
                 quizHTML += '<div class="quiz-answer">';
                 quizHTML += '<div class="quiz-answer-label">' + (quizType === 'subjective' ? '모범답안:' : '정답:') + '</div>';
-                quizHTML += '<div class="quiz-answer-content">' + (answer || '정답 정보가 없습니다.') + '</div>';
+                quizHTML += '<div class="quiz-answer-content">' + quizEsc(answer || '정답 정보가 없습니다.') + '</div>';
                 quizHTML += '</div>';
                 quizHTML += '</div>';
                 
@@ -4961,7 +4969,7 @@ def chat_page():
                   .then(function(r){ return r.json(); })
                   .then(function(d){
                       resultDiv.style.display = 'block';
-                      feedbackDiv.innerHTML = '<div class="feedback-detail">' + (d.message || '') + '</div>';
+                      feedbackDiv.innerHTML = '<div class="feedback-detail">' + quizEsc(d.message || '') + '</div>';
                       if (d.correct) {
                           selectedOption.classList.add('correct');
                           feedbackDiv.className = 'quiz-feedback correct';
@@ -5035,7 +5043,7 @@ def chat_page():
                 .then(function(response) { return response.json(); })
                 .then(function(d) {
                     resultDiv.style.display = 'block';
-                    feedbackDiv.innerHTML = '<div class="feedback-detail">' + (d.message || '') + '</div>';
+                    feedbackDiv.innerHTML = '<div class="feedback-detail">' + quizEsc(d.message || '') + '</div>';
                     if (d.correct) {
                         feedbackDiv.className = 'quiz-feedback correct';
                         if (answerDiv) answerDiv.style.display = 'block';
@@ -5121,7 +5129,7 @@ def chat_page():
                     body: JSON.stringify({
                         text: nextQuizRequest,
                         user_id: currentUserEmail || "web_user",
-                        selected_pdf_ids: selectedPdfIds
+                        selected_pdf_ids: (pdfMode ? selectedPdfIds : [])
                     })
                 })
                 .then(function(response) {
@@ -5240,7 +5248,7 @@ def chat_page():
                     body: JSON.stringify({
                         text: message,
                         user_id: currentUserEmail || "web_user",
-                        selected_pdf_ids: selectedPdfIds
+                        selected_pdf_ids: (pdfMode ? selectedPdfIds : [])
                     })
                 })
                 .then(function(response) {
@@ -5380,14 +5388,13 @@ def chat_page():
 
                             // 퀴즈 주제 추적 (첫 번째 퀴즈인 경우)
                             if (quizHistory.length === 0) {
-                                var userInput = document.getElementById("user-input");
-                                if (userInput) {
-                                    var inputValue = userInput.value.trim();
-                                    if (inputValue) {
-                                        currentQuizTopic = inputValue.replace(/[퀴즈|문제|내줘|만들어|생성|해줘]/g, '').trim();
-                                        if (currentQuizTopic) {
-                                            addDebugLog("퀴즈 주제 설정: " + currentQuizTopic);
-                                        }
+                                // 보낸 글에서 — 입력 칸은 보낼 때 이미 비워서 거기서 읽으면 늘 빈 주제였다(감사).
+                                // 낱말 목록은 문자 클래스([…])가 아니라 대안(|)으로.
+                                var inputValue = String(message || '').trim();
+                                if (inputValue) {
+                                    currentQuizTopic = inputValue.replace(/퀴즈|문제|내줘|만들어|생성|해줘/g, '').trim();
+                                    if (currentQuizTopic) {
+                                        addDebugLog("퀴즈 주제 설정: " + currentQuizTopic);
                                     }
                                 }
                             }

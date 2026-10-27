@@ -266,6 +266,21 @@ function startBackend() {
     pyProc.stdout.on('data', (d) => console.log('[py]', String(d).trim()));
     pyProc.stderr.on('data', (d) => console.error('[py-err]', String(d).trim()));
     pyProc.on('exit', (code) => console.log('[py] exited', code));
+    // python 이 PATH 에 없거나 백신이 백엔드 exe 를 격리하면 ENOENT 가 '비동기 error' 로 온다 — 리스너가 없으면
+    // 메인 프로세스의 처리되지 않은 예외 대화상자가 뜨고 로딩 화면이 멈췄다(감사). 로딩 화면에 사유를 쓴다.
+    pyProc.on('error', (err) => {
+      console.error('[py] spawn error', err && err.code, err && err.message);
+      const why = (err && err.code === 'ENOENT')
+        ? (PACKAGED ? '백엔드 실행 파일이 없습니다(백신이 격리했는지 확인)' : 'python 을 찾지 못했습니다(PATH 확인)')
+        : ('백엔드를 띄우지 못했습니다: ' + ((err && err.message) || err));
+      try {
+        if (mainWin && !mainWin.isDestroyed()) {
+          mainWin.webContents.executeJavaScript(
+            'window.bootStep && window.bootStep(' + JSON.stringify({ key: 'boot', state: 'err', detail: why }) + ')')
+            .catch(() => {});
+        }
+      } catch (_) { /* noop */ }
+    });
   } catch (e) { console.error('backend spawn fail', e); }
 }
 function stopBackend() { if (pyProc) { try { pyProc.kill(); } catch (e) {} pyProc = null; } }

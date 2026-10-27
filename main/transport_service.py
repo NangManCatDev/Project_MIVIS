@@ -519,7 +519,9 @@ class TransportService:
             result = self._route_for_mode(
                 mode, origin_location, dest_location, arrival_time, departure_time, buffer_minutes)
             if result:
-                result.buffer_minutes = applied_buffer
+                # 도보는 도착·출발 시각을 계산하지 않는다 — 그런데 여유만 붙어 '권장 출발' 없이 '여유 10분 포함'이
+                # 나왔다(감사). 시각을 안 셌으면 여유도 없다.
+                result.buffer_minutes = None if mode == TransportMode.WALK else applied_buffer
                 self._annotate_unavailable(result)
                 self._attach_alternatives(result)
                 self._register_route(result)

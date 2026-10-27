@@ -1056,6 +1056,16 @@ class AnthropicLLMClient(LLMClient):
                             if on_chunk:
                                 on_chunk(text)
             
+            # 빈 답은 기록하지 않는다 — 둘째 도구 라운드의 tool_use 는 이 경로가 처리하지 못해(한 라운드만) 빈 문자열이
+            # 남는데, 그걸 history 에 넣으면 이후 요청이 빈 content 로 400 이 나 그 대화가 재시작 전까지 계속
+            # 실패했다(감사). 방금 넣은 사용자 메시지도 거둬 들이고 실패로 돌려준다.
+            if not (full_response or "").strip():
+                if hist and hist[-1].get("role") == "user" and hist[-1].get("content") == message:
+                    hist.pop()
+                self.last_error_message = ("답이 비어 있었습니다 — 도구를 여러 번 이어 써야 하는 요청은 이 제공자"
+                                           "(Anthropic API)에서 한 번만 처리됩니다. 더 작게 나눠 물어봐 주세요.")
+                return None
+
             # 대화 기록에 추가(해당 세션)
             self._remember_into(hist, "assistant", full_response)
 

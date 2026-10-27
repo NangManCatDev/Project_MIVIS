@@ -312,6 +312,35 @@ flag["stop"] = True
 ctx.remember("breadcrumb", "b")
 check("닫힌 의도에는 기억을 쓰지 않는다", len(stp.rows) == 1)
 
+# ═══ 3차 — 경미한 것 ═════════════════════════════════════════════════════════
+print("=== 길찾기 시각 ===")
+from main.app import _parse_clock
+
+for txt, hm in (("15시 30분", (15, 30)), ("오후 3시", (15, 0)), ("오후 3시 30분", (15, 30)),
+                ("15시 반", (15, 30)), ("15:30", (15, 30)), ("오전 12시", (0, 0))):
+    d = _parse_clock(txt)
+    check("'%s' → %02d:%02d" % (txt, hm[0], hm[1]), d is not None and (d.hour, d.minute) == hm, d)
+check("못 알아들으면 None(조용히 '지금 출발'로 바꾸지 않는다)", _parse_clock("아무때나") is None)
+check("내일", (_parse_clock("내일 9시").date() - datetime.now().date()).days == 1)
+
+print("=== 점검 서명 ===")
+import main.service_check as sc
+
+x1 = {"items": [{"key": "scheduler", "state": "warn", "detail": "예약 2개 중 1개 실패 — '감시'\n실패: 10:01 시간 초과"}]}
+x2 = {"items": [{"key": "scheduler", "state": "warn", "detail": "예약 2개 중 1개 실패 — '감시'\n실패: 11:47 페이지 없음"}]}
+check("둘째 줄(매번 바뀌는 결과 글)이 달라도 같은 문제", sc.problem_signature(x1) == sc.problem_signature(x2))
+
+print("=== 일정 알림·인사 플래그 ===")
+from main.event_based_trigger import EventBasedTrigger
+
+et = EventBasedTrigger({"proactive": {"enabled": True, "events": {"calendar_alerts": False,
+                                                                  "time_based_greetings": True}}})
+check("일정 알림만 꺼도 인사 트리거는 돈다", et.enabled is True, et.enabled)
+
+print("=== 보관소 미리보기 ===")
+src_cst = read("main/conversation_state_tracker.py")
+check("belief 사실은 dict 면 text 만", 'str(f.get("text") or "") if isinstance(f, dict)' in src_cst)
+
 # ═══ WS 브리지 ══════════════════════════════════════════════════════════════
 print("=== WS 브리지 ===")
 import asyncio, queue, time

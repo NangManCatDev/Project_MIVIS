@@ -619,7 +619,12 @@ class HealthStore:
                 "weight": t.get("weight"),
             }
             if "exercise_days" in g:
-                start = (datetime.now() - timedelta(days=6)).strftime("%Y-%m-%d")
+                # 그날 기준 7일 — 시작을 '오늘-6일'로 고정해 두면 지난 날짜를 볼 때 범위가 비어 '주 운동 0일'이었다(감사).
+                try:
+                    base = datetime.strptime(day, "%Y-%m-%d")
+                except (TypeError, ValueError):
+                    base = datetime.now()
+                start = (base - timedelta(days=6)).strftime("%Y-%m-%d")
                 rows = self.range_totals(start, day)
                 cur["exercise_days"] = sum(1 for r in rows if (r.get("exercise_min") or 0) > 0)
             for k, target in g.items():

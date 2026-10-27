@@ -312,6 +312,41 @@ _AGENT_READING_INSTRUCTION = """
 때도 마찬가지). 허용된 폴더인데도 읽지 않고 되묻는 일은 없어야 한다."""
 
 
+
+def _parse_clock(text: Optional[str]):
+    """길찾기 시각 — ISO 또는 '15:30'·'15시 30분'·'15시 반'·'오후 3시'·'내일 9시'. 못 알아들으면 None.
+
+    날짜 없는 시각이 이미 지났으면 내일로 본다(지금 기준 다음 그 시각).
+    """
+    if not text or not str(text).strip():
+        return None
+    t = str(text).strip()
+    try:
+        d = datetime.fromisoformat(t.replace("Z", "+00:00"))
+        return d.astimezone().replace(tzinfo=None) if d.tzinfo else d
+    except ValueError:
+        pass
+    m = re.search(r"(\d{1,2})\s*(?::|시)\s*(?:(\d{1,2})\s*분?|(반))?", t)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = 30 if m.group(3) else int(m.group(2) or 0)
+    if re.search(r"오후|저녁|밤", t) and hour < 12:
+        hour += 12
+    elif re.search(r"오전|새벽|아침", t) and hour == 12:
+        hour = 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    now = datetime.now()
+    at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if "모레" in t:
+        at += timedelta(days=2)
+    elif "내일" in t:
+        at += timedelta(days=1)
+    elif at < now:
+        at += timedelta(days=1)
+    return at
+
 class MivisApp:
     """MIVIS 메인 애플리케이션"""
     
@@ -1273,9 +1308,14 @@ class MivisApp:
         프론트엔드(chat.js)가 `[emotion:xxx]` 를 파싱해 캐릭터 표정 이미지를 바꾸고
         화면 표시에서는 제거한다. 사용 가능한 표정은 characters/<Name>/ 의 *.png 와 일치.
         """
+        # 활성 캐릭터의 이름으로 — '유우카'로 박아 두어 다른 캐릭터에게도 자기가 유우카라고 알려 줬다(감사).
+        try:
+            who = (self._active_character() or {}).get("displayName") or "캐릭터"
+        except Exception:
+            who = "캐릭터"
         return (
             "\n\n[캐릭터 표정 규칙]\n"
-            "너는 화면에 캐릭터(유우카)로 표시된다. 매 답변의 맨 마지막에, 그 답변의 어조에 맞는 "
+            "너는 화면에 캐릭터(" + who + ")로 표시된다. 매 답변의 맨 마지막에, 그 답변의 어조에 맞는 "
             "감정 태그를 정확히 하나 붙여라. 형식은 반드시 `[emotion:값]` 이고, 줄바꿈 없이 답변 끝에 둔다.\n"
             "사용 가능한 값(이 중 하나만):\n"
             "- neutral : 평범/사실 전달\n"
@@ -1782,40 +1822,18 @@ class MivisApp:
                 buffer_minutes: 여유 시간 (분, 기본값: 10)
                 use_calendar: 일정 연동 여부 (기본값: true)
             """
-            from datetime import datetime
             from .transport_dto import TransportMode
-            
+
             try:
-                # 시간 파싱
-                parsed_arrival_time = None
-                if arrival_time:
-                    try:
-                        # ISO 형식 시도
-                        parsed_arrival_time = datetime.fromisoformat(arrival_time.replace('Z', '+00:00'))
-                        if parsed_arrival_time.tzinfo:
-                            parsed_arrival_time = parsed_arrival_time.astimezone().replace(tzinfo=None)
-                    except:
-                        # 자연어 파싱 (간단한 구현)
-                        # "15시", "15:00" 등
-                        if "시" in arrival_time or ":" in arrival_time:
-                            try:
-                                hour = int(arrival_time.split("시")[0].split(":")[0])
-                                minute = int(arrival_time.split(":")[1]) if ":" in arrival_time else 0
-                                now = datetime.now()
-                                parsed_arrival_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                                if parsed_arrival_time < now:
-                                    parsed_arrival_time = parsed_arrival_time + timedelta(days=1)
-                            except:
-                                pass
-                
-                parsed_departure_time = None
-                if departure_time:
-                    try:
-                        parsed_departure_time = datetime.fromisoformat(departure_time.replace('Z', '+00:00'))
-                        if parsed_departure_time.tzinfo:
-                            parsed_departure_time = parsed_departure_time.astimezone().replace(tzinfo=None)
-                    except:
-                        pass
+                # 시간 파싱 — 못 알아들은 시각을 조용히 버리면 '지금 출발' 기준 답이 나온다(예전: '15시 30분'은
+                # 15:00, '오후 3시'·출발 시각 자연어는 통째로 무시). 못 알아들었으면 모델에게 그렇게 말한다.
+                parsed_arrival_time = _parse_clock(arrival_time)
+                parsed_departure_time = _parse_clock(departure_time)
+                bad = [t for t, p in ((arrival_time, parsed_arrival_time),
+                                      (departure_time, parsed_departure_time)) if t and p is None]
+                if bad:
+                    return ("시각 '%s' 을(를) 알아듣지 못했습니다. '15:30', '오후 3시 30분', "
+                            "'2026-10-28T15:30' 같은 형식으로 다시 호출하세요." % bad[0])
                 
                 # 모드 변환
                 mode_enum = TransportMode.AUTO
@@ -1841,8 +1859,9 @@ class MivisApp:
                     # 도보는 '못 찾음' 이 아니라 '없는 기능' 이다. 뭉뚱그리면 LLM 이
                     # 주소를 의심하며 되묻는다 — 사용자는 주소를 정확히 말했는데도.
                     if mode == "walk":
-                        return ("도보 경로는 지원되지 않습니다(네이버 Directions 는 자동차 경로만 제공). "
-                                "대중교통 또는 자동차로 다시 안내하세요.")
+                        # 카카오 도보 경로는 지원한다 — 예전 문구('도보는 지원되지 않습니다(네이버…)')는 거짓 사유였다.
+                        return ("도보 경로를 찾지 못했습니다(걷기엔 너무 멀거나 장소를 찾지 못함). "
+                                "대중교통이나 자동차로 다시 안내하세요.")
                     return "경로 정보를 찾을 수 없습니다. 목적지를 확인해주세요."
 
                 # 지도를 **여기서 바로** 화면에 밀어 넣는다. 답변 텍스트에 토큰을 심고
@@ -5256,11 +5275,15 @@ class MivisApp:
 
             def later():
                 # 지금 이 대화 턴이 끝난 뒤에 돈다(AI 브라우저를 같이 쓴다). 결과는 선제 발화로 온다.
-                for _ in range(120):
-                    if MivisApp._active_turns == 0:
+                # 다른 예약이 도는 중이면 그것도 기다린다 — run_task 는 그때 None 을 돌려주는데, 예전엔 '결과는 끝나는
+                # 대로 알려 드립니다'라고 해 놓고 실행도 알림도 없이 사라졌다(감사).
+                for _ in range(600):
+                    if MivisApp._active_turns == 0 and not getattr(sch, "_running_id", None):
                         break
                     time.sleep(1)
-                sch.run_task(task_id, manual=True)
+                if sch.run_task(task_id, manual=True) is None and self.gui:
+                    self.gui.add_mivis_message(
+                        "'%s' 를 돌리지 못했습니다 — 다른 작업이 오래 돌고 있었습니다. 잠시 뒤 다시 시켜 주세요." % t["title"])
             threading.Thread(target=later, name="mivis-schedule-now", daemon=True).start()
             return "'%s' 를 지금 한 번 돌립니다. 이 대화가 끝나면 뒤에서 시작하고, 결과는 끝나는 대로 알려 드립니다." % t["title"]
 
@@ -6416,7 +6439,12 @@ class MivisApp:
             return
         try:
             status = getattr(result, "status", None)
-            if handle.status == "cancelled":
+            if handle.status == "cancelled" and handle.reason == "replan":
+                # 목표가 바뀌어 멈춘 것 — 보류가 아니라 새 목표로 다시 띄운다(update_intention).
+                it = store.get(handle.intention_id) if hasattr(store, "get") else None
+                if it is not None and getattr(it, "status", "") == "active":
+                    self.start_intention_run(it)
+            elif handle.status == "cancelled":
                 store.transition(handle.intention_id, "suspended", "user_cancel", "user",
                                  detail=(handle.reason or ""))
             elif status == "completed":
@@ -6558,13 +6586,16 @@ class MivisApp:
             self.logger.warning("run 시작 실패(대화로 계속): %s", e, exc_info=True)
             return False
 
-    def cancel_intention_run(self, intention_id: str = "") -> dict:
-        """UI 중단 버튼 / "그만" 경로. 신호만 보내고 즉시 반환한다."""
+    def cancel_intention_run(self, intention_id: str = "", reason: str = "user") -> dict:
+        """UI 중단 버튼 / "그만" 경로. 신호만 보내고 즉시 반환한다.
+
+        reason='replan' 은 중단이 아니라 다시 띄우기다 — 끝나면 _on_run_result 가 새 목표로 다시 시작한다.
+        """
         runner = getattr(self, "intention_runner", None)
         if not runner:
             return {"ok": False, "error": "runner 없음"}
         if intention_id:
-            return {"ok": runner.cancel(intention_id, "user"), "id": intention_id}
+            return {"ok": runner.cancel(intention_id, reason or "user"), "id": intention_id}
         n = runner.cancel_all("user")
         return {"ok": n > 0, "cancelled": n}
 
@@ -6591,7 +6622,7 @@ class MivisApp:
                 capabilities=(self.agent_registry.capabilities()
                               if getattr(self, "agent_registry", None) else None),
                 start_run=self.start_intention_run,
-                cancel_run=lambda iid: self.cancel_intention_run(iid))
+                cancel_run=lambda iid, reason="user": self.cancel_intention_run(iid, reason))
         except Exception as e:
             self.logger.warning("의도 도구 등록 실패(BDI 도구 없이 계속): %s", e, exc_info=True)
 

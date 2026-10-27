@@ -218,6 +218,14 @@ def build_backend(exe_name: str = "MivisBackend", console_mode: bool = True):
 
     try:
         PyInstaller.__main__.run(options)
+        # 살균한 config 는 --add-data '.' 로 넣어도 PyInstaller 6 onedir 에선 _internal/ 에 들어간다. 백엔드와
+        # main.js 는 exe 폴더의 config.json 을 읽으므로 동봉한 값(tts.api_url 등)이 한 번도 안 읽혔다(감사) — 옆에 둔다.
+        if _clean_cfg is not None:
+            import shutil
+            exe_dir = root / "dist" / exe_name
+            if exe_dir.is_dir():
+                shutil.copy2(str(_clean_cfg), str(exe_dir / "config.json"))
+                print(f"  config.json → dist/{exe_name}/ (exe 옆)")
         print("\n빌드 완료!")
         print(f"dist/{exe_name}/ — electron-builder 가 backend/ 로 동봉합니다.")
         _print_guide()

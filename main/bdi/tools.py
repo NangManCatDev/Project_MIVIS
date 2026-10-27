@@ -377,6 +377,21 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         if out is None:
             return "작업 %s 을(를) 수정하지 못했습니다." % it.id
         _notify(cid)
+        # 목표·담당이 바뀌면 돌던 run 은 옛 목표로 일한다 — 끝나면 '[작업 완료] 새 목표' 제목으로 옛 결과가
+        # 발화됐다(감사). 'replan' 으로 멈추면 앱이 그 run 이 끝날 때 새 목표로 다시 띄운다. 돌던 게 없으면 지금.
+        if ("goal" in changed or "capability" in changed) and out.status == "active":
+            was_running = False
+            if cancel_run is not None:
+                try:
+                    r = cancel_run(out.id, "replan")
+                    was_running = bool(r.get("ok")) if isinstance(r, dict) else bool(r)
+                except Exception as e:
+                    logger.warning("재계획 run 취소 실패: %s", e)
+            if not was_running and start_run is not None:
+                try:
+                    start_run(out)
+                except Exception as e:
+                    logger.warning("재계획 run 시작 실패(대화로 계속): %s", e)
         return "작업 %s 의 계획을 수정했습니다: %s" % (out.id, out.goal)
 
     # ── 등록 ─────────────────────────────────────────────────────────────────
