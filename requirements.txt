@@ -24,7 +24,7 @@ pyinstaller>=5.0
 typing-extensions>=4.0.0
 numpy>=1.20.0  # RAG 임베딩 연산용 (agent_rag)
 
-# PDF 학습 도구 (main/pdf_study.py)
+# PDF 학습 도구 (main/features/pdf_study.py)
 # PyMuPDF 가 본체다: 페이지를 PNG 로 굽고, 문장 좌표를 뽑고, OCR 용 이미지를 만든다.
 # pypdf 는 텍스트 추출 폴백 — 둘 중 본문 글자 수가 많은 쪽을 쓴다.
 PyMuPDF>=1.24.0

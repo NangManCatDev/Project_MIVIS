@@ -30,7 +30,7 @@ sys.path.insert(0, ".")
 _STATE = tempfile.mkdtemp(prefix="pdfstudy-test-")
 os.environ["MIVIS_STATE_DIR"] = _STATE
 
-from main import pdf_study as M          # noqa: E402  (MIVIS_STATE_DIR 를 먼저 세운다)
+from main.features import pdf_study as M  # noqa: E402  (MIVIS_STATE_DIR 를 먼저 세운다)
 
 logging.disable(logging.CRITICAL)
 ok = True
@@ -258,8 +258,8 @@ else:
 # ═══════════════════════════════════════════════════════════════════════════
 print("=== ⑩ 브리지 배선 (네 곳) ===")
 app_src = io.open("main/app.py", encoding="utf-8").read()
-wv = io.open("main/webview_gui.py", encoding="utf-8").read()
-ws = io.open("main/ws_gui.py", encoding="utf-8").read()
+wv = io.open("main/gui/webview_gui.py", encoding="utf-8").read()
+ws = io.open("main/gui/ws_gui.py", encoding="utf-8").read()
 pl = io.open("electron_poc/preload.js", encoding="utf-8").read()
 
 for name in ("pdf_study_open", "pdf_study_page", "pdf_study_ask",

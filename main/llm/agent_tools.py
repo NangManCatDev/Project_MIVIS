@@ -1,5 +1,5 @@
 """
-main/agent_tools.py — Main Chat AI 에이전트의 '행동 권한' 도구.
+main/llm/agent_tools.py — Main Chat AI 에이전트의 '행동 권한' 도구.
 
 보안 설계 원칙 (요구사항):
   1. 능력은 *여기서 register 한 도구만* 존재한다. 미등록 = 능력 부재.
@@ -71,7 +71,7 @@ from .llm_client import ToolFailure, ToolImage
 logger = logging.getLogger(__name__)
 
 # 기본 허용 루트(화이트리스트). config.agent_fs.allowed_roots 가 비어 있으면 이것만 쓴다.
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]   # main/llm/ → 프로젝트 루트
 AGENT_FS_ROOT = (_PROJECT_ROOT / "agent_workspace").resolve()
 
 # ── 자격증명·키 거부 목록(deny-list) — 코드 고정, 수정 불가 ──────────────────────
@@ -801,7 +801,7 @@ _pdf_cache: dict = {}   # (경로, 수정시각) → [(쪽 번호, 텍스트)]
 def _pdf_pages(rp: Path) -> List["tuple[int, str]"]:
     key = (str(rp), rp.stat().st_mtime)
     if key not in _pdf_cache:
-        from .pdf_study import _extract_text, _split_pages   # PyMuPDF 우선·pypdf 폴백 — PDF 학습과 같은 추출기
+        from ..features.pdf_study import _extract_text, _split_pages   # PyMuPDF 우선·pypdf 폴백 — PDF 학습과 같은 추출기
         text, _n = _extract_text(rp)
         _pdf_cache.clear()                                    # 하나만 들고 있는다(메모리)
         _pdf_cache[key] = _split_pages(text)
@@ -846,7 +846,7 @@ def read_pdf(path: str, query: str = "", pages: str = "", app=None) -> str:
     elif total <= _MAX_READ_FILE_CHARS:
         chosen, why = pg, "전체"
     elif str(query or "").strip():
-        from .pdf_study import _keyword_score
+        from ..features.pdf_study import _keyword_score
         ranked = sorted(pg, key=lambda x: -_keyword_score(query, x[1]))
         chosen, used = [], 0
         for x in ranked:

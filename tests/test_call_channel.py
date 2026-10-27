@@ -26,9 +26,9 @@ _STATE = tempfile.mkdtemp(prefix="mivis-calltest-")
 os.environ["MIVIS_STATE_DIR"] = _STATE
 
 from main.app import MivisApp
-from main.conversation_state_tracker import ConversationStateTracker
-from main.mobile_session import MobileSessionStore
-from main.voice import VoiceSynthesis, LocalSpeakerSink, CallSink
+from main.conversation.conversation_state_tracker import ConversationStateTracker
+from main.mobile.mobile_session import MobileSessionStore
+from main.speech.voice import VoiceSynthesis, LocalSpeakerSink, CallSink
 
 logging.disable(logging.CRITICAL)
 ok = True
@@ -151,7 +151,7 @@ check("발화 스레드에 cid 가 실려 간다",
       and "args=(response, my_gen, cid)" in appsrc)
 check("대화 삭제·보관이 TTS 흔적을 치운다", appsrc.count("_forget_tts_session(") >= 3)
 
-vsrc = io.open("main/voice.py", encoding="utf-8").read()
+vsrc = io.open("main/speech/voice.py", encoding="utf-8").read()
 check("synthesize 에 락이 없다(HTTP 는 동시 호출 안전)",
       "def synthesize" in vsrc and "with self._tts_lock" not in vsrc)
 _local = LocalSpeakerSink("t")

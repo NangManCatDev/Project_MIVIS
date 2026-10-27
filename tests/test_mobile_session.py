@@ -26,11 +26,11 @@ import logging
 
 from fastapi import HTTPException
 
-from main.call_session import CallSessionManager
-from main.conversation_state_tracker import ConversationStateTracker
-from main.mobile_session import (MobileSessionStore, register, clean_text,
+from main.mobile.call_session import CallSessionManager
+from main.conversation.conversation_state_tracker import ConversationStateTracker
+from main.mobile.mobile_session import (MobileSessionStore, register, clean_text,
                                  DEFAULT_RESTORE, MAX_PAGE)
-from main.voice import VoiceSynthesis
+from main.speech.voice import VoiceSynthesis
 
 logging.disable(logging.CRITICAL)
 ok = True

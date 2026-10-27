@@ -18,8 +18,8 @@ import tempfile
 import zipfile
 
 sys.path.insert(0, ".")
-from main import health_import as HI
-from main.health_store import HealthStore
+from main.features import health_import as HI
+from main.features.health_store import HealthStore
 
 logging.disable(logging.CRITICAL)
 ok = True
@@ -341,7 +341,7 @@ if dupitem:
 check("파운드로 적힌 체중을 kg 으로 바꾼다(안 바꾸면 LIMITS 안이라 아무도 못 막는다)",
       abs(HI._to_amount("body", 159.6, "lb")[0] - 72.4) < 0.1, HI._to_amount("body", 159.6, "lb"))
 check("**인코딩을 파일 전체로 판정한다**(끝쪽 한글만 cp949 인 파일이 조용히 깨진다)",
-      "_codec_for" in io.open("main/health_import.py", encoding="utf-8").read())
+      "_codec_for" in io.open("main/features/health_import.py", encoding="utf-8").read())
 check("컬럼 이름이 중복돼도 죽지 않는다",
       any(it["file"] == "dupname.csv" for it in plan["plan"]) or "dupname.csv" in names)
 c.close()
@@ -409,13 +409,13 @@ check("진행률을 보고한다", len(seen) >= 2 and seen[-1][1] == 300, seen[:
 
 # ═══ ⑩ 보안 경계 — 새 읽기 능력이 LLM 에게 생기지 않았는가 ════════════════════
 print("=== ⑩ 보안 경계 ===")
-agent_src = io.open("main/agent_tools.py", encoding="utf-8").read()
+agent_src = io.open("main/llm/agent_tools.py", encoding="utf-8").read()
 check("**agent_tools 에 가져오기를 추가하지 않았다**(1MB 게이트·deny-list 우회가 된다)",
       "health_import" not in agent_src and "zipfile" not in agent_src)
 app_src = io.open("main/app.py", encoding="utf-8").read()
 check("**LLM 도구로 등록하지 않았다**(가져오기는 사람의 클릭에서만 시작한다)",
       'name="health_import' not in app_src and "func=self._health_import" not in app_src)
-imp_src = io.open("main/health_import.py", encoding="utf-8").read()
+imp_src = io.open("main/features/health_import.py", encoding="utf-8").read()
 check("원본을 옮기거나 지우는 호출이 없다",
       "os.remove" not in imp_src and "os.rename" not in imp_src and "os.unlink" not in imp_src)
 # rmtree 가 하나 생겼다 — zip 안 sqlite 를 임시로 푸는 자리다. **원본이 아니라 임시 사본만**
@@ -426,8 +426,8 @@ check("쓰기는 저장소를 통해서만 한다", 'open(' in imp_src and '"w"'
 
 # ═══ ⑪ 브리지 4곳 — 이 기능의 1번 실패 모드 ══════════════════════════════════
 print("=== ⑪ 브리지 배선 ===")
-wv = io.open("main/webview_gui.py", encoding="utf-8").read()
-ws = io.open("main/ws_gui.py", encoding="utf-8").read()
+wv = io.open("main/gui/webview_gui.py", encoding="utf-8").read()
+ws = io.open("main/gui/ws_gui.py", encoding="utf-8").read()
 pl = io.open("electron_poc/preload.js", encoding="utf-8").read()
 mjs = io.open("electron_poc/main.js", encoding="utf-8").read()
 for name in ("health_import_start", "health_import_status", "health_import_cancel"):
@@ -748,7 +748,7 @@ check("임시 사본을 남기지 않는다",
       not _glob.glob(os.path.join(_tf.gettempdir(), "mivis_hc_*", "*.db")))
 
 # 어댑터가 코어에 sqlite 를 아는 코드를 심지 않았는가 (심으면 CSV 경로가 같이 복잡해진다)
-_src = io.open("main/health_import.py", encoding="utf-8").read()
+_src = io.open("main/features/health_import.py", encoding="utf-8").read()
 check("종류 추론이 sqlite 를 모른다(표도 CSV 도 같은 길을 탄다)",
       "sqlite" not in _src.split("def infer_kind")[1].split("def map_fields")[0])
 check("행 변환도 sqlite 를 모른다",
@@ -796,7 +796,7 @@ check("진짜로 긴 BLOB 만 잘렸다고 표시한다", HI._blob_hex(bytes(ran
 # ═══ ⑮ 폴더 감시 — 자동 가져오기 ══════════════════════════════════════════════
 # 이 기능의 실패 모드는 **조용히 멈추는 것**이다. 몇 주 뒤에나 알아챈다.
 print("=== ⑮ 폴더 감시 ===")
-import main.health_watch as HW
+import main.features.health_watch as HW
 import time as _time
 import threading as _th2
 
@@ -888,8 +888,8 @@ HW.SETTLE_SEC = _OLD_SETTLE
 
 # 배선 — 이름 하나가 네 곳에 다 있는가
 _app = io.open("main/app.py", encoding="utf-8").read()
-_wv = io.open("main/webview_gui.py", encoding="utf-8").read()
-_ws = io.open("main/ws_gui.py", encoding="utf-8").read()
+_wv = io.open("main/gui/webview_gui.py", encoding="utf-8").read()
+_ws = io.open("main/gui/ws_gui.py", encoding="utf-8").read()
 _pl = io.open("electron_poc/preload.js", encoding="utf-8").read()
 check("health_watch — 네 곳 전부",
       'register_callback("health_watch"' in _app and "def health_watch" in _wv
@@ -965,7 +965,7 @@ check("**주기에 상한이 있다**(config 에 밀리초를 적으면 Event.wa
       wf.configure(interval_min=1800000)["interval_min"])
 check("하한도 그대로", wf.configure(interval_min=1)["interval_min"] == HW.MIN_INTERVAL_MIN)
 check("쓰레기 값에도 죽지 않는다", isinstance(wf.configure(interval_min="abc")["interval_min"], int))
-_wsrc = io.open("main/health_watch.py", encoding="utf-8").read()
+_wsrc = io.open("main/features/health_watch.py", encoding="utf-8").read()
 _loop_body = _wsrc.split("def _loop")[1].split("def candidates")[0]
 check("**대기까지 try 안에 있다**", _loop_body.index("try:") < _loop_body.index("_wake.wait"),
       "wait 이 try 밖이면 여기서 터질 때 로그도 없이 스레드가 끝난다")

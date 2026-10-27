@@ -167,7 +167,7 @@ class SqliteProvider:
         """main/static/characters/<이름>/ 폴더가 곧 인물 목록이다(character_manager 와 같은 규약).
         없으면 건너뛴다."""
         try:
-            root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "characters")
+            root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static", "characters")
             if not os.path.isdir(root):
                 return
             for name in sorted(os.listdir(root))[:12]:

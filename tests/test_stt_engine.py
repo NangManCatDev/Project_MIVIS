@@ -16,7 +16,7 @@ import wave
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding="utf-8")
 
-from main.stt_engine import MIN_PCM_BYTES, SttEngine  # noqa: E402
+from main.speech.stt_engine import MIN_PCM_BYTES, SttEngine  # noqa: E402
 
 _fail = []
 
@@ -93,7 +93,7 @@ print("\n[8] 성공과 침묵을 구분한다")
 # ok:True + text:"" 는 '들었는데 말이 없었다'. ok:False 는 '음성이 아니었다'.
 # 이 둘이 섞이면 화면이 "다시 말해 주세요" 와 "연결을 확인하세요" 를 못 가른다.
 src = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "..", "main", "stt_engine.py"), encoding="utf-8").read()
+                           "..", "main", "speech", "stt_engine.py"), encoding="utf-8").read()
 ok('"error": "음성이라고 볼 수 없는 입력이다"' in src, "음성이 아닌 입력에는 전용 사유가 있다")
 ok("MIN_PCM_BYTES" in src, "최소 길이 상수가 코드에 있다")
 # ⚠ 문자열 등장 여부가 아니라 **호출**을 본다. 이 모듈의 docstring 은
@@ -122,7 +122,7 @@ print("[8-3] 회귀 — 잔향에서 어휘 낱말이 지어져 나오지 않는
 #             RMS            no_speech      avg_logprob
 #   실제 발화  0.082~0.089    0.007~0.025    -0.21 ~ -0.30
 #   잔향       0.0007~0.0016  0.547~0.681    -0.93 ~ -1.13
-from main.stt_engine import MIN_AVG_LOGPROB, MIN_SPEECH_RMS, NO_SPEECH_MAX  # noqa: E402
+from main.speech.stt_engine import MIN_AVG_LOGPROB, MIN_SPEECH_RMS, NO_SPEECH_MAX  # noqa: E402
 
 ok(NO_SPEECH_MAX <= 0.5, "no_speech 문턱이 실측 잔향(0.547)보다 아래다", NO_SPEECH_MAX)
 ok(0.0016 < MIN_SPEECH_RMS < 0.082,

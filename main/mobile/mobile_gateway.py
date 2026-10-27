@@ -476,7 +476,7 @@ def build_app(mivis_app, calls, token: str):
     # 붙이다 실패하면 **그 모듈만 빠지고 나머지는 산다** — 통화는 되는데 피드만 안 되는
     # 상태가, 폰이 아예 안 붙는 것보다 낫다.
     def _state_dir():
-        from . import state_paths
+        from ..core import state_paths
         return state_paths.state_dir()
 
     deps = SimpleNamespace(
@@ -496,10 +496,7 @@ def build_app(mivis_app, calls, token: str):
     if existing is not None:
         deps.registry["events"] = existing
 
-    from . import (
-        mobile_events, mobile_jobs, mobile_link,
-        mobile_metrics, mobile_push, mobile_session,
-    )
+    from . import mobile_events, mobile_jobs, mobile_link, mobile_metrics, mobile_push, mobile_session
     for name, mod in (
         ("events", mobile_events),
         ("jobs", mobile_jobs),

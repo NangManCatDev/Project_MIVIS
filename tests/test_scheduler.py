@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, ".")
-from main import scheduler as S
+from main.features import scheduler as S
 
 ok = True
 
@@ -163,7 +163,7 @@ summary, notified = app._run_scheduled_task({"id": "t4", "title": "x", "prompt":
 check("실패는 알리지 않고 사유를 기록", not notified and "구독 한도" in summary and not app.utterance_engine.reqs)
 
 print("=== 도구 ===")
-from main.llm_client import LLMClient
+from main.llm.llm_client import LLMClient
 
 
 class L(LLMClient):
@@ -208,7 +208,7 @@ check("거부되면 예약되지 않는다", not b2.task_scheduler.list() and "�
 check("지우기", "지웠습니다" in f["cancel_scheduled_task"](tid) and not b.task_scheduler.list())
 
 print("=== 화면을 빼앗지 않는다 ===")
-from main import agent_tools as at
+from main.llm import agent_tools as at
 
 
 class G:

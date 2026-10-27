@@ -308,25 +308,17 @@ Project_Javis/
 │   └── second.js · second_devices.js · second_log.js · second_metrics.js
 │
 ├── main/                           # 메인 애플리케이션 (Python 백엔드)
-│   ├── app.py                      # 애플리케이션 코어 (초기화, 콜백 연결)
-│   ├── ws_gui.py                   # Electron 용 WebSocket GUI 어댑터
-│   ├── webview_gui.py              # JsApi (JS→Py 브리지) + pywebview GUI
-│   ├── llm_client.py               # LLM 클라이언트 (OpenAI, Anthropic)
-│   ├── voice.py                    # 음성 인식 / TTS 합성
-│   ├── prompt_manager.py           # 시스템 프롬프트 관리 및 BDI 래핑
-│   │
-│   ├── conversation_state_tracker.py  # 대화 상태 SQLite 추적
-│   ├── user_mode.py                   # 사용자 모드 관리 (일반/방해금지 등)
-│   ├── utterance_decision_engine.py   # 발화 결정 엔진 (ALLOW/DENY/DEFER)
-│   ├── followup_analyzer.py           # 후속 질문 분석 및 생성
-│   ├── event_based_trigger.py         # 이벤트 기반 자동 발화 (캘린더, 인사)
-│   │
-│   ├── calendar_service.py         # 구글 캘린더 연동
-│   ├── calendar_client.py          # 구글 캘린더 API 클라이언트
-│   ├── naver_api_client.py         # 네이버 Maps/Search API 클라이언트
-│   ├── location_service.py         # 위치 감지 서비스
-│   ├── transport_service.py        # 교통 경로 서비스
-│   └── transport_dto.py            # 교통 정보 데이터 객체
+│   ├── app.py                      # 애플리케이션 코어 — 초기화·콜백 연결·대화 턴
+│   ├── core/                       # 상태 경로(%APPDATA%\MIVIS)·비밀 저장
+│   ├── gui/                        # ws_gui(Electron WS 어댑터)·webview_gui(JsApi 브리지)
+│   ├── llm/                        # LLM 클라이언트(OpenAI·Anthropic·Claude Code)·에이전트 도구·RAG·프롬프트
+│   ├── conversation/               # 대화 상태(SQLite)·선제 발화 결정·후속질문·이벤트 트리거·기억 그래프
+│   ├── bdi/                        # 의도(Intention) 저장소·정책·실행기·Agent
+│   ├── speech/                     # 음성 출구(TTS 서버)·음성 에이전트·로컬 STT·발화 글 정리
+│   ├── mobile/                     # 폰 게이트웨이·통화·이벤트·페어링·푸시
+│   ├── integrations/               # 구글 캘린더·할 일·카카오 길찾기·위치·날씨
+│   ├── features/                   # 예약·아침 브리핑·시작 점검·Health·PDF 학습·사용 기록·캐릭터
+│   └── static/                     # 렌더러 (위 참조)
 │
 ├── system_prompt/                  # 시스템 프롬프트 파일들
 │   ├── default.txt                 # 기본/이름기반 폴백
@@ -374,7 +366,7 @@ FollowupAnalyzer
 | 파일/도구                    | 용도                                                                                                     |
 | ---------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `mivis.log`                | 전체 실행 로그 (INFO 레벨)                                                                               |
-| `%APPDATA%\MIVIS\state.db` | 대화 상태 SQLite DB (발화 이력·세션·사용 기록). 실행 형태와 무관한 고정 위치 —`main/state_paths.py` |
+| `%APPDATA%\MIVIS\state.db` | 대화 상태 SQLite DB (발화 이력·세션·사용 기록). 실행 형태와 무관한 고정 위치 —`main/core/state_paths.py` |
 | `🧠 BDI 디버그` 버튼       | BDI 프롬프트 래핑 상태 확인                                                                              |
 
 ## 라즈베리파이 배포 시 - 자원절약
@@ -388,7 +380,7 @@ MIVIS_VISION_BACKEND=legacy python run.py
 
 ## 최근 프로젝트 / 자주 연 항목 (FR-PNL-08 / FR-PNL-09)
 
-5열의 두 패널은 **백엔드 SQLite**(`main/usage_tracker.py`, `%APPDATA%\MIVIS\state.db`)에 기록을 쌓는다.
+5열의 두 패널은 **백엔드 SQLite**(`main/features/usage_tracker.py`, `%APPDATA%\MIVIS\state.db`)에 기록을 쌓는다.
 localStorage 가 아닌 이유: 캐시를 지워도 남고, 세컨드 창에서도 읽을 수 있고, 무엇보다
 **LLM 이 '요즘 작업' 맥락으로 쓸 수 있다**(다음 턴 `system_suffix` 에 요약이 실린다).
 
@@ -433,7 +425,7 @@ Linux   : $XDG_DATA_HOME/MIVIS/state.db   (기본 ~/.local/share/MIVIS)
 ```
 
 환경변수 `MIVIS_STATE_DIR` 로 폴더를 통째로 덮어쓸 수 있다(테스트·포터블 실행용).
-결정 로직은 `main/state_paths.py`, 앱에서의 진입점은 `MivisApp.state_db_path()` 다.
+결정 로직은 `main/core/state_paths.py`, 앱에서의 진입점은 `MivisApp.state_db_path()` 다.
 
 **왜 고정 위치인가.** 예전엔 `config.json` 옆이었는데, 그러면 실행 형태마다 위치가 달라진다
 (레포 루트 / 옛 배포 팩 폴더 / 배포 exe=exe 폴더). 실행 형태를 바꾸는 것만으로 같은 사람의
@@ -468,7 +460,7 @@ Linux   : $XDG_DATA_HOME/MIVIS/state.db   (기본 ~/.local/share/MIVIS)
 
 | 기능                             | 상태               | 근거                                                                                                                                                                            |
 | -------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 날씨·미세먼지                   | **실데이터** | Open-Meteo (API 키 불필요). 좌표는`location_service`, 15분 캐싱 — `main/weather_client.py`                                                                                 |
+| 날씨·미세먼지                   | **실데이터** | Open-Meteo (API 키 불필요). 좌표는`location_service`, 15분 캐싱 — `main/integrations/weather_client.py`                                                                                 |
 | 캘린더                           | **실데이터** | 기존`CalendarService` 를 `calendar_today()` 로 노출. 미연동이면 그 사실을 표시                                                                                              |
 | TTS 재생 레벨                    | **실데이터** | `voice.py` 가 재생 중 25ms 창 RMS 를 푸시 → 오디오 미터 + 립싱크                                                                                                             |
 | 웹 소리 감지·제목·음소거·볼륨 | **실동작**   | `<webview>` 의 `media-started-playing` / `isCurrentlyAudible()` / `getTitle()` / `setAudioMuted()` + 페이지 내 `element.volume` — `main/static/audio_sources.js` |
@@ -595,7 +587,7 @@ Calendar·Tasks 는 민감한 스코프라 프로덕션 검증을 정식으로 �
 "memory_graph": { "neo4j": { "uri": "bolt://localhost:7687", "user": "neo4j", "password": "…" } }
 ```
 
-구현: `main/memory_graph.py`(공급자) · `main/static/memory_graph.js`(투영·상호작용).
+구현: `main/conversation/memory_graph.py`(공급자) · `main/static/memory_graph.js`(투영·상호작용).
 
 ## PDF 학습 탭
 
@@ -658,7 +650,7 @@ BDI_edu 는 pdf.js 로 캔버스에 그렸지만 여기서는 **PyMuPDF 가 페�
 | 문서       | 디스크의 파일을 **그 자리에서** | BDI_edu 계정으로 **업로드**(사본이 생긴다) |
 | 계정       | 필요 없음                      | BDI_edu 로그인 필요                   |
 | 학습 기록  | 남지 않는다                    | 대화가 학생 기록에 쌓이고, 학습자 맥락이 답변에 반영된다 |
-| 구현       | `main/pdf_study.py`            | `BDI_edu/interface/pdf_routes.py` (`:8000`) |
+| 구현       | `main/features/pdf_study.py`            | `BDI_edu/interface/pdf_routes.py` (`:8000`) |
 
 한 번 읽고 끝낼 문서면 메인 모드가 편하고, 진도·오답이 쌓여야 하는 교재면 EDU 모드다.
 
@@ -668,7 +660,7 @@ BDI_edu 는 pdf.js 로 캔버스에 그렸지만 여기서는 **PyMuPDF 가 페�
 "OpenAI API 키가 없습니다" 라고 분명히 말한다(빈 답으로 뭉개지 않는다). 임베딩·OCR 이
 OpenAI 전용이라 `llm.provider` 가 anthropic 이어도 이 탭은 OpenAI 키를 쓴다.
 
-구현: `main/pdf_study.py`(엔진) · `main/static/pdf_study.js`(화면) · `tests/test_pdf_study.py`.
+구현: `main/features/pdf_study.py`(엔진) · `main/static/pdf_study.js`(화면) · `tests/test_pdf_study.py`.
 
 ## Live2D (선택 기능)
 

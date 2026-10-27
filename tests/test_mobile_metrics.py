@@ -23,7 +23,7 @@ import os
 _STATE = tempfile.mkdtemp(prefix="mivis-metricstest-")
 os.environ["MIVIS_STATE_DIR"] = _STATE     # 실데이터 격리
 
-from main.mobile_metrics import (
+from main.mobile.mobile_metrics import (
     TurnBudget, BdiRail, MetricsStore, rail_from_trace, register,
     TRACE_TO_RAIL, TRACE_PENDING, TRACE_IGNORED, STAGES, DEADLINE_MS, RING_TURNS,
 )
@@ -300,14 +300,14 @@ check("본체가 턴 흐름을 이미 내보낸다(레일의 재료)",
 check("통화가 답변 델타를 관찰자로 흘린다(llm 구간의 재료)",
       '_tap(cid, "answer_delta"' in appsrc)
 
-callsrc = io.open("main/call_session.py", encoding="utf-8").read()
+callsrc = io.open("main/mobile/call_session.py", encoding="utf-8").read()
 check("통화가 첫 오디오를 알린다(tts 구간의 재료)",
       'session.emit("audio", seq=seq' in callsrc)
 # tx 는 오래 null 이었다 — `/say` 계약에 폰의 발신 시각이 없어서 서버가 잴 방법이
 # 아예 없었기 때문이다. 지금은 선택 필드 sent_at_ms 를 받아 begin_turn 으로 넘긴다.
 # ⚠ 판정(음수·거대값·숫자 아님)은 여기 _set_tx 한 곳에서만 한다. 게이트웨이가 자기
 #   나름의 상한을 또 두면 두 규칙이 언젠가 갈린다.
-gwsrc = io.open("main/mobile_gateway.py", encoding="utf-8").read()
+gwsrc = io.open("main/mobile/mobile_gateway.py", encoding="utf-8").read()
 check("★ /say 가 폰의 발신 시각을 받는다(이게 없으면 tx 는 영원히 null)",
       'body.get("sent_at_ms")' in gwsrc)
 check("받은 값을 예산 시작으로 넘긴다", "begin_turn(cid, turn_id or \"\", sent_at_ms=" in gwsrc)

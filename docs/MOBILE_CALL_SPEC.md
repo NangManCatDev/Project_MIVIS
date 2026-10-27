@@ -1,7 +1,7 @@
 # MIVIS 전화 채널 — 모바일 게이트웨이 계약서 v1
 
-안드로이드 앱(별도 레포)이 읽는 계약서. 구현은 `main/mobile_gateway.py` ·
-`main/call_session.py`, 검증은 `tests/test_mobile_gateway.py`.
+안드로이드 앱(별도 레포)이 읽는 계약서. 구현은 `main/mobile/mobile_gateway.py` ·
+`main/mobile/call_session.py`, 검증은 `tests/test_mobile_gateway.py`.
 
 ---
 

@@ -30,7 +30,7 @@ read = lambda p: open(p, encoding="utf-8").read()
 
 # ═══ 일정 ═══════════════════════════════════════════════════════════════════
 print("=== 일정 ===")
-from main.calendar_service import CalendarService
+from main.integrations.calendar_service import CalendarService
 
 cs = CalendarService.__new__(CalendarService)
 cs.lock = threading.Lock()
@@ -64,7 +64,7 @@ check("캘린더를 다시 붙이면 길찾기도 새 것을 본다",
 # ═══ 위치 ═══════════════════════════════════════════════════════════════════
 print("=== 위치 ===")
 import tempfile, os
-from main.location_service import LocationService
+from main.integrations.location_service import LocationService
 
 d = tempfile.mkdtemp()
 ls = LocationService(db_path=os.path.join(d, "s.db"), default_location="서울시청")
@@ -76,7 +76,7 @@ check("그 결과를 캐시하지 않는다(지오코더 있는 다음 호출이
 
 class _Geo:
     def __init__(self):
-        from main.location_service import LocationDTO, LocationSource, ConfidenceLevel
+        from main.integrations.location_service import LocationDTO, LocationSource, ConfidenceLevel
         self.hit = LocationDTO(lat=37.56, lng=126.97, address="서울시청",
                                source=LocationSource.GPS, accuracy_level=ConfidenceLevel.HIGH) \
             if "accuracy_level" in LocationDTO.__dataclass_fields__ else None
@@ -93,7 +93,7 @@ if g.hit is not None:
 
 # ═══ 선제 발화 귀속 ═══════════════════════════════════════════════════════════
 print("=== 선제 발화 ===")
-ude = read("main/utterance_decision_engine.py")
+ude = read("main/conversation/utterance_decision_engine.py")
 check("선제 발화는 요청의 conversation_id 로 기록한다",
       '.get("conversation_id")' in ude and "active_cid_getter" in ude)
 check("후속질문 요청에 이번 턴의 대화를 싣는다",
@@ -148,7 +148,7 @@ try:
 finally:
     _appmod.create_llm_client = _orig
 
-from main.followup_analyzer import FollowupAnalyzer
+from main.conversation.followup_analyzer import FollowupAnalyzer
 
 
 class _CompleteOnly:
@@ -172,7 +172,7 @@ check("후속질문은 complete 로(공유 system_prompt 를 바꿔치기하지 
       msg == "다음으로 갈까요?" and cc.system_prompt == "캐릭터" and len(cc.calls) == 1, (msg, cc.calls))
 check("클라이언트를 함수로 받아 설정 저장 뒤 새 것을 쓴다", "llm_client=lambda: self.llm_client" in app_src)
 
-llm_src = read("main/llm_client.py")
+llm_src = read("main/llm/llm_client.py")
 check("OpenAI·Anthropic 경로도 시작할 때 지난 실패 사유를 지운다",
       llm_src.count("self.last_error = self.last_error_message = None") >= 2)
 check("앞부분이 흐른 뒤 실패해도 말풍선을 마감한다",
@@ -181,7 +181,7 @@ check("앞부분이 흐른 뒤 실패해도 말풍선을 마감한다",
 
 # ═══ 통화 ═══════════════════════════════════════════════════════════════════
 print("=== 통화 스트림 ===")
-from main.call_session import CallSession
+from main.mobile.call_session import CallSession
 
 s = CallSession("c1", "cid1", "t")
 s.emit("text", t="안녕")
@@ -194,11 +194,11 @@ check("커서 뒤부터 받는다(Last-Event-ID 재개)", [q for q, _ in s.wait_
 s.close_stream()
 check("닫히면 남은 것을 먼저 주고", len(s.wait_events(0, 0)) == 2)
 check("다 받은 연결에는 끝(None)", s.wait_events(2, 0) is None)
-gw = read("main/mobile_gateway.py")
+gw = read("main/mobile/mobile_gateway.py")
 check("SSE 에 id: 를 붙이고 last-event-id 를 읽는다", '"id: %d\\nevent:' in gw and "last-event-id" in gw)
 
 print("=== 끊기·끼어들기 ===")
-cs_src = read("main/call_session.py")
+cs_src = read("main/mobile/call_session.py")
 check("통화를 끊으면 그 대화의 세대를 올린다(남은 답이 PC 스피커로 나가지 않게)",
       "app._bump_tts_gen(session.cid)" in cs_src)
 check("끼어들면 세대를 올려 다음 문장도 버린다", "mivis_app._bump_tts_gen(session.cid)" in gw)
@@ -212,7 +212,7 @@ check("_bump_tts_gen 뒤 옛 세대는 무효", not b._gen_alive(3, "x") and b._
 
 print("=== 끼어들기 판정 ===")
 import math, struct
-from main.mobile_vad import SpeechGate
+from main.mobile.mobile_vad import SpeechGate
 
 
 def tone(amp, n):
@@ -249,7 +249,7 @@ check("막는 일(인식·SQLite)은 스레드로", "await run_in_threadpool(eng
 
 # ═══ 예약 ═══════════════════════════════════════════════════════════════════
 print("=== 예약 ===")
-import main.scheduler as S
+import main.features.scheduler as S
 from pathlib import Path
 
 clock = {"now": datetime(2026, 10, 27, 7, 0)}
@@ -268,7 +268,7 @@ check("유예 안의 지연은 그대로 한 번 돈다", ran_tasks == ["브리�
 
 # ═══ BDI ════════════════════════════════════════════════════════════════════
 print("=== BDI 도구 중단 ===")
-from main.llm_client import LLMClient, tool_stop_when
+from main.llm.llm_client import LLMClient, tool_stop_when
 
 
 class _L(LLMClient):
@@ -324,27 +324,27 @@ check("못 알아들으면 None(조용히 '지금 출발'로 바꾸지 않는다
 check("내일", (_parse_clock("내일 9시").date() - datetime.now().date()).days == 1)
 
 print("=== 점검 서명 ===")
-import main.service_check as sc
+import main.features.service_check as sc
 
 x1 = {"items": [{"key": "scheduler", "state": "warn", "detail": "예약 2개 중 1개 실패 — '감시'\n실패: 10:01 시간 초과"}]}
 x2 = {"items": [{"key": "scheduler", "state": "warn", "detail": "예약 2개 중 1개 실패 — '감시'\n실패: 11:47 페이지 없음"}]}
 check("둘째 줄(매번 바뀌는 결과 글)이 달라도 같은 문제", sc.problem_signature(x1) == sc.problem_signature(x2))
 
 print("=== 일정 알림·인사 플래그 ===")
-from main.event_based_trigger import EventBasedTrigger
+from main.conversation.event_based_trigger import EventBasedTrigger
 
 et = EventBasedTrigger({"proactive": {"enabled": True, "events": {"calendar_alerts": False,
                                                                   "time_based_greetings": True}}})
 check("일정 알림만 꺼도 인사 트리거는 돈다", et.enabled is True, et.enabled)
 
 print("=== 보관소 미리보기 ===")
-src_cst = read("main/conversation_state_tracker.py")
+src_cst = read("main/conversation/conversation_state_tracker.py")
 check("belief 사실은 dict 면 text 만", 'str(f.get("text") or "") if isinstance(f, dict)' in src_cst)
 
 # ═══ WS 브리지 ══════════════════════════════════════════════════════════════
 print("=== WS 브리지 ===")
 import asyncio, queue, time
-from main.ws_gui import MivisWsGUI as WsGUI
+from main.gui.ws_gui import MivisWsGUI as WsGUI
 
 g = WsGUI.__new__(WsGUI)
 g._out_queue, g._out_lock = [], threading.Lock()

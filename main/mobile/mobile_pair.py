@@ -1,4 +1,4 @@
-"""main/mobile_pair.py — 폰 페어링 QR.
+"""main/mobile/mobile_pair.py — 폰 페어링 QR.
 
 왜 필요한가
 -----------

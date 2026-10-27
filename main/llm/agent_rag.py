@@ -1,4 +1,4 @@
-"""main/agent_rag.py — 에이전트 웹 읽기용 경량 RAG (청킹 + 임베딩 검색).
+"""main/llm/agent_rag.py — 에이전트 웹 읽기용 경량 RAG (청킹 + 임베딩 검색).
 
 긴 페이지 전문을 청크로 쪼개 OpenAI 임베딩(text-embedding-3-small)으로 인덱싱하고,
 사용자 질문(query)과 코사인 유사도가 높은 top-k 청크만 추려 LLM 컨텍스트에 넣는다.

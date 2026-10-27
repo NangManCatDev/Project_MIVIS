@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, ".")
-from main.health_store import HealthStore, today_key, KINDS, LIMITS, UPDATABLE
+from main.features.health_store import HealthStore, today_key, KINDS, LIMITS, UPDATABLE
 
 logging.disable(logging.CRITICAL)
 ok = True
@@ -55,7 +55,7 @@ check("**외부 기록 중복 방지 인덱스**(삼성헬스 가져오기 자�
 
 # 주석에도 같은 문구가 있으므로 **실행되는 줄**만 본다.
 import re as _re
-_src_lines = io.open("main/health_store.py", encoding="utf-8").read().splitlines()
+_src_lines = io.open("main/features/health_store.py", encoding="utf-8").read().splitlines()
 _code = [l for l in _src_lines if l.strip() and not l.strip().startswith("#")]
 src = "\n".join(_src_lines)
 check("executescript 를 실제로 호출하지 않는다(암묵 COMMIT 이 트랜잭션을 끊는다)",
@@ -168,7 +168,7 @@ check("기록이 없는 날은 행이 없다(호출부가 채운다)", all(d["da
 
 # ═══ ⑦-b 목표 — 같은 막대가 항목마다 다른 뜻이다 ═══════════════════════════
 print("=== ⑦-b 목표와 달성률 ===")
-from main.health_store import GOALS
+from main.features.health_store import GOALS
 stg = fresh()
 check("목표가 없으면 진행도 없다(분모 없는 막대를 그리지 않게)", stg.progress(D) == {})
 g = stg.set_goals({"kcal_in": 2000, "exercise_min": 30, "weight": 70,
@@ -201,8 +201,8 @@ NAMES = ["health_day", "health_add", "health_update", "health_delete",
 places = [
     ("app.py 콜백", "main/app.py", 'register_callback("%s"'),
     ("app.py 구현", "main/app.py", "def _%s("),
-    ("webview_gui JsApi", "main/webview_gui.py", "def %s("),
-    ("ws_gui _WS_RETURN", "main/ws_gui.py", '"%s"'),
+    ("webview_gui JsApi", "main/gui/webview_gui.py", "def %s("),
+    ("ws_gui _WS_RETURN", "main/gui/ws_gui.py", '"%s"'),
     ("preload.js", "electron_poc/preload.js", "'%s'"),
 ]
 for label, path, pat in places:
@@ -297,7 +297,7 @@ _st.close()
 _holder.execute("ROLLBACK")
 _holder.close()
 
-import main.health_store as _hs_mod
+import main.features.health_store as _hs_mod
 
 
 class _StubStore:
@@ -350,7 +350,7 @@ check("그제서야 표가 생긴다",
 
 # ═══ ⑩ AI 도구 — 없는 것을 있는 것처럼 말하지 않는가 ═══════════════════════
 print("=== ⑩ AI 읽기 도구 ===")
-from main.llm_client import LLMClient
+from main.llm.llm_client import LLMClient
 from main.app import MivisApp
 
 

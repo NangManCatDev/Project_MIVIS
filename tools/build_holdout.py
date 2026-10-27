@@ -48,7 +48,7 @@ MIN_ROWS = 40
 
 def state_db():
     try:
-        from main import state_paths
+        from main.core import state_paths
         return str(state_paths.state_db_path())
     except Exception:
         return None

@@ -15,7 +15,7 @@ const si = require('systeminformation');
 //
 //  1) 경로를 이름에 맡기지 않고 %APPDATA%/MIVIS/electron 으로 고정한다.
 //     - dev(name)와 packaged(productName)가 서로 다른 폴더를 쓰던 문제도 같이 사라진다.
-//     - 상태 DB(%APPDATA%/MIVIS/state.db, main/state_paths.py)와 한 지붕 아래 모이되,
+//     - 상태 DB(%APPDATA%/MIVIS/state.db, main/core/state_paths.py)와 한 지붕 아래 모이되,
 //       Chromium 이 관리하는 파일들과는 하위 폴더로 분리한다(같은 층에 두면 위험).
 //  2) 옛 폴더가 있고 새 폴더가 비어 있으면 **상태만** 한 번 옮긴다. 캐시류는 다시 만들어지므로
 //     복사하지 않는다(294MB 중 ~140MB 만 이동).
@@ -1057,7 +1057,7 @@ ipcMain.handle('api:list_displays', () => {
 ipcMain.handle('api:on_send_message', (e, text) => { console.log('send_chat_message:', text); });
 // 빠른 도구의 '외부 앱' 타일(apps.js 에서 type 이 없는 항목) — id → 후보 실행 경로(있는 첫 것).
 // ⚠ 렌더러는 **id 만** 보낸다. 경로를 렌더러에서 받으면 페이지 하나가 아무 exe 나 띄울 수 있다.
-// (pywebview 백엔드의 같은 표: main/webview_gui.py _APPS. 예전엔 여기가 빈 처리기라
+// (pywebview 백엔드의 같은 표: main/gui/webview_gui.py _APPS. 예전엔 여기가 빈 처리기라
 //  ok 만 돌려주고 아무것도 띄우지 않았다.)
 // (VS Code 는 여기가 아니라 아래 api:vscode_web 으로 **탭 안에서** 연다.)
 const EXTERNAL_APPS = {};

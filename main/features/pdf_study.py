@@ -1,4 +1,4 @@
-"""main/pdf_study.py — 로컬 PDF 학습 도구 (BDI_edu `pdf-study` 이식본).
+"""main/features/pdf_study.py — 로컬 PDF 학습 도구 (BDI_edu `pdf-study` 이식본).
 
 파일 탐색기에서 PDF 를 열면 뷰어 옆(캐릭터 몫이던 --char-w 칼럼)에 학습 도구가 붙는다.
 도구는 넷이다 — 본문 근거 Q&A · 퀴즈 · 페이지 번역 · 스캔본 OCR.
@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .state_paths import state_dir
+from ..core.state_paths import state_dir
 
 logger = logging.getLogger(__name__)
 

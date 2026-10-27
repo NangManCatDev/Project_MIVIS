@@ -1,4 +1,4 @@
-"""main/voice_agent.py — 음성(TTS) 전용 에이전트.
+"""main/speech/voice_agent.py — 음성(TTS) 전용 에이전트.
 
 화면에는 메인 LLM 의 한국어 답변을 그대로 표시하고, '음성'은 이 에이전트가 따로 만든다.
 시스템 프롬프트는 [코어 음성 규칙(CORE_VOICE_RULES, 코드 고정)] + [사용자가 '설정 > 음성 >

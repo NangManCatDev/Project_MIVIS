@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, ".")
-from main import briefing as bf
+from main.features import briefing as bf
 
 ok = True
 
@@ -126,7 +126,7 @@ check("AI 가 아예 없어도 말한다", r["by"] == "fallback" and "10월 27�
 print("=== 앱: 설정 ↔ 예약 작업 ===")
 from main.app import MivisApp
 import main.app as appmod
-from main.scheduler import TaskScheduler
+from main.features.scheduler import TaskScheduler
 
 
 class A:
@@ -197,7 +197,7 @@ check("high — 정한 시각의 알람이라 '조용히' 모드에서도", req.
 check("브리핑한 날을 트리거에 알린다(오전 인사 생략용)", a.event_trigger.briefed_on == datetime.now().strftime("%Y-%m-%d"))
 
 
-from main.llm_client import LLMClient, ToolFailure
+from main.llm.llm_client import LLMClient, ToolFailure
 
 
 class L(LLMClient):
@@ -229,7 +229,7 @@ check("예약 목록에서 브리핑을 지우면 설정도 꺼진다(다음 기
 check("예약 작업 그룹에 daily(날씨·할 일)", "daily" in MivisApp._SCHEDULE_GROUPS)
 
 print("=== 오전 인사 생략 ===")
-import main.event_based_trigger as ebt
+import main.conversation.event_based_trigger as ebt
 
 
 class FixedDT(datetime):
@@ -273,12 +273,12 @@ read = lambda p: open(p, encoding="utf-8").read()
 src, st_js = read("main/app.py"), read("main/static/settings_tab.js")
 check("기본 설정: 켜짐·08:00·매일", '"briefing": {' in src and '"time": "08:00"' in src)
 check("기동·설정 저장 때 맞춘다", src.count("self._sync_briefing_task()") >= 2)
-check("브리지 4곳 + 넉넉한 시간", 'register_callback("briefing_now"' in src and "def briefing_now(self)" in read("main/webview_gui.py")
-      and '"briefing_now",' in read("main/ws_gui.py") and "briefing_now: 120000" in read("electron_poc/preload.js"))
+check("브리지 4곳 + 넉넉한 시간", 'register_callback("briefing_now"' in src and "def briefing_now(self)" in read("main/gui/webview_gui.py")
+      and '"briefing_now",' in read("main/gui/ws_gui.py") and "briefing_now: 120000" in read("electron_poc/preload.js"))
 check("설정 화면: 켜기·시각·요일·지금 들어 보기", all(x in read("main/static/index.html") for x in
       ('id="set-brief-enabled"', 'id="set-brief-time"', 'id="set-brief-days"', 'id="set-brief-now"')))
 check("fill·collect 짝", "fillBriefing(_fullConfig)" in st_js and "next.briefing.enabled = _checked('set-brief-enabled')" in st_js)
-check("날씨: 강수확률·하루 날씨를 받는다", "precipitation_probability_max" in read("main/weather_client.py"))
+check("날씨: 강수확률·하루 날씨를 받는다", "precipitation_probability_max" in read("main/integrations/weather_client.py"))
 
 print()
 print("결과:", "전부 통과" if ok else "*** 실패 있음 ***")

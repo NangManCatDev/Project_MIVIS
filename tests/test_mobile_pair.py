@@ -22,8 +22,8 @@ import sys
 
 sys.path.insert(0, ".")
 
-from main import mobile_pair as P          # noqa: E402
-from main.mobile_gateway import MobileGateway, _firewall_state   # noqa: E402
+from main.mobile import mobile_pair as P  # noqa: E402
+from main.mobile.mobile_gateway import MobileGateway, _firewall_state   # noqa: E402
 
 logging.disable(logging.CRITICAL)
 ok = True
@@ -70,7 +70,7 @@ for u, t in ((URL, "a" * 24), ("http://100.64.255.255:65535", "z" * 64),
 print("=== ③ 여백을 직접 두르지 않는다 ===")
 # cv2 인코더 출력에는 규격 여백 4모듈이 이미 있다(33모듈 QR 이 41×41). 거기 더 두르면
 # 디텍터가 오히려 못 찾는다 — 실측으로 확인했고, 되읽기 검사가 그걸 잡는다.
-src = io.open("main/mobile_pair.py", encoding="utf-8").read()
+src = io.open("main/mobile/mobile_pair.py", encoding="utf-8").read()
 check("**PNG 에 여백을 굽지 않는다**(화면 테두리는 CSS 로 준다)",
       "np.pad" not in src and "QUIET" not in src)
 css = io.open("main/static/style.css", encoding="utf-8").read()
@@ -111,7 +111,7 @@ check("state 는 세 값 중 하나", fw["state"] in ("allowed", "blocked", "unk
 check("**판정에 사유가 따라붙는다**(상태만 주면 무엇을 고칠지 알 수 없다)", bool(fw["detail"]))
 check("어느 실행 파일을 봤는지 밝힌다(venv 와 시스템 python 은 다른 프로그램이다)",
       fw.get("program", "").endswith(".exe") or os.name != "nt", fw.get("program"))
-gwsrc = io.open("main/mobile_gateway.py", encoding="utf-8").read()
+gwsrc = io.open("main/mobile/mobile_gateway.py", encoding="utf-8").read()
 check("규칙이 하나도 없으면 '모름' 이 아니라 '막힘' 이다(Windows 기본값이 차단)",
       "Windows 기본값은 차단이라" in gwsrc)
 check("**프로그램으로 먼저 거른다**(전체 규칙을 훑으면 8초가 넘어 타임아웃이었다)",
@@ -120,8 +120,8 @@ check("**프로그램으로 먼저 거른다**(전체 규칙을 훑으면 8초�
 print("=== ⑦ 배선 — 네 곳 ===")
 srcs = {
     "app.register": io.open("main/app.py", encoding="utf-8").read(),
-    "JsApi": io.open("main/webview_gui.py", encoding="utf-8").read(),
-    "_WS_RETURN": io.open("main/ws_gui.py", encoding="utf-8").read(),
+    "JsApi": io.open("main/gui/webview_gui.py", encoding="utf-8").read(),
+    "_WS_RETURN": io.open("main/gui/ws_gui.py", encoding="utf-8").read(),
     "preload": io.open("electron_poc/preload.js", encoding="utf-8").read(),
 }
 for name in ("mobile_status", "mobile_pair_qr"):

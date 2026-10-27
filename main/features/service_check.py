@@ -1,5 +1,5 @@
 """
-main/service_check.py — 시작 점검: 바깥 서비스·자격증명이 **지금 실제로** 되는가.
+main/features/service_check.py — 시작 점검: 바깥 서비스·자격증명이 **지금 실제로** 되는가.
 
 왜 필요한가. MIVIS 는 바깥에 기대는 것이 많다(Claude 구독·OpenAI·구글·카카오·TTS 서버·폰 푸시).
 그런데 실패가 거의 다 로그에만 남았다 — 실측(2026-10-27): OpenAI 크레딧이 바닥나 PDF 공부·긴 문서
@@ -86,7 +86,7 @@ def _probe_openai(key: str) -> Result:
             model="text-embedding-3-small", input="ping")
         return "ok", "키·크레딧 정상", ""
     except Exception as e:
-        from .llm_client import _is_quota_exhausted
+        from ..llm.llm_client import _is_quota_exhausted
         name = type(e).__name__
         if _is_quota_exhausted(e):
             return ("err", "크레딧(사용 한도)이 바닥났습니다",

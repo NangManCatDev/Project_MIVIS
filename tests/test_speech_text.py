@@ -11,7 +11,7 @@
 import sys
 
 sys.path.insert(0, ".")
-from main.speech_text import clean_for_speech as C
+from main.speech.speech_text import clean_for_speech as C
 
 ok = True
 
@@ -65,14 +65,14 @@ for s in samples:
     check("멱등: %r" % s[:20], C(once), once)
 
 print("=== 일본어 대사 정리(voice_agent) ===")
-from main.voice_agent import _strip_unspeakable  # noqa: E402
+from main.speech.voice_agent import _strip_unspeakable  # noqa: E402
 
 got = _strip_unspeakable("詳しくは[公式サイト](https://example.com/a)を見てね！\n- **ハム**\n- ソーセージ")
 check("링크는 글자만 — 'https:' 찌꺼기 없음", got, "詳しくは公式サイトを見てね！ ハム ソーセージ")
 
 print("=== synthesize: 엔진에 가는 글 ===")
 import requests  # noqa: E402
-from main.voice import VoiceSynthesis  # noqa: E402
+from main.speech.voice import VoiceSynthesis  # noqa: E402
 
 sent, silent = [], []
 

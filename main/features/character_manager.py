@@ -76,7 +76,7 @@ class CharacterManager:
                 candidate = exe_dir / "static" / "characters"
                 characters_dir = candidate if candidate.exists() else Path(sys._MEIPASS) / "static" / "characters"
             else:
-                characters_dir = Path(__file__).parent / "static" / "characters"
+                characters_dir = Path(__file__).resolve().parents[1] / "static" / "characters"
         self.characters_dir = Path(characters_dir)
 
     def scan(self) -> List[Dict[str, Any]]:

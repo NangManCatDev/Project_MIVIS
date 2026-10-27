@@ -29,7 +29,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from main.app import MivisApp                                    # noqa: E402
-from main.conversation_state_tracker import ConversationStateTracker  # noqa: E402
+from main.conversation.conversation_state_tracker import ConversationStateTracker  # noqa: E402
 
 # 실사용에 가까운 한국어 질의. 길이·도구 유발 여부를 섞는다 — 프롬프트 크기가
 # 한 종류면 p95 가 그 한 종류의 지연일 뿐이다.
@@ -154,7 +154,7 @@ def main(argv=None):
         llm = FakeLLM()
         print("모드: --dry (API 호출 없음)")
     else:
-        from main.llm_client import create_llm_client
+        from main.llm.llm_client import create_llm_client
         import json
         cfg = json.load(open("config.json", encoding="utf-8")).get("llm", {}) or {}
         # create_llm_client 는 dict 가 아니라 (provider, api_key, model) 을 받는다.

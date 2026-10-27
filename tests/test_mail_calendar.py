@@ -30,7 +30,7 @@ check("예약 실행기: 로그인에 막히면 조건과 상관없이 NOTIFY: y
 check("규칙 번호가 맞고 마지막 줄 규칙이 남아 있다(%s 자리 하나)", sysmsg.count("%s") == 1 and "6) **맨 마지막 줄**" in sysmsg)
 
 print("=== get_upcoming_events 관문 ===")
-from main.llm_client import LLMClient  # noqa: E402
+from main.llm.llm_client import LLMClient  # noqa: E402
 
 
 class L(LLMClient):
@@ -67,7 +67,7 @@ out = a.llm_client.functions["get_upcoming_events"]("3")
 check("정상이면 그대로 조회", out == "예정된 일정이 없습니다.", out)
 
 print("=== calendar_client.get_events 실패 사유 ===")
-from main.calendar_client import GoogleCalendarClient  # noqa: E402
+from main.integrations.calendar_client import GoogleCalendarClient  # noqa: E402
 
 
 class Boom:

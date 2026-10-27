@@ -21,19 +21,19 @@ import os
 # 메인 GUI 백엔드(ws/webview)는 initialize_gui 에서 lazy 선택한다(아래).
 # 선택 우선순위: 환경변수 MIVIS_GUI > config.json 의 ui.gui_backend > 기본 'webview'.
 # ws(Electron/WebSocket)가 production 경로, webview(pywebview)는 Electron 없이 직접 실행하는 폴백.
-from .voice import VoiceRecognition, VoiceSynthesis
-from .llm_client import create_llm_client, LLMClient
-from .prompt_manager import PromptManager
-from .character_manager import CharacterManager
-from .conversation_state_tracker import ConversationStateTracker
-from .user_mode import UserModeManager
-from .utterance_decision_engine import UtteranceDecisionEngine, UtteranceRequest
-from .followup_analyzer import FollowupAnalyzer
-from .voice_agent import VoiceAgent, DEFAULT_TTS_SYSTEM_PROMPT
-from .event_based_trigger import EventBasedTrigger
-from .usage_tracker import UsageTracker
-from . import state_paths
-from .memory_graph import build_graph as _build_memory_graph
+from .speech.voice import VoiceRecognition, VoiceSynthesis
+from .llm.llm_client import create_llm_client, LLMClient
+from .llm.prompt_manager import PromptManager
+from .features.character_manager import CharacterManager
+from .conversation.conversation_state_tracker import ConversationStateTracker
+from .conversation.user_mode import UserModeManager
+from .conversation.utterance_decision_engine import UtteranceDecisionEngine, UtteranceRequest
+from .conversation.followup_analyzer import FollowupAnalyzer
+from .speech.voice_agent import VoiceAgent, DEFAULT_TTS_SYSTEM_PROMPT
+from .conversation.event_based_trigger import EventBasedTrigger
+from .features.usage_tracker import UsageTracker
+from .core import state_paths
+from .conversation.memory_graph import build_graph as _build_memory_graph
 
 # "인자를 안 줬다" 와 "None 을 줬다" 를 구분하는 표지. payload_probe 의 tool_exclude 는
 # None 이 **유효한 값**(=아무 것도 빼지 않음)이라 기본값으로 쓸 수 없다.
@@ -207,7 +207,7 @@ BDI_ONESHOT_PROMPT = (
 
 # 캘린더 서비스 모듈
 try:
-    from .calendar_service import CalendarService
+    from .integrations.calendar_service import CalendarService
     CALENDAR_AVAILABLE = True
 except ImportError:
     CALENDAR_AVAILABLE = False
@@ -215,8 +215,8 @@ except ImportError:
 
 # 교통 정보 서비스 모듈
 try:
-    from .location_service import LocationService
-    from .transport_service import TransportService
+    from .integrations.location_service import LocationService
+    from .integrations.transport_service import TransportService
     TRANSPORT_AVAILABLE = True
 except ImportError:
     TRANSPORT_AVAILABLE = False
@@ -508,7 +508,7 @@ class MivisApp:
                 "language": "ko-KR"
             },
             # 로컬 음성 인식(faster-whisper). 폰이 올려 보내는 음성은 여기서 글자가 된다.
-            # 실측 근거와 모델 선택 이유는 main/stt_engine.py 의 docstring 에 있다.
+            # 실측 근거와 모델 선택 이유는 main/speech/stt_engine.py 의 docstring 에 있다.
             "stt": {
                 "enabled": True,
                 # medium 이 기본이다. small 은 47% 빠르지만 **숫자를 틀린다**(실측).
@@ -730,10 +730,10 @@ class MivisApp:
                        or str(self.config.get("ui", {}).get("gui_backend", "")).strip().lower()
                        or "webview")
             if backend == "ws":
-                from .ws_gui import MivisWsGUI as GUICls
+                from .gui.ws_gui import MivisWsGUI as GUICls
                 self.logger.info("GUI 백엔드: ws (Electron/WebSocket)")
             else:
-                from .webview_gui import MivisWebGUI as GUICls
+                from .gui.webview_gui import MivisWebGUI as GUICls
                 self.logger.info("GUI 백엔드: webview (pywebview)")
             self.gui = GUICls(
                 self.config,
@@ -1616,7 +1616,7 @@ class MivisApp:
             # 목표를 정해 뒀으면 오늘 기준으로 어디쯤인지도 알린다. 목표가 있는데 AI 가
             # 그걸 모르면 "요즘 어때?" 에 반쪽만 답한다.
             try:
-                from .health_store import today_key as _tk
+                from .features.health_store import today_key as _tk
                 prog = store.progress(_tk())
             except Exception:
                 prog = {}
@@ -1632,7 +1632,7 @@ class MivisApp:
             """특정 날짜에 실제로 뭘 먹고 뭘 했는지. 요약이 아니라 **목록**이다."""
             if self._health_ready() is not None:
                 return "건강 기록 저장소를 열지 못해 확인할 수 없습니다."
-            from .health_store import today_key
+            from .features.health_store import today_key
             import datetime as _dt
             raw = str(day or "").strip()
             # 모델은 오늘 날짜를 확실히 모른다. 그래서 **상대 일수도 받는다** —
@@ -1783,8 +1783,8 @@ class MivisApp:
         if not (cfg.get("enabled", False) and key):
             return None, None
         try:
-            from .kakao_map_client import KakaoMapClient
-            from .kakao_transit_client import KakaoTransitClient
+            from .integrations.kakao_map_client import KakaoMapClient
+            from .integrations.kakao_transit_client import KakaoTransitClient
             timeout = cfg.get("timeout_sec", 10)
             retry = cfg.get("retry", 3)
             return (
@@ -1821,7 +1821,7 @@ class MivisApp:
                 buffer_minutes: 여유 시간 (분, 기본값: 10)
                 use_calendar: 일정 연동 여부 (기본값: true)
             """
-            from .transport_dto import TransportMode
+            from .integrations.transport_dto import TransportMode
 
             try:
                 # 시간 파싱 — 못 알아들은 시각을 조용히 버리면 '지금 출발' 기준 답이 나온다(예전: '15시 30분'은
@@ -1930,7 +1930,7 @@ class MivisApp:
         """Main Chat 에이전트 행동 권한 도구 등록 + 등록된 전체 도구 목록 출력.
         제한은 agent_tools(코드)에서 강제 — 미등록 도구 = 능력 부재."""
         try:
-            from .agent_tools import register_agent_tools
+            from .llm.agent_tools import register_agent_tools
             names = register_agent_tools(self.llm_client, self)
             self.logger.info("에이전트 도구 등록 완료: %s", names)
             # 도구 등록 성공 시에만 '읽기 과정 가시화' 지침을 시스템 프롬프트에 덧붙인다(중복 방지).
@@ -2810,7 +2810,7 @@ class MivisApp:
         **사용자 데이터 폴더 고정**이다(Windows: %APPDATA%/MIVIS/state.db).
         config.json 옆에 두면 실행 형태(배포 exe 등)마다 위치가 바뀌어 같은 사람의
         기록이 갈라진다. 상대경로는 더 위험했다 — 옛 TTS 엔진이 프로세스 cwd 를 자기
-        폴더로 바꿔서 DB 가 거기 생긴 적이 있다. 자세한 근거는 main/state_paths.py.
+        폴더로 바꿔서 DB 가 거기 생긴 적이 있다. 자세한 근거는 main/core/state_paths.py.
 
         첫 호출 때 옛 위치에 기록이 있으면 한 번 복사해 온다(원본은 남긴다).
         """
@@ -2909,7 +2909,7 @@ class MivisApp:
 
     def _google(self):
         if getattr(self, "_google_auth", None) is None:
-            from .google_auth import GoogleAuth
+            from .integrations.google_auth import GoogleAuth
             cal = self.config.get("calendar", {}) or {}
             self._google_auth = GoogleAuth(
                 credentials_file=str(self._resolve_data_path(cal.get("credentials_file", "credentials.json"))),
@@ -2919,7 +2919,7 @@ class MivisApp:
 
     def _tasks(self):
         if getattr(self, "_tasks_client", None) is None:
-            from .tasks_client import TasksClient
+            from .integrations.tasks_client import TasksClient
             self._tasks_client = TasksClient(self._google())
         return self._tasks_client
 
@@ -2944,7 +2944,7 @@ class MivisApp:
                                 cal["enabled"] = True
                                 self._write_config()
                             self._reattach_calendar()
-                    from . import service_check
+                    from .features import service_check
                     service_check._cache["result"] = None      # 다음 점검은 새로
                 except Exception as e:
                     self.logger.warning("구글 연결 후 캘린더 붙이기 실패: %s", e)
@@ -3251,7 +3251,7 @@ class MivisApp:
                 return {"ok": False, "reason": "위치를 알 수 없습니다 — 설정에서 기본 위치를 지정하세요"}
 
             if getattr(self, "_weather_client", None) is None:
-                from .weather_client import WeatherClient
+                from .integrations.weather_client import WeatherClient
                 self._weather_client = WeatherClient()
             return self._weather_client.get(float(lat), float(lng), place)
         except Exception as e:
@@ -4321,7 +4321,7 @@ class MivisApp:
             phrase = (phrase or "").strip().strip('"').strip()
             if not phrase:
                 return
-            from .utterance_decision_engine import UtteranceRequest
+            from .conversation.utterance_decision_engine import UtteranceRequest
             ttl = int(((self.config.get("proactive", {}) or {}).get("followup", {}) or {})
                       .get("ttl_minutes", 5)) * 60
             req = UtteranceRequest(
@@ -4578,7 +4578,7 @@ class MivisApp:
         """
         self.stt_engine = None
         try:
-            from .stt_engine import SttEngine
+            from .speech.stt_engine import SttEngine
             eng = SttEngine(lambda: self.config)
             if not eng.available:
                 self.logger.info("로컬 STT 를 쓰지 않는다 — 폰이 자기 인식기를 쓴다.")
@@ -4611,8 +4611,8 @@ class MivisApp:
         """
         self.mobile_events = None
         try:
-            from . import state_paths
-            from .mobile_events import MobileEventStore
+            from .core import state_paths
+            from .mobile.mobile_events import MobileEventStore
             self.mobile_events = MobileEventStore(state_paths.state_dir() / "mobile_events.db")
         except Exception as e:
             self.logger.error("활동 이벤트 저장소 초기화 실패(무시하고 계속): %s", e, exc_info=True)
@@ -4640,8 +4640,8 @@ class MivisApp:
         (health_store 와 같은 규칙.)
         """
         try:
-            from .call_session import CallSessionManager
-            from .mobile_gateway import MobileGateway
+            from .mobile.call_session import CallSessionManager
+            from .mobile.mobile_gateway import MobileGateway
             self.calls = CallSessionManager(self)
             gw = MobileGateway(self, self.calls)
             gw.start()
@@ -4954,7 +4954,7 @@ class MivisApp:
     )
 
     def _init_scheduler(self):
-        from .scheduler import TaskScheduler
+        from .features.scheduler import TaskScheduler
         try:
             self.task_scheduler = TaskScheduler(
                 state_paths.state_dir() / "scheduled_tasks.json",
@@ -5008,7 +5008,7 @@ class MivisApp:
         cid = task.get("conversation_id")
         if not cid or not (self.state_tracker and self.state_tracker.get_conversation(cid)):
             cid = self._active_cid
-        from .utterance_decision_engine import UtteranceRequest
+        from .conversation.utterance_decision_engine import UtteranceRequest
         if not self.utterance_engine:
             if self.gui:
                 self.gui.add_mivis_message(text, conversation_id=cid)
@@ -5026,7 +5026,7 @@ class MivisApp:
     BRIEFING_TITLE = "아침 브리핑"
 
     def _briefing_schedule(self) -> Dict[str, Any]:
-        from .scheduler import normalize_schedule
+        from .features.scheduler import normalize_schedule
         b = self.config.get("briefing") or {}
         days = str(b.get("days") or "매일").strip()
         kind = "daily" if days in ("", "매일", "daily") else "weekly"
@@ -5060,7 +5060,7 @@ class MivisApp:
 
     def _run_briefing(self, task: Optional[Dict[str, Any]] = None, deliver: bool = True):
         """→ (말한 문장, 알렸는가). 예약 실행·'지금 들어 보기'·대화 도구가 함께 쓴다."""
-        from . import briefing
+        from .features import briefing
         res = briefing.compose(self)
         text = res["text"]
         if deliver and text:
@@ -5083,7 +5083,7 @@ class MivisApp:
     def _claude_auth(self, action: str, arg: str = "") -> dict:
         """설정 → LLM → Claude 계정. 로그인 자체는 사람이 Anthropic 페이지에서 하고, MIVIS 는 주소를 열고
         코드를 넘길 뿐이다(claude_auth.py). 각자 자기 계정으로 — 구독 공유 금지(사용자 원칙)."""
-        from . import claude_auth
+        from .llm import claude_auth
         try:
             flow = getattr(self, "_claude_login", None)
             if action == "status":
@@ -5115,14 +5115,14 @@ class MivisApp:
         """계정이 바뀌었다 — 살아 있는 Claude 세션(claude.exe)은 옛 자격 증명으로 떠 있다. 끊어 두면 다음
         대화가 새 계정으로 연다. 상태 점검 캐시도 버린다(옛 '로그인 안 됨'을 1분간 보이지 않게)."""
         try:
-            from .llm_claude_code import ClaudeCodeLLMClient
+            from .llm.llm_claude_code import ClaudeCodeLLMClient
             llm = getattr(self, "llm_client", None)
             if isinstance(llm, ClaudeCodeLLMClient):
                 llm.close()
         except Exception as e:
             self.logger.debug("Claude 세션 정리 실패(무시): %s", e)
         try:
-            from . import service_check
+            from .features import service_check
             service_check._cache.update(at=0.0, result=None)
         except Exception:
             pass
@@ -5132,7 +5132,7 @@ class MivisApp:
         sch = getattr(self, "task_scheduler", None)
         if sch is None:
             return {"ok": False, "error": "스케줄러 없음", "tasks": []}
-        from .scheduler import describe
+        from .features.scheduler import describe
         out = []
         for t in sch.list():
             try:
@@ -5150,11 +5150,11 @@ class MivisApp:
         """날씨·할 일 읽기 + 아침 브리핑 설정. 대화에서 '브리핑해 줘'·'오늘 비 와?'·'할 일 뭐 있어?'."""
         if not self.llm_client:
             return
-        from .llm_client import ToolFailure
+        from .llm.llm_client import ToolFailure
         reg = self.llm_client.register_function
 
         def get_weather() -> str:
-            from . import briefing
+            from .features import briefing
             w = self._weather() or {}
             if not w.get("ok"):
                 raise ToolFailure("날씨를 가져오지 못했습니다 — %s" % w.get("reason", ""))
@@ -5174,7 +5174,7 @@ class MivisApp:
                 for i in rows[:20]))
 
         def morning_briefing() -> str:
-            from . import briefing
+            from .features import briefing
             res = briefing.compose(self)
             return "아래를 그대로(또는 다듬어) 사용자에게 전하세요.\n\n" + res["text"]
 
@@ -5221,8 +5221,8 @@ class MivisApp:
         sch = getattr(self, "task_scheduler", None)
         if not (self.llm_client and sch):
             return
-        from .scheduler import normalize_schedule, describe
-        from .llm_client import ToolFailure
+        from .features.scheduler import normalize_schedule, describe
+        from .llm.llm_client import ToolFailure
 
         def schedule_task(title: str, prompt: str, schedule_type: str, time: str = "", days: str = "",
                           interval_minutes: int = 0, at: str = "", notify: str = "always") -> str:
@@ -5470,7 +5470,7 @@ class MivisApp:
             name = (name or "").strip()
             if not name:
                 return {"ok": False, "error": "캐릭터 이름이 비었습니다."}
-            from .character_manager import CharacterManager
+            from .features.character_manager import CharacterManager
             if not CharacterManager().load(name):
                 return {"ok": False, "error": f"캐릭터 '{name}' 를 찾을 수 없습니다(이미지가 있어야 인식)."}
             ui = self.config.setdefault("ui", {})
@@ -5729,7 +5729,7 @@ class MivisApp:
         self._health_watch_job = None    # 감시기의 것 — 둘을 섞지 않는다
         self._health_open_error = ""     # 왜 못 열었나 — 화면까지 실어 보낸다
         try:
-            from .health_store import HealthStore
+            from .features.health_store import HealthStore
             store = HealthStore(self.state_db_path())
             if not store.migrate():
                 # **스키마가 안 올라간 저장소는 들고 있지 않는다.** 들고 있으면 이 세션
@@ -5757,7 +5757,7 @@ class MivisApp:
             return
         self.health_watcher = None
         try:
-            from .health_watch import HealthWatcher
+            from .features.health_watch import HealthWatcher
             cfg = (self.config.get("health", {}) or {}).get("auto_import", {}) or {}
             w = HealthWatcher(os.path.dirname(self.state_db_path()),
                               on_file=self._health_auto_import)
@@ -5776,7 +5776,7 @@ class MivisApp:
         bad = self._health_ready()
         if bad:
             raise RuntimeError(bad.get("reason", "저장소를 열지 못했습니다"))
-        from .health_import import HealthImportJob
+        from .features.health_import import HealthImportJob
         # **`_health_job` 을 건드리지 않는다.** 그건 화면의 수동 가져오기 손잡이다.
         # 덮어쓰면 사용자의 '중단' 이 엉뚱한 작업을 가리키고("진행 중인 가져오기가
         # 없습니다"), 화면의 리포트가 고른 적 없는 파일 결과로 바뀐다.
@@ -5864,7 +5864,7 @@ class MivisApp:
         if bad:
             return bad
         try:
-            from .health_store import today_key
+            from .features.health_store import today_key
             d = str(day or "").strip() or today_key()
             # 목표·진행을 같은 응답에 실어 보낸다 — 따로 부르면 화면이 두 번 왕복하고,
             # 그 사이에 요약과 진행바가 서로 다른 날을 가리키는 순간이 생긴다.
@@ -5907,7 +5907,7 @@ class MivisApp:
             entry = self.health_store.get(int(entry_id or 0))
             out = {"ok": bool(ok), "entry": entry}
             if not ok and entry and "amount" in fields:
-                from .health_store import range_error, _num
+                from .features.health_store import range_error, _num
                 why = range_error(entry.get("kind"), _num(fields.get("amount")))
                 if why:
                     out["reason"] = why
@@ -5972,7 +5972,7 @@ class MivisApp:
         if not path:
             return {"ok": False, "reason": "가져올 폴더나 파일을 먼저 골라 주세요."}
         try:
-            from .health_import import HealthImportJob
+            from .features.health_import import HealthImportJob
             job = HealthImportJob(path, opts or {}, store=self.health_store,
                                   emit=self._health_import_emit)
             self._health_job = job
@@ -6071,7 +6071,7 @@ class MivisApp:
     def _service_check(self, fresh: bool = True) -> dict:
         """설정 화면 '다시 점검'·AI 도구가 부른다. 비밀 값은 결과에 없다."""
         try:
-            from . import service_check
+            from .features import service_check
             return dict(service_check.run_checks(self, use_cache=not fresh), ok=True)
         except Exception as e:
             self.logger.error("service_check 오류: %s", e, exc_info=True)
@@ -6098,7 +6098,7 @@ class MivisApp:
             if ev is not None:
                 ev.wait(90)              # TTS 서버가 아직 뜨는 중이면 '응답 없음' 으로 잘못 알린다
             time.sleep(self.SERVICE_CHECK_DELAY)
-            from . import service_check
+            from .features import service_check
             res = service_check.run_checks(self, use_cache=False)
             sig = service_check.problem_signature(res)
             path = state_paths.state_dir() / self.SERVICE_CHECK_NOTICE
@@ -6125,7 +6125,7 @@ class MivisApp:
     def _register_service_check_tool(self):
         if not self.llm_client:
             return
-        from . import service_check
+        from .features import service_check
 
         def check_services() -> str:
             res = service_check.run_checks(self, use_cache=True)
@@ -6177,7 +6177,7 @@ class MivisApp:
         않는다(데이터 URI 로 화면에 바로 간다).
         """
         try:
-            from .mobile_pair import build
+            from .mobile.mobile_pair import build
             gw = getattr(self, "mobile_gateway", None)
             st = gw.diagnose() if gw else {}
             cfg = (self.config.get("mobile") or {})
@@ -6186,7 +6186,7 @@ class MivisApp:
             self.logger.error("_mobile_pair_qr 오류: %s", e, exc_info=True)
             return {"ok": False, "error": str(e)}
 
-    # ─── PDF 학습 도구 (main/pdf_study.py) ──────────────────────────────────
+    # ─── PDF 학습 도구 (main/features/pdf_study.py) ──────────────────────────────────
     # 파일 탐색기에서 PDF 를 열면 뷰어 옆 칼럼에 붙는 Q&A·퀴즈·번역·OCR.
     # ⚠ 이름은 webview_gui.JsApi · ws_gui._WS_RETURN · preload.js WS_RETURN_METHODS 와
     #   **한 글자도 다르면 안 된다.** 하나라도 빠지면 렌더러에서 조용히 'not allowed'.
@@ -6198,7 +6198,7 @@ class MivisApp:
         """
         eng = getattr(self, "pdf_study", None)
         if eng is None:
-            from .pdf_study import PdfStudy
+            from .features.pdf_study import PdfStudy
             eng = PdfStudy(lambda: self.config)
             self.pdf_study = eng
         return eng
@@ -6498,7 +6498,7 @@ class MivisApp:
         if not (self.utterance_engine and question):
             return
         try:
-            from .utterance_decision_engine import UtteranceRequest
+            from .conversation.utterance_decision_engine import UtteranceRequest
             self.utterance_engine.request_utterance(UtteranceRequest(
                 trigger_type="followup", priority="normal",
                 dedupe_key="needs_user:%s:%s" % (handle.intention_id, handle.run_id),

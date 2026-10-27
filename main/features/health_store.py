@@ -1,4 +1,4 @@
-"""main/health_store.py — 운동·식단·체성분·수면/물 기록 저장소.
+"""main/features/health_store.py — 운동·식단·체성분·수면/물 기록 저장소.
 
 **이 파일은 `main/bdi/store.py` 를 모범으로 삼되 한 가지가 다르다.**
 

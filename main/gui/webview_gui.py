@@ -18,7 +18,7 @@ import webview
 logger = logging.getLogger(__name__)
 
 # 정적 파일 경로
-STATIC_DIR = Path(__file__).parent / "static"
+STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
 
 # 하단 FILESYSTEM 패널(파일 탐색기 + 편집기) 제한값
 _FS_MAX_EDIT_BYTES = 10 * 1024 * 1024  # 10MB 초과 파일은 편집기에서 열지 않음
@@ -27,7 +27,7 @@ _FS_MAX_ENTRIES    = 500               # 디렉터리당 표시 항목 상한
 # 하단 CONSOLE(터미널) 설정
 _TERM_TIMEOUT = 60                                  # 명령 1건 최대 실행 시간(초)
 _TERM_SENTINEL = "<<<JVCWD>>>"                       # 실행 후 현재 디렉터리 회수용 마커
-PROJECT_ROOT = Path(__file__).resolve().parent.parent   # 콘솔 시작 디렉터리(프로젝트 루트)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]   # 콘솔 시작 디렉터리(프로젝트 루트)
 
 # SYSTEM 패널 하단 APPS 런처에서 띄울 외부 앱 — id → 후보 실행 경로(있는 첫 경로 실행).
 # ▶ 앱 추가: 여기 한 줄 + static/apps.js 의 MIVIS_APPS 에 한 줄.
@@ -128,7 +128,7 @@ class JsApi:
     def settings_list_prompts(self) -> dict:
         """system_prompt/*.txt 프롬프트 목록(설정 탭 콤보용)."""
         try:
-            from .prompt_manager import PromptManager
+            from ..llm.prompt_manager import PromptManager
             prompts = PromptManager().list_prompts() or []
             return {"ok": True, "prompts": [
                 {"name": p.get("name"), "display_name": p.get("display_name", p.get("name"))}
@@ -141,7 +141,7 @@ class JsApi:
     def settings_get_prompt(self, name: str) -> dict:
         """프롬프트 본문(미리보기용)."""
         try:
-            from .prompt_manager import PromptManager
+            from ..llm.prompt_manager import PromptManager
             return {"ok": True, "content": PromptManager().load_prompt(name) or ""}
         except Exception as e:
             logger.debug("settings_get_prompt 오류: %s", e)
@@ -150,7 +150,7 @@ class JsApi:
     def settings_list_characters(self) -> dict:
         """캐릭터 프리셋 목록(대분류 콤보용). 묶음(prompt/ttsModel/ttsSystemPrompt) 포함."""
         try:
-            from .character_manager import CharacterManager
+            from ..features.character_manager import CharacterManager
             presets = CharacterManager().scan() or []
             return {"ok": True, "characters": [
                 {
@@ -216,7 +216,7 @@ class JsApi:
         """
         import base64
         try:
-            from . import state_paths
+            from ..core import state_paths
         except ImportError:
             import state_paths
         path = state_paths.user_avatar_path()
@@ -307,7 +307,7 @@ class JsApi:
             logger.error("bdi_cancel_run 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
-    # ── Health 앱 (main/health_store.py) ─────────────────────────────────────
+    # ── Health 앱 (main/features/health_store.py) ─────────────────────────────────────
     # ⚠ 여기에만 넣으면 Electron 경로에서 안 보인다. ws_gui._WS_RETURN 과
     #   electron_poc/preload.js 의 WS_RETURN_METHODS 에도 같은 이름을 넣어야 한다.
     def _health_call(self, name: str, *args) -> dict:
@@ -407,7 +407,7 @@ class JsApi:
             logger.error("mobile_pair_qr 오류: %s", e)
             return {"ok": False, "error": str(e)}
 
-    # ─── PDF 학습 도구 (main/pdf_study.py) ───────────────────────────────────
+    # ─── PDF 학습 도구 (main/features/pdf_study.py) ───────────────────────────────────
     # 파일 탐색기에서 PDF 를 열면 뷰어 옆(Live2D 가 서 있던 칼럼)에 붙는 도구 넷.
     # ⚠ Health 와 같은 규칙 — ws_gui._WS_RETURN 과 preload.js WS_RETURN_METHODS 에도
     #   같은 이름이 있어야 Electron 경로에서 보인다.
@@ -594,7 +594,7 @@ class JsApi:
 
     def char_create_validate(self, name: str) -> dict:
         try:
-            from .character_manager import CharacterManager, validate_char_name
+            from ..features.character_manager import CharacterManager, validate_char_name
             err = validate_char_name(name)
             if err:
                 return {"ok": False, "error": err}
@@ -606,7 +606,7 @@ class JsApi:
 
     def char_import_images(self, name: str, src_folder: str) -> dict:
         try:
-            from .character_manager import CharacterManager
+            from ..features.character_manager import CharacterManager
             return CharacterManager().import_emotion_images(name, src_folder)
         except Exception as e:
             logger.error("char_import_images 오류: %s", e)
@@ -614,7 +614,7 @@ class JsApi:
 
     def char_import_ref_audio(self, name: str, src_folder: str) -> dict:
         try:
-            from .character_manager import CharacterManager
+            from ..features.character_manager import CharacterManager
             return CharacterManager().import_ref_audio(name, src_folder)
         except Exception as e:
             logger.error("char_import_ref_audio 오류: %s", e)
@@ -623,7 +623,7 @@ class JsApi:
     def char_create_save(self, name: str, fields: dict,
                          emotions: list = None, default: str = None) -> dict:
         try:
-            from .character_manager import CharacterManager
+            from ..features.character_manager import CharacterManager
             return CharacterManager().create_preset(name, fields or {}, emotions, default)
         except Exception as e:
             logger.error("char_create_save 오류: %s", e)
@@ -640,7 +640,7 @@ class JsApi:
     def char_load_examples(self, name: str) -> dict:
         """편집 모드 진입 시 기존 few-shot 예시를 폼에 채우기 위해 로드."""
         try:
-            from .character_manager import CharacterManager
+            from ..features.character_manager import CharacterManager
             return CharacterManager().load_examples(name)
         except Exception as e:
             logger.error("char_load_examples 오류: %s", e)
@@ -650,7 +650,7 @@ class JsApi:
         """few-shot 예시({user,assistant} 쌍 리스트)를 examples.json 으로 저장.
         빈 입력은 기존 파일 보존(allow_delete 기본 False — 실수 삭제 방지)."""
         try:
-            from .character_manager import CharacterManager
+            from ..features.character_manager import CharacterManager
             return CharacterManager().save_examples(name, examples or [])
         except Exception as e:
             logger.error("char_save_examples 오류: %s", e)
@@ -677,7 +677,7 @@ class JsApi:
         """캐릭터 preset.json 의 편집 메타 저장(설정 탭의 인라인 캐릭터 편집).
         편집 가능한 키만 머지하고 이미지/감정 등은 보존(CharacterManager.save_preset)."""
         try:
-            from .character_manager import CharacterManager
+            from ..features.character_manager import CharacterManager
             ok = CharacterManager().save_preset(name, fields or {})
             return {"ok": bool(ok)} if ok else {"ok": False, "error": "preset 저장 실패"}
         except Exception as e:

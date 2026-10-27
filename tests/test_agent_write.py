@@ -15,8 +15,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, ".")
-from main import agent_tools as at
-from main.llm_client import LLMClient, ToolFailure
+from main.llm import agent_tools as at
+from main.llm.llm_client import LLMClient, ToolFailure
 
 ok = True
 
@@ -211,13 +211,13 @@ check("대기 목록이 비워진다(누수 없음)", a._approvals == {})
 # ═══ ⑤ 배선 ═══════════════════════════════════════════════════════════════
 print("=== ⑤ 배선 ===")
 src = {f: open(f, encoding="utf-8").read() for f in (
-    "main/app.py", "main/ws_gui.py", "main/webview_gui.py",
+    "main/app.py", "main/gui/ws_gui.py", "main/gui/webview_gui.py",
     "electron_poc/preload.js", "main/static/chat.js")}
 check("app: 승인 콜백 등록", 'register_callback("approval_reply", self._approval_reply)' in src["main/app.py"])
 check("app: chat_stream 동안 턴 cid 를 스레드에 둔다",
       "self._turn_local.cid = cid" in src["main/app.py"] and "self._turn_local.cid = None" in src["main/app.py"])
-check("ws_gui._WS_RETURN 에 approval_reply", '"approval_reply"' in src["main/ws_gui.py"])
-check("webview_gui.JsApi.approval_reply", "def approval_reply(" in src["main/webview_gui.py"])
+check("ws_gui._WS_RETURN 에 approval_reply", '"approval_reply"' in src["main/gui/ws_gui.py"])
+check("webview_gui.JsApi.approval_reply", "def approval_reply(" in src["main/gui/webview_gui.py"])
 check("preload WS_RETURN_METHODS 에 approval_reply", "'approval_reply'" in src["electron_poc/preload.js"])
 js = src["main/static/chat.js"]
 blk = js[js.index("window.approvalRequest"):js.index("window.approvalResolve")]

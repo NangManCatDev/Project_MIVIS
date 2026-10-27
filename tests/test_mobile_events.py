@@ -31,7 +31,7 @@ sys.path.insert(0, ".")
 _STATE = tempfile.mkdtemp(prefix="mivis-eventtest-")
 os.environ["MIVIS_STATE_DIR"] = _STATE      # 실데이터 격리(state_paths 가 이걸 본다)
 
-from main.mobile_events import (MobileEventStore, register, CATS, DB_NAME,
+from main.mobile.mobile_events import (MobileEventStore, register, CATS, DB_NAME,
                                 MAX_ACTS, MAX_STATE_IDS)
 
 logging.disable(logging.CRITICAL)
@@ -363,7 +363,7 @@ check("★ 응답에 설정·API 키가 실리지 않는다", "api_key" not in b
 
 print("\n[9] 규약 — 이 파일이 스스로 지키는 것들")
 
-src = open("main/mobile_events.py", encoding="utf-8").read()
+src = open("main/mobile/mobile_events.py", encoding="utf-8").read()
 check("FastAPI 타입을 모듈 최상단에서 가져온다(안 그러면 전 엔드포인트 422)",
       "from fastapi import HTTPException, Request" in src)
 check("register(api, deps) 계약을 노출한다", "def register(api, deps):" in src)
@@ -376,7 +376,7 @@ check("모든 엔드포인트가 첫 줄에서 인증한다",
 
 print("\n[10] 회귀 — 조용히 새던 자리들 (검토에서 잡아 고친 것들)")
 
-from main.mobile_events import _parse_ts
+from main.mobile.mobile_events import _parse_ts
 
 # ① 못 읽는 시각이 500 이 되던 자리.
 #    ⚠ Windows 에서 `datetime(1970,1,1).astimezone()` 은 ValueError 가 아니라
@@ -517,13 +517,13 @@ class _DeafRegistry(dict):
 
 
 _h = _Cap()
-logging.getLogger("main.mobile_events").addHandler(_h)
+logging.getLogger("main.mobile.mobile_events").addHandler(_h)
 logging.disable(logging.NOTSET)               # 이 파일은 맨 위에서 로그를 껐다
 register(FastAPI(), SimpleNamespace(auth=_auth, app=None, calls=None,
                                     state_dir=lambda: route_state,
                                     character=lambda: "", registry=_DeafRegistry()))
 logging.disable(logging.CRITICAL)
-logging.getLogger("main.mobile_events").removeHandler(_h)
+logging.getLogger("main.mobile.mobile_events").removeHandler(_h)
 check("★ registry 저장 실패를 로그 없이 삼키지 않는다(푸시가 영영 안 나가는데 단서가 없었다)",
       any(r.levelno >= logging.ERROR for r in _logs), [r.getMessage()[:40] for r in _logs])
 

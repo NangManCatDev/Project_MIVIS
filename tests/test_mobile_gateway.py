@@ -22,10 +22,10 @@ _STATE = tempfile.mkdtemp(prefix="mivis-calltest-")
 import os
 os.environ["MIVIS_STATE_DIR"] = _STATE     # state_paths 가 이걸 본다 (실데이터 격리)
 
-from main.call_session import CallSessionManager
-from main.mobile_gateway import build_app, MobileGateway, MIN_TOKEN_LEN
-from main.conversation_state_tracker import ConversationStateTracker
-from main.voice import VoiceSynthesis
+from main.mobile.call_session import CallSessionManager
+from main.mobile.mobile_gateway import build_app, MobileGateway, MIN_TOKEN_LEN
+from main.conversation.conversation_state_tracker import ConversationStateTracker
+from main.speech.voice import VoiceSynthesis
 
 logging.disable(logging.CRITICAL)
 ok = True
@@ -251,7 +251,7 @@ check("★ 통화 스트림에 감정 태그가 새지 않는다(렌더러가 �
 check("★ 답을 못 만들면 폰에도 알린다(화면만 알고 전화는 조용하면 끊긴 줄 안다)",
       appsrc.count('_tap(cid, "error"') >= 2)
 
-gwsrc = io.open("main/mobile_gateway.py", encoding="utf-8").read()
+gwsrc = io.open("main/mobile/mobile_gateway.py", encoding="utf-8").read()
 # 모듈 독스트링은 '왜 8137 을 안 쓰는가'를 설명하느라 그 이름들을 언급한다 —
 # 설명과 코드를 갈라서 **코드에** 없는지를 본다.
 import ast as _ast
@@ -280,8 +280,8 @@ print("\n[8] 통화 탭 손잡이 — 원본 듣기 / PC 에서 끊기")
 # 되고 화면은 조용히 아무 일도 안 한다(이 저장소에서 반복된 실패 모드).
 places = {
     "app 콜백 등록": io.open("main/app.py", encoding="utf-8").read(),
-    "JsApi 메서드": io.open("main/webview_gui.py", encoding="utf-8").read(),
-    "ws_gui _WS_RETURN": io.open("main/ws_gui.py", encoding="utf-8").read(),
+    "JsApi 메서드": io.open("main/gui/webview_gui.py", encoding="utf-8").read(),
+    "ws_gui _WS_RETURN": io.open("main/gui/ws_gui.py", encoding="utf-8").read(),
     "preload 허용목록": io.open("electron_poc/preload.js", encoding="utf-8").read(),
 }
 for name in ("call_audio", "call_hangup"):
@@ -389,7 +389,7 @@ check("★ 계측이 없어도 발화는 살아 있다(계측이 통화를 막�
       r.status_code == 200 and app.processed[-1][1] == cid4, r.text)
 api.state.mobile["metrics"] = metrics
 
-gwsrc2 = io.open("main/mobile_gateway.py", encoding="utf-8").read()
+gwsrc2 = io.open("main/mobile/mobile_gateway.py", encoding="utf-8").read()
 check("시계 오차 판정을 게이트웨이가 따로 하지 않는다(규칙이 두 군데면 언젠가 갈린다)",
       "MAX_TX_MS" not in gwsrc2)
 
@@ -407,7 +407,7 @@ _gw = MobileGateway.__new__(MobileGateway)      # __init__ 은 앱을 요구한�
 
 def _bind(cfg, ip="100.111.107.68", reason=""):
     """self_ipv4 를 갈아끼우고 _resolve_bind 를 부른다."""
-    import main.mobile_link as ML
+    import main.mobile.mobile_link as ML
     orig = ML.self_ipv4
     ML.self_ipv4 = lambda override="", timeout=5.0: (ip, reason)
     try:
@@ -430,7 +430,7 @@ for why in ("missing", "stopped", "timeout", "no-ip", "무슨소린지모를값"
     check("Tailscale 을 못 구하면(%s) loopback 으로 물러난다 — **0.0.0.0 이 아니라**" % why,
           got == "127.0.0.1", got)
 
-_src = io.open("main/mobile_gateway.py", encoding="utf-8").read()
+_src = io.open("main/mobile/mobile_gateway.py", encoding="utf-8").read()
 # 문자열 검색으로는 못 잡는다 — docstring 이 0.0.0.0 을 **경고하려고** 언급한다.
 # 보고 싶은 것은 "코드가 그 값을 쓰는가" 이므로 docstring 을 뺀 상수만 본다.
 import ast as _ast
@@ -457,7 +457,7 @@ check("어떤 주소로 열었는지 기동 로그에 남긴다",
 check("못 열었으면 **왜인지** 남긴다(설치 안 됨/꺼짐/응답없음을 구분한다)",
       all(k in _src for k in ('"missing"', '"stopped"', '"timeout"', '"no-ip"')))
 
-_lnk = io.open("main/mobile_link.py", encoding="utf-8").read()
+_lnk = io.open("main/mobile/mobile_link.py", encoding="utf-8").read()
 check("tailscale.exe 탐색 규칙이 한 벌뿐이다(두 벌이면 한쪽만 고쳐진다)",
       _lnk.count('os.path.join(base, "Tailscale", "tailscale.exe")') == 1
       and "found = find_exe(" in _lnk)

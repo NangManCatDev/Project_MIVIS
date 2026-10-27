@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Claude 구독 로그인 — MIVIS 안에서(main/claude_auth.py · app._claude_auth · claude_account.js).
+"""Claude 구독 로그인 — MIVIS 안에서(main/llm/claude_auth.py · app._claude_auth · claude_account.js).
 
 지키는 것:
   · 덱엔 대화형 터미널이 없다 — `claude auth login` 을 TTY 없이 띄워 주소를 탭으로 열고, 사람이 붙여 넣은 코드를 넘긴다.
@@ -56,7 +56,7 @@ elif a[:2] == ["auth", "login"]:
     print("Login failed: Request failed with status code 400"); sys.exit(1)
 '''
 
-from main import claude_auth as ca
+from main.llm import claude_auth as ca
 
 cfg = tempfile.mkdtemp(prefix="mivis-claude-test-")
 fake = os.path.join(cfg, "fake_claude.py")
@@ -101,8 +101,8 @@ ca._cli_cmd = lambda: [sys.executable, fake]
 
 print("=== app._claude_auth ===")
 from main.app import MivisApp
-from main import service_check
-from main.llm_claude_code import ClaudeCodeLLMClient
+from main.features import service_check
+from main.llm.llm_claude_code import ClaudeCodeLLMClient
 
 
 class CC(ClaudeCodeLLMClient):
@@ -141,8 +141,8 @@ check("모르는 동작", a._claude_auth("hack")["ok"] is False)
 ca.status, ca.logout, ca.LoginFlow, ca._cli_cmd = _orig_status, _orig_logout, _orig_flow, real_cmd
 
 print("=== 다리 · 화면 ===")
-appsrc, wv, ws, pre = read("main/app.py"), read("main/webview_gui.py"), read("main/ws_gui.py"), read("electron_poc/preload.js")
-js, html, src = read("main/static/claude_account.js"), read("main/static/index.html"), read("main/claude_auth.py")
+appsrc, wv, ws, pre = read("main/app.py"), read("main/gui/webview_gui.py"), read("main/gui/ws_gui.py"), read("electron_poc/preload.js")
+js, html, src = read("main/static/claude_account.js"), read("main/static/index.html"), read("main/llm/claude_auth.py")
 check("다리 네 곳 이름 일치", 'register_callback("claude_auth", self._claude_auth)' in appsrc and "def claude_auth(self, action: str, arg: str = \"\")" in wv
       and '"claude_auth",' in ws and "'claude_auth'," in pre)
 check("코드 확인은 오래 걸린다 — 브리지 시간 넉넉히", "claude_auth: 150000" in pre)

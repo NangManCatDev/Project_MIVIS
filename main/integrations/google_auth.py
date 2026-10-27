@@ -34,7 +34,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from . import secure_store, state_paths
+from ..core import secure_store, state_paths
 
 logger = logging.getLogger(__name__)
 

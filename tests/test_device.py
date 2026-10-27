@@ -33,7 +33,7 @@ read = lambda p: open(p, encoding="utf-8").read()
 dc, mainjs, pre = read("electron_poc/device_control.js"), read("electron_poc/main.js"), read("electron_poc/preload.js")
 panel, bp, bpcss, html = (read("main/static/device_panel.js"), read("main/static/bigpicture.js"),
                           read("main/static/bigpicture.css"), read("main/static/index.html"))
-tools, remote = read("main/agent_tools.py"), read("main/static/ui_remote.js")
+tools, remote = read("main/llm/agent_tools.py"), read("main/static/ui_remote.js")
 
 print("=== 붙이기 ===")
 for m in ("device_status", "device_command"):

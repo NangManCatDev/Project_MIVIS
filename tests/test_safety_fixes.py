@@ -77,7 +77,7 @@ check("로드 실패 때 logging.error(루트 자동설정 → mivis.log 누락)
 shutil.rmtree(tmp, ignore_errors=True)
 
 print("=== AI 파일 읽기 ===")
-from main.agent_tools import _is_denied, _redact_secrets, _judge_web_action
+from main.llm.agent_tools import _is_denied, _redact_secrets, _judge_web_action
 for name, want in [("config.json.bak", True), ("config.json.bak-20260819-093918", True), ("config.json.corrupt-1", True),
                    (".mobile_token", True), ("token.json.disabled-leak", True), ("api_key.txt", True),
                    ("config.json5", False), ("tokenizer.py", False), ("README.md", False), ("id_rsa.pub", False), ("id_rsa", True)]:
@@ -85,7 +85,7 @@ for name, want in [("config.json.bak", True), ("config.json.bak-20260819-093918"
 red = _redact_secrets('a sk-proj-' + 'x' * 30 + ' b AIza' + 'B' * 35 + ' "api_key": "0123456789abcdef", "max_tokens": 4096')
 check("모델에게 주는 글에서 키 모양을 가린다(이름 붙은 값 포함, 짧은 숫자는 그대로)",
       "sk-proj" not in red and "AIza" not in red and "0123456789abcdef" not in red and '"max_tokens": 4096' in red, red)
-check("가림은 모델에게 주는 글에만(화면은 원문)", "content = _redact_secrets(content)" in read("main/agent_tools.py"))
+check("가림은 모델에게 주는 글에만(화면은 원문)", "content = _redact_secrets(content)" in read("main/llm/agent_tools.py"))
 
 print("=== 웹 조작 판정 ===")
 J = lambda info, op="click", submit=False: _judge_web_action(info, op, submit)[0]
@@ -101,7 +101,7 @@ check("렌더러가 hrefAttr·onclick·words 를 세 검사 모두에서 보낸�
       ab.count("hrefAttr") >= 3 and ab.count("WORDS_JS +") == 2 and "words: words" in ab)
 
 print("=== 백그라운드 부작용 ===")
-from main.llm_client import LLMClient
+from main.llm.llm_client import LLMClient
 
 
 class FakeLLM:
@@ -122,7 +122,7 @@ check("읽기 도구는 백그라운드에서도 실행", f._execute_function("w
 want_side = {"set_morning_briefing", "morning_briefing", "cancel_scheduled_task", "run_scheduled_task_now",
              "ui_open", "ui_tab", "ui_music", "ui_mode", "play_youtube", "browser_ask_login",
              "start_intention", "resume_intention", "advance_intention", "finish_intention", "fail_intention", "update_intention"}
-srcs = read("main/agent_tools.py") + read("main/app.py") + read("main/bdi/tools.py")
+srcs = read("main/llm/agent_tools.py") + read("main/app.py") + read("main/bdi/tools.py")
 marked = set(re.findall(r"func=([a-z_]+), group=[^)]*side_effect=True", srcs))
 marked |= set(re.findall(r"\n\s+([a-z_]+), group=GROUP_[A-Z]+, side_effect=True", srcs))
 if "func=play_youtube,\n        group=\"media\",\n        side_effect=True" in srcs:

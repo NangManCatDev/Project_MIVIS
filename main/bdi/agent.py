@@ -155,7 +155,7 @@ class AgentContext:
                 return "취소됨"
             return self.budget.exhausted()
 
-        from ..llm_client import tool_stop_when
+        from ..llm.llm_client import tool_stop_when
         with tool_stop_when(_stop_reason):
             return self.llm.chat_stream(
                 message, on_chunk=None, system_override=system_suffix,

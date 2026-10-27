@@ -13,7 +13,7 @@ import httpx
 import openai
 
 sys.path.insert(0, ".")
-from main.llm_client import OpenAILLMClient, _is_quota_exhausted, _is_rate_limit
+from main.llm.llm_client import OpenAILLMClient, _is_quota_exhausted, _is_rate_limit
 
 ok = True
 

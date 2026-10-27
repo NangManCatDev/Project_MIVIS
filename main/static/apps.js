@@ -4,7 +4,7 @@
  * 버튼은 아래 MIVIS_APPS 배열로 관리됩니다. 앱을 추가하려면:
  *   1) 이 배열에 { id, label, icon, tone } 한 줄 추가 (icon 은 아래 APP_ICON 키)
  *   2) 외부 실행이라면 같은 id 로 실행 경로를 **두 곳에** 추가 —
- *      electron_poc/main.js 의 EXTERNAL_APPS(지금 쓰는 경로) + main/webview_gui.py 의 _APPS(pywebview)
+ *      electron_poc/main.js 의 EXTERNAL_APPS(지금 쓰는 경로) + main/gui/webview_gui.py 의 _APPS(pywebview)
  *
  * 아이콘은 라인아트 SVG 로 통일 — 이모지/스큐어모픽 혼용 금지 (설계서 NFR-VIS-03, P-6).
  */

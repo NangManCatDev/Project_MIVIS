@@ -4,7 +4,7 @@
 // 함수만 contextBridge 로 노출한다(NFR-SEC-01/02).
 //
 // ⚠ 세컨드 창은 Python WebSocket 에 직접 연결하지 않는다.
-//   main/ws_gui.py 는 연결을 하나만 보관한다(self._conn = websocket). 두 번째 창이
+//   main/gui/ws_gui.py 는 연결을 하나만 보관한다(self._conn = websocket). 두 번째 창이
 //   붙으면 메인 창이 Py→JS 푸시를 못 받는다. 그래서 Py 가 필요한 호출은 전부
 //   Electron 메인 프로세스를 거쳐 **메인 창의 WS 를 빌려 쓴다**:
 //     second(renderer) → ipc → main.js → mainWin(renderer) → WS → Python

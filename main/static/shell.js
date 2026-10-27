@@ -719,7 +719,7 @@
     }
 
     // ════════════════════ 최근 프로젝트 / 자주 연 항목 (FR-PNL-08/09) ════════════════════
-    // 저장소는 **백엔드 SQLite**(main/usage_tracker.py)다. localStorage 였을 때와 달리
+    // 저장소는 **백엔드 SQLite**(main/features/usage_tracker.py)다. localStorage 였을 때와 달리
     // 캐시를 지워도 남고, 무엇보다 LLM 이 '요즘 작업' 맥락으로 쓸 수 있다.
     // 셸은 관측만 해서 usage_note 로 던지고, 그릴 땐 usage_list 로 받아 온다.
     //

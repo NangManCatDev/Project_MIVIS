@@ -24,8 +24,8 @@ sys.path.insert(0, ".")
 import os
 os.environ.setdefault("MIVIS_STATE_DIR", tempfile.mkdtemp(prefix="mivis-linktest-"))
 
-from main import mobile_link
-from main.mobile_link import LinkStore, register, _parse_ping, _parse_status
+from main.mobile import mobile_link
+from main.mobile.mobile_link import LinkStore, register, _parse_ping, _parse_status
 
 logging.disable(logging.CRITICAL)
 ok = True
@@ -390,7 +390,7 @@ if HAVE_FASTAPI:
 
 print("\n[10] 코드 규약 — 다음 사람이 같은 함정을 안 밟게")
 
-src = io.open("main/mobile_link.py", encoding="utf-8").read()
+src = io.open("main/mobile/mobile_link.py", encoding="utf-8").read()
 head = src.split("logger = logging.getLogger")[0]
 check("★ FastAPI Request 를 모듈 최상단에서 가져온다(함수 안 import 는 전부 422 로 죽는다)",
       "from fastapi import Request" in head, )

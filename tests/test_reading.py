@@ -15,7 +15,7 @@ import json
 import sys
 
 sys.path.insert(0, ".")
-from main import agent_rag as r
+from main.llm import agent_rag as r
 
 ok = True
 
@@ -124,8 +124,8 @@ finally:
     r._client_cache.clear()
 
 print("=== read_web_page: Claude 구독에서도 관련 부분 ===")
-from main import agent_tools as at  # noqa: E402
-from main.llm_client import LLMClient  # noqa: E402
+from main.llm import agent_tools as at  # noqa: E402
+from main.llm.llm_client import LLMClient  # noqa: E402
 
 
 class G:

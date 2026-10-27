@@ -15,8 +15,8 @@ import sys
 import threading
 
 sys.path.insert(0, ".")
-from main import agent_tools as at
-from main.llm_client import LLMClient
+from main.llm import agent_tools as at
+from main.llm.llm_client import LLMClient
 
 ok = True
 

@@ -2990,7 +2990,7 @@ button:active { transform: scale(.92); }
 
 .mob-qr { display: flex; flex-direction: column; align-items: flex-start; gap: 9px; }
 /* ⚠ 흰 테두리는 **CSS 로** 준다. PNG 에 구우면 cv2 디텍터가 오히려 못 찾는다
-   (인코더 출력에 이미 규격 여백 4모듈이 들어 있다 — main/mobile_pair.py 참조).
+   (인코더 출력에 이미 규격 여백 4모듈이 들어 있다 — main/mobile/mobile_pair.py 참조).
    실제 폰 스캐너는 어두운 패널 위보다 흰 바탕에서 훨씬 잘 잡는다. */
 .mob-qr-img {
     width: 220px; height: 220px; image-rendering: pixelated;

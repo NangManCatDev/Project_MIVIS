@@ -24,7 +24,7 @@ class PromptManager:
                 candidate = exe_dir / "system_prompt"
                 self.prompt_dir = candidate if candidate.exists() else Path(sys._MEIPASS) / "system_prompt"
             else:
-                self.prompt_dir = Path(__file__).parent.parent / "system_prompt"
+                self.prompt_dir = Path(__file__).resolve().parents[2] / "system_prompt"
         else:
             self.prompt_dir = Path(prompt_dir)
         

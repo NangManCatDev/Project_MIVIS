@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from .utterance_decision_engine import UtteranceRequest
 from .utterance_helpers import generate_followup_dedupe_key
-from .prompt_manager import PromptManager
+from ..llm.prompt_manager import PromptManager
 
 logger = logging.getLogger(__name__)
 

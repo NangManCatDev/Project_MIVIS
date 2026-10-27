@@ -36,7 +36,7 @@ ops, mainjs, pre = read("electron_poc/fs_ops.js"), read("electron_poc/main.js"),
 tab, fsb, html, css = (read("main/static/files_tab.js"), read("main/static/fs_browser.js"),
                        read("main/static/index.html"), read("main/static/style.css"))
 bpcss, apps, remote, tools = (read("main/static/bigpicture.css"), read("main/static/apps.js"),
-                              read("main/static/ui_remote.js"), read("main/agent_tools.py"))
+                              read("main/static/ui_remote.js"), read("main/llm/agent_tools.py"))
 
 print("=== 붙이기 ===")
 for m in ("fs_rename", "fs_mkdir", "fs_new_file", "fs_copy", "fs_move", "fs_trash", "fs_places"):

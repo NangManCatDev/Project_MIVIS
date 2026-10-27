@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .voice import CallSink
+from ..speech.voice import CallSink
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +153,7 @@ class CallSessionManager:
         "코피 사와"로 적었을 때 귀로 확인할 수 있어야 하고, 나중에 더 나은 인식기로
         다시 돌려볼 수도 있어야 한다.
         """
-        from . import state_paths
+        from ..core import state_paths
         d = state_paths.state_dir() / "calls" / cid
         d.mkdir(parents=True, exist_ok=True)
         return d
@@ -185,7 +185,7 @@ class CallSessionManager:
         if session.fmt == "opus":
             # 실측: 32kHz WAV 1,533KB → Ogg/Opus 24kHz 102KB (15배). 인코딩은 실시간의 1%.
             # 실패하면 None 이 오고 그대로 WAV 로 간다 — 소리가 안 나는 것보다 큰 게 낫다.
-            from .audio_codec import wav_to_opus
+            from ..speech.audio_codec import wav_to_opus
             enc = wav_to_opus(wav)
             if enc is not None:
                 data, fmt = enc, "opus"
@@ -222,7 +222,7 @@ class CallSessionManager:
 
         call_id = uuid.uuid4().hex[:12]
         session = CallSession(call_id, cid, title)
-        from .audio_codec import negotiate
+        from ..speech.audio_codec import negotiate
         session.fmt = negotiate(accept, getattr(app, "config", None))
         logger.info("통화 음성 형식: %s (폰 요청 %s)", session.fmt, accept)
 

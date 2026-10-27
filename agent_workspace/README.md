@@ -10,6 +10,6 @@ Main Chat의 AI 에이전트가 **파일을 쓸 수 있는 유일한 폴더**이
   - 삭제·이동·명령 실행은 할 수 없습니다(해당 도구가 코드에 없음).
   - 끄려면 `config.json` 의 `agent_fs.allow_write` 를 `false` 로 — 쓰기 도구가 아예 등록되지 않습니다.
 - 경로 검사(`..`·심볼릭링크 우회 차단)와 자격증명 이름 차단(`.env`·`*.key`·`config.json`·`.ssh` 등)은
-  `main/agent_tools.py` 에 코드로 고정돼 있습니다.
+  `main/llm/agent_tools.py` 에 코드로 고정돼 있습니다.
 
 이 폴더의 내용은 git 에 올라가지 않습니다(이 안내문만 추적).

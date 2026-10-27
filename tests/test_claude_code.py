@@ -15,8 +15,8 @@ import threading
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
-from main import llm_claude_code as cc
-from main.llm_client import create_llm_client
+from main.llm import llm_claude_code as cc
+from main.llm.llm_client import create_llm_client
 
 ok = True
 
@@ -232,7 +232,7 @@ check("도구 결과가 SDK 로 되돌아간다",
 check("최종 답 = 마지막 도구 호출 **이후** 텍스트", out == "은하수고양이예요", out)
 
 # ═══ 6) 턴별 노출 범위 ═══════════════════════════════════════════════════
-from main.llm_client import ToolImage
+from main.llm.llm_client import ToolImage
 c.register_function("look", "화면", {"type": "object", "properties": {}},
                     lambda: ToolImage("화면 이미지 640×400", "QUJD"), group="core")
 FakeClient.script = [[("tool", "look", {}), ("text", "봤어요")]]

@@ -29,7 +29,7 @@ def check(label, cond, extra=""):
 
 read = lambda p: open(p, encoding="utf-8").read()
 html, js, css = read("main/static/index.html"), read("main/static/bigpicture.js"), read("main/static/bigpicture.css")
-appsrc, wv, ws, pre = (read("main/app.py"), read("main/webview_gui.py"), read("main/ws_gui.py"),
+appsrc, wv, ws, pre = (read("main/app.py"), read("main/gui/webview_gui.py"), read("main/gui/ws_gui.py"),
                        read("electron_poc/preload.js"))
 
 print("=== 붙이기 ===")
@@ -110,7 +110,7 @@ check("preload: WS_RETURN_METHODS", "'schedule_list'," in pre)
 
 print("=== app._schedule_list ===")
 from main.app import MivisApp
-from main.scheduler import TaskScheduler
+from main.features.scheduler import TaskScheduler
 
 
 class A:

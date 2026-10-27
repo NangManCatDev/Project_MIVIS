@@ -22,7 +22,7 @@ sys.path.insert(0, ".")
 _STATE = tempfile.mkdtemp(prefix="mivis-jobstest-")
 os.environ["MIVIS_STATE_DIR"] = _STATE     # 실데이터(characters/·config.json)와 격리
 
-from main.mobile_jobs import (JobStore, register, slice_view, KINDS, KIND_ALL,
+from main.mobile.mobile_jobs import (JobStore, register, slice_view, KINDS, KIND_ALL,
                               DEFAULT_DIFF_PAGE, Image)
 
 logging.disable(logging.CRITICAL)

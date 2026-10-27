@@ -29,8 +29,8 @@ sys.path.insert(0, ".")
 _STATE = tempfile.mkdtemp(prefix="mivis-pushtest-")
 os.environ["MIVIS_STATE_DIR"] = _STATE      # 실데이터 격리 (characters/·config.json 불가침)
 
-from main import mobile_push as mp
-from main.mobile_push import (MobilePush, TokenBook, PushPayloadError, PushStoreError,
+from main.mobile import mobile_push as mp
+from main.mobile.mobile_push import (MobilePush, TokenBook, PushPayloadError, PushStoreError,
                               WAKE_KEYS, wake_payload, jwt_assertion)
 
 logging.disable(logging.CRITICAL)
@@ -849,7 +849,7 @@ else:
 
 print("\n[9] 계약 — 게이트웨이가 배선할 수 있는 모양인가")
 
-src = io.open("main/mobile_push.py", encoding="utf-8").read()
+src = io.open("main/mobile/mobile_push.py", encoding="utf-8").read()
 check("register(api, deps) 를 노출한다", "def register(api, deps):" in src)
 check("FastAPI 타입을 모듈 최상단에서 import 한다(안에서 하면 전부 422)",
       "from fastapi import HTTPException, Request" in src.split("def ")[0])
@@ -880,7 +880,7 @@ print("\n[10] 이웃 모듈과의 아귀 — 진짜 이벤트가 웨이크가 �
 # 때문에 이 검사가 빨개지면 안 된다. 그래도 붙여 보는 이유는 id 형식·분류 어휘가
 # 어긋나는 것이 여기서만 잡히기 때문이다(어긋나면 알림이 통째로 안 간다).
 try:
-    from main.mobile_events import MobileEventStore
+    from main.mobile.mobile_events import MobileEventStore
     real = MobileEventStore(Path(_STATE) / "real" / "events.db")
     rec = real.publish("작업", "NVRAM 파라미터 테이블 diff 완료",
                        "변경 12건, 타입 불일치 2건")
