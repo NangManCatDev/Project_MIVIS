@@ -122,7 +122,13 @@ class AgentContext:
         """
         self.budget.llm_rounds += 1
 
+        from ..llm.llm_client import TOOL_STOPPED_PREFIX, tool_stop_when
+
         def _tool(name, args, result, elapsed_ms, ok=True):
+            # 멈춰서 실행되지 않은 호출은 세지도 남기지도 않는다 — 예전엔 사용 횟수가 오르고 실행 안 된 도구가
+            # 근거(breadcrumb)로 남았다(최종 검수).
+            if isinstance(result, str) and result.startswith(TOOL_STOPPED_PREFIX):
+                return
             self.budget.tool_calls += 1
             self.emit("act", {"name": name, "elapsed_ms": elapsed_ms,
                               "state": "go" if ok else "fail"})
@@ -155,7 +161,6 @@ class AgentContext:
                 return "취소됨"
             return self.budget.exhausted()
 
-        from ..llm.llm_client import tool_stop_when
         with tool_stop_when(_stop_reason):
             return self.llm.chat_stream(
                 message, on_chunk=None, system_override=system_suffix,

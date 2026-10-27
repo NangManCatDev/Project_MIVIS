@@ -82,6 +82,10 @@ check("'그 작업 취소해' → DROP(지시어는 이 작업)",
 check("'논문 찾는 거 그만해' → DROP(목표와 겹친다)",
       should_reconsider(FakeIntention(goal="논문 세 편을 찾아 비교"),
                         TurnContext(user_message="논문 찾는 거 그만해")).action == "DROP")
+for _polite in ("그만하세요", "취소하세요", "중단하세요", "그만두세요", "아 그만해", "그만하라고", "그만해 줄래"):
+    check("'%s' → DROP(존댓말·어미는 대상이 아니다)" % _polite,
+          should_reconsider(FakeIntention(goal="논문 세 편을 찾아 비교"),
+                            TurnContext(user_message=_polite)).action == "DROP")
 for _other in ("음악 그만 틀어", "알람 취소해줘", "유튜브 그만"):
     check("'%s' 는 다른 대상 — 진행 중 작업을 지우지 않는다" % _other,
           should_reconsider(FakeIntention(goal="논문 세 편을 찾아 비교"),

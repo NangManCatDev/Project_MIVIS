@@ -109,6 +109,10 @@ _DENY_WORD_RE = re.compile(
     r"(^|[._-])(tokens?|secrets?|credentials?|passwords?|passwd|api[_-]?keys?)([._-]|$)",
     re.IGNORECASE,
 )
+# 위 낱말 규칙을 적용하지 않는 소스·스타일 확장자 — 이 레포의 tokens.css(디자인 토큰 정본)·tokens.py 같은 코드는
+# 키 파일이 아니다(최종 검수: 이름 규칙이 넓어 AI 가 못 읽었다). 키 모양 값은 아래 _redact_secrets 가 따로 가린다.
+_CODE_SUFFIXES = {".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".css", ".scss", ".less", ".java", ".kt",
+                  ".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".vue", ".svelte"}
 # 경로 어딘가에 이 디렉터리명이 한 세그먼트로 들어가면 그 하위 전체 거부(자격증명 폴더).
 _DENY_DIR_SEGMENTS = {
     ".ssh", ".aws", ".azure", ".gnupg", ".gcloud", ".config/gcloud",
@@ -127,7 +131,7 @@ def _is_denied(rp: Path) -> bool:
             if nl.startswith("id_") and lower.endswith(".pub"):
                 continue                     # id_rsa.pub — 공개키는 비밀이 아니다
             return True
-    if _DENY_WORD_RE.search(lower):
+    if _DENY_WORD_RE.search(lower) and rp.suffix.lower() not in _CODE_SUFFIXES:
         return True
     if rp.suffix.lower() in _DENY_SUFFIXES:
         return True
@@ -163,9 +167,13 @@ _SECRET_PATTERNS = [
     re.compile(r"xox[abprs]-[A-Za-z0-9\-]{10,}"),                    # Slack
 ]
 # "api_key": "…" 처럼 이름으로 드러난 값(카카오 REST 키 같은 32자 hex 는 모양만으로는 해시와 구별이 안 된다).
+_SECRET_NAME = r"[\w.-]*(?:api[_-]?key|apikey|secret|token|password|passwd|credential)[\w.-]*"
+# "api_key": "…" / password = '…' — 따옴표로 감싼 값
 _SECRET_FIELD_RE = re.compile(
-    r'("?(?:[A-Za-z_]*(?:api[_-]?key|apikey|secret|token|password|passwd|credential)[A-Za-z_]*)"?\s*[:=]\s*"?)'
-    r'([^"\s,}]{8,})', re.IGNORECASE)
+    r'((["\']?)' + _SECRET_NAME + r'\2\s*[:=]\s*)(["\'])([^"\'\s]{8,})\3', re.IGNORECASE)
+# API_KEY=… / api_key: … — 따옴표 없이 줄 끝까지 키 모양(괄호·공백 없는 값)일 때만
+_SECRET_LINE_RE = re.compile(
+    r'^(\s*' + _SECRET_NAME + r'\s*[:=]\s*)([A-Za-z0-9_\-./+=]{12,})\s*$', re.IGNORECASE | re.MULTILINE)
 
 
 def _redact_secrets(text: str) -> str:
@@ -173,7 +181,8 @@ def _redact_secrets(text: str) -> str:
         return text
     for p in _SECRET_PATTERNS:
         text = p.sub("[가림:키]", text)
-    return _SECRET_FIELD_RE.sub(lambda m: m.group(1) + "[가림:키]", text)
+    text = _SECRET_FIELD_RE.sub(lambda m: m.group(1) + m.group(3) + "[가림:키]" + m.group(3), text)
+    return _SECRET_LINE_RE.sub(lambda m: m.group(1) + "[가림:키]", text)
 
 
 def _allowed_roots(app=None) -> List[Path]:

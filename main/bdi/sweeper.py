@@ -48,12 +48,17 @@ class Sweeper:
                  min_interval_minutes: float = 10.0, max_batch: int = 8,
                  recovery_turns: int = 12):
         self.store = store
-        self.llm = llm
+        self._llm = llm          # 클라이언트 또는 그것을 돌려주는 함수(설정 저장 뒤에도 지금 것을 쓰게)
         self.min_idle_hours = float(min_idle_hours)
         self.min_interval = timedelta(minutes=float(min_interval_minutes))
         self.max_batch = int(max_batch)
         self.recovery_turns = int(recovery_turns)
         self._last_sweep: Dict[str, datetime] = {}
+
+    @property
+    def llm(self):
+        c = self._llm
+        return c() if callable(c) and not hasattr(c, "complete") else c
         self.calls = 0                      # 종료조건 3(턴당 평균 0.1콜 미만) 계측용
         self.sweeps = 0
 

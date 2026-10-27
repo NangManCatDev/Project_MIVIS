@@ -1387,7 +1387,7 @@ class BdiLayerMixin:
                 self.logger.info("Sweeper 비활성(설정)")
                 return
             self.sweeper = Sweeper(
-                self.intention_store, self.llm_client,
+                self.intention_store, lambda: self.llm_client,     # 설정 저장으로 바뀐 새 클라이언트를 따라간다
                 min_idle_hours=float(cfg.get("sweep_idle_hours", 6)),
                 min_interval_minutes=float(cfg.get("min_sweep_interval_minutes", 10)),
                 max_batch=int(cfg.get("sweep_max_batch", 8)))
@@ -1503,7 +1503,7 @@ class BdiLayerMixin:
         except Exception as e:
             self.logger.error("run 결과 반영 실패: %s", e, exc_info=True)
         finally:
-            self.intention_runner and self.intention_runner.forget(handle.intention_id)
+            self.intention_runner and self.intention_runner.forget(handle.intention_id, handle)
             self._push_bdi_update(handle.conversation_id)
             # 밀려서 못 돌던 의도를 이어서 띄운다.
             self._pickup_pending_run(handle.conversation_id)

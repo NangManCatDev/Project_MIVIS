@@ -113,6 +113,10 @@ def tool_result_text(result) -> str:
 _stop_local = threading.local()
 
 
+# 멈춰서 실행하지 않은 도구의 결과 머리 — 호출부(BDI Agent)가 '실행됨'으로 세지 않게 알아본다.
+TOOL_STOPPED_PREFIX = "작업이 멈췄습니다("
+
+
 @contextlib.contextmanager
 def tool_stop_when(reason_fn: Callable[[], Optional[str]]):
     """이 블록 안에서 reason_fn() 이 사유(문자열)를 내면 다음 도구부터 실행하지 않는다."""
@@ -475,7 +479,7 @@ class LLMClient:
             except Exception:
                 _why = None
             if _why:
-                return _fail("stopped", f"작업이 멈췄습니다({_why}). 도구를 더 부르지 말고 "
+                return _fail("stopped", f"{TOOL_STOPPED_PREFIX}{_why}). 도구를 더 부르지 말고 "
                                         "지금까지 확인한 것만 짧게 적고 끝내세요.")
 
         if function_name not in self.functions:

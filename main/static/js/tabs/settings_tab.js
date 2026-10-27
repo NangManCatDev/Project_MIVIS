@@ -1270,7 +1270,12 @@
         };
         var pane = $(SETTINGS_PANE);
         if (pane) {
-            var mark = function () { _formDirty = true; };
+            // 설정 칸(set-*)만 센다 — 같은 화면의 기기 패널 슬라이더·Claude 코드 칸·아바타 파일 선택까지 세면 표시가
+            // 굳어, 다른 탭에서 캐릭터를 바꾸고 돌아와도 폼이 옛 캐릭터를 든 채 저장 한 번에 되돌렸다(최종 검수).
+            var mark = function (e) {
+                var t = e && e.target;
+                if (t && t.id && t.id.indexOf('set-') === 0 && t.type !== 'file') _formDirty = true;
+            };
             pane.addEventListener('input', mark, true);
             pane.addEventListener('change', mark, true);
         }

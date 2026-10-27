@@ -161,12 +161,18 @@ def _parse_clock(text: Optional[str]):
         return d.astimezone().replace(tzinfo=None) if d.tzinfo else d
     except ValueError:
         pass
+    # 일부만 알아들을 말은 통째로 못 알아들은 것으로 — 날짜('10월 28일'·'2026-10-28 오후 3시')·AM/PM·
+    # 기간('3시간 뒤'·'30분 후')을 시각만 떼어 읽으면 조용히 틀린 시각(오늘 15:00·03:30·03:00)이 됐다(최종 검수).
+    if re.search(r"\d\s*[-/.]\s*\d|\d\s*(월|일)|요일|\b[AaPp]\.?\s?[Mm]\b|시간|(?<!오)[전후]|뒤|지나서|있다가", t):
+        return None
     m = re.search(r"(\d{1,2})\s*(?::|시)\s*(?:(\d{1,2})\s*분?|(반))?", t)
     if not m:
         return None
     hour = int(m.group(1))
     minute = 30 if m.group(3) else int(m.group(2) or 0)
-    if re.search(r"오후|저녁|밤", t) and hour < 12:
+    if re.search(r"(밤|자정)", t) and hour == 12:
+        hour = 0                               # 밤 12시 = 자정(정오로 읽혔다)
+    elif re.search(r"오후|저녁|밤", t) and hour < 12:
         hour += 12
     elif re.search(r"오전|새벽|아침", t) and hour == 12:
         hour = 0
@@ -1309,7 +1315,17 @@ class MivisApp(HealthMixin, PdfStudyMixin, ScheduleMixin,
                 # 끝 날짜도 **그날 하루 전체** — 자정으로 두면 끝 날짜의 일정이 통째로 빠졌다.
                 time_max = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
                 events = self.calendar_service.get_events(time_min, time_max)
-                return self.calendar_service.format_events_for_llm(events)
+                out = self.calendar_service.format_events_for_llm(events)
+                # 캐시가 받아 두는 범위 밖이면 '없음'이 아니라 '못 봄'이다 — 예전엔 지난 3월 일정을 물으면
+                # '일정 없음'이라고 답했다(최종 검수).
+                from .integrations.calendar_client import CACHE_PAST_DAYS, CACHE_FUTURE_DAYS
+                from datetime import timedelta as _td
+                _now = datetime.now()
+                if time_min < _now - _td(days=CACHE_PAST_DAYS) or time_max > _now + _td(days=CACHE_FUTURE_DAYS):
+                    out += ("\n(주의: 캘린더는 지난 %d일~앞으로 %d일만 받아 둔다. 그 밖의 날짜는 여기서 볼 수 없으니 "
+                            "'없다'고 단정하지 말고, 그 범위는 확인할 수 없다고 말하라.)"
+                            % (CACHE_PAST_DAYS, CACHE_FUTURE_DAYS))
+                return out
             except Exception as e:
                 return f"날짜 파싱 오류: {str(e)}"
         

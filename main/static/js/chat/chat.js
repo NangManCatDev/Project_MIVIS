@@ -100,7 +100,13 @@ function chatAreaOf(cid) {
 window.chatAreaOf = chatAreaOf;
 
 // chat_tab.js 가 쓰는 브리지 헬퍼(IIFE 내부 _sessions/_activePaneId 접근용).
-window._registerChatPane = function (cid, pane) { sess(cid).pane = pane; };
+// 등록·해제는 **원래 cid** 로 — normCid 를 거치면 기본 대화가 탭으로도 열렸을 때 그 탭이 메인(pane-shell)의
+// 자리를 차지했고, 탭을 닫으면 메인 대화의 답이 떨어져 나간 노드에 그려져 재시작 전까지 안 보였다(최종 검수).
+window._registerChatPane = function (cid, pane) {
+    (_sessions[cid] || (_sessions[cid] = {
+        activeBubble: null, streamingId: null, streamingBuffer: '', pane: null,
+    })).pane = pane;
+};
 window._dropChatSession = function (cid) { delete _sessions[cid]; };
 window._setActivePaneId = function (pid) { _activePaneId = pid || 'pane-shell'; };
 

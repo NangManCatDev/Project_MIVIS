@@ -159,9 +159,11 @@
             seekDragging = true;
             seekFrom = seek.value;
         });
+        var seekDragEndAt = 0;
         var seekEnd = function () {
             if (!seekDragging) return;
             seekDragging = false;
+            seekDragEndAt = Date.now();
             // 값이 그대로면 탐색하지 않는다. 슬라이더를 스치기만 했는데 재생 위치가
             // 움직이면 "갑자기 이동" 으로 보인다.
             if (seek.value === seekFrom) return;
@@ -179,6 +181,7 @@
         // 위치는 그대로였다(감사). 끌기가 아니면 곧바로 탐색한다.
         seek.addEventListener('change', function () {
             if (seekDragging) { seekEnd(); return; }
+            if (Date.now() - seekDragEndAt < 400) return;       // 방금 끌기로 이미 탐색했다
             var s = window.MivisYTM && window.MivisYTM.state();
             if (s && s.dur > 0 && window.MivisYTM) window.MivisYTM.seek(s.dur * (seek.value / 1000));
         });

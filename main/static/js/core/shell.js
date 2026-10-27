@@ -976,9 +976,13 @@
         if (!a || !a.reopen_conversation) return;
 
         _restoring = true;
-        var chain = Promise.resolve();
+        // 메인 대화(기본 cid)는 탭으로 되살리지 않는다 — pane-shell 이 이미 그 대화다(openSession 과 같은 규칙).
+        // 탭을 열 때마다 updated_at 이 올라 다음 기동의 기본 대화가 탭의 대화가 되곤 해서, 같은 대화가 메인과
+        // 탭에 둘 다 열리고 그 탭을 닫으면 메인의 답이 안 보였다(최종 검수). 목록을 먼저 받아 기본 cid 를 안다.
+        var chain = refreshSessions().then(function () {}, function () {});
         cids.forEach(function (cid) {
             chain = chain.then(function () {
+                if (cid && cid === _defaultCid) return;
                 return a.reopen_conversation(cid).then(function (res) {
                     if (!res || !res.ok) return;
                     var created = window.openChatTab ? window.openChatTab(res.id, res.title) : false;

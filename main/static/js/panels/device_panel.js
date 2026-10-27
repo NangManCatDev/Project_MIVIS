@@ -247,7 +247,10 @@
             r.appendChild(nm);
             r.appendChild(el('span', 'st', barsFor(n.signal)));
             if (!cur) r.appendChild(btn('연결', '', function () {
-                if (n.secure) { pwFor = n.ssid; pwVal = ''; renderAll(); focusPw(r.closest('.dv-panel')); }
+                if (n.secure) {
+                    var panel = r.closest('.dv-panel');      // renderAll 이 r 을 떼어 내기 전에
+                    pwFor = n.ssid; pwVal = ''; renderAll(); focusPw(panel);
+                }
                 else wifiConnect(n.ssid, '');
             }));
             list.appendChild(r);

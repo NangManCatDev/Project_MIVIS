@@ -66,6 +66,13 @@
 
     function $(id) { return document.getElementById(id); }
     function bridge() { return window.mivisSecond || null; }
+    // 메인 준비 신호는 처음부터 듣는다 — 세컨드 창이 메인보다 늦게 뜨면(다시 열기·새로고침) main.js 가 로드 직후 바로
+    // 보내는데, waitMainUi 에서야 구독하면 그 신호를 놓쳐 상한(40초)까지 기다렸다(최종 검수).
+    var mainReadySeen = false;
+    try {
+        var _b0 = bridge();
+        if (_b0 && _b0.onMainReady) _b0.onMainReady(function () { mainReadySeen = true; });
+    } catch (e) { /* 구 preload */ }
     function byKey(k) { for (var i = 0; i < STEPS.length; i++) if (STEPS[i].k === k) return STEPS[i]; return null; }
     function esc(t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
 
@@ -227,6 +234,7 @@
             mark('mainui', state || 'ok', detail);
             done();
         };
+        if (mainReadySeen) { go('이미 준비됨'); return; }
         try {
             if (b.onMainReady) b.onMainReady(function () { go(Math.round(now() - w0) + 'ms'); });
             else go('신호 없음');        // 구 preload — 기다릴 방법이 없으면 기다리지 않는다

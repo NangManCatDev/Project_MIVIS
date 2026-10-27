@@ -342,6 +342,37 @@ print("=== 보관소 미리보기 ===")
 src_cst = read("main/conversation/conversation_state_tracker.py")
 check("belief 사실은 dict 면 text 만", 'str(f.get("text") or "") if isinstance(f, dict)' in src_cst)
 
+print("=== 최종 검수에서 나온 것 ===")
+from main.bdi.runner import IntentionRunner, RunHandle
+
+rn = IntentionRunner()
+old_h = RunHandle(run_id="R-1", intention_id="I-1", conversation_id="c", gen=1)
+new_h = RunHandle(run_id="R-2", intention_id="I-1", conversation_id="c", gen=2)
+rn._runs["I-1"] = new_h                      # 재계획으로 같은 의도의 새 run 이 이미 올라와 있다
+rn.forget("I-1", old_h)
+check("끝난 run 의 정리가 같은 의도의 새 run 을 지우지 않는다(같은 작업 중복 실행 방지)", rn._runs.get("I-1") is new_h)
+rn.forget("I-1", new_h)
+check("자기 handle 이면 지운다", "I-1" not in rn._runs)
+
+from main.bdi.sweeper import Sweeper
+
+
+class _C1:
+    def complete(self, *a, **k):
+        return "1"
+
+
+holder = {"c": _C1()}
+sw = Sweeper(None, lambda: holder["c"])
+first = sw.llm
+holder["c"] = _C1()
+check("Sweeper 는 설정 저장으로 바뀐 지금 클라이언트를 쓴다(멈춘 옛것을 붙잡지 않는다)",
+      sw.llm is holder["c"] and sw.llm is not first)
+
+for txt in ("2026-10-28 오후 3시", "10월 28일 15시", "3:30 PM", "3시간 뒤", "월요일 9시"):
+    check("'%s' 처럼 일부만 알아들을 시각은 None(조용히 틀린 시각을 내지 않는다)" % txt, _parse_clock(txt) is None)
+check("밤 12시 = 자정", _parse_clock("밤 12시").hour == 0)
+
 # ═══ WS 브리지 ══════════════════════════════════════════════════════════════
 print("=== WS 브리지 ===")
 import asyncio, queue, time

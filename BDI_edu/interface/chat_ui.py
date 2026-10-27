@@ -5387,12 +5387,15 @@ def chat_page():
                             }
 
                             // 퀴즈 주제 추적 (첫 번째 퀴즈인 경우)
-                            if (quizHistory.length === 0) {
+                            // 사용자가 새로 청한 퀴즈마다 그 말로 주제를 다시 잡는다('다음' 버튼은 이 길을 안 지난다) —
+                            // 첫 퀴즈 때 한 번만 정하면 '다음' 한 번에 굳어 나중의 다른 단원 요청에도 옛 주제가 붙었다.
+                            var _sentText = String(message || '').trim();
+                            if (_sentText) {
                                 // 보낸 글에서 — 입력 칸은 보낼 때 이미 비워서 거기서 읽으면 늘 빈 주제였다(감사).
-                                // 낱말 목록은 문자 클래스([…])가 아니라 대안(|)으로.
-                                var inputValue = String(message || '').trim();
+                                var inputValue = _sentText;
                                 if (inputValue) {
-                                    currentQuizTopic = inputValue.replace(/퀴즈|문제|내줘|만들어|생성|해줘/g, '').trim();
+                                    currentQuizTopic = inputValue.replace(/퀴즈|문제|내\s*줘|만들어|생성|해\s*줘|하나|좀/g, ' ')
+                                        .replace(/\s+/g, ' ').trim();
                                     if (currentQuizTopic) {
                                         addDebugLog("퀴즈 주제 설정: " + currentQuizTopic);
                                     }

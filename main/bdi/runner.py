@@ -147,6 +147,9 @@ class IntentionRunner:
             ids = [i for i, h in self._runs.items() if h.status == "running"]
         return sum(1 for i in ids if self.cancel(i, reason))
 
-    def forget(self, intention_id: str) -> None:
+    def forget(self, intention_id: str, handle: Optional[RunHandle] = None) -> None:
+        """등록부에서 뺀다. handle 을 주면 **그 handle 이 아직 등록돼 있을 때만** — 끝난 run 의 정리가 그 사이
+        같은 의도로 새로 띄운 run(재계획)을 지우면 등록부에 없는 run 이 돌고 같은 작업이 또 뜬다."""
         with self._lock:
-            self._runs.pop(intention_id, None)
+            if handle is None or self._runs.get(intention_id) is handle:
+                self._runs.pop(intention_id, None)

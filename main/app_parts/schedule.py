@@ -240,7 +240,7 @@ class ScheduleMixin:
         reg(name="morning_briefing",
             description=("사용자가 '브리핑해 줘'·'오늘 뭐 있어?'처럼 하루 요약을 원하면 부른다. 날씨·오늘 일정·할 일을 "
                          "모아 말할 문장으로 돌려준다(못 본 항목은 못 봤다고 적혀 있다)."),
-            parameters={"type": "object", "properties": {}, "required": []}, func=morning_briefing, group="daily", side_effect=True)
+            parameters={"type": "object", "properties": {}, "required": []}, func=morning_briefing, group="daily")
         reg(name="set_morning_briefing",
             description=("매일 아침 브리핑을 켜고 끄거나 시각·요일을 바꾼다. time 'HH:MM', days '매일'·'평일'·'주말'·"
                          "'월,수,금'. 사용자가 '브리핑 7시로', '주말엔 브리핑 하지 마', '브리핑 꺼' 라고 하면 쓴다."),

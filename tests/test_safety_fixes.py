@@ -81,11 +81,21 @@ print("=== AI 파일 읽기 ===")
 from main.llm.agent_tools import _is_denied, _redact_secrets, _judge_web_action
 for name, want in [("config.json.bak", True), ("config.json.bak-20260819-093918", True), ("config.json.corrupt-1", True),
                    (".mobile_token", True), ("token.json.disabled-leak", True), ("api_key.txt", True),
-                   ("config.json5", False), ("tokenizer.py", False), ("README.md", False), ("id_rsa.pub", False), ("id_rsa", True)]:
+                   ("config.json5", False), ("tokenizer.py", False), ("README.md", False), ("id_rsa.pub", False), ("id_rsa", True),
+                   ("tokens.css", False), ("design_tokens.css", False), ("tokens.py", False), ("passwords.txt", True),
+                   ("token.json", True)]:
     check("deny %-34s → %s" % (name, want), _is_denied(Path("C:/x") / name) is want)
 red = _redact_secrets('a sk-proj-' + 'x' * 30 + ' b AIza' + 'B' * 35 + ' "api_key": "0123456789abcdef", "max_tokens": 4096')
 check("모델에게 주는 글에서 키 모양을 가린다(이름 붙은 값 포함, 짧은 숫자는 그대로)",
       "sk-proj" not in red and "AIza" not in red and "0123456789abcdef" not in red and '"max_tokens": 4096' in red, red)
+code = ("tokenizer = AutoTokenizer.from_pretrained(name)\n    self.token_count = len(tokens)\n"
+        "api_key = config['llm']['api_key']\n")
+check("코드의 대입은 가리지 않는다(edit_file·write_file 이 깨지지 않게)", _redact_secrets(code) == code, _redact_secrets(code))
+env = "OPENAI_API_KEY=abcdef0123456789abcdef\nKAKAO_SECRET: 0123456789abcdef01\nDEBUG=1\npassword = 'hunter2hunter2'\n"
+re_env = _redact_secrets(env)
+check(".env·yaml·따옴표 리터럴의 키 값은 가린다",
+      "abcdef0123456789abcdef" not in re_env and "0123456789abcdef01" not in re_env and "hunter2hunter2" not in re_env
+      and "DEBUG=1" in re_env, re_env)
 check("가림은 모델에게 주는 글에만(화면은 원문)", "content = _redact_secrets(content)" in read("main/llm/agent_tools.py"))
 
 print("=== 웹 조작 판정 ===")
@@ -120,7 +130,7 @@ r = f._execute_function("cancel_scheduled_task", {}, background=True, status=st)
 check("백그라운드에선 부작용 도구를 실행하지 않는다", "실행됨" not in r and st.get("reason") == "background_side_effect", r)
 check("사람이 시킨 턴에서는 그대로 실행", f._execute_function("cancel_scheduled_task", {}, background=False) == "실행됨")
 check("읽기 도구는 백그라운드에서도 실행", f._execute_function("web_search", {}, background=True) == "검색됨")
-want_side = {"set_morning_briefing", "morning_briefing", "cancel_scheduled_task", "run_scheduled_task_now",
+want_side = {"set_morning_briefing", "cancel_scheduled_task", "run_scheduled_task_now",
              "ui_open", "ui_tab", "ui_music", "ui_mode", "play_youtube", "browser_ask_login",
              "start_intention", "resume_intention", "advance_intention", "finish_intention", "fail_intention", "update_intention"}
 srcs = read("main/llm/agent_tools.py") + app_source() + read("main/bdi/tools.py")
@@ -128,7 +138,9 @@ marked = set(re.findall(r"func=([a-z_]+), group=[^)]*side_effect=True", srcs))
 marked |= set(re.findall(r"\n\s+([a-z_]+), group=GROUP_[A-Z]+, side_effect=True", srcs))
 if "func=play_youtube,\n        group=\"media\",\n        side_effect=True" in srcs:
     marked.add("play_youtube")
-check("부작용 도구 16개에 표시", want_side <= marked, sorted(want_side - marked))
+check("부작용 도구 15개에 표시", want_side <= marked, sorted(want_side - marked))
+check("morning_briefing 은 글을 모아 돌려주기만 한다 — 부작용 표시 없음(예약·BDI 에서 막히지 않게)",
+      "morning_briefing" not in marked)
 check("BDI 작업 스레드는 백그라운드 문맥 + 읽기 위주 그룹",
       "self._turn_local.background = True\n                self._turn_local.cid = intention.conversation_id" in src_app
       and "or list(self._BDI_BACKGROUND_GROUPS)" in src_app)

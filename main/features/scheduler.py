@@ -263,7 +263,9 @@ class TaskScheduler:
         with self._lock:
             changed = False
             for t in self.tasks:
-                if not t.get("next_run"):
+                # 꺼진 작업은 건너뛴다 — 놓친 1회성 예약은 끄기만 하고 next_run 을 남겨서, 유예를 매 바퀴 보게 된 뒤로
+                # 20초마다 같은 조건에 걸려 예약 파일을 다시 썼다(최종 검수).
+                if not t.get("next_run") or not t.get("enabled", True):
                     continue
                 at = datetime.strptime(t["next_run"], "%Y-%m-%d %H:%M")
                 if at < now - timedelta(hours=MISSED_GRACE_HOURS):

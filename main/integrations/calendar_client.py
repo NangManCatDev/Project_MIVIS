@@ -11,6 +11,11 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+# 자동 갱신이 받아 두는 범위(지난 N일 ~ 앞으로 M일). 이 밖은 캐시에 없다 — 묻는 쪽(get_events_by_range)이 밝힌다.
+CACHE_PAST_DAYS = 60
+CACHE_FUTURE_DAYS = 366
+
+
 class GoogleCalendarClient:
     """구글 캘린더 API 클라이언트"""
     
@@ -144,8 +149,8 @@ class GoogleCalendarClient:
             # 통째로 빠졌다 — 그런데 오류가 아니라 '일정 없음'으로 보였다(감사). 지난 60일 ~ 앞으로 1년.
             from datetime import timezone as _tz
             now = datetime.now(_tz.utc)
-            time_min = (now - timedelta(days=60)).isoformat()
-            time_max = (now + timedelta(days=366)).isoformat()
+            time_min = (now - timedelta(days=CACHE_PAST_DAYS)).isoformat()
+            time_max = (now + timedelta(days=CACHE_FUTURE_DAYS)).isoformat()
             events: List[Dict[str, Any]] = []
             page_token = None
             for _ in range(20):                        # 2500 × 20 — 그 이상은 화면·LLM 이 쓸 수 없다
