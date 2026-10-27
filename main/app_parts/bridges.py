@@ -56,7 +56,7 @@ class ScreenBridgesMixin:
         except Exception:
             pass
         try:
-            out.append(Path(__file__).resolve().parent.parent / "jarvis_state.db")
+            out.append(Path(__file__).resolve().parents[2] / "jarvis_state.db")   # main/app_parts → 프로젝트 루트
         except Exception:
             pass
         return out
@@ -112,7 +112,7 @@ class ScreenBridgesMixin:
         if getattr(sys, "frozen", False):
             candidates.append(Path(sys.executable).parent / filename)
         else:
-            candidates.append(Path(__file__).resolve().parent.parent / filename)
+            candidates.append(Path(__file__).resolve().parents[2] / filename)   # main/app_parts → 프로젝트 루트
 
         for c in candidates:
             try:

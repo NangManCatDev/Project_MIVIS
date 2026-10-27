@@ -1,7 +1,7 @@
 <title>MIVIS 처리 워크플로 — 한 턴에 무슨 일이 일어나는가</title>
 <style>
 /* ══ MIVIS 처리 워크플로 ══════════════════════════════════════════════════════
-   팔레트는 앱의 정본(main/static/tokens.css)에서 그대로 가져왔다 — 따뜻한 자줏빛
+   팔레트는 앱의 정본(main/static/css/tokens.css)에서 그대로 가져왔다 — 따뜻한 자줏빛
    심야 + 파스텔. 문서가 앱과 같은 세계에 있어야 "이 화면 얘기구나" 가 즉시 붙는다.
    레인 3색(mint/lav/butter)은 장식이 아니라 **동시성 레인**을 가리킨다.        */
 
@@ -205,7 +205,7 @@ li::marker { color: var(--tx3); }
 .lane-key span { color: var(--tx2); }
 
 /* ── 단계 시퀀스 ───────────────────────────────────────────────────────────
-   번호를 쓰는 이유: 이건 실제 순서다(app.py TRACE_STAGES). 장식이 아니다. */
+   번호를 쓰는 이유: 이건 실제 순서다(app_parts/trace.py TRACE_STAGES). 장식이 아니다. */
 .stages { display: flex; flex-direction: column; gap: 0; }
 .stage {
     display: grid;
@@ -465,7 +465,7 @@ a:focus-visible, :focus-visible { outline: 2px solid var(--sync); outline-offset
 <section>
     <h2><span class="num">02</span> 동기 레인 — 계측되는 13단계</h2>
     <p>
-        아래 순서는 <code>app.py</code>의 <code>TRACE_STAGES</code> 그대로다. 각 단계의 소요는
+        아래 순서는 <code>app_parts/trace.py</code>의 <code>TRACE_STAGES</code> 그대로다. 각 단계의 소요는
         60턴 링버퍼에 남고, BDI 탭에서 p95 를 볼 수 있다. 번호는 실제 실행 순서다.
     </p>
     <div class="stages">
@@ -807,7 +807,7 @@ a:focus-visible, :focus-visible { outline: 2px solid var(--sync); outline-offset
 
 <footer>
     <span>MIVIS 처리 워크플로 · 2026-08-10 기준 · 브랜치 feat/bdi-phase0</span>
-    <span>팔레트는 main/static/tokens.css 정본을 따른다 · 전체 표는 PALETTE.md</span>
+    <span>팔레트는 main/static/css/tokens.css 정본을 따른다 · 전체 표는 PALETTE.md</span>
 </footer>
 
 </div>

@@ -717,7 +717,7 @@ class MivisApp(HealthMixin, PdfStudyMixin, ScheduleMixin,
                 try:
                     lv = record.levelname
                     lv = {"WARNING": "WARN", "CRITICAL": "ERROR"}.get(lv, lv)
-                    # 로거 이름(main.calendar_client)보다 '어느 단계에서 났는지'가 유용하다.
+                    # 로거 이름(main.integrations.calendar_client)보다 '어느 단계에서 났는지'가 유용하다.
                     tag = app._boot_stage or (record.name.rsplit(".", 1)[-1][:12])
                     fn = getattr(app.gui, "boot_log", None)
                     if fn:

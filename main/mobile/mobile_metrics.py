@@ -323,7 +323,7 @@ class BdiRail:
 
 
 # ─── 본체 trace → 레일 (지금 이 레포에 실제로 있는 훅) ────────────────────────
-# MIVIS 본체는 한 턴의 단계를 이미 남기고 있다: app.py `_trace()/_trace_into()` →
+# MIVIS 본체는 한 턴의 단계를 이미 남기고 있다: app_parts/trace.py `_trace()/_trace_into()` →
 # `_session(cid)['turn_trace']` → `_trace_end` 로 `last_turn_trace` 로 이동하고,
 # `get_last_turn_trace(cid)` 가 {message, steps:[{stage, ms, dur_ms, summary}]} 로 돌려준다.
 # 그래서 **기존 파일을 한 줄도 고치지 않고** 레일을 만들 수 있는 길이 이미 있다.
@@ -365,7 +365,7 @@ def rail_from_trace(steps: List[Dict[str, Any]],
         ② belief_extract 가 같은 턴에 두 번 찍히고
            뒤엣것이 '3콜'이다                       → BEL fallback (1콜 실패 후 폴백)
 
-    ②는 app.py `_extract_and_persist_beliefs` 의 실제 분기다: 1콜(B→D→I 합치기)이
+    ②는 app_parts/bdi_layer.py `_extract_and_persist_beliefs` 의 실제 분기다: 1콜(B→D→I 합치기)이
     실패하면 옛 3콜 경로로 내려앉는다. 처음부터 3콜 설정(single_call=false)이면
     belief_extract 가 한 번뿐이므로 폴백이 아니다 — 그래서 '두 번째'인지를 본다.
     """

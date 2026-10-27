@@ -753,7 +753,7 @@
         });
     }
 
-    // Py→JS 푸시 (app.py `_pdf_study_ocr` 가 스레드에서 흘려보낸다).
+    // Py→JS 푸시 (app_parts/pdf_study.py `_pdf_study_ocr` 가 스레드에서 흘려보낸다).
     // 15초 요청-응답으로는 몇 분짜리 전사를 담을 수 없어 진행을 따로 받는다.
     window.pdfStudyOcr = function (payload) {
         var p = payload || {};

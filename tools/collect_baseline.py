@@ -58,7 +58,7 @@ def find_log(explicit=None):
 
 
 def percentile(vals, pct):
-    """가장 가까운 순위(nearest-rank). app.py._percentile 과 같은 정의를 쓴다 —
+    """가장 가까운 순위(nearest-rank). app_parts/trace.py 의 _percentile 과 같은 정의를 쓴다 —
     정의가 다르면 여기서 잰 기준선과 앱이 내는 값이 어긋난다."""
     import math
     v = sorted(x for x in vals if x is not None)

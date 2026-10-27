@@ -30,7 +30,7 @@ _TERM_SENTINEL = "<<<JVCWD>>>"                       # 실행 후 현재 디렉�
 PROJECT_ROOT = Path(__file__).resolve().parents[2]   # 콘솔 시작 디렉터리(프로젝트 루트)
 
 # SYSTEM 패널 하단 APPS 런처에서 띄울 외부 앱 — id → 후보 실행 경로(있는 첫 경로 실행).
-# ▶ 앱 추가: 여기 한 줄 + static/apps.js 의 MIVIS_APPS 에 한 줄.
+# ▶ 앱 추가: 여기 한 줄 + static/js/core/apps.js 의 MIVIS_APPS 에 한 줄.
 # (현재는 외부 앱 실행. Qt 이식 후엔 인앱 브라우저 탭 열기로 전환 예정)
 _APPS = {
     "chrome": [
@@ -1102,7 +1102,7 @@ class JsApi:
         """런처 버튼 — 등록된 외부 앱 실행.
 
         현재(pywebview) 단계에선 외부 창으로 띄운다. Qt 이식 후엔 같은 버튼을
-        인앱 브라우저 탭 열기로 바꾸면 된다(_APPS 와 static/apps.js 만 유지).
+        인앱 브라우저 탭 열기로 바꾸면 된다(_APPS 와 static/js/core/apps.js 만 유지).
         """
         candidates = _APPS.get(str(app_id))
         if not candidates:

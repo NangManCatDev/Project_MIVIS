@@ -68,7 +68,7 @@ _WS_RETURN = {
     "char_create_save", "char_activate",
     "char_load_examples", "char_save_examples",
     "bdi_get_state", "bdi_get_last_trace", "bdi_save_beliefs",
-    # Health 앱 — app.py 의 _health_* · webview_gui.JsApi · preload.js 와 같은 이름
+    # Health 앱 — app_parts/health.py 의 _health_* · webview_gui.JsApi · preload.js 와 같은 이름
     "health_day", "health_add", "health_update", "health_delete",
     "health_range", "health_estimate", "health_set_goals",
     "health_import_start", "health_import_status", "health_import_cancel",
@@ -83,7 +83,7 @@ _WS_RETURN = {
     "schedule_list",
     # 설정 → LLM → Claude 계정(claude_auth.py). app._claude_auth(action, arg).
     "claude_auth",
-    # PDF 학습 도구 — pdf_study.py · app.py `_pdf_study_*` · webview_gui.JsApi ·
+    # PDF 학습 도구 — pdf_study.py · app_parts/pdf_study.py `_pdf_study_*` · webview_gui.JsApi ·
     # preload.js WS_RETURN_METHODS 와 같은 이름. ocr 은 즉시 반환하고 진행은 푸시로 온다.
     "pdf_study_open", "pdf_study_page", "pdf_study_ask",
     "pdf_study_quiz", "pdf_study_translate", "pdf_study_ocr",
