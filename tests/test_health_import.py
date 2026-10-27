@@ -444,7 +444,7 @@ check("취소를 오류로 만들지 않는다", "r.canceled" in mjs and "ok: tr
 # 지키려는 것은 이름이 아니라 "가져오기는 즉시 반환하므로 예외가 필요 없다"는 사실이다.
 check("브리지는 즉시 반환한다(METHOD_TIMEOUT 에 안 넣었다)",
       "METHOD_TIMEOUT" in pl and "health_import" not in pl.split("METHOD_TIMEOUT")[1][:300])
-js = io.open("main/static/health.js", encoding="utf-8").read()
+js = io.open("main/static/js/tabs/health.js", encoding="utf-8").read()
 check("푸시 수신기를 로드 시점에 정의한다(탭이 없을 때 와도 잃지 않게)",
       "window.healthImport = function" in js)
 # 요약 문장은 언제나 세 숫자를 함께 말한다 — 한 숫자만 내놓으면 실패와 구분이 안 된다.
@@ -638,7 +638,7 @@ check("중단했다는 사실을 리포트에 싣는다", meta.get("cancelled") 
 c.close()
 
 # ⑭ 화면이 실패를 '완료' 라고 쓰지 않는가
-_js = io.open("main/static/health.js", encoding="utf-8").read()
+_js = io.open("main/static/js/tabs/health.js", encoding="utf-8").read()
 check("**저장이 롤백되면 제목이 '가져오기 실패' 다**", "가져오기 실패" in _js)
 check("무엇을 해야 하는지 알려 준다", "다시 가져오세요" in _js)
 check("실패했으면 일지를 새로 그리지 않는다(성공처럼 보인다)",
@@ -899,7 +899,7 @@ check("기본은 꺼짐(폴더를 정하기 전에 켜져 있으면 안 된다)"
       '"auto_import": {"enabled": False' in _app)
 check("설정을 원자적으로 저장한다(config.json 이 잘리면 API 키가 날아간다)",
       "self._write_config()" in _app.split("def _health_watch")[1].split("def _health_import_status")[0])
-_hjs = io.open("main/static/health.js", encoding="utf-8").read()
+_hjs = io.open("main/static/js/tabs/health.js", encoding="utf-8").read()
 check("화면에 감시 상태가 있다", "hl-watch-state" in _hjs)
 check("문제가 생기면 화면이 말한다", "문제: " in _hjs)
 
@@ -916,7 +916,7 @@ check("폴더를 바꾸면 옛 결과를 지운다(다른 폴더의 결과가 �
 # 부르는데, 자바스크립트는 대소문자를 가린다. 여기가 어긋나면 자동 가져오기가 도는지조차
 # 사용자가 모른다 — 화면을 안 보는 기능이라 알림이 유일한 창구다.
 _app2 = app_source()
-_ntf = io.open("main/static/notify.js", encoding="utf-8").read()
+_ntf = io.open("main/static/js/core/notify.js", encoding="utf-8").read()
 import re as _re2
 _names = set(_re2.findall(r"window\.(Mivis\w+)\s*=", _ntf))
 check("**알림 이름이 렌더러 전역과 정확히 일치한다**(대소문자 하나로 알림이 통째로 사라진다)",
@@ -1015,7 +1015,7 @@ check("저장소 초기화도 멱등이다(둘이면 RLock 의 상호배제가 �
       "if getattr(self, \"health_store\", None) is not None:" in _app3)
 
 # ⑨ 화면이 상태를 다시 읽지 않아 영구히 '30분마다 봅니다' 이던 문제
-_hjs2 = io.open("main/static/health.js", encoding="utf-8").read()
+_hjs2 = io.open("main/static/js/tabs/health.js", encoding="utf-8").read()
 check("**화면이 스레드 생사를 본다**", "st.alive === false" in _hjs2)
 # 주석에도 같은 문구가 있으므로 **분기를 만드는 줄**끼리 비교한다.
 check("'멈췄다' 가 '정상' 보다 먼저 판정된다(순서가 곧 정직성이다)",

@@ -180,7 +180,7 @@ check("일반 승인 카드는 kind 가 비어 있다(예전과 같음)",
 
 print("=== 렌더러·Electron 배선 ===")
 read = lambda f: open(f, encoding="utf-8").read()
-ab, chat, mainjs, pre = (read("main/static/agent_browser.js"), read("main/static/chat.js"),
+ab, chat, mainjs, pre = (read("main/static/js/tabs/agent_browser.js"), read("main/static/js/chat/chat.js"),
                          read("electron_poc/main.js"), read("electron_poc/preload.js"))
 check("AI 탭 partition: 로그인 유지 persist:mivis-agent / 격리 mivis-agent",
       "'persist:mivis-agent'" in ab and "'mivis-agent'" in ab and "wv.setAttribute('partition', partition)" in ab)
@@ -205,7 +205,7 @@ check("AI 탭의 새 탭 링크는 같은 웹뷰로(사용자 브라우저로 �
 check("AI 탭의 로그인 팝업(new-window)은 진짜 창 — opener 유지", "disposition === 'new-window' && isAgentWebContents(contents)" in mainjs)
 check("그 팝업엔 MIVIS 창 이탈 가드를 걸지 않는다", "type === 'window' && isAgentWebContents(contents)" in mainjs)
 check("preload: agent_login_clear 노출", "'agent_login_clear'" in pre)
-html, st_js = read("main/static/index.html"), read("main/static/settings_tab.js")
+html, st_js = read("main/static/index.html"), read("main/static/js/tabs/settings_tab.js")
 check("설정 → AI 웹 작업: 로그인 유지·지우기", 'id="set-agentweb-keep"' in html and 'id="set-agentweb-clear"' in html)
 check("설정 fill·collect 짝", "fillAgentWeb(_fullConfig)" in st_js and "next.agent_web.keep_login = _checked('set-agentweb-keep')" in st_js)
 appsrc = app_source()

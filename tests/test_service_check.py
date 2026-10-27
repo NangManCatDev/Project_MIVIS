@@ -344,8 +344,8 @@ check("브리지 4곳: app 콜백 · JsApi · ws_gui · preload",
       and '"service_check",' in read("main/gui/ws_gui.py") and "'service_check'," in read("electron_poc/preload.js"))
 check("preload: 점검은 15초로 끊지 않는다", "service_check: 60000" in read("electron_poc/preload.js"))
 check("설정 화면: 상태 점검 칸·다시 점검·처음 펼칠 때 점검",
-      'id="acc-check"' in read("main/static/index.html") and "runServiceCheck" in read("main/static/settings_tab.js")
-      and "this.dataset.acc === 'acc-check' && !_checkLoaded" in read("main/static/settings_tab.js"))
+      'id="acc-check"' in read("main/static/index.html") and "runServiceCheck" in read("main/static/js/tabs/settings_tab.js")
+      and "this.dataset.acc === 'acc-check' && !_checkLoaded" in read("main/static/js/tabs/settings_tab.js"))
 check("기동이 끝나면 뒤에서 점검", "target=self._startup_service_check" in src)
 check("AI 도구 check_services(읽기 전용, core)", 'name="check_services"' in src and 'group="core")' in src)
 check("Claude 계정 확인은 모델을 부르지 않는다(도구 없는 세션 + 계정 정보만)",

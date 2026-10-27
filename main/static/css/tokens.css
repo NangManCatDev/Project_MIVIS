@@ -19,14 +19,14 @@
    가변 폰트라 굵기별 파일이 따로 없다 — font-weight 100~900 이 한 파일에서 나온다. */
 @font-face {
     font-family: 'Pretendard Variable';
-    src: url('vendor/fonts/PretendardVariable.woff2') format('woff2-variations');
+    src: url('../vendor/fonts/PretendardVariable.woff2') format('woff2-variations');
     font-weight: 45 920;
     font-style: normal;
     font-display: swap;
 }
 @font-face {
     font-family: 'JetBrains Mono Variable';
-    src: url('vendor/fonts/JetBrainsMono-wght.woff2') format('woff2-variations');
+    src: url('../vendor/fonts/JetBrainsMono-wght.woff2') format('woff2-variations');
     font-weight: 100 800;
     font-style: normal;
     font-display: swap;

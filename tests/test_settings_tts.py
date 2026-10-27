@@ -20,7 +20,7 @@ def check(label, cond, extra=""):
         ok = False
 
 
-js = open("main/static/settings_tab.js", encoding="utf-8").read()
+js = open("main/static/js/tabs/settings_tab.js", encoding="utf-8").read()
 do_load = js[js.index("function doLoad()"):js.index("function loadTtsModels()")]
 load_models = js[js.index("function loadTtsModels()"):]
 load_models = load_models[:load_models.index("\n    }\n") + 6]

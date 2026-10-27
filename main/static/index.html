@@ -5,13 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MIVIS - Just A Rather Very Intelligent System</title>
     <!-- 디자인 토큰(:root) — 세컨드 스크린(second.html)과 공유하는 정본. style.css 보다 먼저. -->
-    <link rel="stylesheet" href="tokens.css">
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="css/tokens.css">
+    <link rel="stylesheet" href="css/style.css">
     <!-- 부팅 인트로 — 세컨드 화면(second.html)과 같이 쓴다 -->
-    <link rel="stylesheet" href="intro.css">
+    <link rel="stylesheet" href="css/intro.css">
     <!-- 빅픽처 모드(body.bp) — style.css 뒤라야 같은 선택자를 이긴다 -->
-    <link rel="stylesheet" href="bigpicture.css">
-    <link rel="stylesheet" href="leaflet.css">
+    <link rel="stylesheet" href="css/bigpicture.css">
+    <link rel="stylesheet" href="vendor/leaflet.css">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
 </head>
 <!-- data-* 셸 상태 — shell.js 가 관리하고 CSS 가 읽는다.
@@ -1249,69 +1249,69 @@
 
     <!-- JS 라이브러리 -->
     <!-- 반드시 첫 번째: 'jarvis.*' localStorage 키를 'mivis.*' 로 이전한 뒤 나머지가 읽는다 -->
-    <script src="ls_rename.js"></script>
-    <script src="marked.min.js"></script>
-    <script src="dompurify.min.js"></script>
+    <script src="js/core/ls_rename.js"></script>
+    <script src="vendor/marked.min.js"></script>
+    <script src="vendor/dompurify.min.js"></script>
     <script src="vendor/katex/katex.min.js"></script>
-    <script src="leaflet.js"></script>
+    <script src="vendor/leaflet.js"></script>
     <!-- browser.js 보다 먼저: <webview> 를 만들 때 MivisAudio.register 가 있어야 한다 -->
-    <script src="audio_sources.js"></script>
+    <script src="js/media/audio_sources.js"></script>
     <!-- 알림음 합성 — notify.js 가 울릴 때 부르고, 오디오 패널이 레벨·볼륨을 읽는다 -->
-    <script src="audio_chime.js"></script>
+    <script src="js/media/audio_chime.js"></script>
     <!-- YouTube Music 배경 웹뷰 + 조작. apps.js 의 'YT Music' 타일도 여기로 온다 -->
-    <script src="ytmusic.js"></script>
-    <script src="chat.js"></script>
+    <script src="js/media/ytmusic.js"></script>
+    <script src="js/chat/chat.js"></script>
     <!-- chat.js 뒤: 옛 window.hideLoadingScreen 을 덮어써 강제 종료 경로로 바꾼다 -->
     <!-- 인트로가 먼저 — boot_screen.js 가 부르는 MivisBootIntro 를 만들어 둔다 -->
-    <script src="boot_intro.js"></script>
-    <script src="boot_screen.js"></script>
-    <script src="fs_browser.js"></script>
+    <script src="js/core/boot_intro.js"></script>
+    <script src="js/core/boot_screen.js"></script>
+    <script src="js/tabs/fs_browser.js"></script>
     <!-- 파일 탭 + 파일 동작(이름 바꾸기·복사·이동·휴지통) — fs_browser.js 의 열기·메뉴를 쓴다 -->
-    <script src="files_tab.js"></script>
+    <script src="js/tabs/files_tab.js"></script>
     <!-- 기기 패널(배터리·밝기·음량·Wi-Fi·블루투스·전원) — files_tab.js 의 확인 상자·알림을 쓴다 -->
-    <script src="device_panel.js"></script>
+    <script src="js/panels/device_panel.js"></script>
     <!-- PDF 학습 탭 — fs_browser.js 의 탭 인프라(window.activatePane)를 쓰므로 그 뒤 -->
-    <script src="pdf_study.js"></script>
-    <script src="settings_tab.js"></script>
+    <script src="js/tabs/pdf_study.js"></script>
+    <script src="js/tabs/settings_tab.js"></script>
     <!-- 설정 → LLM → Claude 계정(로그인·로그아웃) -->
-    <script src="claude_account.js"></script>
-    <script src="bdi_tab.js"></script>
-    <script src="char_create_tab.js"></script>
-    <script src="chat_tab.js"></script>
-    <script src="archive_panel.js"></script>
-    <script src="browser.js"></script>
-    <script src="agent_browser.js"></script>
-    <script src="agent_files.js"></script>
-    <script src="term_complete.js"></script>
-    <script src="terminal.js"></script>
-    <script src="terminal_tab.js"></script>
-    <script src="apps.js"></script>
+    <script src="js/panels/claude_account.js"></script>
+    <script src="js/tabs/bdi_tab.js"></script>
+    <script src="js/tabs/char_create_tab.js"></script>
+    <script src="js/chat/chat_tab.js"></script>
+    <script src="js/chat/archive_panel.js"></script>
+    <script src="js/tabs/browser.js"></script>
+    <script src="js/tabs/agent_browser.js"></script>
+    <script src="js/tabs/agent_files.js"></script>
+    <script src="js/tabs/term_complete.js"></script>
+    <script src="js/tabs/terminal.js"></script>
+    <script src="js/tabs/terminal_tab.js"></script>
+    <script src="js/core/apps.js"></script>
     <!-- UI 리모컨(agent_tools 원칙 3-e) — 정해진 동작만. 함수 호출 시점에 다른 모듈을 찾으므로 순서 무관 -->
-    <script src="ui_remote.js"></script>
-    <script src="sysmon.js"></script>
-    <script src="landdots.js"></script>
-    <script src="worldview.js"></script>
-    <script src="shell.js"></script>
+    <script src="js/core/ui_remote.js"></script>
+    <script src="js/core/sysmon.js"></script>
+    <script src="js/core/landdots.js"></script>
+    <script src="js/core/worldview.js"></script>
+    <script src="js/core/shell.js"></script>
     <!-- shell.js 뒤: __onPaneChange 래핑 체인의 마지막 고리이고, #session-list 를 관측한다 -->
-    <script src="chat_views.js"></script>
-    <script src="focus_mode.js"></script>
+    <script src="js/chat/chat_views.js"></script>
+    <script src="js/core/focus_mode.js"></script>
     <!-- 빅픽처 모드 — 집중 모드 뒤(켤 때 집중 모드를 끈다) -->
-    <script src="bigpicture.js"></script>
+    <script src="js/core/bigpicture.js"></script>
     <!-- Health 빠른 도구 — 지금은 버튼 동작(준비 중 알림)만 있다 -->
-    <script src="health.js"></script>
+    <script src="js/tabs/health.js"></script>
     <!-- 작업 과정 타임라인. chat.js 전역(finishStreaming/addUserMessage)을 감싸고
          agent_browser/agent_files 가 MivisFlow.mirror 를 부르므로 셋 뒤에 로드한다. -->
-    <script src="agent_flow.js"></script>
+    <script src="js/chat/agent_flow.js"></script>
     <!-- 대화 속 링크 → AI 브라우저 탭. 문서 위임이라 로드 순서에 의존하지 않는다. -->
-    <script src="chat_links.js"></script>
+    <script src="js/chat/chat_links.js"></script>
     <!-- chat.js 전역을 감싸므로 그 뒤에 로드 -->
-    <script src="bdi_progress.js"></script>
-    <script src="notify.js"></script>
-    <script src="panels.js"></script>
+    <script src="js/chat/bdi_progress.js"></script>
+    <script src="js/core/notify.js"></script>
+    <script src="js/panels/panels.js"></script>
     <!-- panels.js 다음: 오디오 패널을 다시 그린 뒤 mivisAudioLevel 이 쓰는 id 를 넘겨준다 -->
-    <script src="audio_panel.js"></script>
+    <script src="js/media/audio_panel.js"></script>
     <!-- setChatView 를 감싸므로 chat_views.js 뒤 -->
-    <script src="memory_graph.js"></script>
+    <script src="js/panels/memory_graph.js"></script>
 
     <!-- ── Live2D 무대 (FR-STG) ──────────────────────────────────────────────
          live2dcubismcore.min.js 는 Live2D 사 독점 배포라 저장소에 없다(.gitignore).

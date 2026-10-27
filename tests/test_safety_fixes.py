@@ -97,7 +97,7 @@ check("진짜 링크(기사 제목에 '구매')는 통과", J({"tag": "a", "href
 check("끼워진 창(iframe) 누르기 → 묻는다", J({"tag": "iframe"}) == "ask")
 check("끼워진 창에 입력 → 하지 않는다", J({"tag": "iframe"}, "type") == "block")
 check("위험어가 alt 에만(이미지 버튼) → 묻는다", J({"tag": "button", "text": "", "words": "결제하기"}) == "ask")
-ab = read("main/static/agent_browser.js")
+ab = read("main/static/js/tabs/agent_browser.js")
 check("렌더러가 hrefAttr·onclick·words 를 세 검사 모두에서 보낸다",
       ab.count("hrefAttr") >= 3 and ab.count("WORDS_JS +") == 2 and "words: words" in ab)
 
@@ -135,7 +135,7 @@ check("BDI 작업 스레드는 백그라운드 문맥 + 읽기 위주 그룹",
 check("의도 도구는 그 턴의 대화를 본다(앞 탭 아님)", "get_cid=self._turn_cid," in src_app)
 
 print("=== 화면·Electron ===")
-chat, mainjs, pre, pkg = read("main/static/chat.js"), read("electron_poc/main.js"), read("electron_poc/preload.js"), read("electron_poc/package.json")
+chat, mainjs, pre, pkg = read("main/static/js/chat/chat.js"), read("electron_poc/main.js"), read("electron_poc/preload.js"), read("electron_poc/package.json")
 chat_code = re.sub(r"//[^\n]*", "", chat)        # 주석 속 설명('bindPopup(문자열)은 …')은 빼고 본다
 check("지도 팝업은 글자 노드로(XSS)", "bindPopup(popupText(info.title))" in chat and "bindPopup(popupText('출발: '" in chat
       and not re.search(r"bindPopup\((?!popupText)", chat_code))
@@ -149,13 +149,13 @@ check("콘솔: 시간 초과는 트리째 끄고 알린다", "'taskkill', ['/PID
 check("배포 목록은 *.js(새 모듈이 빠지지 않게)", '"*.js"' in pkg)
 check("UTF-8 아닌 파일은 편집기로 열지 않는다", "new TextDecoder('utf-8', { fatal: true })" in mainjs)
 check("두 번째 실행 막기", "app.requestSingleInstanceLock()" in mainjs and "app.on('second-instance'" in mainjs)
-ft = read("main/static/files_tab.js")
+ft = read("main/static/js/tabs/files_tab.js")
 check("확인 상자: Enter 는 이름 칸에서만, 위험하면 '취소'에 포커스",
       "if (e.key === 'Enter' && e.target === input)" in ft and "(o.danger ? no : yes).focus()" in ft)
-cc = read("main/static/char_create_tab.js")
+cc = read("main/static/js/tabs/char_create_tab.js")
 check("캐릭터 편집은 prompt·ttsModel 을 보내지 않는다",
       re.search(r"if \(_mode !== 'edit'\) \{[\s\S]{0,400}fields\.prompt = '';\s*fields\.ttsModel = name;", cc) is not None)
-bt = read("main/static/bdi_tab.js")
+bt = read("main/static/js/tabs/bdi_tab.js")
 check("BDI 기억 편집은 그 대화에만(다른 대화 상태가 오면 버리고, 열 때 묻는다)",
       "nextCid !== _memCid" in bt and "저장하지 않은 기억 편집이 있습니다" in bt)
 dc = read("electron_poc/device_control.js")

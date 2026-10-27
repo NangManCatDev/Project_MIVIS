@@ -109,7 +109,7 @@ check("예약 작업(백그라운드) 중엔 화면을 움직이지 않는다", 
       and not app.gui.calls, res)
 
 print("=== 렌더러(ui_remote.js) ===")
-js = open("main/static/ui_remote.js", encoding="utf-8").read()
+js = open("main/static/js/core/ui_remote.js", encoding="utf-8").read()
 code = "\n".join(l for l in js.splitlines() if not l.strip().startswith(("//", "*", "/*")))
 check("화면을 누르거나 쓰는 길이 없다(sendInputEvent·insertText·값 대입·승인 카드)",
       not re.search(r"sendInputEvent|insertText|\.value\s*=|approval|ap-yes", code), re.findall(r"sendInputEvent|insertText|\.value\s*=|approval", code))
@@ -120,7 +120,7 @@ closable = set(re.findall(r"(\w+):", m.group(1))) if m else set()
 check("닫을 수 있는 종류에 대화·통화·설정·캐릭터가 없다", closable and not closable & {"chat", "call", "settings", "character"},
       closable)
 check("사용자 브라우저에 임의 주소를 열지 않는다(앱 타일만)", "openBrowserTab" not in code and "args.url" not in code)
-check("index.html 에 실린다", '<script src="ui_remote.js"></script>' in open("main/static/index.html", encoding="utf-8").read())
+check("index.html 에 실린다", '<script src="js/core/ui_remote.js"></script>' in open("main/static/index.html", encoding="utf-8").read())
 check("앱 지시문: 화면 다루기 안내", "[MIVIS 화면 다루기]" in app_source())
 
 print()

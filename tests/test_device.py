@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""기기 조작 — 배터리·밝기·시스템 음량·Wi-Fi·블루투스·전원(electron_poc/device_control.js · main/static/device_panel.js).
+"""기기 조작 — 배터리·밝기·시스템 음량·Wi-Fi·블루투스·전원(electron_poc/device_control.js · main/static/js/panels/device_panel.js).
 
 지키는 것:
   · 덱(화면이 도는 기계)의 것이라 Electron 메인에 있다. 사람이 누르는 것 — AI 도구가 아니다.
@@ -31,9 +31,9 @@ def check(label, cond, extra=""):
 
 read = lambda p: open(p, encoding="utf-8").read()
 dc, mainjs, pre = read("electron_poc/device_control.js"), read("electron_poc/main.js"), read("electron_poc/preload.js")
-panel, bp, bpcss, html = (read("main/static/device_panel.js"), read("main/static/bigpicture.js"),
-                          read("main/static/bigpicture.css"), read("main/static/index.html"))
-tools, remote = read("main/llm/agent_tools.py"), read("main/static/ui_remote.js")
+panel, bp, bpcss, html = (read("main/static/js/panels/device_panel.js"), read("main/static/js/core/bigpicture.js"),
+                          read("main/static/css/bigpicture.css"), read("main/static/index.html"))
+tools, remote = read("main/llm/agent_tools.py"), read("main/static/js/core/ui_remote.js")
 
 print("=== 붙이기 ===")
 for m in ("device_status", "device_command"):
@@ -43,7 +43,7 @@ check("AI 도구에 기기 조작이 없다(전원 끄기를 AI 가 하면 안 �
 check("설정 → 기기 칸 + AI 리모컨은 열어 보이기만", 'data-acc="acc-device"' in html and 'id="set-device-panel"' in html
       and "'기기': '기기'" in remote)
 check("device_panel.js 는 files_tab.js 뒤(확인 상자·알림을 쓴다)",
-      html.index('<script src="files_tab.js"></script>') < html.index('<script src="device_panel.js"></script>'))
+      html.index('<script src="js/tabs/files_tab.js"></script>') < html.index('<script src="js/panels/device_panel.js"></script>'))
 check("빅픽처 빠른 메뉴 맨 아래에 기기 패널(전원이 끝에)", "window.MivisDevice.mount($('bp-device'))" in bp
       and bp.index("bc.id = 'bp-broadcast';") < bp.index("dv.id = 'bp-device';"))
 check("위 막대 배터리 %는 배터리가 있을 때만", "w.hidden = !(b && b.present);" in bp and ".bp-quick .i[hidden] { display: none; }" in bpcss)

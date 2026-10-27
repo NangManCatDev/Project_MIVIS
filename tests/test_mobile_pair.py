@@ -74,7 +74,7 @@ print("=== ③ 여백을 직접 두르지 않는다 ===")
 src = io.open("main/mobile/mobile_pair.py", encoding="utf-8").read()
 check("**PNG 에 여백을 굽지 않는다**(화면 테두리는 CSS 로 준다)",
       "np.pad" not in src and "QUIET" not in src)
-css = io.open("main/static/style.css", encoding="utf-8").read()
+css = io.open("main/static/css/style.css", encoding="utf-8").read()
 check("대신 CSS 가 흰 테두리를 준다(어두운 패널 위에서 스캔되도록)",
       ".mob-qr-img" in css and "background: #fff" in css.split(".mob-qr-img")[1][:220])
 
@@ -138,7 +138,7 @@ check("**게이트웨이가 못 떠도 객체를 버리지 않는다**(진단이
 
 print("=== ⑧ 화면 ===")
 html = io.open("main/static/index.html", encoding="utf-8").read()
-js = io.open("main/static/settings_tab.js", encoding="utf-8").read()
+js = io.open("main/static/js/tabs/settings_tab.js", encoding="utf-8").read()
 check("설정 탭에 '폰 연결' 카드가 있다", 'data-acc="acc-phone"' in html)
 check("**펼칠 때만 조회한다**(방화벽 조회가 1초라 탭 여는 게 느려진다)",
       "aria-expanded') === 'true') loadPhone()" in js)

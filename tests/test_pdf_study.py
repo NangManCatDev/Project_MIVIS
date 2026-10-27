@@ -280,10 +280,10 @@ check("OCR 은 즉시 반환한다(스레드로 넘긴다)",
       'name="pdf-study-ocr"' in app_src and 'threading.Thread' in app_src)
 
 print("=== ⑪ 화면 — 도구는 캐릭터가 서 있던 자리에 선다 ===")
-js = io.open("main/static/pdf_study.js", encoding="utf-8").read()
-css = io.open("main/static/style.css", encoding="utf-8").read()
+js = io.open("main/static/js/tabs/pdf_study.js", encoding="utf-8").read()
+css = io.open("main/static/css/style.css", encoding="utf-8").read()
 html = io.open("main/static/index.html", encoding="utf-8").read()
-fs = io.open("main/static/fs_browser.js", encoding="utf-8").read()
+fs = io.open("main/static/js/tabs/fs_browser.js", encoding="utf-8").read()
 
 check("**도구 칼럼 폭 = --char-w**(Live2D·캐릭터 이미지와 같은 사각형)",
       ".pdfs-tool {" in css and "width: var(--char-w)" in css.split(".pdfs-tool {")[1][:200])
@@ -293,7 +293,7 @@ check("PDF 를 열면 학습 탭으로 간다", "window.MivisPdfStudy.open(path,
 check("**모듈이 없으면 옛 뷰어로 물러난다**(탭이 안 열리는 것보다 낫다)",
       "else openPdfTab(path, name)" in fs)
 check("스크립트를 fs_browser 뒤에 싣는다(탭 인프라가 먼저 있어야 한다)",
-      html.index('src="fs_browser.js"') < html.index('src="pdf_study.js"'))
+      html.index('src="js/tabs/fs_browser.js"') < html.index('src="js/tabs/pdf_study.js"'))
 check("**한글 IME 조합 중 Enter 를 가로채지 않는다**(조합 중간 글자가 질문으로 나간다)",
       "ev.isComposing || ev.keyCode === 229" in js)
 check("**api 객체가 아니라 그 메서드가 함수인지 기다린다**(풀스크린에서 빈손 로드)",

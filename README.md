@@ -125,7 +125,7 @@ python build_exe.py
 - 기기 목록/제어는 **어댑터 seam** 을 통해 백엔드에 물어본다. 어댑터가 없으면 데모 기기 4종을
   표시하고 목록 아래에 그 사실을 알린다.
 - 지표는 Electron 메인 프로세스가 **한 번만** 수집해 두 창에 브로드캐스트한다(중복 폴링 없음).
-- 두 화면은 `main/static/tokens.css` 를 **함께 링크**해 색·형태 토큰을 공유한다 → `PALETTE.md`
+- 두 화면은 `main/static/css/tokens.css` 를 **함께 링크**해 색·형태 토큰을 공유한다 → `PALETTE.md`
 - 단축키: `L` 로그 · `D` 기기 · `P` 피벗 · `V` VRM · `/` 로그 검색
 
 설계서: `MIVIS_메인UI_요구사항설계서_v1.1.md §1.2`
@@ -302,10 +302,12 @@ Project_Javis/
 │   └── preload_second.js           # 세컨드 창 브리지 (contextIsolation)
 │
 ├── main/static/                    # 렌더러 (두 화면)
-│   ├── tokens.css                  # 디자인 토큰 정본 — 두 화면이 공유
-│   ├── index.html · style.css · shell.js · chat.js …      # 메인 UI
-│   ├── second.html · second.css                            # 세컨드 스크린
-│   └── second.js · second_devices.js · second_log.js · second_metrics.js
+│   ├── index.html · second.html    # 메인 UI · 세컨드 스크린 (페이지 두 개만 맨 위)
+│   ├── css/                        # tokens.css(디자인 토큰 정본 — 두 화면이 공유) · style · intro · bigpicture · second
+│   ├── js/                         # core(셸·부팅·빅픽처) · chat · panels · tabs · media · second
+│   ├── vendor/                     # 외부 라이브러리 — marked · DOMPurify · Leaflet · KaTeX · Live2D 코어 · 글꼴
+│   ├── characters/ · live2d/       # 캐릭터 이미지 · Live2D 모델
+│   └── live2d.js                   # (Live2D 는 보류 영역이라 자리를 옮기지 않았다)
 │
 ├── main/                           # 메인 애플리케이션 (Python 백엔드)
 │   ├── app.py                      # 애플리케이션 코어 — 초기화·콜백 연결·대화 턴
@@ -464,7 +466,7 @@ Linux   : $XDG_DATA_HOME/MIVIS/state.db   (기본 ~/.local/share/MIVIS)
 | 날씨·미세먼지                   | **실데이터** | Open-Meteo (API 키 불필요). 좌표는`location_service`, 15분 캐싱 — `main/integrations/weather_client.py`                                                                                 |
 | 캘린더                           | **실데이터** | 기존`CalendarService` 를 `calendar_today()` 로 노출. 미연동이면 그 사실을 표시                                                                                              |
 | TTS 재생 레벨                    | **실데이터** | `voice.py` 가 재생 중 25ms 창 RMS 를 푸시 → 오디오 미터 + 립싱크                                                                                                             |
-| 웹 소리 감지·제목·음소거·볼륨 | **실동작**   | `<webview>` 의 `media-started-playing` / `isCurrentlyAudible()` / `getTitle()` / `setAudioMuted()` + 페이지 내 `element.volume` — `main/static/audio_sources.js` |
+| 웹 소리 감지·제목·음소거·볼륨 | **실동작**   | `<webview>` 의 `media-started-playing` / `isCurrentlyAudible()` / `getTitle()` / `setAudioMuted()` + 페이지 내 `element.volume` — `main/static/js/media/audio_sources.js` |
 | 웹 소리**레벨 미터**       | **실측**     | 페이지 안에서`captureStream()` + `AnalyserNode` 로 RMS. 렌더러가 캡처하는 게 아니라 **그 페이지가 자기 소리를 본다**                                                  |
 | 덕킹 (FR-AUD-04)                 | **실동작**   | 말하는 동안 웹 소리를**음소거**. 사용자가 직접 끈 소스는 안 건드리고, 끝나면 복원                                                                                         |
 | OS 알림 (FR-NTF-06)              | **동작**     | Electron`Notification`. 창이 비활성일 때만                                                                                                                                    |
@@ -588,7 +590,7 @@ Calendar·Tasks 는 민감한 스코프라 프로덕션 검증을 정식으로 �
 "memory_graph": { "neo4j": { "uri": "bolt://localhost:7687", "user": "neo4j", "password": "…" } }
 ```
 
-구현: `main/conversation/memory_graph.py`(공급자) · `main/static/memory_graph.js`(투영·상호작용).
+구현: `main/conversation/memory_graph.py`(공급자) · `main/static/js/panels/memory_graph.js`(투영·상호작용).
 
 ## PDF 학습 탭
 
@@ -661,7 +663,7 @@ BDI_edu 는 pdf.js 로 캔버스에 그렸지만 여기서는 **PyMuPDF 가 페�
 "OpenAI API 키가 없습니다" 라고 분명히 말한다(빈 답으로 뭉개지 않는다). 임베딩·OCR 이
 OpenAI 전용이라 `llm.provider` 가 anthropic 이어도 이 탭은 OpenAI 키를 쓴다.
 
-구현: `main/features/pdf_study.py`(엔진) · `main/static/pdf_study.js`(화면) · `tests/test_pdf_study.py`.
+구현: `main/features/pdf_study.py`(엔진) · `main/static/js/tabs/pdf_study.js`(화면) · `tests/test_pdf_study.py`.
 
 ## Live2D (선택 기능)
 

@@ -29,16 +29,16 @@ def check(label, cond, extra=""):
 
 
 read = lambda p: open(p, encoding="utf-8").read()
-html, js, css = read("main/static/index.html"), read("main/static/bigpicture.js"), read("main/static/bigpicture.css")
+html, js, css = read("main/static/index.html"), read("main/static/js/core/bigpicture.js"), read("main/static/css/bigpicture.css")
 appsrc, wv, ws, pre = (app_source(), read("main/gui/webview_gui.py"), read("main/gui/ws_gui.py"),
                        read("electron_poc/preload.js"))
 
 print("=== 붙이기 ===")
 check("상단바에 빅픽처 단추(#btn-bp)", 'id="btn-bp"' in html and 'title="빅픽처 모드"' in html)
 check("bigpicture.css 는 style.css 뒤(같은 선택자를 이긴다)",
-      html.index('href="style.css"') < html.index('href="bigpicture.css"'))
+      html.index('href="css/style.css"') < html.index('href="css/bigpicture.css"'))
 check("bigpicture.js 는 focus_mode.js 뒤(켤 때 집중 모드를 끈다)",
-      html.index('<script src="focus_mode.js"></script>') < html.index('<script src="bigpicture.js"></script>'))
+      html.index('<script src="js/core/focus_mode.js"></script>') < html.index('<script src="js/core/bigpicture.js"></script>'))
 check("켜고 끄는 길: TV 단추 · '데스크톱 모드' 단추 · ☰ 메뉴", "$('btn-bp')" in js and "'데스크톱 모드로 돌아가기'" in js
       and "item(IC.desk, '데스크톱 모드로'" in js)
 check("모드는 기억한다(mivis.ui.bigpicture, try/catch)", "'mivis.ui.bigpicture'" in js

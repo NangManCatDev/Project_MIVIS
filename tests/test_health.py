@@ -417,7 +417,7 @@ check("settings-bar / settings-scroll 을 쓴다",
       and '"settings-scroll"' in html.split('id="pane-health"')[1][:2000])
 check("health.js 를 로드한다", "health.js" in html)
 
-js = io.open("main/static/health.js", encoding="utf-8").read()
+js = io.open("main/static/js/tabs/health.js", encoding="utf-8").read()
 check("pane id 가 'pane-chat-' 로 시작하지 않는다(cid 로 파싱된다)",
       "'pane-health'" in js and "pane-chat-" not in js)
 check("**진입점이 throw 하지 않는다**(apps.js 가 예외를 삼켜 고장난 버튼이 된다)",
@@ -444,13 +444,13 @@ check("**상태를 글자로도 적는다**(색 단독 금지 — 팔레트 P-3)
       "STATE_TEXT" in js and "'초과'" in js.replace('"', "'"))
 check("목표가 없으면 진행바를 안 그린다", "if (!keys.length)" in js)
 
-css = io.open("main/static/style.css", encoding="utf-8").read()
+css = io.open("main/static/css/style.css", encoding="utf-8").read()
 hl = css.split("#pane-health")[1][:400]
 check("pane 에 display/flex-direction 을 쓰지 않는다(.pane.active 가 정한다)",
       "display:" not in hl and "flex-direction" not in hl)
 check("--acc 로 스파크라인 색이 따라온다", "--acc: var(--rose)" in css)
 
-shell = io.open("main/static/shell.js", encoding="utf-8").read()
+shell = io.open("main/static/js/core/shell.js", encoding="utf-8").read()
 check("탭 아이콘이 하트다(없으면 문서 아이콘이 붙는다)",
       "heart:" in shell and "pane-health" in shell)
 

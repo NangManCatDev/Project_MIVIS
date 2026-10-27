@@ -241,7 +241,7 @@ check("평소엔 탭을 앞으로 꺼낸다(background 없음, 프로필만)",
 check("예약 실행 중엔 {background: true} — 화면을 빼앗지 않는다",
       c.gui.sent[1] == ("navigateAgentWebPage", "https://example.com/b", {"profile": "login", "background": True}),
       c.gui.sent[1])
-css = open("main/static/style.css", encoding="utf-8").read()
+css = open("main/static/css/style.css", encoding="utf-8").read()
 blk = css[css.index(".pane.agent-workspace:not(.active)"):]
 blk = blk[:blk.index("}")]
 check("AI 브라우저 탭은 안 보일 때 opacity:0 으로 깐다(display:none·visibility:hidden 이면 조작이 안 닿는다)",

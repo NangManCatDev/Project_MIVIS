@@ -143,13 +143,13 @@ ca.status, ca.logout, ca.LoginFlow, ca._cli_cmd = _orig_status, _orig_logout, _o
 
 print("=== 다리 · 화면 ===")
 appsrc, wv, ws, pre = app_source(), read("main/gui/webview_gui.py"), read("main/gui/ws_gui.py"), read("electron_poc/preload.js")
-js, html, src = read("main/static/claude_account.js"), read("main/static/index.html"), read("main/llm/claude_auth.py")
+js, html, src = read("main/static/js/panels/claude_account.js"), read("main/static/index.html"), read("main/llm/claude_auth.py")
 check("다리 네 곳 이름 일치", 'register_callback("claude_auth", self._claude_auth)' in appsrc and "def claude_auth(self, action: str, arg: str = \"\")" in wv
       and '"claude_auth",' in ws and "'claude_auth'," in pre)
 check("코드 확인은 오래 걸린다 — 브리지 시간 넉넉히", "claude_auth: 150000" in pre)
 check("시스템 브라우저를 열지 않는다", 'env["BROWSER"] = "mivis-no-browser"' in src)
 check("윈도우 콘솔 창이 번쩍 뜨지 않게", "CREATE_NO_WINDOW" in src)
-check("설정 → LLM → Claude 계정", 'id="cl-acct"' in html and 'id="cl-code"' in html and '<script src="claude_account.js"></script>' in html)
+check("설정 → LLM → Claude 계정", 'id="cl-acct"' in html and 'id="cl-code"' in html and '<script src="js/panels/claude_account.js"></script>' in html)
 check("주소는 브라우저 탭으로, 로그인되면 그 탭을 닫는다", "window.openBrowserTab(loginUrl, 'Claude 로그인')" in js and "closeLoginTab();" in js)
 check("코드 칸: 한글 조합 중 Enter 는 가로채지 않는다", "if (e.isComposing || e.keyCode === 229) return;" in js)
 check("로그아웃은 확인을 받는다", "confirm('Claude 계정에서 로그아웃할까요?" in js)

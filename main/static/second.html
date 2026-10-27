@@ -9,10 +9,10 @@
     <meta http-equiv="Content-Security-Policy"
           content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
     <!-- 디자인 토큰 — 메인 UI(index.html)와 같은 파일. §4.1 NFR-TKN "동일 토큰 공유". -->
-    <link rel="stylesheet" href="tokens.css">
-    <link rel="stylesheet" href="second.css">
+    <link rel="stylesheet" href="css/tokens.css">
+    <link rel="stylesheet" href="css/second.css">
     <!-- 부팅 인트로 — 메인(index.html)과 같은 파일 -->
-    <link rel="stylesheet" href="intro.css">
+    <link rel="stylesheet" href="css/intro.css">
 </head>
 <!-- data-* 셸 상태 — second.js 가 관리하고 CSS 가 읽는다.
      state : idle|listening|thinking|speaking   (IPC-02, FR-CHR-02)
@@ -277,12 +277,12 @@
     </div>
 </div>
 
-<script src="second_log.js"></script>
-<script src="second_metrics.js"></script>
-<script src="second_devices.js"></script>
+<script src="js/second/second_log.js"></script>
+<script src="js/second/second_metrics.js"></script>
+<script src="js/second/second_devices.js"></script>
 <!-- 인트로 모듈이 먼저 — second_boot.js 가 MivisIntro.mount 로 #second-intro 에 붙인다 -->
-<script src="boot_intro.js"></script>
-<script src="second_boot.js"></script>
-<script src="second.js"></script>
+<script src="js/core/boot_intro.js"></script>
+<script src="js/second/second_boot.js"></script>
+<script src="js/second/second.js"></script>
 </body>
 </html>

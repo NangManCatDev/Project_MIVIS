@@ -1,10 +1,10 @@
 # MIVIS 팔레트 (정본)
 
-**정본은 `main/static/tokens.css` 의 `:root` 한 곳뿐이다.** 메인 UI와 세컨드 스크린이
+**정본은 `main/static/css/tokens.css` 의 `:root` 한 곳뿐이다.** 메인 UI와 세컨드 스크린이
 그 파일을 함께 링크하므로 값이 어긋날 수 없다.
 
 ```
-main/static/tokens.css      :root { --bg, --mint, --lav, ... }   ← 정본
+main/static/css/tokens.css      :root { --bg, --mint, --lav, ... }   ← 정본
   ├─ main/static/index.html   (메인 UI)    <link tokens.css> → <link style.css>
   └─ main/static/second.html  (세컨드)     <link tokens.css> → <link second.css>
 ```
@@ -82,7 +82,7 @@ WCAG 최소치(4.5:1)보다 한참 위다. 그 기준은 **실내 통상 조도*
 
 ⚠ 선택자는 반드시 `a[href^="http"]` 로 좁힌다. `a[href]` 로 넓게 잡으면 말풍선 안
 Leaflet 경로 지도의 확대/축소 버튼(`<a href="#">`)까지 덮어, 흰 버튼 위 시안 =
-**대비 1.5:1** 로 사실상 안 보이게 된다(실측). `main/static/style.css` 참조.
+**대비 1.5:1** 로 사실상 안 보이게 된다(실측). `main/static/css/style.css` 참조.
 
 ### 상태색 (상태 표현 전용)
 
@@ -225,7 +225,7 @@ hover 1.12배 + −6° · 도구 타일 hover 3px 상승 + 아이콘 −10° · 
 
 ## 색을 바꾸는 절차
 
-1. `main/static/tokens.css` 의 `:root` 에서 해당 `--*` 값을 바꾼다. **끝이다.**
+1. `main/static/css/tokens.css` 의 `:root` 에서 해당 `--*` 값을 바꾼다. **끝이다.**
    메인 UI와 세컨드 스크린이 같은 파일을 링크하므로 두 화면에 동시에 반영된다.
 2. hex 를 바꿨다면 같은 색의 `--*-rgb` 삼원색도 함께 맞춘다
    (알파 합성 `rgba(var(--mint-rgb), var(--a-soft))` 용).

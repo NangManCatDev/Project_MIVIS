@@ -148,7 +148,7 @@ out = llm.functions["read_web_page"]("명량 해전 결과")
 check("앞부분 절단이 아니라 관련 부분 발췌", out.startswith("[질문 '명량 해전 결과'") and "13척" in out, out[:160])
 
 print("=== 렌더러·Electron ===")
-ab = open("main/static/agent_browser.js", encoding="utf-8").read()
+ab = open("main/static/js/tabs/agent_browser.js", encoding="utf-8").read()
 mj = open("electron_poc/main.js", encoding="utf-8").read()
 check("본문 읽기 11초 마감 → 그려진 글자라도", "READ_DEADLINE_MS = 11000" in ab and "document.body.innerText" in ab)
 check("8초 넘게 로딩 중이면 훑기 스크롤을 건너뛴다(지연 로딩을 더 깨우지 않게)",

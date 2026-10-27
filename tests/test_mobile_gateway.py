@@ -264,15 +264,15 @@ check("설명에 그 이유가 남아 있다(다음 사람이 8137 을 다시 �
       "settings_get_config" in _doc)
 check("토큰 비교가 상수 시간(compare_digest)", "hmac.compare_digest" in gwsrc)
 
-js = io.open("main/static/chat_tab.js", encoding="utf-8").read()
+js = io.open("main/static/js/chat/chat_tab.js", encoding="utf-8").read()
 check("통화 탭은 포커스를 뺏지 않는다",
       "if (!isCall && window.activatePane)" in js and "if (isCall) {" in js)
 check("setCallTabState 가 렌더러에 있다", "window.setCallTabState" in js)
 
-css = io.open("main/static/style.css", encoding="utf-8").read()
+css = io.open("main/static/css/style.css", encoding="utf-8").read()
 check("통화 색을 토큰으로만 쓴다(하드코딩 금지 — 팔레트 정본은 tokens.css)",
       "var(--call)" in css and "var(--call-rgb)" in css)
-tok = io.open("main/static/tokens.css", encoding="utf-8").read()
+tok = io.open("main/static/css/tokens.css", encoding="utf-8").read()
 check("통화 토큰이 정본에 있다", "--call:" in tok and "--call-rgb:" in tok)
 
 print("\n[8] 통화 탭 손잡이 — 원본 듣기 / PC 에서 끊기")

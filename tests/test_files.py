@@ -33,10 +33,10 @@ def check(label, cond, extra=""):
 
 read = lambda p: open(p, encoding="utf-8").read()
 ops, mainjs, pre = read("electron_poc/fs_ops.js"), read("electron_poc/main.js"), read("electron_poc/preload.js")
-tab, fsb, html, css = (read("main/static/files_tab.js"), read("main/static/fs_browser.js"),
-                       read("main/static/index.html"), read("main/static/style.css"))
-bpcss, apps, remote, tools = (read("main/static/bigpicture.css"), read("main/static/apps.js"),
-                              read("main/static/ui_remote.js"), read("main/llm/agent_tools.py"))
+tab, fsb, html, css = (read("main/static/js/tabs/files_tab.js"), read("main/static/js/tabs/fs_browser.js"),
+                       read("main/static/index.html"), read("main/static/css/style.css"))
+bpcss, apps, remote, tools = (read("main/static/css/bigpicture.css"), read("main/static/js/core/apps.js"),
+                              read("main/static/js/core/ui_remote.js"), read("main/llm/agent_tools.py"))
 
 print("=== 붙이기 ===")
 for m in ("fs_rename", "fs_mkdir", "fs_new_file", "fs_copy", "fs_move", "fs_trash", "fs_places"):
@@ -46,7 +46,7 @@ check("MIVIS 폴더 자체는 다루지 않는다(FS_GUARD)", "const FS_GUARD = 
       and "fsOps.rename(p, name, FS_GUARD)" in mainjs and "fsOps.move(src, dir, FS_GUARD)" in mainjs)
 check("파일 목록에 수정 시각(mtime)", "mtime = st.mtimeMs" in mainjs)
 check("앱 타일 '파일' → openFilesTab", "{ id: 'files', label: '파일', icon: 'folder'" in apps and "action: 'openFilesTab'" in apps)
-check("files_tab.js 는 fs_browser.js 뒤", html.index('<script src="fs_browser.js"></script>') < html.index('<script src="files_tab.js"></script>'))
+check("files_tab.js 는 fs_browser.js 뒤", html.index('<script src="js/tabs/fs_browser.js"></script>') < html.index('<script src="js/tabs/files_tab.js"></script>'))
 check("열기·아이콘·메뉴는 fs_browser.js 한 벌(MivisFsUi)", "window.MivisFsUi = {" in fsb and "open: fsOpenFile" in fsb)
 check("하단 파일 패널 우클릭도 같은 동작(MivisFsOps)", "window.MivisFsOps.itemMenu(e, fs.path)" in fsb
       and "window.MivisFsOps.blankMenu(fs.path)" in fsb)
