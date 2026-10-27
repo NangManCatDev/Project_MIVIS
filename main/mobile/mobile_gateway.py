@@ -514,6 +514,24 @@ def build_app(mivis_app, calls, token: str):
 
     api.state.mobile = deps.registry
 
+    # 통화 스트림 이벤트로 턴 예산을 채운다(설계서 §8.1 · MOBILE_CALL_SPEC 의 turn_budget/bdi_rail) — 통화마다
+    # 관찰자를 꽂고, 관찰로 생긴 계측 이벤트는 같은 스트림으로 내보낸다. 저장소는 호출 시점에 꺼낸다.
+    # 예산을 **여는** 것은 여기가 아니다 — 발신 시각을 실은 say(_begin_budget)와 PC 가 받아적은 listen 만 연다
+    # (아무것도 못 잰 빈 예산은 잡음이다). 여기서는 열린 예산에 llm·tts 를 채우고 첫 오디오에서 닫는다.
+    def _metrics_observer(session):
+        def observe(kind, data):
+            store = deps.registry.get("metrics")
+            if store is None or kind in ("user_said", "turn_budget", "bdi_rail"):
+                return []
+            store.observe_event(session.cid, kind, data)
+            return store.to_events(session.cid)
+        return observe
+
+    try:
+        calls.observer_factory = _metrics_observer
+    except Exception:
+        pass
+
     @api.exception_handler(HTTPException)
     async def _err(request, exc):        # noqa: ANN001
         return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)

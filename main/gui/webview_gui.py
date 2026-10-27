@@ -1508,8 +1508,8 @@ class MivisWebGUI:
 
     # ─── 상태 API ─────────────────────────────────────────────────────────────
 
-    def set_thinking(self, is_thinking: bool):
-        """생각 중 상태"""
+    def set_thinking(self, is_thinking: bool, conversation_id: str = None):
+        """생각 중 상태(ws_gui 와 같은 서명 — 대화별 집계는 Electron 경로에만 있다)"""
         self.is_thinking = is_thinking
         val = "true" if is_thinking else "false"
         self._call_js(f"setThinking({val})")

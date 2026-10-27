@@ -7,7 +7,7 @@ import threading
 import queue
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Any, List, Set
+from typing import Optional, Dict, Any, List, Set, Callable
 from datetime import datetime, timedelta
 import time
 
@@ -44,7 +44,18 @@ class UtteranceRequest:
     deferred_until: Optional[datetime] = None
     defer_reason: Optional[str] = None
     retry_count: int = 0  # 재시도 횟수
-    
+    # 최종 결과를 한 번 알려 줄 곳 (전했는가, 사유). 큐에 넣었다고 전해진 게 아니다 — 대화 중이면 DEFER 를
+    # 거듭하다 버려지고, 모드가 막으면 DENY 된다. 예약 작업이 이걸로 '실제로 알렸을 때만' 기록한다(감사).
+    on_done: Optional[Callable[[bool, str], None]] = None
+
+    def finish(self, delivered: bool, reason: str = "") -> None:
+        cb, self.on_done = self.on_done, None       # 한 번만
+        if cb is not None:
+            try:
+                cb(delivered, reason)
+            except Exception as e:
+                logger.debug("발화 결과 콜백 실패(%s): %s", self.dedupe_key, e)
+
     def is_expired(self) -> bool:
         """TTL 만료 여부 확인"""
         age = (datetime.now() - self.created_at).total_seconds()
@@ -177,11 +188,13 @@ class UtteranceDecisionEngine:
                 f"[TTL_EXPIRED] dedupe_key={request.dedupe_key}, "
                 f"reason=expired_before_queue, age_seconds={request.age_seconds():.1f}"
             )
+            request.finish(False, "expired")
             return
-        
+
         # 중복 키 확인
         if request.dedupe_key in self.processed_keys:
             logger.debug(f"중복 요청 무시: {request.dedupe_key}")
+            request.finish(False, "duplicate")
             return
         
         self.request_queue.put(request)
@@ -218,6 +231,7 @@ class UtteranceDecisionEngine:
                 f"[TTL_EXPIRED] dedupe_key={request.dedupe_key}, "
                 f"reason=expired_in_queue, age_seconds={request.age_seconds():.1f}"
             )
+            request.finish(False, "expired")
             return
         
         # DEFER된 요청: 시간 확인
@@ -241,9 +255,10 @@ class UtteranceDecisionEngine:
         
         if decision.result == UtteranceDecisionResult.ALLOW:
             # 발화 실행
-            self._execute_utterance(request)
+            ok = self._execute_utterance(request)
             self.processed_keys.add(request.dedupe_key)
             self._record(request, "ALLOW")
+            request.finish(ok, "" if ok else "execute_failed")
 
         elif decision.result == UtteranceDecisionResult.DENY:
             # 폐기. **debug 가 아니라 info** 다 — intention 발화가 기본 모드에서
@@ -252,6 +267,7 @@ class UtteranceDecisionEngine:
                         request.dedupe_key, decision.reason)
             self.processed_keys.add(request.dedupe_key)
             self._record(request, "DENY", decision.reason or "")
+            request.finish(False, decision.reason or "denied")
 
         elif decision.result == UtteranceDecisionResult.DEFER:
             # 지연
@@ -262,6 +278,7 @@ class UtteranceDecisionEngine:
                 )
                 self.processed_keys.add(request.dedupe_key)
                 self._record(request, "DENY", "max_retries_exceeded")
+                request.finish(False, "max_retries_exceeded")
             else:
                 request.deferred_until = decision.deferred_until
                 request.defer_reason = decision.reason
@@ -393,22 +410,22 @@ class UtteranceDecisionEngine:
         
         return {"allowed": True}
     
-    def _execute_utterance(self, request: UtteranceRequest):
+    def _execute_utterance(self, request: UtteranceRequest) -> bool:
         """
-        실제 발화 실행
-        
+        실제 발화 실행 — 전했으면 True.
+
         주의: 이 메서드는 소비자 루프에서만 호출되어야 함
         """
         if not self.on_utterance_callback:
             logger.warning("발화 콜백이 설정되지 않았습니다.")
-            return
-        
+            return False
+
         try:
             # 발화 메시지 생성 (컨텍스트에서)
             message = request.context.get("message", "")
             if not message:
                 logger.warning(f"발화 메시지가 없습니다: {request.dedupe_key}")
-                return
+                return False
             
             # 콜백 호출
             self.on_utterance_callback(request, message)
@@ -429,9 +446,11 @@ class UtteranceDecisionEngine:
                 self.state_tracker.track_ai_message(_cid, message)
             
             logger.info(f"발화 실행 완료: {request.dedupe_key}")
-            
+            return True
+
         except Exception as e:
             logger.error(f"발화 실행 오류: {e}", exc_info=True)
+            return False
     
     def _cleanup_expired_requests(self):
         """TTL 만료된 요청 정리"""

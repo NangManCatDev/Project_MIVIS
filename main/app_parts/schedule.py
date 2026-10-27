@@ -41,7 +41,7 @@ class ScheduleMixin:
         try:
             self.task_scheduler = TaskScheduler(
                 state_paths.state_dir() / "scheduled_tasks.json",
-                run_fn=self._run_scheduled_task,
+                run_fn=self._run_scheduled_task_for_scheduler,
                 is_busy=lambda: _app_cls()._active_turns > 0)
             self.task_scheduler.start()
             self._sync_briefing_task()
@@ -50,8 +50,15 @@ class ScheduleMixin:
             self.task_scheduler = None
             self.logger.warning("예약 작업 스케줄러 시작 실패(예약 기능 없이 계속): %s", e, exc_info=True)
 
+    def _run_scheduled_task_for_scheduler(self, task: Dict[str, Any]):
+        """스케줄러에는 '알렸는가'를 늘 False 로 준다 — 알렸다는 기록은 발화 엔진이 실제로 전했을 때
+        _deliver_scheduled 가 mark_notified 로 남긴다. 예전엔 큐에 넣기만 해도 '알렸음'으로 기록돼, 대화 중이라
+        DEFER 끝에 버려지거나 모드가 막은 조건 알림도 '알렸음'으로 남았다(감사)."""
+        text, _ = self._run_scheduled_task(task)
+        return text, False
+
     def _run_scheduled_task(self, task: Dict[str, Any]):
-        """스케줄러가 부른다(스케줄러 스레드) → (요약, 알렸는가)."""
+        """스케줄러가 부른다(스케줄러 스레드) → (요약, 알리기로 했는가)."""
         if task.get("builtin") == "briefing":
             # LLM 이 없어도 브리핑은 한다(틀로 말한다) — 그래서 아래 LLM 검사보다 먼저.
             return self._run_briefing(task)
@@ -70,6 +77,8 @@ class ScheduleMixin:
                 tool_groups=self._SCHEDULE_GROUPS, background=True, max_rounds=25)
         finally:
             self._turn_local.background = False
+            from ..llm.agent_tools import release_browser
+            release_browser()                  # 이 작업이 쥔 AI 브라우저를 놓는다
         if not out:
             why = getattr(self.llm_client, "last_error_message", None) or getattr(self.llm_client, "last_error", None)
             return "실패: %s" % (why or "응답 없음"), False
@@ -92,9 +101,20 @@ class ScheduleMixin:
         if not cid or not (self.state_tracker and self.state_tracker.get_conversation(cid)):
             cid = self._active_cid
         from ..conversation.utterance_decision_engine import UtteranceRequest
+        task_id = task.get("id")
+
+        def _done(delivered: bool, reason: str = ""):
+            sch = getattr(self, "task_scheduler", None)
+            if task_id and sch is not None:
+                if delivered:
+                    sch.mark_notified(task_id)
+                else:
+                    self.logger.info("[예약] 알림을 전하지 못함 %s — %s", task_id, reason)
+
         if not self.utterance_engine:
             if self.gui:
                 self.gui.add_mivis_message(text, conversation_id=cid)
+                _done(True)
             return
         self.utterance_engine.request_utterance(UtteranceRequest(
             trigger_type="event",
@@ -103,6 +123,7 @@ class ScheduleMixin:
             ttl_seconds=1800,
             context={"message": text if raw else "'%s' 확인했어요. %s" % (task.get("title"), text),
                      "conversation_id": cid},
+            on_done=_done,
         ))
 
     BRIEFING_TITLE = "아침 브리핑"

@@ -57,14 +57,16 @@ register_agent_tools(llm_client, app) 가 허용된 도구만 등록하고 그 �
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .llm_client import ToolFailure, ToolImage
 
@@ -407,6 +409,95 @@ def _links_from_browser(gui):
 
 # 지금 턴이 사람 없는 작업(예약·BDI)인가 — register_agent_tools 가 앱의 턴 문맥에 묶는다.
 _is_background = lambda: False
+
+
+class _BrowserLease:
+    """AI 브라우저 탭(슬롯 하나)을 한 번에 한 주체만 쓰게 하는 임대.
+
+    왜: 대화 턴·예약 작업·BDI run 이 같은 'agent' 탭과 마지막 URL 을 락 없이 함께 써서, read_web_page 가 상대의
+    페이지를 읽고 출처 URL·RAG 캐시 키가 뒤섞였다(감사). 도구는 언제나 그 턴을 돌리는 스레드에서 실행되므로
+    (Claude Code 경로도 턴 스레드가 큐에서 꺼내 실행한다) 주체 = 스레드다.
+
+    · 주인이 있으면 기다린다. 주인이 IDLE_SEC 동안 브라우저를 안 쓰면(턴이 끝났는데 놓지 못한 경우 등) 넘겨받는다.
+    · 사람이 보는 턴은 백그라운드 주인을 앞지른다 — 아침 브리핑이 도는 동안 사용자의 요청이 90초씩 기다리면 안 된다.
+      밀려난 쪽은 다음 호출에서 자기 페이지를 다시 연다(_mine 참조).
+    · 렌더러 호출 하나가 도는 동안(in_call)에는 아무도 가져가지 않는다 — 호출 하나는 길어야 45초다.
+    """
+    IDLE_SEC = 20.0
+    WAIT_SEC = 90.0
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self.owner = None
+        self.owner_bg = False
+        self.last = 0.0
+        self.in_call = 0
+
+    def _free_for(self, me, background: bool, now: float) -> bool:
+        if self.owner in (None, me):
+            return True
+        if self.in_call:
+            return False
+        return (now - self.last) >= self.IDLE_SEC or (self.owner_bg and not background)
+
+    @contextlib.contextmanager
+    def use(self, background: bool):
+        me = threading.get_ident()
+        deadline = time.monotonic() + self.WAIT_SEC
+        with self._cv:
+            while True:
+                now = time.monotonic()
+                if self._free_for(me, background, now):
+                    break
+                left = deadline - now
+                if left <= 0:
+                    raise ToolFailure("AI 브라우저를 다른 작업이 쓰고 있습니다. 조금 뒤에 다시 시도하세요.")
+                self._cv.wait(min(left, 1.0))
+            if self.owner != me:              # 넘겨받는다(빈 자리·유휴·백그라운드를 앞지름) — 그 쪽 호출은 끝나 있다
+                self.owner, self.owner_bg, self.in_call = me, background, 0
+            self.in_call += 1
+            self.last = now
+        try:
+            yield
+        finally:
+            with self._cv:
+                if self.owner == me:
+                    self.in_call = max(0, self.in_call - 1)
+                    self.last = time.monotonic()
+                self._cv.notify_all()
+
+    def release(self):
+        me = threading.get_ident()
+        with self._cv:
+            if self.owner == me and not self.in_call:
+                self.owner = None
+                self._cv.notify_all()
+
+
+_BROWSER = _BrowserLease()
+_browser_urls: Dict[int, str] = {}     # 주체(스레드)별 마지막으로 연 URL — 출처·RAG 캐시 키
+_browser_last = {"actor": None}        # 마지막으로 브라우저에 명령한 주체
+
+
+def release_browser() -> None:
+    """이 스레드가 쥔 AI 브라우저를 놓는다. 턴·예약 작업·BDI run 이 끝날 때 부른다(안 불러도 IDLE_SEC 뒤에 풀린다)."""
+    _BROWSER.release()
+    _browser_urls.pop(threading.get_ident(), None)
+
+
+def _browser_mine(url: Optional[str] = None) -> str:
+    """이 주체의 URL. url 을 주면 이 주체가 그 주소를 연 것으로 적는다."""
+    me = threading.get_ident()
+    if url is not None:
+        _browser_urls[me] = str(url)
+    _browser_last["actor"] = me
+    return _browser_urls.get(me, "")
+
+
+def _browser_taken_over() -> bool:
+    """내가 연 페이지 위로 다른 주체가 브라우저를 썼는가(그러면 화면은 더 이상 내 페이지가 아니다)."""
+    me = threading.get_ident()
+    return bool(_browser_urls.get(me)) and _browser_last["actor"] not in (None, me)
 
 
 def _push(gui, fn: str, payload) -> None:
@@ -1016,7 +1107,13 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
         gui = getattr(app, "gui", None) if app is not None else None
         if gui is None or not hasattr(gui, "request"):
             raise ToolFailure("브라우저 제어를 사용할 수 없습니다(렌더러 미연결).")
-        return gui.request(fn, *args, timeout=timeout)
+        with _BROWSER.use(_is_background()):
+            # 내가 열어 둔 페이지 위로 다른 작업이 브라우저를 썼다 — 지금 화면의 번호·요소는 내 것이 아니다.
+            if _browser_taken_over():
+                raise ToolFailure("다른 작업이 AI 브라우저를 쓰는 사이 화면이 바뀌었습니다. read_web_page(url=…) 나 "
+                                  "open_web_page 로 페이지를 다시 연 뒤 browser_snapshot 부터 하세요.")
+            _browser_mine()
+            return gui.request(fn, *args, timeout=timeout)
 
     def _json(raw, what: str) -> dict:
         try:
@@ -1189,7 +1286,9 @@ def _register_browser_act_tools(llm_client, app) -> List[str]:
         if url:
             if gui is None or not hasattr(gui, "_send"):
                 raise ToolFailure("브라우저 제어를 사용할 수 없습니다(렌더러 미연결).")
-            gui._send("openAgentWebPage", str(url), {"profile": agent_web_profile(app)})
+            with _BROWSER.use(False):
+                _browser_mine(str(url))
+                gui._send("openAgentWebPage", str(url), {"profile": agent_web_profile(app)})
         summary = "AI 탭에서 %s에 직접 로그인해 주세요. 끝나면 '로그인 완료'를 누르세요." % site
         detail = ("왜: %s\n" % str(reason)[:300] if reason else "") + \
                  "비밀번호는 사용자가 직접 입력합니다 — AI 는 보지도 입력하지도 않습니다."
@@ -1499,7 +1598,8 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
     def _gui():
         return getattr(app, "gui", None) if app is not None else None
 
-    _state = {"url": ""}      # 마지막으로 연 URL — RAG 캐시 키로 사용
+    # 마지막으로 연 URL 은 주체(스레드)별이다 — _browser_mine(). 예전엔 앱 전체에 하나라 예약·BDI·대화가 서로의
+    # URL 로 출처를 붙이고 RAG 캐시를 저장했다(감사).
 
     def _go(gui, fn: str, url: str):
         """페이지를 연다. 예약 작업(백그라운드) 중이면 탭을 앞으로 꺼내지 않는다 — 아침 8시 브리핑이
@@ -1515,8 +1615,9 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         gui = _gui()
         if gui is None or not hasattr(gui, "_send"):
             return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
-        _state["url"] = str(url)
-        _go(gui, "openAgentWebPage", str(url))
+        with _BROWSER.use(_is_background()):
+            _browser_mine(str(url))
+            _go(gui, "openAgentWebPage", str(url))
         return f"AI 브라우저 탭에서 열었습니다: {url}  (read_web_page 로 내용을 읽을 수 있음)"
 
     def web_search(query: str, site: str = "") -> str:
@@ -1539,12 +1640,18 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         if gui is None or not hasattr(gui, "_send"):
             raise ToolFailure("브라우저 제어를 사용할 수 없습니다(렌더러 미연결).")
         url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(q)
-        _state["url"] = url
-        # 화면에도 띄운다 — 사용자가 '검색하는 중' 을 눈으로 보게(부가, 실패해도 무시).
-        try:
-            _go(gui, "navigateAgentWebPage", url)
-        except Exception:
-            pass
+        if not hasattr(gui, "request"):
+            raise ToolFailure("검색 결과를 읽을 수 없습니다(렌더러 요청 미지원).")
+        # 열고 → 기다리고 → 링크를 읽는 동안 다른 작업이 탭을 옮기지 못하게 한 덩어리로 쥔다.
+        with _BROWSER.use(_is_background()):
+            _browser_mine(url)
+            # 화면에도 띄운다 — 사용자가 '검색하는 중' 을 눈으로 보게(부가, 실패해도 무시).
+            try:
+                _go(gui, "navigateAgentWebPage", url)
+            except Exception:
+                pass
+            time.sleep(_NAV_SETTLE_SEC)   # 결과가 그려질 시간
+            items = _links_from_browser(gui)
 
         # ⚠ 결과는 **브라우저 DOM 의 링크**에서 꺼낸다.
         #   readAgentWebPage 는 화면의 텍스트만 주고 href 를 버려서, 모델은 결과를
@@ -1552,10 +1659,6 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         #   일이 일어났다(검색은 했는데 개별 논문 페이지로 못 들어가고 제목·링크 없는 답).
         #   서버측 HTTP 로 긁지 않는 이유는 검색엔진이 브라우저 아닌 클라이언트를
         #   막기 때문이다(실측 202 챌린지). 브라우저는 멀쩡히 뜬다.
-        if not hasattr(gui, "request"):
-            raise ToolFailure("검색 결과를 읽을 수 없습니다(렌더러 요청 미지원).")
-        time.sleep(_NAV_SETTLE_SEC)   # 결과가 그려질 시간
-        items = _links_from_browser(gui)
         if not items:
             raise ToolFailure(
                 "검색 결과를 얻지 못했습니다(차단되었거나 결과 없음): %s\n"
@@ -1577,8 +1680,9 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         gui = _gui()
         if gui is None or not hasattr(gui, "_send"):
             return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
-        _state["url"] = str(url)
-        _go(gui, "navigateAgentWebPage", str(url))
+        with _BROWSER.use(_is_background()):
+            _browser_mine(str(url))
+            _go(gui, "navigateAgentWebPage", str(url))
         return f"에이전트 브라우저를 이동했습니다: {url}"
 
     def read_web_page(query: str = "", url: str = "") -> str:
@@ -1590,19 +1694,24 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         # open→read 를 2라운드로 쓰면 검색 1 + 논문 2편이면 상한이고, 모델은 정작 답을
         # 쓸 라운드가 없어 "구체적 논문은 추가 검색이 필요합니다" 같은 빈 답을 낸다(실측).
         # 1라운드/1페이지로 줄이면 같은 예산에서 읽는 논문 수가 두 배가 된다.
-        if url:
-            if not hasattr(gui, "_send"):
-                return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
-            _state["url"] = str(url)
-            _go(gui, "navigateAgentWebPage", str(url))
-            time.sleep(_NAV_SETTLE_SEC)          # 렌더러가 문서를 갈아끼울 시간
-        text = gui.request("readAgentWebPage", timeout=15.0)
+        if url and not hasattr(gui, "_send"):
+            return "브라우저 제어를 사용할 수 없습니다(렌더러 미연결)."
+        with _BROWSER.use(_is_background()):
+            if not url and _browser_taken_over():
+                # 내가 연 페이지 위로 다른 작업이 브라우저를 썼다 — 내 페이지를 다시 열고 읽는다.
+                url = _browser_urls.get(threading.get_ident(), "")
+            if url:
+                _browser_mine(str(url))
+                _go(gui, "navigateAgentWebPage", str(url))
+                time.sleep(_NAV_SETTLE_SEC)          # 렌더러가 문서를 갈아끼울 시간
+            page_url = _browser_mine()
+            text = gui.request("readAgentWebPage", timeout=15.0)
         if not text:
             raise ToolFailure(
                 "페이지 텍스트를 읽지 못했습니다(아직 안 열렸거나 로딩 중). "
                 "잠시 뒤 다시 읽거나 다른 URL 을 여세요.")
         text = str(text)
-        short_note = _blocked_guard(text, _state.get("url", ""))
+        short_note = _blocked_guard(text, page_url)
         if short_note:
             return short_note + text          # 짧으면 RAG·절단할 것도 없다 — 그대로
         q = (query or "").strip()
@@ -1618,7 +1727,7 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         if q and len(text) >= _MIN_RAG_CHARS:
             try:
                 from .agent_rag import retrieve, embedding_client
-                picked = retrieve(embedding_client(app), _state.get("url", ""), text, q)
+                picked = retrieve(embedding_client(app), page_url, text, q)
             except Exception as e:
                 logger.debug("페이지 발췌 실패(앞부분으로): %s", e)
                 picked = None
@@ -1641,7 +1750,9 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
         q = str(query or "").strip()
         if not q:
             return "재생할 검색어가 필요합니다."
-        res = gui.request("playYoutube", q, timeout=20.0)
+        with _BROWSER.use(_is_background()):
+            res = gui.request("playYoutube", q, timeout=20.0)
+            _browser_mine(res.get("url") if isinstance(res, dict) and res.get("url") else "")
         if isinstance(res, dict) and res.get("url"):
             if res.get("title"):
                 return f"유튜브에서 '{res['title']}' 영상을 찾아 재생했습니다. ({res['url']})"
@@ -1670,7 +1781,11 @@ def register_agent_tools(llm_client, app=None) -> List[str]:
             norm.append({"quote": quote[:600], "importance": imp})
         if not norm:
             return "강조할 문장이 없습니다. quote 는 페이지 원문에서 그대로 인용하세요."
-        gui._send("agentHighlight", norm)
+        with _BROWSER.use(_is_background()):
+            if _browser_taken_over():
+                return "다른 작업이 AI 브라우저를 쓰는 중이라 강조하지 못했습니다(지금 화면은 읽은 페이지가 아닙니다)."
+            _browser_mine()
+            gui._send("agentHighlight", norm)
         return (f"{len(norm)}개 문장을 화면에서 강조 표시했습니다(중요도별 색). "
                 "이 문장들을 근거로 결론을 설명하세요.")
 

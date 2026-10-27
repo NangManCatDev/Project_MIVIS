@@ -613,6 +613,14 @@ class ConversationStateTracker:
         except Exception as e:
             logger.error(f"상태 저장 실패({key}): {e}")
 
+    # MAIN CHAT(pane-shell)이 가리키는 대화. 기동 때 '가장 최근에 갱신된 대화'로 고르면, 탭에서 쓰거나 보관소에서
+    # 다시 연(updated_at 이 오른) 대화가 다음 실행 때 메인 자리를 차지하고 원래 메인은 화면에서 사라졌다(감사).
+    def get_main_conversation(self) -> Optional[str]:
+        return (self._get_json_state("main_conversation") or {}).get("cid") or None
+
+    def set_main_conversation(self, conversation_id: str):
+        self._set_json_state("main_conversation", {"cid": conversation_id})
+
     def get_desires(self, conversation_id: str) -> Dict[str, Any]:
         """해당 세션의 Desire(사용자가 이루려는 것) 반환. 없으면 {}."""
         return self._get_json_state(f"desires:{self._mem_cid(conversation_id)}")

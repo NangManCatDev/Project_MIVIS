@@ -284,13 +284,25 @@ def register_intention_tools(llm_client, store, get_cid: Callable[[], Optional[s
         if target is None:
             return ("%s 은(는) 재개할 수 있는 작업이 아닙니다. 멈춘 작업: %s"
                     % (wanted, ", ".join(x.id for x in paused) or "없음"))
+        # ORC-108 — 한도는 여기서 직접 지킨다(_resume_twin 과 같은 이유: transition() 은 _displace 를 안 부른다).
+        # 예전엔 이 검사도, run 띄우기도 없어 'active 인데 도는 run 이 없는' 의도가 생겼다(감사).
+        if len(store.active(cid, limit=MAX_ACTIVE)) >= MAX_ACTIVE:
+            return ("진행 중인 작업이 한도(%d개)까지 차 있어 %s 을(를) 재개할 수 없습니다. 하나를 끝내거나 "
+                    "멈춘 뒤 다시 부르세요." % (MAX_ACTIVE, target.id))
         # ORC-311-a — 재개하면 그동안 쌓인 '무관' 카운터를 0 으로 되돌린다.
         # 안 그러면 재개하자마자 규칙이 다시 밀어낸다.
         store.touch(target.id, miss_streak=0)
         if not store.transition(target.id, "active", "사용자 발화로 재개", "tool"):
             return "%s 을(를) 재개하지 못했습니다." % wanted
         _notify(cid)
-        return "작업 %s 을(를) 다시 진행 중으로 되돌렸습니다: %s" % (target.id, target.goal)
+        started = False
+        if start_run is not None:
+            try:
+                started = bool(start_run(target))   # 이미 도는 run 이 있으면 그 핸들만 온다
+            except Exception as e:
+                logger.warning("재개한 작업의 run 시작 실패(대화로 계속): %s", e)
+        return "작업 %s 을(를) 다시 진행 중으로 되돌렸습니다: %s%s" % (
+            target.id, target.goal, " (백그라운드에서 다시 진행합니다.)" if started else "")
 
     # ── advance_intention — active 있을 때만 ─────────────────────────────────
     def advance_intention(id: str = "", note: str = "", findings: list = None) -> str:

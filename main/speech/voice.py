@@ -115,6 +115,10 @@ class VoiceRecognition:
         self.is_listening = False
         self.callback: Optional[Callable[[str], None]] = None
         self._recognition_thread: Optional[threading.Thread] = None
+        # True 를 돌려주면 듣지 않는다 — 이 PC 스피커로 TTS 가 나가는 동안(app 이 꽂는다).
+        # 예전엔 재생 여부를 안 봐서 스피커 소리를 다시 알아들을 수 있었다(감사).
+        self.should_pause: Optional[Callable[[], bool]] = None
+        self._gen = 0                       # 켤 때마다 올린다 — 옛 루프가 스스로 빠지게
         
     def initialize(self) -> bool:
         """음성 인식 초기화"""
@@ -151,7 +155,12 @@ class VoiceRecognition:
                 return False
         
         self.is_listening = True
-        self._recognition_thread = threading.Thread(target=self._listen_loop, daemon=True)
+        self._gen += 1
+        # 끄고 바로 켜면 옛 루프가 아직 listen() 안에 있다 — 새 루프가 그 끝을 기다린 뒤 마이크를 잡는다.
+        # 예전엔 두 루프가 같은 마이크를 다퉜다(감사). 기다림은 새 스레드에서 해 GUI 를 막지 않는다.
+        prev = self._recognition_thread
+        self._recognition_thread = threading.Thread(target=self._listen_loop, args=(self._gen, prev),
+                                                    daemon=True)
         self._recognition_thread.start()
         logger.info("음성 인식 시작")
         return True
@@ -159,20 +168,36 @@ class VoiceRecognition:
     def stop_listening(self):
         """음성 인식 중지"""
         self.is_listening = False
+        self._gen += 1
         logger.info("음성 인식 중지")
     
-    def _listen_loop(self):
+    def _paused(self) -> bool:
+        try:
+            return bool(self.should_pause and self.should_pause())
+        except Exception:
+            return False
+
+    def _listen_loop(self, gen: int = 0, prev: Optional[threading.Thread] = None):
         """음성 인식 루프"""
         import speech_recognition as sr
-        
-        while self.is_listening:
+
+        if prev is not None and prev.is_alive():
+            prev.join(timeout=15)
+        # 배경 소음 보정은 initialize() 에서 한 번(1초) 하고, 그 뒤로는 recognizer 의 동적 문턱이 따라간다.
+        # 예전엔 반복마다 0.5초씩 다시 보정해, 그 0.5초에 말을 시작하면 그 목소리가 소음으로 잡혀
+        # 문턱이 오르고 발화를 놓쳤다(감사).
+        self.recognizer.dynamic_energy_threshold = True
+        while self.is_listening and gen == self._gen:
+            if self._paused():
+                time.sleep(0.2)
+                continue
             try:
                 with self.microphone as source:
-                    # 배경 소음 조정
-                    self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
                     logger.debug("음성 대기 중...")
                     audio = self.recognizer.listen(source, timeout=1, phrase_time_limit=5)
-                
+                if self._paused() or gen != self._gen:
+                    continue            # 듣는 사이 스피커 재생이 시작됐다 — 제 목소리일 수 있어 버린다
+
                 try:
                     # Google Speech Recognition 사용
                     text = self.recognizer.recognize_google(audio, language=self.language)
@@ -190,7 +215,6 @@ class VoiceRecognition:
             except Exception as e:
                 logger.error(f"음성 인식 오류: {e}")
                 if self.is_listening:
-                    import time
                     time.sleep(0.5)
     
     def listen_once(self) -> Optional[str]:
@@ -263,6 +287,37 @@ class LocalSpeakerSink(AudioSink):
 
     def __init__(self, name: str = "local"):
         super().__init__(name)
+        # 재생 레벨을 내보낼 곳(VoiceSynthesis._emit_level). 이 PC 스피커만 단다 — 통화 레그의 소리는
+        # 이 PC 의 오디오 패널·덕킹·립싱크와 상관없다.
+        self.level_cb = None
+        self.playing = False      # 지금 이 스피커로 소리가 나가는가 — 데스크톱 STT 가 그동안 듣지 않는다
+
+    def _level(self, v: float, force: bool = False):
+        cb = self.level_cb
+        if cb is not None:
+            cb(v, force)
+
+    @staticmethod
+    def _envelope(wav: bytes, win_ms: int):
+        """WAV 바이트 → 창 단위 레벨 배열. PCM 이 아니거나 읽지 못하면 None(레벨 없이 재생만)."""
+        import io
+        import wave
+        try:
+            import numpy as np
+            with wave.open(io.BytesIO(wav), "rb") as w:
+                sr, ch, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
+                frames = w.readframes(w.getnframes())
+            dtype = {1: np.uint8, 2: np.int16, 4: np.int32}.get(width)
+            if dtype is None:
+                return None
+            a = np.frombuffer(frames, dtype=dtype).astype(np.float32)
+            if width == 1:
+                a -= 128.0
+            if ch > 1:
+                a = a[: a.size - a.size % ch].reshape(-1, ch)
+            return VoiceSynthesis._rms_envelope(a, sr, win_ms)
+        except Exception:
+            return None
 
     def play(self, wav: bytes) -> bool:
         import os
@@ -285,8 +340,14 @@ class LocalSpeakerSink(AudioSink):
 
         logger.debug("오디오 파일 저장 완료: %s (%d bytes)", tmp_path, len(wav))
 
+        self.playing = True
         try:
             if pygame_available:
+                # 재생 레벨(오디오 패널 '재생 중'·웹 소리 덕킹·Live2D 립싱크) — 창 단위 RMS 를 미리 구해
+                # 재생 위치(get_pos, ms)로 찾아 보낸다. 엔진을 외부 서버로 빼면서 이 송신이 통째로 빠져
+                # 오디오 패널은 늘 '대기', 덕킹·립싱크는 멈춰 있었다(감사).
+                win_ms = 25
+                env = self._envelope(wav, win_ms) if self.level_cb is not None else None
                 pygame.mixer.init()
                 pygame.mixer.music.load(tmp_path)
                 pygame.mixer.music.play()
@@ -300,7 +361,11 @@ class LocalSpeakerSink(AudioSink):
                         except Exception:
                             pass
                         break
-                    pygame.time.wait(100)
+                    if env:
+                        pos = pygame.mixer.music.get_pos()
+                        if pos >= 0:
+                            self._level(env[min(len(env) - 1, pos // win_ms)])
+                    pygame.time.wait(20 if env else 100)
                 pygame.mixer.quit()
             else:
                 import platform
@@ -311,6 +376,9 @@ class LocalSpeakerSink(AudioSink):
                 else:
                     subprocess.run(["aplay", tmp_path], check=False)
         finally:
+            self.playing = False
+            # 끝나거나 끊기면 0 을 강제로 — 안 보내면 입이 열린 채, 패널은 '재생 중'인 채 얼어붙는다.
+            self._level(0.0, True)
             try:
                 os.unlink(tmp_path)
             except Exception:
@@ -394,6 +462,7 @@ class VoiceSynthesis:
         # 직렬화 락과 중단 신호는 **sink 가** 들고 있다(AudioSink 주석 참조): 인스턴스에 두면
         # 통화 발화가 데스크톱 발화 뒤에 줄을 선다.
         self.local_sink = LocalSpeakerSink("local")
+        self.local_sink.level_cb = self._emit_level
         self._sinks = {"local": self.local_sink}   # interrupt_all 용 등록부
         # lazy/백그라운드 initialize 지원: speak() 가 이 이벤트로 완료 대기
         self._ready_event = threading.Event()
@@ -585,10 +654,12 @@ class VoiceSynthesis:
             logger.info("TTS 초기화 완료 대기 중...")
             self._ready_event.wait()
 
-        # 이미 초기화됐으면 재초기화 금지 — 안 그러면 발화마다 서버 준비를 다시 기다린다.
+        # 서버 위임이 꺼져 있으면 낼 소리가 없다 — 바로 무음. 예전엔 조건이 뒤집혀 이때 발화마다
+        # initialize() 가 돌아 서버 준비를 최대 90초씩 다시 기다렸다(세컨드 '재생 중'이 굳고 통화
+        # answer_end 가 그만큼 늦었다, 감사). 켜져 있을 때 재초기화하지 않는 것은 예전 그대로다.
         if not self._use_api_server:
-            if not self.initialize():
-                return False
+            self._silent("TTS 서버 위임이 꺼져 있습니다 (tts.use_api_server)")
+            return False
 
         target = sink or self.local_sink
 

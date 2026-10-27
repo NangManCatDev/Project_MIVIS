@@ -125,6 +125,9 @@ class MivisWsGUI:
         self.callbacks: Dict[str, Callable] = {}
         self.is_listening = False
         self.is_thinking = False
+        # '생각 중'은 대화별로 센다 — 여러 탭의 턴이 겹치면 먼저 끝난 턴이 다른 탭의 '생각 중'까지 풀었다(감사).
+        self._thinking_cids: set = set()
+        self._thinking_lock = threading.Lock()
         self._streaming_id: Optional[str] = None
         self._exit_requested = False
         self._webview_ready = threading.Event()
@@ -469,9 +472,20 @@ class MivisWsGUI:
             self._streaming_ids.pop(conversation_id, None)
         self._streaming_id = None
 
-    def set_thinking(self, is_thinking: bool):
-        self.is_thinking = is_thinking
-        self._send("setThinking", bool(is_thinking))
+    def set_thinking(self, is_thinking: bool, conversation_id: str = None):
+        """화면의 '생각 중'은 도는 턴이 **하나라도** 있으면 켜 둔다. 렌더러·세컨드 중계·진행바가 모두
+        첫 인자만 보므로, 대화별 집계는 여기서 끝내고 합친 값을 보낸다."""
+        key = conversation_id or ""
+        with self._thinking_lock:
+            if is_thinking:
+                self._thinking_cids.add(key)
+            else:
+                self._thinking_cids.discard(key)
+            on = bool(self._thinking_cids)
+        self.is_thinking = on
+        # 한 턴이 끝났는데 다른 턴이 아직 돌면 보내지 않는다 — '켜짐'을 다시 보내면 진행바가 새 실행으로 다시 선다.
+        if is_thinking or not on:
+            self._send("setThinking", on, conversation_id)
 
     def set_listening(self, is_listening: bool):
         self.is_listening = is_listening

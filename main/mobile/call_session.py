@@ -27,7 +27,7 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..speech.voice import CallSink
 
@@ -63,6 +63,9 @@ class CallSession:
         #: (안 나간 것부터) 받는다. 옛 큐의 '꺼내 가지 않은 것은 남는다'와 같은 뜻.
         self.delivered = 0
         self._dropped = 0
+        #: 계측 관찰자 (kind, data) → 덧붙여 내보낼 [(name, payload)]. 게이트웨이가 턴 예산(mobile_metrics)을 꽂는다.
+        #: 예전엔 observe_event 를 부르는 곳이 없어 llm·tts 구간은 늘 null 이고 마지막 턴은 기록조차 안 됐다(감사).
+        self.observer: Optional[Callable[[str, Dict[str, Any]], List[Tuple[str, Dict[str, Any]]]]] = None
 
     @property
     def alive(self) -> bool:
@@ -70,6 +73,19 @@ class CallSession:
 
     def emit(self, kind: str, **data):
         """스트림에 이벤트 하나. 기록이 넘치면 **가장 오래된 것이 밀려난다** — 통화를 막지 않는다."""
+        self._append(kind, data)
+        obs = self.observer
+        if obs is None:
+            return
+        try:
+            extra = obs(kind, data) or []
+        except Exception as e:             # 계측이 통화를 막지 않는다
+            logger.debug("통화 계측 관찰 실패(무시, call=%s): %s", self.call_id, e)
+            return
+        for name, payload in extra:
+            self._append(name, dict(payload))
+
+    def _append(self, kind: str, data: Dict[str, Any]):
         with self._cv:
             if len(self._log) >= MAX_PENDING_EVENTS and self._log[0][0] > self.delivered:
                 self._dropped += 1
@@ -128,6 +144,8 @@ class CallSessionManager:
         self._calls: Dict[str, CallSession] = {}
         self._by_cid: Dict[str, CallSession] = {}
         self._lock = threading.Lock()
+        #: 게이트웨이가 꽂는다 — session → CallSession.observer (계측). 없으면 계측 없이 통화만 한다.
+        self.observer_factory = None
 
     # ─── 조회 ────────────────────────────────────────────────────────────────
     def get(self, call_id: str) -> Optional[CallSession]:
@@ -222,6 +240,11 @@ class CallSessionManager:
 
         call_id = uuid.uuid4().hex[:12]
         session = CallSession(call_id, cid, title)
+        if self.observer_factory is not None:
+            try:
+                session.observer = self.observer_factory(session)
+            except Exception as e:
+                logger.debug("통화 계측 관찰자 연결 실패(무시): %s", e)
         from ..speech.audio_codec import negotiate
         session.fmt = negotiate(accept, getattr(app, "config", None))
         logger.info("통화 음성 형식: %s (폰 요청 %s)", session.fmt, accept)

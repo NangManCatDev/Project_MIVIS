@@ -442,19 +442,25 @@
         });
         applyState();
 
-        var applyEmotion = function () {
-            var img = stageImg(activeStage());
-            if (!img) return;
-            var m = /([^/]+)\.png(?:\?.*)?$/.exec(img.getAttribute('src') || '');
-            if (m) window.MivisLive2D.setExpression(m[1]);
-        };
-        var img = stageImg(activeStage());
-        if (img) {
-            new MutationObserver(applyEmotion).observe(img, {
-                attributes: true, attributeFilter: ['src']
-            });
-            applyEmotion();
-        }
+        watchEmotion(activeStage());
+    }
+
+    // 감정은 '지금 캔버스가 붙은 무대'의 이미지에서 읽는다. 예전엔 시작 때 활성 무대의 이미지에만
+    // 감시를 붙여, reattach 로 캔버스가 다른 대화 pane 으로 옮겨 가도 첫 무대의 감정만 따라갔다(감사).
+    function applyEmotion() {
+        var img = stageImg(state.lastStage || activeStage());
+        if (!img) return;
+        var m = /([^/]+)\.png(?:\?.*)?$/.exec(img.getAttribute('src') || '');
+        if (m) window.MivisLive2D.setExpression(m[1]);
+    }
+
+    function watchEmotion(stage) {
+        if (state.emoObs) { try { state.emoObs.disconnect(); } catch (e) {} state.emoObs = null; }
+        var img = stageImg(stage);
+        if (!img) return;
+        state.emoObs = new MutationObserver(applyEmotion);
+        state.emoObs.observe(img, { attributes: true, attributeFilter: ['src'] });
+        applyEmotion();
     }
 
     function onMouseMove(ev) {
@@ -516,6 +522,7 @@
         if (!stage || !state.box || stage === state.lastStage) return;
         stage.appendChild(state.box);      // 래퍼째로 옮긴다(캔버스만 옮기면 배치가 깨진다)
         state.lastStage = stage;
+        watchEmotion(stage);               // 새 무대의 감정 이미지로 감시를 옮긴다
         layout();
     }
 

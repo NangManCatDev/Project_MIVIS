@@ -952,122 +952,91 @@ class AnthropicLLMClient(LLMClient):
                 tools = [{"name": d["name"], "description": d["description"],
                           "input_schema": d["parameters"]} for d in _defs]
 
-            # Anthropic은 스트리밍 지원
-            self.api_calls += 1        # ORC-R1-d 콜 수 계측
-            with self.client.messages.stream(
-                model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
-                max_tokens=500,
-                system=effective_system,
-                messages=messages,
-                tools=tools
-            ) as stream:
-                full_response = ""
-                tool_uses = []
-                current_tool_use = None
-                
-                for event in stream:
-                    # content_block_delta 를 한 분기에서 모두 처리한다. 예전에는 elif 로
-                    # 같은 타입을 두 번 잡아 **뒤쪽이 영원히 도달 불가**였고, 그 결과
-                    # input_json_delta 가 한 글자도 안 쌓여 도구 인자가 항상 {} 였다.
-                    if event.type == "content_block_delta":
-                        dtype = getattr(event.delta, "type", None)
-                        if dtype == "text_delta":
-                            text = event.delta.text
-                            full_response += text
-                            if on_chunk:
-                                on_chunk(text)
-                        elif dtype == "input_json_delta" and current_tool_use is not None:
-                            current_tool_use["_raw"] += getattr(event.delta, "partial_json", "") or ""
-                    elif event.type == "content_block_start":
-                        if event.content_block.type == "tool_use":
-                            current_tool_use = {
-                                "id": event.content_block.id,
-                                "name": event.content_block.name,
-                                "input": {},
-                                "_raw": "",          # input_json_delta 누적 버퍼
-                            }
-                            tool_uses.append(current_tool_use)
-                    elif event.type == "content_block_stop":
-                        if current_tool_use is not None:
-                            raw = current_tool_use.pop("_raw", "") or ""
-                            try:
-                                current_tool_use["input"] = json.loads(raw) if raw.strip() else {}
-                            except Exception:
-                                logger.warning("tool_use 인자 JSON 파싱 실패(%s): %r",
-                                               current_tool_use.get("name"), raw[:200])
-                                current_tool_use["input"] = {}
-                            current_tool_use = None
-                
-                # Function Calling이 있었으면 처리
-                if tool_uses:
-                    # assistant 턴에 **tool_use 블록을 반드시 포함**해야 한다. 텍스트만 넣고
-                    # tool_result 를 보내면 Anthropic 메시지 규약 위반(400)이라 두 번째
-                    # 스트림이 통째로 실패하고, 예외를 삼켜 응답이 None 이 된다
-                    # -> 화면에 "응답 생성에 실패했습니다". 비스트리밍 chat() 은 원래
-                    # response.content 를 그대로 넣어 정상이었다(이 경로만의 결함).
-                    assistant_content = []
-                    if full_response:
-                        assistant_content.append({"type": "text", "text": full_response})
-                    for tu in tool_uses:
-                        assistant_content.append({
-                            "type": "tool_use", "id": tu["id"],
-                            "name": tu["name"], "input": tu.get("input", {}),
-                        })
-                    messages.append({"role": "assistant", "content": assistant_content})
+            # ── 멀티스텝 도구 호출 루프 (OpenAI 경로와 같은 모양) ──
+            # 예전엔 도구를 한 라운드만 처리해, open_web_page → read_web_page 처럼 이어 쓰는 작업은 둘째 도구가
+            # 조용히 버려져 빈 답이 됐다. model·max_rounds·max_output_tokens 도 무시하고 500 토큰 고정이었다(감사).
+            _MAX_TOOL_ROUNDS = int(max_rounds or 6)
+            _OUT_TOKENS = int(max_output_tokens or 500)
+            _model = model or getattr(self, "model", None) or "claude-3-sonnet-20240229"
 
-                    # tool_result 는 한 user 턴에 모아 보낸다(호출 개수만큼 턴을 쪼개지 않는다).
-                    result_blocks = []
-                    for tool_use in tool_uses:
-                        function_name = tool_use["name"]
-                        function_args = tool_use.get("input", {})
-                        if on_tool_start:
-                            try:
-                                on_tool_start(function_name, function_args)
-                            except Exception as _e:
-                                logger.debug("on_tool_start 훅 오류(무시): %s", _e)
-                        _t0 = time.monotonic()
-                        _st = {}
-                        function_result = self._execute_function(
-                            function_name, function_args,
-                            allowed=allowed, background=background, status=_st)
-                        _elapsed_ms = int((time.monotonic() - _t0) * 1000)
-                        if on_tool_call:
-                            try:
-                                on_tool_call(function_name, function_args,
-                                             function_result, _elapsed_ms,
-                                             _st.get("ok", True))
-                            except Exception as _e:
-                                logger.debug("on_tool_call 훅 오류(무시): %s", _e)
-                        result_blocks.append({
-                            "type": "tool_result",
-                            "tool_use_id": tool_use["id"],
-                            "content": function_result,
-                        })
-                    messages.append({"role": "user", "content": result_blocks})
-                    
-                    # 함수 실행 결과를 포함하여 다시 호출 (스트리밍)
-                    self.api_calls += 1        # ORC-R1-d 콜 수 계측
-                    with self.client.messages.stream(
-                        model=self.model if hasattr(self, 'model') else "claude-3-sonnet-20240229",
-                        max_tokens=500,
-                        system=effective_system,
-                        messages=messages,
-                        tools=tools
-                    ) as stream2:
-                        full_response = ""
-                        for text in stream2.text_stream:
-                            full_response += text
-                            if on_chunk:
-                                on_chunk(text)
-            
-            # 빈 답은 기록하지 않는다 — 둘째 도구 라운드의 tool_use 는 이 경로가 처리하지 못해(한 라운드만) 빈 문자열이
-            # 남는데, 그걸 history 에 넣으면 이후 요청이 빈 content 로 400 이 나 그 대화가 재시작 전까지 계속
-            # 실패했다(감사). 방금 넣은 사용자 메시지도 거둬 들이고 실패로 돌려준다.
+            def _round(**extra):
+                """한 번 부르고 (이번 라운드 텍스트, 최종 메시지)를 돌려준다. 텍스트는 오는 대로 흘린다."""
+                self.api_calls += 1        # ORC-R1-d 콜 수 계측
+                text = ""
+                with self.client.messages.stream(model=_model, max_tokens=_OUT_TOKENS,
+                                                 system=effective_system, messages=messages,
+                                                 **extra) as stream:
+                    for piece in stream.text_stream:
+                        text += piece
+                        if on_chunk:
+                            on_chunk(piece)
+                    return text, stream.get_final_message()
+
+            tool_kw = {"tools": tools} if tools else {}
+            full_response = ""
+            text_this = ""
+            for _r in range(_MAX_TOOL_ROUNDS):
+                text_this, msg = _round(**tool_kw)
+                tool_uses = [b for b in (msg.content or []) if getattr(b, "type", "") == "tool_use"]
+                if not tool_uses:
+                    full_response = text_this          # 더 부를 도구 없음 = 최종 답변
+                    break
+                # assistant 턴에 **tool_use 블록을 반드시 포함**해야 한다 — 텍스트만 넣고 tool_result 를 보내면
+                # 메시지 규약 위반(400)이다.
+                assistant_content = []
+                for b in msg.content:
+                    if getattr(b, "type", "") == "text" and b.text:
+                        assistant_content.append({"type": "text", "text": b.text})
+                    elif getattr(b, "type", "") == "tool_use":
+                        assistant_content.append({"type": "tool_use", "id": b.id,
+                                                  "name": b.name, "input": b.input or {}})
+                messages.append({"role": "assistant", "content": assistant_content})
+
+                # tool_result 는 한 user 턴에 모아 보낸다(호출 개수만큼 턴을 쪼개지 않는다).
+                result_blocks = []
+                for tu in tool_uses:
+                    function_name = tu.name
+                    function_args = tu.input if isinstance(tu.input, dict) else {}
+                    if on_tool_start:
+                        try:
+                            on_tool_start(function_name, function_args)
+                        except Exception as _e:
+                            logger.debug("on_tool_start 훅 오류(무시): %s", _e)
+                    _t0 = time.monotonic()
+                    _st = {}
+                    function_result = self._execute_function(
+                        function_name, function_args,
+                        allowed=allowed, background=background, status=_st)
+                    _elapsed_ms = int((time.monotonic() - _t0) * 1000)
+                    if on_tool_call:
+                        try:
+                            on_tool_call(function_name, function_args,
+                                         function_result, _elapsed_ms,
+                                         _st.get("ok", True))
+                        except Exception as _e:
+                            logger.debug("on_tool_call 훅 오류(무시): %s", _e)
+                    result_blocks.append({
+                        "type": "tool_result",
+                        "tool_use_id": tu.id,
+                        "content": tool_result_text(function_result),
+                    })
+                messages.append({"role": "user", "content": result_blocks})
+            else:
+                # 최대 라운드까지 도구만 불렀다 — 도구 없이 한 번 더 불러 '최종 답변'을 받아낸다(빈 응답='실패' 방지).
+                # 이력에 tool_use 가 있으므로 도구 정의는 그대로 싣고 tool_choice 로 막는다.
+                full_response = text_this
+                if not full_response.strip():
+                    try:
+                        full_response, _ = _round(**dict(tool_kw, tool_choice={"type": "none"}) if tool_kw else {})
+                    except Exception as e:
+                        logger.warning("최종 답변 강제 호출 실패: %s", e)
+
+            # 빈 답은 기록하지 않는다 — history 에 넣으면 이후 요청이 빈 content 로 400 이 나 그 대화가 재시작
+            # 전까지 계속 실패했다(감사). 방금 넣은 사용자 메시지도 거둬 들이고 실패로 돌려준다.
             if not (full_response or "").strip():
                 if hist and hist[-1].get("role") == "user" and hist[-1].get("content") == message:
                     hist.pop()
-                self.last_error_message = ("답이 비어 있었습니다 — 도구를 여러 번 이어 써야 하는 요청은 이 제공자"
-                                           "(Anthropic API)에서 한 번만 처리됩니다. 더 작게 나눠 물어봐 주세요.")
+                self.last_error_message = "답이 비어 있었습니다 — 다시 물어봐 주세요."
                 return None
 
             # 대화 기록에 추가(해당 세션)
@@ -1075,7 +1044,7 @@ class AnthropicLLMClient(LLMClient):
 
             logger.info(f"LLM 스트리밍 응답 완료: {full_response[:50]}...")
             return full_response
-            
+
         except Exception as e:
             logger.error(f"LLM 스트리밍 통신 오류: {e}")
             return None

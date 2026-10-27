@@ -816,6 +816,7 @@ class MivisApp(HealthMixin, PdfStudyMixin, ScheduleMixin,
                 self.voice_recognition = VoiceRecognition(
                     language=self.config.get("voice", {}).get("language", "ko-KR"))
                 self.voice_recognition.set_callback(self._on_voice_recognized)
+                self.voice_recognition.should_pause = self._local_tts_playing
                 if self.voice_recognition.initialize():
                     self.logger.info("음성 인식 초기화 완료")
                 else:
@@ -1836,15 +1837,30 @@ class MivisApp(HealthMixin, PdfStudyMixin, ScheduleMixin,
         if not self.llm_client:
             return
 
-        # 생각 중 표시
+        cid = conversation_id or self._active_cid
+        # 생각 중 표시 — 이 대화 몫으로 켠다(ws_gui 가 대화별로 센다)
         if self.gui:
-            self.gui.set_thinking(True)
+            self.gui.set_thinking(True, cid)
+
+        def _run():
+            try:
+                self._llm_chat_thread(message, cid)
+            finally:
+                try:
+                    from .llm.agent_tools import release_browser
+                    release_browser()   # 이 턴이 쥔 AI 브라우저를 놓는다(기다리던 예약·BDI 작업이 바로 잇게)
+                except Exception:
+                    pass
+                # 어느 출구로 끝나든 이 대화 몫을 끈다. 대화별로 세게 되면서 한 출구라도 빠지면 '생각 중'이
+                # 영영 남으므로(예전엔 다음 턴이 덮어 풀었다) 여기서 한 번 더 — 이미 껐으면 아무 일 없다.
+                if self.gui:
+                    try:
+                        self.gui.set_thinking(False, cid)
+                    except Exception:
+                        pass
 
         # 별도 스레드에서 LLM 호출(세션 cid 전달)
-        thread = threading.Thread(
-            target=self._llm_chat_thread,
-            args=(message, conversation_id or self._active_cid),
-            daemon=True)
+        thread = threading.Thread(target=_run, daemon=True)
         thread.start()
     
     def _push_visualize(self, msg_type: str, data: dict | None = None) -> None:
@@ -2102,7 +2118,7 @@ class MivisApp(HealthMixin, PdfStudyMixin, ScheduleMixin,
             if response and self.gui:
                 if streaming_started[0]:
                     self.gui.finish_last_message(cid)
-                self.gui.set_thinking(False)
+                self.gui.set_thinking(False, cid)
                 # 방금 저장한 답변 행. 발화된 일본어는 이 행이 들어간 **뒤에** 나오므로
                 # 그 값을 붙일 자리를 id 로 들고 간다(마지막 행으로 찾으면 다음 턴이
                 # 끼어들었을 때 엉뚱한 답변에 붙는다).
@@ -2195,7 +2211,7 @@ class MivisApp(HealthMixin, PdfStudyMixin, ScheduleMixin,
                     # 안 하면 그 탭의 스트리밍 표시·스피너가 다음 성공 턴까지 남고 지도 카드도 갇혔다.
                     if streaming_started[0]:
                         self.gui.finish_last_message(cid)
-                    self.gui.set_thinking(False)
+                    self.gui.set_thinking(False, cid)
                     # 429(TPM 초과)를 '실패' 로 뭉뚱그리면 사용자는 앱이 고장난 줄 안다.
                     # 실측: 50초를 기다린 끝에 나온 게 "응답 생성에 실패했습니다" 한 줄이었고,
                     # 원인은 gpt-4o TPM 30,000 한도였다. 원인과 대처를 말해 준다.
@@ -2225,7 +2241,7 @@ class MivisApp(HealthMixin, PdfStudyMixin, ScheduleMixin,
                         self.gui.finish_last_message(cid)
                     except Exception:
                         pass
-                self.gui.set_thinking(False)
+                self.gui.set_thinking(False, cid)
                 self.gui.add_mivis_message(_msg, conversation_id=cid)
         finally:
             # start 를 발행했으면 반드시 end 를 균형있게 발행 (예외/실패 경로 포함).
@@ -2904,6 +2920,12 @@ class MivisApp(HealthMixin, PdfStudyMixin, ScheduleMixin,
                 if self.gui:
                     self.gui.add_mivis_message("음성 인식 시작에 실패했습니다.")
     
+    def _local_tts_playing(self) -> bool:
+        """이 PC 스피커로 TTS 가 나가는 중인가 — 데스크톱 STT 가 그동안 듣지 않게(자기 목소리 재인식 방지).
+        voice_synthesis 는 설정 저장 때 새로 만들어지므로 부를 때마다 지금 것을 본다."""
+        vs = self.voice_synthesis
+        return bool(vs and getattr(vs.local_sink, "playing", False))
+
     @property
     def is_listening(self):
         """음성 인식 중인지 확인"""
@@ -3203,13 +3225,18 @@ class MivisApp(HealthMixin, PdfStudyMixin, ScheduleMixin,
             self._init_health_store()
             self._init_health_watch()   # 꺼져 있으면 스레드만 돌고 아무 일도 안 한다
 
-            # 1b. 활성 대화(세션) 확정 — 가장 최근 활성 대화를 잇거나, 없으면 새로 만든다.
+            # 1b. 활성 대화(세션) 확정 — 지난번 메인 대화를 잇는다. 기록이 없으면(첫 기동·옛 DB·메인을 보관함)
+            # 가장 최근 활성 대화, 그것도 없으면 새로 만든다.
             convs = self.state_tracker.list_conversations(include_archived=False)
-            if convs:
+            saved_main = self.state_tracker.get_main_conversation()
+            if saved_main and any(c["id"] == saved_main for c in convs):
+                self._active_cid = saved_main
+            elif convs:
                 self._active_cid = convs[0]["id"]    # updated_at DESC 정렬 → 가장 최근
             else:
                 self._active_cid = self.state_tracker.create_conversation("새 대화")
             self._default_cid = self._active_cid     # MAIN CHAT(pane-shell)이 가리키는 기본 세션
+            self.state_tracker.set_main_conversation(self._default_cid)
             self._session(self._active_cid)          # 런타임 세션 dict 생성
             self.state_tracker.set_session_start_time(self._active_cid)
             self.logger.info(f"활성 대화 세션(기본): {self._active_cid}")

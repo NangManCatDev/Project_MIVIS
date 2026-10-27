@@ -19,7 +19,10 @@ _IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")                 # ![설명](주�
 _LINK = re.compile(r"\[([^\]]+)\]\((?:[^()]|\([^)]*\))*\)")    # [글](주소) → 글
 _REF_LINK = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")               # [글][1] → 글
 _AUTOLINK = re.compile(r"<(?:https?://|mailto:)[^>]+>")         # <https://…>
-_URL = re.compile(r"\b(?:https?://|www\.)\S+", re.I)            # 맨 주소
+# 맨 주소 — 주소 글자는 ASCII 로만 잡는다. 예전 `\b…\S+` 는 공백 없는 일·한 문장을 다음 공백까지 통째로
+# 지웠고(「https://x.com」を開いてね。次は… → 뒷문장까지), CJK 글자에 바로 붙은 주소(詳しくはhttps://…)는
+# \b 가 서지 않아 아예 못 잡았다(감사). 앞쪽은 영숫자만 아니면 된다.
+_URL = re.compile(r"(?<![A-Za-z0-9])(?:https?://|www\.)[A-Za-z0-9\-._~:/?#@!$&'*+,;=%()]+", re.I)
 _HTML = re.compile(r"</?[a-zA-Z][^>]*>")                        # <br> <b> …
 _INLINE_CODE = re.compile(r"`([^`]*)`")                         # `글` → 글
 _BOLD = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")            # **글** __글__

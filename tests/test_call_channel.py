@@ -325,7 +325,7 @@ print("\n[7] 턴 한 바퀴 — answer_end 가 정확히 한 번 나가는가")
 
 class TurnGui:
     def push_js(self, *a, **k): pass
-    def set_thinking(self, v): pass
+    def set_thinking(self, v, cid=None): pass
     def finish_last_message(self, cid=None): pass
     def start_mivis_message_streaming(self, cid=None): pass
     def append_to_last_message(self, chunk, cid=None): pass

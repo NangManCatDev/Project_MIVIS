@@ -744,12 +744,30 @@ class BdiLayerMixin:
             # 먼저** 봐야 한다. 나중에 보면 그 턴의 재숙고가 이미 다른 의도를 밀어낸
             # 뒤라 사용자 눈에는 "되살아났다가 바로 사라진" 것으로 보인다.
             sw = getattr(self, "sweeper", None)
-            if sw:
+            from ..bdi.tools import MAX_ACTIVE
+
+            def _has_room() -> bool:
+                return len(store.active(conversation_id, limit=MAX_ACTIVE)) < MAX_ACTIVE
+
+            def _rerun(iid: str) -> None:
+                # 되살린 의도의 run 을 띄운다 — 예전엔 재개·복구가 상태만 active 로 올리고 run 을 안 띄워,
+                # 모델은 '진행 중'으로 주입된 상태만 보고 "준비 중"이라고만 답했다(감사). capability 가 없으면
+                # start_intention_run 이 스스로 False 를 돌려준다.
+                try:
+                    it2 = store.get(iid)
+                    if it2 is not None:
+                        self.start_intention_run(it2)
+                except Exception as e:
+                    self.logger.debug("재개한 의도 run 시작 실패(무시): %s", e)
+
+            # 한도(ORC-108)가 차 있으면 이번 턴엔 복구 창을 쓰지 않는다 — reopen 은 한도를 보지 않는다.
+            if sw and _has_room():
                 try:
                     rid = sw.try_recover(conversation_id, user_message or "",
                                          policy.topic_overlap)
                     if rid:
                         acted.append("%s→복구" % rid)
+                        _rerun(rid)
                 except Exception as e:
                     self.logger.debug("복구 창 실패(무시): %s", e)
 
@@ -786,10 +804,11 @@ class BdiLayerMixin:
             cands = [x for x in store.by_status(conversation_id, "suspended", limit=10)
                      if x.source in ("tool", "manual")]          # ORC-312-c
             target = policy.pick_resume_target(cands, user_message or "")
-            if target is not None:
+            if target is not None and _has_room():
                 store.touch(target.id, miss_streak=0)            # ORC-311-a
                 if store.transition(target.id, "active", "주제 복귀", "rule"):
                     acted.append("%s→재개" % target.id)
+                    _rerun(target.id)
 
             # Sweeper — 규칙이 못 잡은 잔해를 치운다(§8.3). 재숙고 **뒤**에 둔다:
             # 이번 턴에 진행이 있었다면 그것이 먼저 반영돼야 sweeper 가 방금 만진
@@ -1457,6 +1476,12 @@ class BdiLayerMixin:
         발화는 전이가 `_on_intention_transition` 을 깨우고, 그것이 발화 게이트를
         지나며 일어난다. 그 경로 하나만 두어야 침묵·쿨다운·모드가 우회되지 않는다.
         """
+        # run 스레드에서 불린다 — 이 run 이 쥔 AI 브라우저를 놓는다.
+        try:
+            from ..llm.agent_tools import release_browser
+            release_browser()
+        except Exception:
+            pass
         store = getattr(self, "intention_store", None)
         if not store:
             return

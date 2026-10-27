@@ -219,6 +219,16 @@ class TaskScheduler:
                     out.append(t)
         return out
 
+    def mark_notified(self, task_id: str) -> None:
+        """결과가 실제로 사용자에게 전해졌을 때(발화 엔진이 알려 줄 때) 부른다. 한 번짜리처럼 이미 지워진
+        작업이면 아무 일 없다."""
+        with self._lock:
+            t = next((x for x in self.tasks if x["id"] == str(task_id)), None)
+            if t is None:
+                return
+            t["last_notified"] = self.now().strftime("%Y-%m-%d %H:%M")
+            self._save()
+
     def run_task(self, task_id: str, manual: bool = False) -> Optional[Dict[str, Any]]:
         """지금 돌린다. 끝나면 결과·다음 시각을 기록한다(한 번짜리는 끝나면 지운다)."""
         with self._lock:
