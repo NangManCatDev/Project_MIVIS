@@ -5,7 +5,7 @@
 - pdf_routes(=PDF 학습)는 수정하지 않는다. 무거운 RAG/저장/번역/OCR 파이프라인은
   pdf_routes 의 헬퍼를 **그대로 재사용**한다(재구현 금지).
 - 저장 공간만 분리한다: pdf_routes 의 이메일 기반 경로 함수에 **네임스페이스 키**를 넘겨
-  교재 파일을 `pdfs/tb_shared/`(공용)·`pdfs/tb_u_<email>/`(개인) 아래에 둔다.
+  교재 파일을 `pdfs/tb_shared/`(공용)·`pdfs/tb_u_<계정 저장소 키>/`(개인) 아래에 둔다.
   → PDF 학습의 `pdfs/<email>/` 목록을 전혀 건드리지 않는다.
 - 대화는 `intention='textbook_study'` 로 태깅해 PDF 학습·튜터와 분리한다.
 """
@@ -22,11 +22,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from starlette.concurrency import run_in_threadpool
-from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 from ._layout_shared import inject_topbar
+from . import accounts
 from . import pdf_routes as P  # PDF 학습 파이프라인 재사용 (수정 금지)
 
 logger = logging.getLogger(__name__)
@@ -34,7 +35,9 @@ router = APIRouter()
 
 TB_SHARED = "tb_shared"                       # 공용 교재 네임스페이스
 def _tb_personal(email: str) -> str:          # 개인 교재 네임스페이스
-    return "tb_u_" + email
+    # 계정의 저장소 키로(accounts) — 기존 계정은 옛 이름(tb_u_<이메일 치환>) 그대로다. 새 계정 키는 'tb_' 로
+    # 시작할 수 없어서, 누군가의 PDF 학습 폴더가 다른 사람의 이 폴더와 겹치지 않는다(감사).
+    return accounts.RESERVED_PREFIX + "u_" + accounts.storage_key(email)
 
 # 정답표 DB(사용자가 시험별로 채워 넣는 곳). 파일명 <exam_code>.json, '_' 로 시작하면 숨김.
 EXAM_KEYS_DIR = Path(__file__).resolve().parent.parent / "exam_keys"
@@ -94,6 +97,7 @@ SUBCATEGORIES = ("교재", "기출문제")
 
 @router.post("/api/textbook/upload")
 async def upload_textbook(
+    request: Request,
     file: UploadFile = File(...),
     title: str = Form(""),
     scope: str = Form("personal"),       # personal | shared(공용)
@@ -104,6 +108,8 @@ async def upload_textbook(
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="PDF 파일만 업로드 가능합니다.")
     scope = "shared" if scope == "shared" else "personal"
+    if scope == "shared":
+        accounts.require_admin(request, email)   # 공용 교재는 모두에게 보인다 — 관리자만 올린다
     subcategory = subcategory if subcategory in SUBCATEGORIES else "교재"
     ns = TB_SHARED if scope == "shared" else _tb_personal(email)
 
@@ -313,9 +319,12 @@ def _vision_parse_answer_key(pdf_path: Path, client, max_pages: int = 4) -> Tupl
 
 
 @router.post("/api/textbook/exam-keys/parse")
-async def parse_exam_key(file: UploadFile = File(...), authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+async def parse_exam_key(request: Request, file: UploadFile = File(...),
+                         authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """정답표 PDF 업로드 → 비전 파싱 → (저장 전) 검수용 결과 반환."""
-    P._require_email(authorization)
+    email = P._require_email(authorization)
+    # 저장(관리자 전용)으로 이어지는 단계이고 비전 호출 비용이 든다 — 같이 관리자만.
+    accounts.require_admin(request, email)
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="정답표 PDF 파일을 올려주세요.")
     client = P._get_openai_client()
@@ -351,9 +360,12 @@ class ExamKeySave(BaseModel):
 
 
 @router.post("/api/textbook/exam-keys/{code}")
-def save_exam_key(code: str, body: ExamKeySave, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+def save_exam_key(code: str, body: ExamKeySave, request: Request,
+                  authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """검수된 정답표를 exam_keys/<code>.json 으로 저장(업서트)."""
-    P._require_email(authorization)
+    email = P._require_email(authorization)
+    # 정답표는 모든 사용자의 채점 기준이다 — 가입한 누구나 덮어쓸 수 있었다(감사). 관리자만.
+    accounts.require_admin(request, email)
     if code.startswith("_") or not re.fullmatch(r"[\w\-]+", code or ""):
         raise HTTPException(status_code=400, detail="코드는 영문/숫자/한글/하이픈만 가능하며 _로 시작할 수 없습니다.")
     clean: Dict[str, Any] = {}
@@ -406,10 +418,14 @@ class ExamCodeLink(BaseModel):
 
 
 @router.post("/api/textbook/{pdf_id}/exam-code")
-def link_exam_code(pdf_id: str, body: ExamCodeLink, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+def link_exam_code(pdf_id: str, body: ExamCodeLink, request: Request,
+                   authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """세트(PDF)에 정답표(exam_code)를 연결/해제해 meta에 영속화."""
     email = P._require_email(authorization)
-    ns, _ = _resolve_ns(email, pdf_id)
+    ns, scope = _resolve_ns(email, pdf_id)
+    if scope == "shared":
+        # 공용 교재 meta 는 모두가 본다 — 아무나 바꿀 수 있었다(삭제엔 소유자 확인이 있는데 여기엔 없었다, 감사).
+        accounts.require_admin(request, email)
     paths = P._pdf_paths(ns, pdf_id)
     meta = P._load_meta(paths["meta"])
     meta["exam_code"] = (body.exam_code or "").strip()
@@ -591,10 +607,12 @@ def translate_textbook(pdf_id: str, body: P.TranslateRequest, authorization: Opt
 
 
 @router.post("/api/textbook/{pdf_id}/ocr")
-def ocr_textbook(pdf_id: str, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+def ocr_textbook(pdf_id: str, request: Request, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     # OCR 은 읽기 전용 모드에서도 허용 (스캔 교재의 내용 기반 학습을 위해)
     email = P._require_email(authorization)
-    ns, _ = _resolve_ns(email, pdf_id)
+    ns, scope = _resolve_ns(email, pdf_id)
+    if scope == "shared":
+        accounts.require_admin(request, email)   # 공용 교재의 본문·색인·meta 를 다시 쓴다 — 관리자만
     paths = P._pdf_paths(ns, pdf_id)
     client = P._get_openai_client()
     if client is None:

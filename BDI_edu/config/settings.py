@@ -44,6 +44,12 @@ def _env_int(key: str, default: int) -> int:
         return default
 
 
+def _env_email_set(key: str) -> frozenset:
+    """쉼표로 나눈 이메일 목록 → 소문자 집합(대소문자 무시 비교용)."""
+    raw = os.getenv(key) or ""
+    return frozenset(p.strip().lower() for p in raw.split(",") if p.strip())
+
+
 @dataclass
 class Settings:
     root_dir: Path = BDI_ROOT
@@ -58,6 +64,10 @@ class Settings:
     port: int = 8000
 
     secret_key: str = "change-me-in-env"
+
+    # 관리자 이메일(소문자). 비어 있으면 이 컴퓨터(127.0.0.1/::1)에서 온 요청만 관리자로 본다.
+    # 전역 자원(정답표·교재 분할·시스템 프롬프트·SQL 등)을 가입한 누구나 고칠 수 있었다(감사).
+    admin_emails: frozenset = frozenset()
 
     system_prompt_dir: Path = BDI_ROOT / "system_prompt"
     prompt_history_dir: Path = BDI_ROOT / "system_prompt" / "_history"
@@ -81,6 +91,7 @@ def _load() -> Settings:
         host=_env_str("BDI_HOST", "0.0.0.0"),
         port=_env_int("BDI_PORT", 8000),
         secret_key=_env_str("BDI_SECRET_KEY", "change-me-in-env"),
+        admin_emails=_env_email_set("BDI_ADMIN_EMAILS"),
     )
     s.ensure_dirs()
     return s

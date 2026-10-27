@@ -17,6 +17,9 @@ import os
 import sqlite3
 import hashlib
 import secrets
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
 
@@ -85,11 +88,14 @@ logging.getLogger("openai").setLevel(logging.WARNING)
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
 # ==== 간단한 학생/사용자 관리용 DB & 인증 ====
-DB_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "students.db"))
-STUDENTS_DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "students"))
+# 경로는 settings 한 곳에서 — 다른 라우트(accounts·admin·home·pdf)가 보는 파일과 같다.
+DB_PATH = str(settings.main_db_path)
+STUDENTS_DB_DIR = str(settings.students_db_dir)
 
 # students 디렉터리 생성
 os.makedirs(STUDENTS_DB_DIR, exist_ok=True)
+
+from . import accounts  # noqa: E402  — 저장소 키(users.storage_key)·관리자 판정
 
 
 def get_db_connection():
@@ -99,11 +105,9 @@ def get_db_connection():
 
 
 def get_student_db_path(email: str) -> str:
-    """학생별 개인 DB 파일 경로 반환"""
-    # 이메일을 파일명으로 사용 가능한 형태로 변환 (@ -> _)
-    safe_email = email.replace("@", "_").replace(".", "_")
-    db_filename = f"{safe_email}.db"
-    return os.path.join(STUDENTS_DB_DIR, db_filename)
+    """학생별 개인 DB 파일 경로 반환 — users.storage_key 로 만든다(accounts 참고).
+    예전엔 '@'·'.' 만 '_' 로 바꿔 서로 다른 계정이 같은 파일을 썼다(감사)."""
+    return str(accounts.student_db_path(email))
 
 
 def get_student_db_connection(email: str):
@@ -326,6 +330,11 @@ def init_user_table():
             """
         )
         conn.commit()
+        # users.storage_key — 더하기만 하는 멱등 마이그레이션. 기존 계정은 옛 경로 그대로의 키로 채운다.
+        try:
+            accounts.migrate_storage_keys(conn)
+        except sqlite3.Error as e:
+            logger.error(f"users.storage_key 마이그레이션 실패(옛 규칙 경로로 계속): {e}")
     finally:
         conn.close()
 
@@ -413,6 +422,18 @@ def get_email_from_token(token: str) -> Optional[str]:
     except Exception as e:
         logger.warning(f"토큰 DB 조회 실패: {e}")
     return None
+
+
+def _require_user(authorization: Optional[str]) -> str:
+    """사용자는 Bearer 토큰에서만 — 없거나 만료면 401.
+    예전엔 토큰이 없거나 24시간이 지나 만료돼도 body 의 user_id 를 그대로 믿어, 아무 이메일이나 적으면 그 사람의
+    목표·숙련도를 읽고 그 사람 DB 에 대화·Belief 를 쓸 수 있었다(감사)."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="로그인이 필요합니다. 다시 로그인해 주세요.")
+    email = get_email_from_token(authorization.split(" ", 1)[1].strip())
+    if not email:
+        raise HTTPException(status_code=401, detail="로그인이 만료되었습니다. 다시 로그인해 주세요.")
+    return email
 
 
 # DB 테이블 초기화
@@ -1290,13 +1311,88 @@ def _prompt_bdi_enabled() -> bool:
 
 _prompt_orch = None                    # PromptBDIOrchestrator (지연 초기화)
 _prompt_beliefs: Dict[str, Any] = {}   # user_id -> BeliefState (세션 단위)
-# 오답 에스컬레이션 시도 추적(전이 상태): user_id -> {"qkey":str, "attempts":int}
-_quiz_attempts: Dict[str, Dict[str, Any]] = {}
+
+# 오답 에스컬레이션 시도 추적(전이 상태): (user_id, qkey) -> {"attempts":int, "recorded":bool, "ts":float}
+# 예전엔 사용자당 슬롯 하나(마지막 문제)뿐이라 3문제 세트에서 Q1 오답 → Q2 오답 → Q1 오답이면 Q1 이 다시 1차
+# 힌트였고 정답 공개(3차)에 닿지 못했다. 또 1·2차 오답 뒤에 포기하면 아무것도 기록되지 않았다(감사).
+#   attempts — 이 문제의 오답 횟수(1=힌트, 2=유도질문, 3=설명+정답 공개). 끝나면 0 으로.
+#   recorded — 숙련도(quiz_history·unit_progress)에 이미 셌는가. 문제마다 처음 채점된 한 번만 센다(맞든 틀리든).
+# 크기 한도(오래된 것부터 버림)와 TTL 을 둔다. 스레드풀에서 동시에 불리므로 잠근다.
+_QUIZ_ATTEMPTS_MAX = 2000
+_QUIZ_ATTEMPT_TTL_S = 6 * 3600
+_quiz_attempts: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
+_quiz_attempts_lock = threading.Lock()
+
+
+def _quiz_qkey(question: str) -> str:
+    """문제 글 → 안정된 키(공백 차이 무시). hash() 는 프로세스마다 달라 sha1 로."""
+    norm = " ".join((question or "").split())
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:20]
+
+
+def _quiz_slot(user_id: str, qkey: str) -> Dict[str, Any]:
+    """(user, qkey) 슬롯을 꺼내거나 만든다. _quiz_attempts_lock 을 쥔 채로 부른다."""
+    now = time.time()
+    key = (user_id, qkey)
+    st = _quiz_attempts.get(key)
+    if st is None or now - st.get("ts", 0) > _QUIZ_ATTEMPT_TTL_S:
+        st = {"attempts": 0, "recorded": False, "ts": now}
+        _quiz_attempts[key] = st
+    st["ts"] = now
+    _quiz_attempts.move_to_end(key)
+    while len(_quiz_attempts) > _QUIZ_ATTEMPTS_MAX:
+        _quiz_attempts.popitem(last=False)
+    return st
+
+
+def _claim_first_attempt(user_id: str, question: str) -> bool:
+    """이 문제를 처음 채점하는가 — 그렇다면 표시하고 True(숙련도에 셀 차례)."""
+    with _quiz_attempts_lock:
+        st = _quiz_slot(user_id, _quiz_qkey(question))
+        first = not st["recorded"]
+        st["recorded"] = True
+        return first
+
+
+def _reset_quiz_escalation(user_id: str) -> None:
+    """그 사용자의 진행 중 에스컬레이션을 모두 처음(1차 힌트)으로. 이미 센 기록(recorded)은 남긴다 — 같은 문제를
+    다시 풀어도 숙련도에 두 번 들어가지 않게."""
+    with _quiz_attempts_lock:
+        for (uid, _q), st in _quiz_attempts.items():
+            if uid == user_id:
+                st["attempts"] = 0
+
 
 _DESIRE_TO_INTENTION = {
     "study_unit": "qa", "take_quiz": "quiz",
     "check_progress": "guidance", "irrelevant": "incorrect",
 }
+
+
+def _quiz_history_text(items: List[Dict[str, Any]]) -> str:
+    """퀴즈 턴을 대화 이력에 남길 글 — 문제와 보기만(정답·모범답안·해설 없이)."""
+    blocks = []
+    many = len(items) > 1
+    for i, q in enumerate(items, 1):
+        if not isinstance(q, dict) or not q.get("question"):
+            continue
+        lines = [(f"문제 {i}: " if many else "문제: ") + str(q["question"]).strip()]
+        lines += [str(o) for o in (q.get("options") or [])]
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) or "문제를 생성하지 못했습니다."
+
+
+_QUIZ_ANSWER_LINE = _re.compile(r"^\s*\(?\s*(정답|모범\s*답안|해설)")
+
+
+def _strip_quiz_answers(text: str) -> str:
+    """구조화 데이터가 없을 때(레거시 경로) — '정답:'·'모범답안'·'해설:' 줄부터 끝까지 잘라 문제만 남긴다."""
+    kept = []
+    for line in (text or "").splitlines():
+        if _QUIZ_ANSWER_LINE.match(line):
+            break
+        kept.append(line)
+    return "\n".join(kept).rstrip() or "문제를 생성하지 못했습니다."
 
 
 def _get_prompt_orchestrator():
@@ -1354,6 +1450,7 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
 
     # 단원 집중 모드(/unit/{id}): 선택 PDF가 없고 그 단원에 교재 슬라이스가 연결돼 있으면
     # 그 슬라이스를 RAG로 검색해 1차 근거로 주입(에이전트가 교재를 실제로 참고하게 한다).
+    slice_unit: Optional[int] = None   # 교재 슬라이스를 근거로 쓴 단원(=이 턴은 그 단원 학습)
     if not pdf_context and force_unit_id:
         try:
             from . import textbook_book_routes as TB
@@ -1361,6 +1458,7 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
             if book_n:
                 pdf_context, pdf_citations = TB.build_slice_context(book_n, question)
                 if pdf_context:
+                    slice_unit = int(force_unit_id)
                     logger.info(f"[PROMPT_BDI] 교재 슬라이스 주입: tutor_unit={force_unit_id} book_unit={book_n} hits={len(pdf_citations)}")
         except Exception as e:
             logger.warning(f"[PROMPT_BDI] 교재 슬라이스 컨텍스트 생성 실패: {e}")
@@ -1381,12 +1479,26 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
             parts.append(f"{title} ({pg})" if pg else title)
         answer += "\n\n---\n*📄 참고 자료: " + " · ".join(parts) + "*"
     desire = res.get("desire")
-    unit_id = res.get("current_unit")
+    debug = res.get("debug") or {}
+    # 진도는 **이번 턴에 라우팅된 단원**으로 — 예전엔 belief.current_unit(직전 단원)을 써서, 3단원을 공부한 뒤
+    # "내 학습 현황", 무관한 질문, PDF 근거 질문을 해도 3단원 study_count·topic 이 올랐다(감사).
+    # 라우팅(debug.unit_id)은 단원 학습·퀴즈 턴에만 있다. 현황·무관·오버뷰·PDF 턴은 단원을 기록하지 않는다.
+    # 단원 집중 모드(/unit/{id})에서 그 단원 교재 슬라이스를 근거로 쓴 턴은 그 단원 학습이다.
+    if debug.get("pdf") or debug.get("overview"):
+        routed_unit = slice_unit if (debug.get("pdf") and slice_unit) else None
+    else:
+        routed_unit = debug.get("unit_id")
     intention = _DESIRE_TO_INTENTION.get(desire, "qa")
-    unit_key = str(unit_id) if unit_id else None
+    unit_key = str(routed_unit) if routed_unit else None
     unit_name = UNIT_KEYWORDS.get(unit_key, {}).get("name", "") if unit_key else ""
 
-    add_to_conversation_history(user_id, question, answer, intention=intention, topic=unit_key)
+    raw_items = [q for q in (res.get("quiz_list") or []) if isinstance(q, dict) and q.get("question")]
+    if not raw_items and isinstance(res.get("quiz_data"), dict) and res["quiz_data"].get("question"):
+        raw_items = [res["quiz_data"]]
+    # 퀴즈 턴의 이력엔 문제·보기만 — 정답·해설까지 남기면 새로 고침한 '이전 대화'에 그대로 보여
+    # "정답 즉시 비공개" 에스컬레이션이 무력화됐다(감사). 채점은 화면의 문항 데이터로 하므로 이력과 무관하다.
+    history_answer = _quiz_history_text(raw_items) if (desire == "take_quiz" and raw_items) else answer
+    add_to_conversation_history(user_id, question, history_answer, intention=intention, topic=unit_key)
     if unit_key and is_student:
         # 퀴즈는 '푼' 때(save_quiz_result)만 센다 — 문제를 내 달라고 한 것까지 quiz_count 로 세면 정답 없는 시도가
         # 하나 더 붙어, 한 문제만 맞혀도 50% 'fair'·취약 단원이 됐다(감사). 문제 생성은 학습으로 센다.
@@ -1409,7 +1521,9 @@ def run_prompt_bdi_pipeline(question: str, user_id: str = "default",
         q["success"] = True
         q.setdefault("quiz_type", q.get("type", "objective"))
         if unit_key:
-            q.setdefault("unit_id", unit_key)
+            q["unit_id"] = unit_key          # 이번 턴에 라우팅된 단원(모델이 적은 값보다 우선)
+        elif q.get("unit_id") is not None:
+            q["unit_id"] = str(q["unit_id"])  # 종합 퀴즈: 문항마다 오케스트레이터가 붙인 단원
         return q
 
     quiz_data = _norm_quiz(res.get("quiz_data")) if res.get("quiz_data") else None
@@ -1733,17 +1847,23 @@ def run_bdi_pipeline(question: str, user_id: str = "default",
             if neo_query_result and neo_query_result.get("predicates_used"):
                 topic = ", ".join(neo_query_result["predicates_used"][:3])
 
+            # 퀴즈 턴은 이력에 문제만(정답·해설 없이) — prompt-BDI 경로와 같은 이유(감사).
+            history_answer = result["final_answer"]
+            if intention == "quiz":
+                qd = (result.get("result") or {}).get("quiz_data")
+                history_answer = (_quiz_history_text([qd]) if isinstance(qd, dict) and qd.get("question")
+                                  else _strip_quiz_answers(result["final_answer"]))
             add_to_conversation_history(
                 user_id,
                 question,
-                result["final_answer"],
+                history_answer,
                 intention=intention,
                 topic=topic
             )
 
             # 학습 이력 저장
             if topic:
-                save_learning_history(user_id, topic, question, result["final_answer"])
+                save_learning_history(user_id, topic, question, history_answer)
 
             # 단원별 학습 진행 자동 추적 (로그인 사용자만)
             if "@" in user_id and user_id != "default" and detected_unit_id:
@@ -1785,7 +1905,7 @@ def run_bdi_pipeline(question: str, user_id: str = "default",
 # ==== FastAPI 엔드포인트 ====
 class QueryInput(BaseModel):
     text: str
-    user_id: Optional[str] = "default"
+    user_id: Optional[str] = "default"  # 무시한다 — 사용자는 토큰에서만(_require_user). 옛 클라이언트 호환용 자리.
     selected_pdf_ids: Optional[List[str]] = None  # 튜터가 참조할 PDF (사이드바 체크박스)
     unit_id: Optional[int] = None  # 단원 집중 모드(/unit/{id})에서 강제 단원 컨텍스트(라우터 우회)
 
@@ -1846,31 +1966,40 @@ def root():
 @app.post("/auth/signup", response_model=TokenResponse)
 def signup(user: UserCreate):
     """학생/사용자 회원가입"""
+    # 이메일은 소문자로 — users 는 대소문자를 구분하는데 NTFS 는 안 해서, A@x.com 과 a@x.com 이 DB 파일 하나를
+    # 나눠 썼다(감사). 중복 검사도 대소문자 무시.
+    email = accounts.normalize_email(str(user.email))
     conn = get_db_connection()
     try:
-        cur = conn.execute("SELECT id FROM users WHERE email = ?", (user.email,))
+        cur = conn.execute("SELECT id FROM users WHERE lower(email) = lower(?)", (email,))
         if cur.fetchone():
             raise HTTPException(status_code=400, detail="이미 가입된 이메일입니다.")
 
         hashed = hash_password(user.password)
         now = datetime.now(timezone.utc).isoformat()
-        conn.execute(
-            "INSERT INTO users (email, full_name, hashed_password, created_at) VALUES (?, ?, ?, ?)",
-            (user.email, user.full_name, hashed, now),
-        )
-        conn.commit()
+        try:
+            cur = conn.execute(
+                "INSERT INTO users (email, full_name, hashed_password, created_at) VALUES (?, ?, ?, ?)",
+                (email, user.full_name, hashed, now),
+            )
+            # 저장소 키(파일·폴더 이름)는 같은 트랜잭션에서 — 다른 계정·교재 폴더와 겹치지 않게 정한다.
+            accounts.assign_storage_key(conn, cur.lastrowid, email)
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail="이미 가입된 이메일입니다.")
     finally:
         conn.close()
 
     # 학생별 개인 DB 초기화
     try:
-        init_student_db(user.email)
-        logger.info(f"학생 DB 생성 완료: {user.email}")
+        init_student_db(email)
+        logger.info(f"학생 DB 생성 완료: {email}")
     except Exception as e:
-        logger.error(f"학생 DB 생성 실패 ({user.email}): {str(e)}")
+        logger.error(f"학생 DB 생성 실패 ({email}): {str(e)}")
 
-    token = create_token(user.email)
-    return TokenResponse(access_token=token, email=user.email)
+    token = create_token(email)
+    return TokenResponse(access_token=token, email=email)
 
 
 @app.post("/auth/login", response_model=TokenResponse)
@@ -1878,8 +2007,10 @@ def login(user: UserLogin):
     """로그인"""
     conn = get_db_connection()
     try:
+        # 대소문자 무시 — 같은 글자의 정확한 행이 있으면 그것, 없으면 대소문자만 다른 행(가입 때 소문자로 저장).
         cur = conn.execute(
-            "SELECT email, hashed_password FROM users WHERE email = ?", (user.email,)
+            "SELECT email, hashed_password FROM users WHERE lower(email) = lower(?) "
+            "ORDER BY (email = ?) DESC, id LIMIT 1", (str(user.email), str(user.email))
         )
         row = cur.fetchone()
     finally:
@@ -1940,14 +2071,9 @@ def health_check():
 @app.post("/ask", response_model=QueryResponse)
 def ask_question(data: QueryInput, authorization: Optional[str] = Header(None)):
     """사용자 질문을 처리하고 BDI 파이프라인을 실행합니다."""
+    # 사용자는 토큰에서만 — body 의 user_id 는 무시한다. try 밖에서: 401 이 아래 except 에 먹혀 200 이 되지 않게.
+    user_id = _require_user(authorization)
     try:
-        # 토큰에서 실제 이메일을 추출하여 user_id로 사용 (body의 user_id보다 우선)
-        user_id = data.user_id
-        if authorization and authorization.lower().startswith("bearer "):
-            token = authorization.split(" ", 1)[1]
-            email = get_email_from_token(token)
-            if email:
-                user_id = email
         result = run_bdi_pipeline(data.text, user_id, selected_pdf_ids=data.selected_pdf_ids, force_unit_id=data.unit_id)
         
         if "error" in result and not result.get("success"):
@@ -1975,7 +2101,7 @@ class SubjectiveGradingInput(BaseModel):
     user_answer: str
     model_answer: str
     reference: Optional[str] = None  # 문제 생성 시 사용된 참고 자료
-    user_id: Optional[str] = "default"  # 채점 결과 DB 저장용
+    user_id: Optional[str] = "default"  # 무시한다 — 채점 결과는 토큰의 사용자 DB 에만 저장
     unit_id: Optional[str] = None       # 단원 ID (자동 감지 가능)
 
 class SubjectiveGradingResponse(BaseModel):
@@ -1988,11 +2114,8 @@ class SubjectiveGradingResponse(BaseModel):
 @app.post("/grade/subjective", response_model=SubjectiveGradingResponse)
 def grade_subjective_answer(data: SubjectiveGradingInput, authorization: Optional[str] = Header(None)):
     """주관식 답안을 LLM을 사용하여 채점합니다."""
-    # 토큰에서 실제 이메일 추출 (body의 user_id보다 우선)
-    auth_user_id = None
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1]
-        auth_user_id = get_email_from_token(token)
+    # 사용자는 토큰에서만(없거나 만료면 401) — body 의 user_id 로 남의 DB 에 채점 결과를 쓰던 길을 닫는다(감사).
+    auth_user_id = _require_user(authorization)
     try:
         from .kqml2nl import get_connector
         connector = get_connector()
@@ -2082,7 +2205,7 @@ def grade_subjective_answer(data: SubjectiveGradingInput, authorization: Optiona
         is_correct = score >= 0.7
         feedback = f"키워드 매칭 기반 채점: {int(score * 100)}점. {'정답에 가깝습니다!' if is_correct else '모범답안을 참고하여 보완해주세요.'}"
 
-        _save_grading_to_db(data, score, is_correct, feedback)
+        _save_grading_to_db(data, score, is_correct, feedback, auth_user_id)
         return SubjectiveGradingResponse(
             success=True,
             score=score,
@@ -2101,8 +2224,11 @@ def grade_subjective_answer(data: SubjectiveGradingInput, authorization: Optiona
 def _save_grading_to_db(data: "SubjectiveGradingInput", score: float, is_correct: bool, feedback: str, auth_user_id: Optional[str] = None):
     """채점 결과를 DB에 저장하는 헬퍼"""
     try:
-        user_id = auth_user_id or data.user_id or "default"
+        user_id = auth_user_id or "default"   # body 의 user_id 는 믿지 않는다
         if "@" not in user_id or user_id == "default":
+            return
+        # 같은 문제는 처음 채점된 한 번만 센다(/api/quiz/answer 와 같은 장부) — 두 길로 두 번 세지 않게.
+        if not _claim_first_attempt(user_id, data.question):
             return
         # 단원 감지
         unit_id = data.unit_id
@@ -2152,7 +2278,7 @@ class QuizAnswerInput(BaseModel):
     q_type: str = "objective"          # objective | subjective
     unit_id: Optional[str] = None
     reference: Optional[str] = None
-    user_id: Optional[str] = "default"
+    user_id: Optional[str] = "default"  # 무시한다 — 사용자는 토큰에서만
 
 
 @app.post("/api/quiz/answer")
@@ -2160,14 +2286,10 @@ def quiz_answer(data: QuizAnswerInput, authorization: Optional[str] = Header(Non
     """퀴즈 답안 채점 + 오답 3단계 에스컬레이션.
 
     오답 시 정답을 즉시 공개하지 않는다: 1차 힌트 → 2차 유도질문 → 3차 직접설명.
-    정답이거나 3차에 도달하면 reveal=true 로 정답을 공개하고 결과를 DB 에 저장한다.
+    정답이거나 3차에 도달하면 reveal=true 로 정답을 공개한다.
+    숙련도(quiz_history·unit_progress)에는 문제마다 처음 채점된 결과를 한 번만 기록한다 — 오답 뒤 포기해도 남는다.
     """
-    user_id = data.user_id or "default"
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1]
-        email = get_email_from_token(token)
-        if email:
-            user_id = email
+    user_id = _require_user(authorization)   # body 의 user_id 는 무시(감사)
     is_student = "@" in user_id and user_id != "default"
 
     question = (data.question or "").strip()
@@ -2192,34 +2314,38 @@ def quiz_answer(data: QuizAnswerInput, authorization: Optional[str] = Header(Non
         is_correct = (un is not None and cn is not None and un == cn)
         score = 1.0 if is_correct else 0.0
 
-    # 시도 상태 (질문이 바뀌면 리셋)
-    qkey = str(abs(hash(question)))
-    st = _quiz_attempts.get(user_id)
-    if not st or st.get("qkey") != qkey:
-        st = {"qkey": qkey, "attempts": 0}
-        _quiz_attempts[user_id] = st
+    # 시도 상태 — (사용자, 문제)마다 따로. 다른 문제를 풀어도 이 문제의 횟수는 그대로다.
+    with _quiz_attempts_lock:
+        st = _quiz_slot(user_id, _quiz_qkey(question))
+        first_grading = not st["recorded"]
+        st["recorded"] = True
+        if is_correct:
+            attempt = st["attempts"]
+            st["attempts"] = 0              # 끝 — 같은 문제를 다시 받으면 1차 힌트부터
+        else:
+            st["attempts"] += 1
+            attempt = st["attempts"]
+            if attempt >= 3:
+                st["attempts"] = 0
 
     unit_name = UNIT_KEYWORDS.get(str(unit_id_int), {}).get("name", "미분류") if unit_id_int else "미분류"
 
-    def _persist(correct: bool):
-        if is_student and unit_id_int:
-            try:
-                save_quiz_result(user_id, str(unit_id_int), unit_name, question,
-                                 user_ans, data.model_answer, correct, score, feedback)
-            except Exception as e:
-                logger.warning(f"퀴즈 결과 저장 실패: {e}")
+    # 숙련도는 처음 채점된 한 번만(맞든 틀리든). 예전엔 정답이거나 3차에 닿았을 때만 기록해, 1·2차 오답 뒤에
+    # 포기한 문제는 아무 데도 남지 않았다(감사). save_quiz_result 가 quiz_count 를 세는 유일한 곳이라 두 번 세지 않는다.
+    if first_grading and is_student and unit_id_int:
+        try:
+            save_quiz_result(user_id, str(unit_id_int), unit_name, question,
+                             user_ans, data.model_answer, is_correct, score, feedback)
+        except Exception as e:
+            logger.warning(f"퀴즈 결과 저장 실패: {e}")
 
     if is_correct:
-        _quiz_attempts.pop(user_id, None)
-        _persist(True)
         return {"correct": True, "stage": "correct", "reveal": True,
                 "answer": data.model_answer,
                 "message": feedback or "정답이야! 잘했어. 다음으로 넘어가볼까?",
                 "score": score, "can_retry": False}
 
     # 오답 → 에스컬레이션
-    st["attempts"] += 1
-    attempt = st["attempts"]
     orch = _get_prompt_orchestrator()
     if attempt < 3:
         stage = attempt  # 1=힌트, 2=유도질문
@@ -2229,8 +2355,6 @@ def quiz_answer(data: QuizAnswerInput, authorization: Optional[str] = Header(Non
                 "message": msg.get("message", "조금만 더 생각해볼까?")}
     # 3차 — 직접 설명 + 정답 공개
     msg = orch.escalate(3, question, data.model_answer, user_ans, unit_id=unit_id_int)
-    _quiz_attempts.pop(user_id, None)
-    _persist(False)
     return {"correct": False, "stage": "explain", "reveal": True,
             "answer": data.model_answer, "can_retry": False, "attempt": attempt,
             "message": msg.get("message", f"정답은 {data.model_answer} 야.")}
@@ -2239,12 +2363,8 @@ def quiz_answer(data: QuizAnswerInput, authorization: Optional[str] = Header(Non
 @app.get("/api/proactive/opener")
 def proactive_opener(authorization: Optional[str] = Header(None)):
     """세션 진입 직후 AI 선제 발화. 약점·목표 기반으로 먼저 말을 건다."""
-    user_id = "default"
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1]
-        email = get_email_from_token(token)
-        if email:
-            user_id = email
+    # 토큰이 없거나 만료면 401 — 예전엔 조용히 익명('default')으로 답해 화면이 만료를 알아채지 못했다.
+    user_id = _require_user(authorization)
     from prompt_bdi.state import BeliefState
     from prompt_bdi import belief_store
     belief = None
@@ -2287,12 +2407,7 @@ def _weakness_label(progress: float, has_data: bool) -> str:
 @app.get("/api/units/overview")
 def units_overview(authorization: Optional[str] = Header(None)):
     """단원별 진행도·숙련도·신뢰구간·취약도·마지막 학습일 + AI 추천 단원."""
-    user_id = "default"
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1]
-        email = get_email_from_token(token)
-        if email:
-            user_id = email
+    user_id = _require_user(authorization)   # 만료면 401(빈 익명 현황을 돌려주지 않는다)
     is_student = "@" in user_id and user_id != "default"
 
     diag: Dict[int, Dict[str, float]] = {}
@@ -2369,12 +2484,8 @@ def unit_focus(data: UnitFocusInput, authorization: Optional[str] = Header(None)
     uid = int(data.unit_id)
     if not (1 <= uid <= 7):
         raise HTTPException(status_code=400, detail="단원 번호는 1~7 이어야 합니다.")
-    user_id = "default"
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1]
-        email = get_email_from_token(token)
-        if email:
-            user_id = email
+    # 익명('default')이면 모든 비로그인 요청이 Belief 하나를 나눠 썼다 — 토큰 필수.
+    user_id = _require_user(authorization)
     is_student = "@" in user_id and user_id != "default"
 
     from prompt_bdi.state import BeliefState
@@ -2391,8 +2502,8 @@ def unit_focus(data: UnitFocusInput, authorization: Optional[str] = Header(None)
             logger.warning(f"focus Belief 로드 실패: {e}")
     belief = belief or _prompt_beliefs.get(user_id) or BeliefState()
 
-    # 거부권/스킵: 진행 중이던 오답 에스컬레이션 강제 종료
-    _quiz_attempts.pop(user_id, None)
+    # 거부권/스킵: 진행 중이던 오답 에스컬레이션 강제 종료(이미 센 숙련도 기록은 남긴다)
+    _reset_quiz_escalation(user_id)
     belief.visit_unit(uid)  # current_unit + units_visited 갱신
     _prompt_beliefs[user_id] = belief
     if is_student:
@@ -2422,9 +2533,7 @@ def unit_concept_cards(uid: int, authorization: Optional[str] = Header(None)):
     """단원 핵심 개념을 플래시카드(front/back)로 생성."""
     if not (1 <= uid <= 7):
         raise HTTPException(status_code=400, detail="단원 번호는 1~7 이어야 합니다.")
-    if authorization and authorization.lower().startswith("bearer "):
-        if not get_email_from_token(authorization.split(" ", 1)[1]):
-            raise HTTPException(status_code=401, detail="인증이 필요합니다.")
+    _require_user(authorization)   # 토큰 없이도 LLM 생성을 부를 수 있었다 — 이제 401
     try:
         res = _get_prompt_orchestrator().concept_cards(uid)
     except Exception as e:
@@ -2440,9 +2549,7 @@ def unit_mindmap(uid: int, authorization: Optional[str] = Header(None)):
     """단원 구조를 마인드맵(root + branches)으로 생성."""
     if not (1 <= uid <= 7):
         raise HTTPException(status_code=400, detail="단원 번호는 1~7 이어야 합니다.")
-    if authorization and authorization.lower().startswith("bearer "):
-        if not get_email_from_token(authorization.split(" ", 1)[1]):
-            raise HTTPException(status_code=401, detail="인증이 필요합니다.")
+    _require_user(authorization)   # 토큰 없이도 LLM 생성을 부를 수 있었다 — 이제 401
     try:
         res = _get_prompt_orchestrator().mindmap(uid)
     except Exception as e:
@@ -2688,8 +2795,16 @@ _UNIT_PAGE_HTML = r"""<!DOCTYPE html>
 var UID = "__UNIT_ID__";
 var TOKEN = localStorage.getItem('bdi_access_token') || '';
 if (!TOKEN) location.href = '/chat';
-var EMAIL = localStorage.getItem('bdi_user_email') || '';
 function H(extra){ return Object.assign({'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'}, extra||{}); }
+// 로그인 만료(401) → 토큰을 지우고 로그인 화면(/chat)으로, 이유를 붙여서. 서버는 이제 사용자를 토큰에서만 가린다
+// (예전엔 만료돼도 body 의 이메일을 믿어 계속 썼다 — 감사). 401 을 '(응답이 없습니다.)'로 삼키지 않는다.
+var U_EXPIRED = false;
+function uExpired(){
+  if (U_EXPIRED) return; U_EXPIRED = true;
+  try { localStorage.removeItem('bdi_access_token'); localStorage.removeItem('bdi_user_email'); } catch(e) {}
+  location.replace('/chat?expired=1');
+}
+function uJson(r){ if (r.status===401){ uExpired(); throw new Error('401'); } return r.json(); }
 function esc(s){ return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function addMsg(text, who){
   var box=document.getElementById('u-chat'); var d=document.createElement('div'); d.className='u-msg '+who;
@@ -2704,6 +2819,7 @@ function uModalLoad(title){ document.getElementById('u-modal-title').textContent
 function uModalErr(msg){ document.getElementById('u-modal-body').innerHTML='<div class="u-modal-loading">'+esc(msg)+'</div>'; }
 async function uToolFetch(path){
   var r=await fetch(path,{method:'POST',headers:H()});
+  if(r.status===401){ uExpired(); throw new Error('로그인이 만료되었습니다.'); }
   if(!r.ok){ var e=await r.json().catch(function(){return {};}); throw new Error(e.detail||('오류 '+r.status)); }
   return r.json();
 }
@@ -2800,26 +2916,27 @@ function buildQuiz(q, idx){
 }
 function gradeQuiz(wrap, ans, type, btn){
   var q=wrap.__q, fb=wrap.querySelector('.uq-fb');
-  fetch('/api/quiz/answer',{method:'POST',headers:H(),body:JSON.stringify({question:q.question,user_answer:ans,model_answer:q.answer||'',q_type:type,unit_id:UID})})
-   .then(function(r){return r.json();}).then(function(d){
+  fetch('/api/quiz/answer',{method:'POST',headers:H(),body:JSON.stringify({question:q.question,user_answer:ans,model_answer:q.answer||'',q_type:type,unit_id:(q.unit_id||UID)})})
+   .then(uJson).then(function(d){
      fb.style.display='block'; fb.textContent=d.message||'';
      if (d.correct){ if(btn) btn.classList.add('ok'); wrap.setAttribute('data-lock','1'); }
      else if (d.can_retry){ if(btn){ btn.classList.add('no'); setTimeout(function(){ wrap.querySelectorAll('.uq-opt').forEach(function(x){x.classList.remove('no','sel');}); },1200); } }
      else { if(btn) btn.classList.add('no'); wrap.setAttribute('data-lock','1'); }
-   }).catch(function(){ fb.style.display='block'; fb.textContent='채점 오류'; });
+   }).catch(function(e){ if (U_EXPIRED) return; fb.style.display='block'; fb.textContent='채점 오류'; });
 }
 function uSendInput(){ var i=document.getElementById('u-in'); var t=i.value.trim(); if(!t)return; i.value=''; uSend(t); }
 function uSend(text){
   addMsg(text,'user');
-  fetch('/ask',{method:'POST',headers:H(),body:JSON.stringify({text:text,user_id:EMAIL||'web_user',selected_pdf_ids:[],unit_id:parseInt(UID,10)})})
-   .then(function(r){return r.json();}).then(function(res){
+  // 사용자는 서버가 토큰에서만 가린다 — body 에 이메일을 싣지 않는다.
+  fetch('/ask',{method:'POST',headers:H(),body:JSON.stringify({text:text,selected_pdf_ids:[],unit_id:parseInt(UID,10)})})
+   .then(uJson).then(function(res){
      var d=res.data||{}; var ql=(d.result&&d.result.quiz_list)||d.quiz_list||[];
      if (d.result && d.result.type==='quiz'){ addQuiz(ql.length?ql:[d.quiz_data]); refreshStatus(); }
-     else addMsg(d.final_answer||'(응답이 없습니다.)','bot');
-   }).catch(function(){ addMsg('네트워크 오류가 발생했습니다.','bot'); });
+     else addMsg(d.final_answer||res.error||'(응답이 없습니다.)','bot');
+   }).catch(function(){ if (!U_EXPIRED) addMsg('네트워크 오류가 발생했습니다.','bot'); });
 }
 function refreshStatus(){
-  fetch('/api/units/overview',{headers:H()}).then(function(r){return r.json();}).then(function(d){
+  fetch('/api/units/overview',{headers:H()}).then(uJson).then(function(d){
     var u=(d.units||[]).filter(function(x){return String(x.unit_id)===String(UID);})[0]; if(!u)return;
     var pct=Math.round(u.progress||0);
     document.getElementById('u-pct').textContent=pct+'%';
@@ -2839,7 +2956,7 @@ function showBookPdf(n){
 }
 function loadTextbook(){
   var sel=document.getElementById('u-booksel');
-  fetch('/api/textbook-book/manifest',{headers:H()}).then(function(r){return r.json();}).then(function(mf){
+  fetch('/api/textbook-book/manifest',{headers:H()}).then(uJson).then(function(mf){
     var units=(mf&&mf.units)||[];
     if(!units.length){ sel.innerHTML='<option value="">— 분할된 교재 없음 —</option>'; showBookPdf(null); return; }
     var map=(mf&&mf.map)||{};
@@ -2848,10 +2965,22 @@ function loadTextbook(){
     sel.innerHTML='<option value="">— 연결 안 됨 —</option>'+units.map(function(u){
       return '<option value="'+u.n+'"'+(String(u.n)===chosen?' selected':'')+'>'+esc(u.label)+' (p'+u.start+'–'+u.end+')</option>'; }).join('');
     showBookPdf(chosen||null);
+    var cur=chosen||'';
     sel.addEventListener('change', function(){
       var v=this.value;
-      fetch('/api/textbook-book/map',{method:'POST',headers:H(),body:JSON.stringify({tutor_unit:parseInt(UID,10),book_unit:v?parseInt(v,10):0})}).catch(function(){});
       showBookPdf(v||null);
+      // 연결(매핑)은 모든 사용자가 같이 쓰는 전역 설정이라 관리자만 바꾼다. 거부되면 화면도 되돌린다 —
+      // 예전엔 실패를 조용히 삼켜, 화면엔 바뀐 교재가 보이는데 튜터 답변은 서버의 옛 연결로 나왔다.
+      fetch('/api/textbook-book/map',{method:'POST',headers:H(),body:JSON.stringify({tutor_unit:parseInt(UID,10),book_unit:v?parseInt(v,10):0})})
+        .then(function(r){
+          if (r.status===401){ uExpired(); return; }
+          if (r.ok){ cur=v; return; }
+          return r.json().catch(function(){ return {}; }).then(function(e){
+            sel.value=cur; showBookPdf(cur||null);
+            alert('교재 연결을 바꾸지 못했습니다: '+(e.detail||('오류 '+r.status)));
+          });
+        })
+        .catch(function(){ sel.value=cur; showBookPdf(cur||null); alert('교재 연결을 저장하지 못했습니다(네트워크 오류).'); });
     });
   }).catch(function(){ showBookPdf(null); });
 }
@@ -2862,13 +2991,13 @@ function init(){
   document.getElementById('u-modal-body').addEventListener('click',function(e){ var c=e.target.closest('.u-card'); if(c) c.classList.toggle('flip'); });
   loadTextbook();
   fetch('/api/unit/focus',{method:'POST',headers:H(),body:JSON.stringify({unit_id:parseInt(UID,10)})})
-   .then(function(r){return r.json();}).then(function(d){ if(d&&d.message) addMsg(d.message,'bot'); }).catch(function(){});
+   .then(uJson).then(function(d){ if(d&&d.message) addMsg(d.message,'bot'); }).catch(function(){});
   refreshStatus();
   var ta=document.getElementById('u-note'), nst=document.getElementById('u-note-st');
-  fetch('/api/notes/'+UID,{headers:H()}).then(function(r){return r.json();}).then(function(d){ ta.value=(d&&d.content)||''; nst.textContent='자동 저장됨'; }).catch(function(){});
+  fetch('/api/notes/'+UID,{headers:H()}).then(uJson).then(function(d){ ta.value=(d&&d.content)||''; nst.textContent='자동 저장됨'; }).catch(function(){});
   var nt=null;
   ta.addEventListener('input',function(){ nst.textContent='저장 중…'; if(nt)clearTimeout(nt); nt=setTimeout(function(){
-     fetch('/api/notes/'+UID,{method:'POST',headers:H(),body:JSON.stringify({content:ta.value})}).then(function(){nst.textContent='자동 저장됨';}).catch(function(){nst.textContent='저장 실패';});
+     fetch('/api/notes/'+UID,{method:'POST',headers:H(),body:JSON.stringify({content:ta.value})}).then(uJson).then(function(){nst.textContent='자동 저장됨';}).catch(function(){nst.textContent='저장 실패';});
   },700); });
 }
 document.addEventListener('DOMContentLoaded', init);
@@ -4089,15 +4218,8 @@ def chat_page():
                     headers: { "Authorization": "Bearer " + accessToken }
                 })
                 .then(function(res) {
-                    if (res.status === 401) {
-                        // 토큰 만료 → 로그인 화면으로
-                        localStorage.removeItem("bdi_access_token");
-                        localStorage.removeItem("bdi_user_email");
-                        accessToken = null;
-                        currentUserEmail = null;
-                        showLoginPage();
-                        return Promise.reject("401");
-                    }
+                    // 토큰 만료 → 로그인 화면으로(이유 표시)
+                    if (isAuthExpired(res)) return Promise.reject("401");
                     return res.json();
                 })
                 .then(function(data) {
@@ -4303,6 +4425,26 @@ def chat_page():
                 if (chatBox) { chatBox.innerHTML = ""; }
                 quizHistory = [];
                 currentQuizTopic = '';
+            }
+
+            // 로그인 만료(401) — 토큰을 지우고 로그인 화면으로, 이유를 적어 준다. 서버는 이제 사용자를 토큰에서만
+            // 가려서(예전엔 만료돼도 body 의 이메일을 믿었다 — 감사) 만료된 토큰이면 401 을 준다. 그걸 조용히
+            // '(응답 없음)'으로 삼키지 않고 여기로 모은다.
+            function handleAuthExpired() {
+                try {
+                    localStorage.removeItem("bdi_access_token");
+                    localStorage.removeItem("bdi_user_email");
+                } catch (e) {}
+                accessToken = null;
+                currentUserEmail = null;
+                clearSilenceTimer();
+                showLoginPage();
+                var msgEl = document.getElementById("login-msg");
+                if (msgEl) msgEl.textContent = "로그인이 만료되었습니다. 다시 로그인해 주세요.";
+            }
+            function isAuthExpired(res) {
+                if (res && res.status === 401) { handleAuthExpired(); return true; }
+                return false;
             }
 
             function switchTab(tab) {
@@ -4537,8 +4679,9 @@ def chat_page():
             function fireProactiveOpener() {
                 if (!accessToken) return;
                 fetch("/api/proactive/opener", { headers: { "Authorization": "Bearer " + accessToken } })
-                  .then(function(r){ return r.json(); })
+                  .then(function(r){ if (isAuthExpired(r)) return null; return r.json(); })
                   .then(function(d){
+                      if (!accessToken) return;   // 만료로 로그인 화면이 됐다
                       if (d && d.message) {
                           var sug = [];
                           if (d.suggested_unit) {
@@ -4563,8 +4706,8 @@ def chat_page():
             function loadUnitOverview() {
                 if (!accessToken) return;
                 fetch("/api/units/overview", { headers: { "Authorization": "Bearer " + accessToken } })
-                  .then(function(r){ return r.json(); })
-                  .then(function(d){ renderAgents(d); renderStatus(d); })
+                  .then(function(r){ if (isAuthExpired(r)) return null; return r.json(); })
+                  .then(function(d){ if (d) { renderAgents(d); renderStatus(d); } })
                   .catch(function(){});
             }
             function _statusOf(pct, has) {
@@ -4652,9 +4795,9 @@ def chat_page():
                 clearSilenceTimer();
                 var headers = { "Content-Type": "application/json", "Authorization": "Bearer " + accessToken };
                 fetch("/api/unit/focus", { method:"POST", headers: headers, body: JSON.stringify({ unit_id: unitId }) })
-                  .then(function(r){ return r.json(); })
+                  .then(function(r){ if (isAuthExpired(r)) return null; return r.json(); })
                   .then(function(d){
-                      if (myReq !== focusReqId) return;
+                      if (myReq !== focusReqId || !accessToken) return;
                       if (d && d.message) {
                           clearSuggestions();
                           if (lastFocusMsg && lastFocusMsg.parentNode &&
@@ -4963,10 +5106,10 @@ def chat_page():
                 if (accessToken) headers['Authorization'] = 'Bearer ' + accessToken;
                 var payload = { question: question, user_answer: selectedNum, model_answer: correctNum,
                                 q_type: 'objective', unit_id: unitId || null,
-                                reference: reference || null, user_id: currentUserEmail || 'default' };
+                                reference: reference || null };
 
                 fetch('/api/quiz/answer', { method: 'POST', headers: headers, body: JSON.stringify(payload) })
-                  .then(function(r){ return r.json(); })
+                  .then(function(r){ if (isAuthExpired(r)) return Promise.reject('401'); return r.json(); })
                   .then(function(d){
                       resultDiv.style.display = 'block';
                       feedbackDiv.innerHTML = '<div class="feedback-detail">' + quizEsc(d.message || '') + '</div>';
@@ -5001,6 +5144,7 @@ def chat_page():
                       var cb = document.getElementById('chat-box'); if (cb) cb.scrollTop = cb.scrollHeight;
                   })
                   .catch(function(e){
+                      if (e === '401') return;   // 로그인 화면으로 갔다 — 채점 결과를 지어내지 않는다
                       resultDiv.style.display = 'block';
                       var ok = String(selectedNum) === String(correctNum);
                       selectedOption.classList.add(ok ? 'correct' : 'incorrect');
@@ -5037,10 +5181,10 @@ def chat_page():
                 if (accessToken) headers["Authorization"] = "Bearer " + accessToken;
                 var payload = { question: question, user_answer: userAnswer, model_answer: modelAnswer,
                                 q_type: 'subjective', unit_id: unitId || null,
-                                reference: reference || null, user_id: currentUserEmail || "default" };
+                                reference: reference || null };
 
                 fetch("/api/quiz/answer", { method: "POST", headers: headers, body: JSON.stringify(payload) })
-                .then(function(response) { return response.json(); })
+                .then(function(response) { if (isAuthExpired(response)) return Promise.reject("401"); return response.json(); })
                 .then(function(d) {
                     resultDiv.style.display = 'block';
                     feedbackDiv.innerHTML = '<div class="feedback-detail">' + quizEsc(d.message || '') + '</div>';
@@ -5072,6 +5216,7 @@ def chat_page():
                     var cb = document.getElementById('chat-box'); if (cb) cb.scrollTop = cb.scrollHeight;
                 })
                 .catch(function(error) {
+                    if (error === "401") return;   // 로그인 화면으로 갔다
                     resultDiv.style.display = 'block'; nextBtn.style.display = 'block';
                     feedbackDiv.innerHTML = '<div class="feedback-submitted">답안이 제출되었습니다.</div>';
                     feedbackDiv.className = 'quiz-feedback';
@@ -5126,13 +5271,14 @@ def chat_page():
                 fetch("/ask", {
                     method: "POST",
                     headers: headers,
+                    // 사용자는 서버가 토큰에서만 가린다 — body 에 이메일을 싣지 않는다.
                     body: JSON.stringify({
                         text: nextQuizRequest,
-                        user_id: currentUserEmail || "web_user",
                         selected_pdf_ids: (pdfMode ? selectedPdfIds : [])
                     })
                 })
                 .then(function(response) {
+                    if (isAuthExpired(response)) return Promise.reject("401");
                     return response.json();
                 })
                 .then(function(data) {
@@ -5148,7 +5294,8 @@ def chat_page():
                                 addQuizSet(quizList, assess, suggestions);
                             } else {
                                 var quizData = bdi.result.quiz_data || quizList[0] || {};
-                                if (assess.detected_unit && assess.detected_unit.unit_id) {
+                                // 문항에 이미 단원이 있으면(종합 퀴즈의 문항별 단원) 덮지 않는다
+                                if (!quizData.unit_id && assess.detected_unit && assess.detected_unit.unit_id) {
                                     quizData.unit_id = assess.detected_unit.unit_id;
                                 }
                                 addQuizMessage(botMessage, quizData, suggestions);
@@ -5164,6 +5311,7 @@ def chat_page():
                     }
                 })
                 .catch(function(error) {
+                    if (error === "401") return;   // 로그인 화면으로 갔다
                     addMessage("네트워크 오류가 발생했습니다.", "error");
                     addDebugLog("네트워크 오류: " + error.message);
                 });
@@ -5247,11 +5395,11 @@ def chat_page():
                     headers: headers,
                     body: JSON.stringify({
                         text: message,
-                        user_id: currentUserEmail || "web_user",
                         selected_pdf_ids: (pdfMode ? selectedPdfIds : [])
                     })
                 })
                 .then(function(response) {
+                    if (isAuthExpired(response)) return Promise.reject("401");
                     return response.json();
                 })
                 .then(function(data) {
@@ -5382,7 +5530,8 @@ def chat_page():
                         if (bdi.result && bdi.result.type === "quiz") {
                             var quizData = bdi.result.quiz_data || {};
                             var quizAssess = bdi.bdi_assessment || {};
-                            if (quizAssess.detected_unit && quizAssess.detected_unit.unit_id) {
+                            // 문항에 이미 단원이 있으면(종합 퀴즈의 문항별 단원) 덮지 않는다
+                            if (!quizData.unit_id && quizAssess.detected_unit && quizAssess.detected_unit.unit_id) {
                                 quizData.unit_id = quizAssess.detected_unit.unit_id;
                             }
 
@@ -5441,6 +5590,7 @@ def chat_page():
                     }
                 })
                 .catch(function(error) {
+                    if (error === "401") return;   // 로그인 화면으로 갔다(이유는 로그인 칸에)
                     addMessage("네트워크 오류가 발생했습니다.", "error");
                     var errorMsg = error && error.message ? error.message : error;
                     addDebugLog("네트워크 오류: " + errorMsg);
@@ -5529,6 +5679,11 @@ def chat_page():
                     showApp(); // 재방문 시에도 학습 현황 로드
                 } else {
                     showLoginPage();
+                    // 다른 화면(단원 집중 모드 등)에서 만료로 넘어왔으면 이유를 보여 준다
+                    if (/[?&]expired=1/.test(location.search)) {
+                        var expMsg = document.getElementById("login-msg");
+                        if (expMsg) expMsg.textContent = "로그인이 만료되었습니다. 다시 로그인해 주세요.";
+                    }
                 }
 
                 // 디버그 로그 초기화

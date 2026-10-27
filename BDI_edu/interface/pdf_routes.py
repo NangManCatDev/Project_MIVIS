@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 from config.settings import settings
+from . import accounts
 from ._layout_shared import inject_topbar
 
 logger = logging.getLogger(__name__)
@@ -80,8 +81,10 @@ def _require_email(authorization: Optional[str]) -> str:
 
 
 def _user_dir(email: str) -> Path:
-    safe = email.replace("@", "_").replace(".", "_")
-    d = PDF_ROOT / safe
+    """계정(이메일)이면 users.storage_key, 교재 네임스페이스(tb_shared·tb_book·tb_u_<키>)면 그 이름 그대로.
+    예전엔 이메일의 '@'·'.' 만 바꿔, tb_u_alice@x.com 으로 가입하면 이 폴더가 alice 의 개인 기출 폴더와 겹쳐
+    목록·파일·삭제가 다 됐다(감사)."""
+    d = PDF_ROOT / accounts.storage_dir_name(email)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -467,7 +470,9 @@ def _vec_path(email: str, pdf_id: str) -> Path:
     return _user_dir(email) / f"{pdf_id}.vec.json"
 
 
-def _build_vector_store(email: str, pdf_id: str, text: str) -> Dict[str, Any]:
+def _build_vector_store(email: str, pdf_id: str, text: str,
+                        extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """extra 는 색인에 같이 적을 값(예: 교재 슬라이스의 원본 서명 source_sig)."""
     chunks = _build_chunks(text)
     vectors = _embed_texts([c["text"] for c in chunks]) if chunks else []
     has_embeddings = vectors is not None
@@ -479,6 +484,8 @@ def _build_vector_store(email: str, pdf_id: str, text: str) -> Dict[str, Any]:
         "vectors": vectors if has_embeddings else [],
         "built_at": datetime.now(timezone.utc).isoformat(),
     }
+    if extra:
+        store.update(extra)
     _vec_path(email, pdf_id).write_text(
         json.dumps(store, ensure_ascii=False), encoding="utf-8"
     )
@@ -659,8 +666,7 @@ def _load_quiz_prompt_template() -> str:
 # 사용자 컨텍스트 수집 (개인 DB 기반)
 # ---------------------------------------------------------------------------
 def _student_db(email: str) -> Path:
-    safe = email.replace("@", "_").replace(".", "_")
-    return settings.students_db_dir / f"{safe}.db"
+    return accounts.student_db_path(email)   # users.storage_key(accounts)
 
 
 def _user_context_snippet(email: str, intention: str = "pdf_study") -> str:

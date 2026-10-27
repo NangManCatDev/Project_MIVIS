@@ -14,11 +14,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from config.settings import settings
+from . import accounts
 from ._layout_shared import (
     NAV_LINKS_ADMIN,
     TOPBAR_CSS,
@@ -71,8 +72,8 @@ def _safe_prompt_path(filename: str) -> Path:
 
 
 def _student_db_path(email: str) -> Path:
-    safe_email = email.replace("@", "_").replace(".", "_")
-    return settings.students_db_dir / f"{safe_email}.db"
+    # users.storage_key 로 — 이메일 '@'·'.' 치환 사본을 쓰면 다른 계정과 파일이 겹쳤다(감사).
+    return accounts.student_db_path(email)
 
 
 def _student_conn(email: str, read_only: bool = False) -> sqlite3.Connection:
@@ -127,9 +128,12 @@ def read_prompt(filename: str, authorization: Optional[str] = Header(None)) -> D
 def save_prompt(
     filename: str,
     body: PromptSaveRequest,
+    request: Request,
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
     email = _require_email(authorization)
+    # 시스템 프롬프트는 모든 사용자의 튜터가 같이 쓴다 — 관리자만(감사). readonly 보호는 그대로 그 뒤에.
+    accounts.require_admin(request, email)
     if settings.readonly_protect:
         raise HTTPException(status_code=403, detail="읽기 전용 모드입니다. .env의 BDI_READONLY_PROTECT=false 로 설정하세요.")
     path = _safe_prompt_path(filename)
@@ -178,9 +182,10 @@ def read_prompt_version(
 
 @router.post("/api/prompts/{filename}/restore")
 def restore_prompt(
-    filename: str, version: str, authorization: Optional[str] = Header(None)
+    filename: str, version: str, request: Request, authorization: Optional[str] = Header(None)
 ) -> Dict[str, Any]:
     email = _require_email(authorization)
+    accounts.require_admin(request, email)   # 전역 프롬프트 — 관리자만
     if settings.readonly_protect:
         raise HTTPException(status_code=403, detail="읽기 전용 모드입니다.")
     path = _safe_prompt_path(filename)
@@ -247,8 +252,9 @@ def read_table(
 
 
 @router.post("/api/db/query")
-def run_query(body: SqlQueryRequest, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+def run_query(body: SqlQueryRequest, request: Request, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     email = _require_email(authorization)
+    accounts.require_admin(request, email)   # 임의 SQL 은 관리자 도구 — 가입한 누구나 돌릴 수 있었다(감사)
     sql = (body.sql or "").strip().rstrip(";")
     if not sql:
         raise HTTPException(status_code=400, detail="SQL이 비어 있습니다.")

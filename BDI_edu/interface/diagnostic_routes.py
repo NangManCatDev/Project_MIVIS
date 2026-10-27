@@ -29,6 +29,8 @@ router = APIRouter()
 # 한능검 출제 비율 가중(근현대사 5·6·7 = 23). 합계 50.
 DIAG_DISTRIBUTION = {1: 5, 2: 7, 3: 7, 4: 8, 5: 8, 6: 8, 7: 7}
 DIAG_TIME_LIMITS = {"simhwa": 80 * 60, "gibon": 70 * 60}  # 실전 전용(초)
+# 실전 마감 뒤에도 답안을 받아 주는 여유(초) — 시간 종료 순간의 마지막 자동 저장이 네트워크를 건너오는 몫.
+DIAG_LATE_GRACE_S = 30
 UNIT_NAMES = {
     1: "선사시대와 국가의 형성", 2: "고대 국가의 발전", 3: "고려의 성립과 변천",
     4: "조선의 성립과 발전", 5: "국제 질서의 변동과 근대 국가 수립 운동",
@@ -53,6 +55,35 @@ def _conn(email: str):
     from interface.chat_ui import get_student_db_connection, init_student_db  # type: ignore
     init_student_db(email)  # idempotent — 진단 테이블 보장
     return get_student_db_connection(email)
+
+
+# ── 실전 시간(서버 시계) ─────────────────────────────────────────
+# 실전 모드 시간 제한을 클라이언트가 보낸 elapsed_s 로만 지켰다 — 탭을 닫고 한 시간 뒤 '이어서 풀기'를 하면
+# 마지막 자동 저장 시점부터 타이머가 다시 갔고, 시간이 지난 뒤 제출해도 받아 줬다(감사).
+# 이제 경과는 started_at 부터 서버가 잰다(실전은 일시정지가 없다). 마감+여유 뒤의 답안은 받지 않고,
+# 제출하면 시간 안에 저장된 답안으로만 채점한다.
+def _parse_ts(s: Optional[str]) -> Optional[datetime]:
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(s))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _real_timing(started_at: Optional[str], time_limit_s: Optional[int],
+                 now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+    """실전 세션의 서버 기준 시간. 시간 제한이 없으면(수준측정) None.
+    elapsed_s 는 마감에서 멈춘 값, late 는 마감+여유를 넘겼는가."""
+    if not time_limit_s:
+        return None
+    limit = int(time_limit_s)
+    start = _parse_ts(started_at)
+    now = now or datetime.now(timezone.utc)
+    raw = max(0, int((now - start).total_seconds())) if start else limit   # 시작 시각이 없으면 끝난 것으로
+    return {"elapsed_s": min(raw, limit), "remaining_s": max(0, limit - raw),
+            "expired": raw >= limit, "late": raw > limit + DIAG_LATE_GRACE_S}
 
 
 # ── 채점 유틸 ────────────────────────────────────────────────────
@@ -169,13 +200,17 @@ def diagnostic_answer(data: DiagAnswerInput, authorization: Optional[str] = Head
     conn = _conn(email)
     try:
         row = conn.execute(
-            "SELECT status, mode, answers FROM diagnostic_sessions WHERE id=?",
+            "SELECT status, mode, answers, time_limit_s, started_at FROM diagnostic_sessions WHERE id=?",
             (data.session_id,),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="진단 세션을 찾을 수 없습니다.")
         if row["status"] == "completed":
             raise HTTPException(status_code=400, detail="이미 종료된 진단입니다.")
+        timing = _real_timing(row["started_at"], row["time_limit_s"])
+        if timing and timing["late"]:
+            raise HTTPException(status_code=409, detail="시험 시간이 끝나 더 이상 답안을 받지 않습니다. "
+                                                         "제출하면 시간 안에 저장된 답안으로 채점합니다.")
 
         saved = json.loads(row["answers"] or "{}")
         saved.update({str(k): v for k, v in (data.answers or {}).items()})
@@ -183,7 +218,10 @@ def diagnostic_answer(data: DiagAnswerInput, authorization: Optional[str] = Head
 
         fields = ["answers=?", "status=?", "last_updated=?"]
         params: List[Any] = [json.dumps(saved, ensure_ascii=False), status, now]
-        if data.elapsed_s is not None:
+        if timing:
+            fields.append("elapsed_s=?")          # 실전: 클라이언트 값이 아니라 서버 시계
+            params.append(timing["elapsed_s"])
+        elif data.elapsed_s is not None:
             fields.append("elapsed_s=?")
             params.append(int(data.elapsed_s))
         params.append(data.session_id)
@@ -201,11 +239,16 @@ def diagnostic_finish(data: DiagFinishInput, authorization: Optional[str] = Head
     conn = _conn(email)
     try:
         row = conn.execute(
-            "SELECT level, questions, answers FROM diagnostic_sessions WHERE id=?",
+            "SELECT level, questions, answers, time_limit_s, started_at, elapsed_s "
+            "FROM diagnostic_sessions WHERE id=?",
             (data.session_id,),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="진단 세션을 찾을 수 없습니다.")
+        # 실전: 늦은 제출도 받되 채점은 저장된(=마감 전에 받은) 답안으로만 — 마감 뒤 답안은 /answer 가 거절했다.
+        timing = _real_timing(row["started_at"], row["time_limit_s"])
+        timed_out = bool(timing and timing["late"])
+        final_elapsed = timing["elapsed_s"] if timing else (row["elapsed_s"] or 0)
         level = row["level"]
         questions = json.loads(row["questions"] or "[]")
         answers = json.loads(row["answers"] or "{}")
@@ -275,9 +318,11 @@ def diagnostic_finish(data: DiagFinishInput, authorization: Optional[str] = Head
 
         conn.execute(
             """UPDATE diagnostic_sessions
-               SET status='completed', finished_at=?, est_grade=?, raw_score=?, answers=?, last_updated=?
+               SET status='completed', finished_at=?, est_grade=?, raw_score=?, answers=?, elapsed_s=?,
+                   last_updated=?
                WHERE id=?""",
-            (now, est_grade, raw_score, json.dumps(answers, ensure_ascii=False), now, data.session_id),
+            (now, est_grade, raw_score, json.dumps(answers, ensure_ascii=False), final_elapsed, now,
+             data.session_id),
         )
         conn.commit()
 
@@ -304,7 +349,8 @@ def diagnostic_finish(data: DiagFinishInput, authorization: Optional[str] = Head
         pass
 
     return {"est_grade": est_grade, "raw_score": raw_score, "units": units_out,
-            "weak_units": weak_units, "misconceptions": misconceptions}
+            "weak_units": weak_units, "misconceptions": misconceptions,
+            "timed_out": timed_out, "elapsed_s": final_elapsed}
 
 
 @router.get("/api/diagnostic/status")
@@ -319,11 +365,17 @@ def diagnostic_status(authorization: Optional[str] = Header(None)):
             "SELECT COUNT(*) AS c FROM student_goals WHERE status='active'"
         ).fetchone()["c"]
         active = conn.execute(
-            "SELECT id, mode, level, status, time_limit_s, elapsed_s "
+            "SELECT id, mode, level, status, time_limit_s, elapsed_s, started_at "
             "FROM diagnostic_sessions WHERE status IN ('in_progress','paused') "
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        active_session = dict(active) if active else None
+        active_session = None
+        if active:
+            active_session = dict(active)
+            timing = _real_timing(active_session.pop("started_at"), active_session["time_limit_s"])
+            if timing:
+                active_session.update(elapsed_s=timing["elapsed_s"], remaining_s=timing["remaining_s"],
+                                      expired=timing["expired"])
     finally:
         conn.close()
     return {"has_diagnostic": done > 0, "has_goal": goal > 0, "active_session": active_session}
@@ -335,7 +387,7 @@ def diagnostic_resume(session_id: int, authorization: Optional[str] = Header(Non
     conn = _conn(email)
     try:
         row = conn.execute(
-            "SELECT mode, level, status, questions, answers, time_limit_s, elapsed_s "
+            "SELECT mode, level, status, questions, answers, time_limit_s, elapsed_s, started_at "
             "FROM diagnostic_sessions WHERE id=?", (session_id,),
         ).fetchone()
         if not row:
@@ -346,8 +398,13 @@ def diagnostic_resume(session_id: int, authorization: Optional[str] = Header(Non
         answers = json.loads(row["answers"] or "{}")
     finally:
         conn.close()
+    # 실전은 실제로 흐른 시간부터 이어 간다(마지막 자동 저장 시점이 아니라). 이미 끝났으면 expired.
+    timing = _real_timing(row["started_at"], row["time_limit_s"])
+    elapsed = timing["elapsed_s"] if timing else row["elapsed_s"]
     return {"session_id": session_id, "mode": row["mode"], "level": row["level"],
-            "time_limit_s": row["time_limit_s"], "elapsed_s": row["elapsed_s"],
+            "time_limit_s": row["time_limit_s"], "elapsed_s": elapsed,
+            "remaining_s": (timing["remaining_s"] if timing else None),
+            "expired": bool(timing and timing["expired"]),
             "answers": answers, "questions": _client_questions(questions)}
 
 
@@ -594,20 +651,33 @@ document.addEventListener('DOMContentLoaded', function () {
     S.sessionId = r.session_id; S.mode = r.mode; S.level = r.level;
     S.questions = r.questions; S.answers = savedAnswers || {}; S.cur = 0;
     S.timeLimit = r.time_limit_s;
+    // 실전 '이어서 풀기'는 서버가 잰 남은 시간부터 — 예전엔 마지막 자동 저장 시점부터 다시 셌다(감사).
+    // 이미 시간이 끝났으면 문제를 다시 펼치지 않고, 시간 안에 저장된 답안으로 바로 채점한다.
+    if (S.timeLimit && r.expired) {
+      toast('시험 시간이 끝났습니다 — 저장된 답안으로 채점합니다.');
+      submit();
+      return;
+    }
     show('run');
     renderAll();
-    if (S.timeLimit) startTimer((S.timeLimit - (elapsed || 0)));
+    if (S.timeLimit) {
+      const left = (r.remaining_s != null) ? r.remaining_s : (S.timeLimit - (elapsed || 0));
+      startTimer(left);
+    }
     $('btnPause').style.display = (S.mode === 'measure') ? 'inline-block' : 'none';
     S.autosaveId = setInterval(() => autosave(false), 20000);
   }
 
   function elapsedSec() { return S.timeLimit ? (S.timeLimit - (S.remaining||0)) : 0; }
 
+  // 남은 시간은 마감 시각(벽시계)에서 계산한다 — 1초마다 1씩 빼면 백그라운드 탭에서 타이머가 느려져 시간이 늘었다.
+  // 시간 제한의 기준은 서버(started_at)이고 이건 화면 표시·자동 제출용이다.
   function startTimer(sec) {
+    S.deadline = Date.now() + Math.max(0, sec) * 1000;
     S.remaining = Math.max(0, sec);
     tickRender();
     S.timerId = setInterval(() => {
-      S.remaining -= 1;
+      S.remaining = Math.max(0, Math.round((S.deadline - Date.now()) / 1000));
       tickRender();
       if (S.remaining <= 0) { clearInterval(S.timerId); toast('시간 종료 — 자동 제출합니다.'); submit(); }
     }, 1000);
@@ -692,7 +762,8 @@ document.addEventListener('DOMContentLoaded', function () {
     const gradeTxt = r.est_grade ? (r.est_grade + '급') : '미달 (60점 미만)';
     $('gradeBox').innerHTML = '<div style="font-size:0.9rem; color:#64748b;">예상 급수</div>' +
       '<div style="font-size:3rem; font-weight:800; color:#667eea;">' + gradeTxt + '</div>' +
-      '<div style="color:#64748b;">원점수 ' + r.raw_score + '점</div>';
+      '<div style="color:#64748b;">원점수 ' + r.raw_score + '점</div>' +
+      (r.timed_out ? '<div style="color:#b45309; margin-top:0.4rem;">시험 시간이 지나 제출되어, 시간 안에 저장된 답안으로만 채점했습니다.</div>' : '');
     const ub = $('unitBars'); ub.innerHTML = '<h3>단원별 숙련도</h3>';
     (r.units || []).forEach(u => {
       const weak = (r.weak_units || []).includes(u.unit_id);

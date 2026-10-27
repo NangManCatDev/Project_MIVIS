@@ -16,11 +16,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 from ._layout_shared import inject_topbar
+from . import accounts
 from . import pdf_routes as P  # 인증 헬퍼(_require_email) 재사용
 
 logger = logging.getLogger(__name__)
@@ -94,14 +95,43 @@ def book_unit_for(tutor_unit: int) -> Optional[int]:
     return None
 
 
+def _slice_sig(fp: Path) -> str:
+    """슬라이스 파일 서명(크기·수정 시각) — 다시 분할하면 바뀐다."""
+    st = fp.stat()
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def _index_is_current(book_n: int, fp: Path, store: Dict[str, Any]) -> bool:
+    """색인이 지금 슬라이스로 만든 것인가. 서명이 있으면 그것으로, 없으면(이 검사 전에 만든 색인) 색인 파일이
+    슬라이스보다 나중에 쓰였는지로 본다."""
+    sig = store.get("source_sig")
+    if sig:
+        return sig == _slice_sig(fp)
+    try:
+        return P._vec_path(_TB_BOOK_NS, _slice_pdf_id(book_n)).stat().st_mtime_ns >= fp.stat().st_mtime_ns
+    except OSError:
+        return False
+
+
 def ensure_slice_indexed(book_n: int) -> bool:
-    """슬라이스의 RAG 벡터 스토어(없으면 빌드). 슬라이스 파일이 없으면 False."""
+    """슬라이스의 RAG 벡터 스토어(없거나 옛 슬라이스 것이면 빌드). 슬라이스 파일이 없으면 False.
+
+    예전엔 색인이 있기만 하면 그대로 썼다 — 페이지 범위나 원본 책을 바꿔 다시 분할해도 옛 슬라이스의
+    unit_N.vec.json 이 남아, /unit/N 답변과 출처 페이지가 옛 슬라이스 기준으로 나왔다(감사)."""
     pid = _slice_pdf_id(book_n)
-    if P._load_vector_store(_TB_BOOK_NS, pid):
-        return True
     fp = _slice_pdf_path(book_n)
     if not fp.exists():
         return False
+    store = P._load_vector_store(_TB_BOOK_NS, pid)
+    if store and _index_is_current(book_n, fp, store):
+        return True
+    if store:
+        logger.info(f"[교재 RAG] unit_{book_n} 색인이 지금 슬라이스와 다름 → 지우고 다시 빌드")
+        try:
+            P._vec_path(_TB_BOOK_NS, pid).unlink()   # 새로 못 만들더라도 옛 색인이 다시 쓰이지 않게
+        except OSError:
+            pass
+    sig = _slice_sig(fp)
     try:
         text, _ = P._extract_pdf_text(fp)
     except Exception as e:
@@ -110,7 +140,7 @@ def ensure_slice_indexed(book_n: int) -> bool:
     if P._content_chars(text) < 50:
         logger.warning(f"[교재 RAG] 본문 텍스트 부족 unit_{book_n} → 스킵(스캔 PDF면 OCR 필요)")
         return False
-    P._build_vector_store(_TB_BOOK_NS, pid, text)
+    P._build_vector_store(_TB_BOOK_NS, pid, text, extra={"source_sig": sig})
     logger.info(f"[교재 RAG] 인덱스 빌드 완료 unit_{book_n}")
     return True
 
@@ -183,9 +213,10 @@ class SplitBody(BaseModel):
 
 
 @router.post("/api/textbook-book/split")
-def split_textbook(body: SplitBody, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+def split_textbook(body: SplitBody, request: Request, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """원본 PDF를 단원별 페이지 범위로 물리 분할 → unit_<n>.pdf + manifest.json."""
-    P._require_email(authorization)
+    email = P._require_email(authorization)
+    accounts.require_admin(request, email)   # 모든 사용자의 단원 교재를 바꾼다 — 관리자만(감사)
     src_fp = _safe_source(body.source)
     if not body.units:
         raise HTTPException(status_code=400, detail="단원 범위를 한 개 이상 입력하세요.")
@@ -226,6 +257,10 @@ def split_textbook(body: SplitBody, authorization: Optional[str] = Header(None))
     finally:
         src.close()
 
+    new_ns = {u["n"] for u in units_out}
+    _drop_stale_slices(new_ns)
+    # 사라진 교재 단원을 가리키는 연결은 뺀다(화면이 없는 파일을 열지 않게)
+    prev_map = {k: v for k, v in (prev_map or {}).items() if _as_int(v) in new_ns}
     manifest = {
         "source": src_fp.name, "total_pages": total,
         "split_at": datetime.now(timezone.utc).isoformat(),
@@ -233,6 +268,32 @@ def split_textbook(body: SplitBody, authorization: Optional[str] = Header(None))
     }
     _save_manifest(manifest)
     return manifest
+
+
+def _as_int(v: Any) -> Optional[int]:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _drop_stale_slices(keep: set) -> None:
+    """다시 분할한 뒤 옛 것을 지운다 — 새 manifest 에 없는 unit_N.pdf, 그리고 **모든** unit_N.vec.json
+    (남은 단원도 페이지가 바뀌었을 수 있다; 다음 질문 때 새 슬라이스로 다시 만든다)."""
+    for fp in BOOK_DIR.glob("unit_*.pdf"):
+        m = re.fullmatch(r"unit_(\d+)\.pdf", fp.name)
+        if m and int(m.group(1)) not in keep:
+            try:
+                fp.unlink()
+                logger.info(f"[교재분할] 새 분할에 없는 옛 슬라이스 삭제: {fp.name}")
+            except OSError as e:
+                logger.warning(f"[교재분할] 옛 슬라이스 삭제 실패 {fp.name}: {e}")
+    for vf in P._user_dir(_TB_BOOK_NS).glob("unit_*.vec.json"):
+        try:
+            vf.unlink()
+            logger.info(f"[교재분할] 옛 슬라이스 색인 삭제: {vf.name}")
+        except OSError as e:
+            logger.warning(f"[교재분할] 옛 색인 삭제 실패 {vf.name}: {e}")
 
 
 @router.get("/api/textbook-book/unit/{n}/file")
@@ -252,9 +313,10 @@ class MapBody(BaseModel):
 
 
 @router.post("/api/textbook-book/map")
-def set_unit_map(body: MapBody, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+def set_unit_map(body: MapBody, request: Request, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """튜터 단원(/unit/{id}) ↔ 교재 단원(unit_<n>) 매핑 저장."""
-    P._require_email(authorization)
+    email = P._require_email(authorization)
+    accounts.require_admin(request, email)   # 전역 연결 — 관리자만(감사)
     manifest = _load_manifest()
     if not manifest:
         raise HTTPException(status_code=400, detail="먼저 교재를 분할하세요.")

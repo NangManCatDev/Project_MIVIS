@@ -453,25 +453,51 @@ class PromptBDIOrchestrator:
                 "- 점검: 객관식 5문항")
 
     def _comprehensive_quiz(self, belief: BeliefState, debug: Dict[str, Any]) -> Dict[str, Any]:
+        """종합 퀴즈 3문제 — 문항마다 출제 단원(unit_id)을 붙인다.
+
+        예전엔 최대 세 단원의 지식을 한데 넣고 3문제를 한 번에 받아, 어느 문제가 어느 단원인지 몰랐다. 그래서
+        targets[0] 을 current_unit 으로 방문 처리하고 모든 문항에 그 단원을 붙여, 채점·진도가 전부 첫 단원으로
+        들어갔다(감사). 이제 단원마다 따로(동시에) 만들어 그 단원을 붙인다."""
         targets = list(belief.weak_units) or list(belief.units_visited) or sorted(self.knowledge.units)
         targets = [u for u in targets if u in self.knowledge.units][:3]
-        kn = "\n\n".join(c for c in (self.knowledge.build_context(u) for u in targets) if c)
-        if not kn:
-            kn = self.knowledge.summaries_text()
         diff = "심화" if (belief.target_grade and belief.target_grade <= 3) else "기본"
-        r = self.nodes.run("diag_quiz", fallback={"questions": []},
-                           KNOWLEDGE=kn, SEEDS="", COUNT=3, DIFFICULTY=diff)
-        items = [x for x in (r.get("questions") or []) if isinstance(x, dict) and x.get("question")][:3]
-        if not items:
-            for u in targets:
-                k = self.knowledge.build_context(u)
+        total = 3
+        # 3문제를 단원 수만큼 나눈다(1단원 → 3, 2단원 → 2·1, 3단원 → 1·1·1)
+        counts = [total // len(targets) + (1 if i < total % len(targets) else 0)
+                  for i in range(len(targets))] if targets else []
+
+        def _for_unit(uid: int, count: int) -> List[Dict[str, Any]]:
+            k = self.knowledge.build_context(uid)
+            if not k or count <= 0:
+                return []
+            r = self.nodes.run("diag_quiz", fallback={"questions": []},
+                               KNOWLEDGE=k, SEEDS="", COUNT=count, DIFFICULTY=diff)
+            got = [x for x in (r.get("questions") or []) if isinstance(x, dict) and x.get("question")][:count]
+            tries = 0
+            while len(got) < count and tries < count:   # 부족분은 단문 quiz 로
+                tries += 1
                 q = self.nodes.run("quiz", fallback={}, KNOWLEDGE=k, QUESTION="종합 점검 문제")
                 if q and q.get("question"):
-                    items.append(q)
-                if len(items) >= 3:
-                    break
+                    got.append(q)
+            out = []
+            for q in got:
+                item = dict(q)
+                item["unit_id"] = uid
+                out.append(item)
+            return out
+
+        items: List[Dict[str, Any]] = []
         if targets:
-            belief.visit_unit(targets[0])   # 채점 라우팅용 current_unit
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+                for part in ex.map(_for_unit, targets, counts):
+                    items.extend(part)
+        if not items:
+            # 단원 지식을 하나도 못 쓸 때만 전체 요약으로 — 이 문항들은 단원을 모른다(채점은 되나 진도엔 안 들어간다).
+            r = self.nodes.run("diag_quiz", fallback={"questions": []},
+                               KNOWLEDGE=self.knowledge.summaries_text(), SEEDS="", COUNT=total, DIFFICULTY=diff)
+            items = [x for x in (r.get("questions") or []) if isinstance(x, dict) and x.get("question")][:total]
+        debug["quiz_units"] = [q.get("unit_id") for q in items]
         head = self._format_quiz(items[0]) if items else "문제를 생성하지 못했습니다. 잠시 후 다시 시도해주세요."
         return self._final(head, belief, DESIRE_QUIZ, debug, refine=False,
                            quiz_data=(items[0] if items else {}), quiz_list=items)

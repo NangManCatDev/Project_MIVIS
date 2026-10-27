@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import HTMLResponse
 
-from config.settings import settings
+from . import accounts
 from ._layout_shared import TOPBAR_CSS, TOPBAR_SCRIPT, topbar_html
 
 logger = logging.getLogger(__name__)
@@ -33,8 +33,8 @@ def _require_email(authorization: Optional[str]) -> str:
 
 
 def _student_db(email: str) -> Path:
-    safe = email.replace("@", "_").replace(".", "_")
-    return settings.students_db_dir / f"{safe}.db"
+    # users.storage_key 로(accounts) — 이메일 치환 사본은 다른 계정과 파일이 겹쳤다(감사).
+    return accounts.student_db_path(email)
 
 
 @router.get("/api/home/summary")
