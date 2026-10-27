@@ -6,7 +6,7 @@ const { ipcRenderer } = require('electron');
 
 const WS_PORT = 8137;
 const WS_METHODS = ['on_ready', 'on_send_message', 'on_voice_toggle', 'on_reset',
-  'on_open_bdi_debug', 'on_open_settings', 'on_exit', 'on_toggle_view',
+  'on_open_settings', 'on_exit', 'on_toggle_view',
   'set_active_conversation', 'archive_conversation',   // 멀티세션 fire-and-forget
   'on_second_event',    // IPC-03 세컨드 스크린 기기 이벤트 → 메인 대화 컨텍스트
   'usage_note',         // FR-PNL-08/09 사용 기록 관측(던지고 잊음)

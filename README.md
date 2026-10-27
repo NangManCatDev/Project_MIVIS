@@ -326,9 +326,7 @@ Project_Javis/
 │   ├── naver_api_client.py         # 네이버 Maps/Search API 클라이언트
 │   ├── location_service.py         # 위치 감지 서비스
 │   ├── transport_service.py        # 교통 경로 서비스
-│   ├── transport_dto.py            # 교통 정보 데이터 객체
-│   │
-│   └── bdi_debug.py                # BDI 디버그 창
+│   └── transport_dto.py            # 교통 정보 데이터 객체
 │
 ├── system_prompt/                  # 시스템 프롬프트 파일들
 │   ├── default.txt                 # 기본/이름기반 폴백

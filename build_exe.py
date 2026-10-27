@@ -159,7 +159,6 @@ def build_backend(exe_name: str = "MivisBackend", console_mode: bool = True):
         "--hidden-import=main.app",
         "--hidden-import=main.ws_gui",
         "--hidden-import=main.webview_gui",
-        "--hidden-import=main.bdi_debug",
         "--hidden-import=main.voice",
         "--hidden-import=main.voice_agent",
         "--hidden-import=main.llm_client",

@@ -1052,7 +1052,7 @@ ipcMain.handle('api:list_displays', () => {
 
 // (api:get_map_client_id 는 2026-08-07 제거 — 네이버 지도 SDK 를 걷어내고 말풍선
 //  지도를 Leaflet 으로 통일했다. 키를 돌려줄 이유가 없어졌다.)
-['on_ready', 'on_voice_toggle', 'on_reset', 'on_open_bdi_debug',
+['on_ready', 'on_voice_toggle', 'on_reset',
  'on_open_settings', 'on_exit', 'on_toggle_view'].forEach(m => ipcMain.handle('api:' + m, () => {}));
 ipcMain.handle('api:on_send_message', (e, text) => { console.log('send_chat_message:', text); });
 // 빠른 도구의 '외부 앱' 타일(apps.js 에서 type 이 없는 항목) — id → 후보 실행 경로(있는 첫 것).

@@ -112,11 +112,6 @@ class JsApi:
         if cb:
             self._gui.run_on_tk_thread(cb)
 
-    def on_open_bdi_debug(self):
-        cb = self._gui.callbacks.get("open_bdi_debug")
-        if cb:
-            self._gui.run_on_tk_thread(cb)
-
     # ─── 설정 HTML 탭 브리지 ──────────────────────────────────────────────────
     # 설정창(Tkinter)을 별도 OS 창 대신 메인 UI 의 HTML 탭으로 옮기기 위한 요청-응답 API.
     # JS(settings_tab.js)가 호출하며 pywebview 가 dict 를 Promise 로 전달한다.

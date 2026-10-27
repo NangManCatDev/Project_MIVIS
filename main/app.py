@@ -749,7 +749,6 @@ class MivisApp:
             self.gui.register_callback("open_settings", self._open_settings)
             # HTML 설정 탭이 저장 시 직접 호출(완전한 config dict 를 받아 기존 저장 경로 재사용).
             self.gui.register_callback("save_settings", self._on_settings_save)
-            self.gui.register_callback("open_bdi_debug", self._open_bdi_debug)
             # HTML BDI 탭이 상태/흐름을 조회(요청-응답).
             self.gui.register_callback("bdi_get_state", self.get_bdi_state)
             self.gui.register_callback("bdi_get_last_trace", self.get_last_turn_trace)
@@ -5463,27 +5462,6 @@ class MivisApp:
         (SettingsWindow 클래스/open_settings_window 메서드는 삭제됨. 이 콜백은 안전상 no-op 으로 유지.)"""
         self.logger.info("레거시 설정 창 요청 무시 — HTML 설정 탭 사용")
     
-    def _open_bdi_debug(self):
-        """레거시 Tkinter BDI 디버그 창은 HTML BDI 탭(bdi_tab.js)으로 대체됨 — 더 이상 열지 않는다.
-        (bdi_debug.py 는 deletion-protocol 상 보존하되 호출만 차단. 이 콜백은 안전상 no-op.)"""
-        self.logger.info("레거시 BDI 디버그 창 요청 무시 — HTML BDI 탭 사용")
-
-
-
-
-        # 파이프라인을 내렸다면 다음 speak() 가 lazy 재초기화한다(즉시 재구축 안 해 VRAM 절약).
-
-
-
-
-
-
-
-
-
-
-
-
     # ─── 캐릭터 생성 탭 — 활성화 ───────────────────────────────────────────────
     def _char_activate(self, name) -> dict:
         """캐릭터를 활성 페르소나로 전환(이미지+시스템프롬프트+TTS). 생성 탭의 '적용' 버튼.

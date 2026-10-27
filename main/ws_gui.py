@@ -39,7 +39,7 @@ WS_PORT = 8137
 # WS 로 받는(JS→Py) fire-and-forget 메서드 — 나머지(fs/term/open_app/get_map_client_id)는 Node 가 처리.
 _WS_INBOUND = {
     "on_ready", "on_send_message", "on_voice_toggle", "on_reset",
-    "on_open_bdi_debug", "on_open_settings", "on_exit", "on_toggle_view",
+    "on_open_settings", "on_exit", "on_toggle_view",
     # 멀티세션 fire-and-forget(반환 불필요)
     "set_active_conversation", "archive_conversation",
     # 세컨드 스크린 기기 이벤트 → 메인 대화 컨텍스트 (IPC-03)
