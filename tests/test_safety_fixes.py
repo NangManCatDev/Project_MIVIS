@@ -22,6 +22,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 ok = True
 
 
@@ -70,7 +71,7 @@ try:
 except RuntimeError as e:
     refused = "저장하지 않습니다" in str(e)
 check("그 실행에서는 config.json 을 쓰지 않는다(원본 보존)", refused and bad.read_bytes() == original)
-src_app = read("main/app.py")
+src_app = app_source()
 check("시작 점검이 매번 화면에 알린다", "설정 파일(config.json)을 읽지 못해 기본값으로 켰습니다" in src_app)
 check("로드 실패 때 logging.error(루트 자동설정 → mivis.log 누락)를 부르지 않는다",
       "logging.error(f\"설정 파일 로드 실패" not in src_app)
@@ -122,7 +123,7 @@ check("읽기 도구는 백그라운드에서도 실행", f._execute_function("w
 want_side = {"set_morning_briefing", "morning_briefing", "cancel_scheduled_task", "run_scheduled_task_now",
              "ui_open", "ui_tab", "ui_music", "ui_mode", "play_youtube", "browser_ask_login",
              "start_intention", "resume_intention", "advance_intention", "finish_intention", "fail_intention", "update_intention"}
-srcs = read("main/llm/agent_tools.py") + read("main/app.py") + read("main/bdi/tools.py")
+srcs = read("main/llm/agent_tools.py") + app_source() + read("main/bdi/tools.py")
 marked = set(re.findall(r"func=([a-z_]+), group=[^)]*side_effect=True", srcs))
 marked |= set(re.findall(r"\n\s+([a-z_]+), group=GROUP_[A-Z]+, side_effect=True", srcs))
 if "func=play_youtube,\n        group=\"media\",\n        side_effect=True" in srcs:

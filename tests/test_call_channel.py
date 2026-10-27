@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 # ⚠ 실데이터 격리 — 아래 [6] 은 conversation_events 에 쓰고 mobile_session 은 상태
 #   폴더를 만진다. 임시 폴더로 못박아 두지 않으면 진짜 대화 DB 를 건드린다.
 _STATE = tempfile.mkdtemp(prefix="mivis-calltest-")
@@ -142,7 +143,7 @@ check("VoiceSynthesis 등록부에서도 빠진다", "call:c1" not in app.voice_
 
 print("\n[5] 소스 — 전역 축이 남아있지 않은가")
 
-appsrc = io.open("main/app.py", encoding="utf-8").read()
+appsrc = app_source()
 check("전역 세대 비교가 없다(self._tts_gen != gen)", "self._tts_gen != gen" not in appsrc)
 check("인자 없는 전역 중단이 없다", "voice_synthesis.interrupt()" not in appsrc)
 check("세대는 cid 로 올린다", "self._tts_gen[cid] += 1" in appsrc)
@@ -380,7 +381,7 @@ for _on, _label in ((True, "음성 에이전트가 도는 턴"), (False, "일본
         check("   일본어를 안 만든 턴은 jp 가 null 이다(키를 빼지 않고 null 로 말한다)",
               e and "jp" in e[0] and e[0]["jp"] is None, e)
 
-appsrc = io.open("main/app.py", encoding="utf-8").read()
+appsrc = app_source()
 check("음성 에이전트의 반환값을 더는 버리지 않는다",
       "self.voice_agent.generate_stream(user_message, answer, on_sentence=on_sentence)"
       not in appsrc)

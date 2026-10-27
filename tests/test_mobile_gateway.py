@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 
 _STATE = tempfile.mkdtemp(prefix="mivis-calltest-")
 import os
@@ -237,7 +238,7 @@ check("최소 토큰 길이가 넉넉하다", MIN_TOKEN_LEN >= 24, MIN_TOKEN_LEN
 
 print("\n[7] 배선 — 실제 app.py 가 관찰자를 부르는가")
 
-appsrc = io.open("main/app.py", encoding="utf-8").read()
+appsrc = app_source()
 check("스트리밍 델타에서 관찰자를 부른다", '_tap(cid, "answer_delta"' in appsrc)
 check("응답 끝에서도 부른다", '_tap(cid, "answer_end"' in appsrc)
 check("게이트웨이는 서비스 초기화 끝에서 뜬다", "_init_mobile_gateway()" in appsrc)
@@ -279,7 +280,7 @@ print("\n[8] 통화 탭 손잡이 — 원본 듣기 / PC 에서 끊기")
 # 브리지 이름은 **네 곳**을 다 맞춰야 한다. 한 곳만 빠져도 렌더러에서 'not allowed' 가
 # 되고 화면은 조용히 아무 일도 안 한다(이 저장소에서 반복된 실패 모드).
 places = {
-    "app 콜백 등록": io.open("main/app.py", encoding="utf-8").read(),
+    "app 콜백 등록": app_source(),
     "JsApi 메서드": io.open("main/gui/webview_gui.py", encoding="utf-8").read(),
     "ws_gui _WS_RETURN": io.open("main/gui/ws_gui.py", encoding="utf-8").read(),
     "preload 허용목록": io.open("electron_poc/preload.js", encoding="utf-8").read(),

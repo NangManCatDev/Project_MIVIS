@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 from main.features import service_check as sc
 
 ok = True
@@ -258,7 +259,7 @@ finally:
     appmod.state_paths.state_dir = _real_state_dir
 
 print("=== 덤으로 고친 것 ===")
-src = open("main/app.py", encoding="utf-8").read()
+src = app_source()
 check("설정 저장: claude_code 는 키 없이도 LLM 을 다시 띄운다",
       'if api_key or llm_config.get("provider", "openai") == "claude_code":' in src)
 

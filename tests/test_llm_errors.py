@@ -13,6 +13,7 @@ import httpx
 import openai
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 from main.llm.llm_client import OpenAILLMClient, _is_quota_exhausted, _is_rate_limit
 
 ok = True
@@ -72,7 +73,7 @@ check("분당 한도: last_error=rate_limit, 사람 말 사유는 비워 둔다(
 c, out = turn(RuntimeError("boom"))
 check("그 밖의 오류: error", c.last_error == "error" and c.last_error_message is None)
 
-app = open("main/app.py", encoding="utf-8").read()
+app = app_source()
 i = app.index('getattr(self.llm_client, "last_error_message", None)')
 j = app.index('getattr(self.llm_client, "last_error", None) == "rate_limit"')
 check("app 은 클라이언트의 사유를 rate_limit 문구보다 먼저 쓴다", i < j)

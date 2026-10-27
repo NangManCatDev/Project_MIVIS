@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 from main.features import briefing as bf
 
 ok = True
@@ -270,7 +271,7 @@ check("0,0 은 '안 정함' — 적도 앞바다 날씨를 말하지 않는다",
 
 print("=== 배선 ===")
 read = lambda p: open(p, encoding="utf-8").read()
-src, st_js = read("main/app.py"), read("main/static/settings_tab.js")
+src, st_js = app_source(), read("main/static/settings_tab.js")
 check("기본 설정: 켜짐·08:00·매일", '"briefing": {' in src and '"time": "08:00"' in src)
 check("기동·설정 저장 때 맞춘다", src.count("self._sync_briefing_task()") >= 2)
 check("브리지 4곳 + 넉넉한 시간", 'register_callback("briefing_now"' in src and "def briefing_now(self)" in read("main/gui/webview_gui.py")

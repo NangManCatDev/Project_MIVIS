@@ -16,6 +16,7 @@ import threading
 from datetime import datetime, timedelta
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 ok = True
 
 
@@ -54,7 +55,7 @@ check("다음날 07:00 은 끼지 않는다(UTC 로 보면 9시간 밀려 끼었
 check("종일 일정은 그 날 로컬 자정부터", "allday" in got, got)
 check("자정을 넘어 진행 중인 일정도 겹치면 넣는다", "running" in got, got)
 
-app_src = read("main/app.py")
+app_src = app_source()
 check("일정 요약은 매 턴 붙는 블록이다(LLM 초기화 때 박지 않는다)",
       '"calendar":  self._format_calendar_block()' in app_src
       and "_add_calendar_context_to_prompt" not in app_src)

@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 
 import os
 _STATE = tempfile.mkdtemp(prefix="mivis-metricstest-")
@@ -281,7 +282,7 @@ check("남긴 줄에 cid 와 구간이 다 있다",
 
 print("\n[7] 배선 — 본체에 그 단계가 실제로 있는가")
 
-appsrc = io.open("main/app.py", encoding="utf-8").read()
+appsrc = app_source()
 live = [k for k in TRACE_TO_RAIL if k not in TRACE_PENDING]
 missing = [k for k in live if ('"%s"' % k) not in appsrc]
 check("★ 매핑한 단계 이름이 app.py 에 실제로 있다(오타 하나면 영원히 '유휴')",

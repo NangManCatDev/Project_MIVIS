@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 from main.llm import agent_tools as at
 from main.llm.llm_client import LLMClient, ToolFailure
 
@@ -171,7 +172,7 @@ check("download_file 은 승인 필요 + files_write 그룹(백그라운드에�
       llm.requires_approval("download_file") and llm.function_meta["download_file"]["group"] == "files_write")
 check("read_pdf 는 읽기 전용(files 그룹, 승인 불필요)",
       "read_pdf" in names and not llm.requires_approval("read_pdf") and llm.function_meta["read_pdf"]["group"] == "files")
-src = open("main/app.py", encoding="utf-8").read()
+src = app_source()
 check("앱 지시문에 받기→읽기→보고서 저장 흐름", "download_file(url)" in src and "read_pdf(path" in src)
 
 srv.shutdown()

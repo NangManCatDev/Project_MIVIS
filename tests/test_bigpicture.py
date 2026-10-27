@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 ok = True
 
 
@@ -29,7 +30,7 @@ def check(label, cond, extra=""):
 
 read = lambda p: open(p, encoding="utf-8").read()
 html, js, css = read("main/static/index.html"), read("main/static/bigpicture.js"), read("main/static/bigpicture.css")
-appsrc, wv, ws, pre = (read("main/app.py"), read("main/gui/webview_gui.py"), read("main/gui/ws_gui.py"),
+appsrc, wv, ws, pre = (app_source(), read("main/gui/webview_gui.py"), read("main/gui/ws_gui.py"),
                        read("electron_poc/preload.js"))
 
 print("=== 붙이기 ===")

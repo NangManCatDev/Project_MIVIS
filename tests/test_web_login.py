@@ -16,6 +16,7 @@ import sys
 import threading
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 from main.llm import agent_tools as at
 from main.llm.llm_client import LLMClient, ToolFailure
 
@@ -207,7 +208,7 @@ check("preload: agent_login_clear 노출", "'agent_login_clear'" in pre)
 html, st_js = read("main/static/index.html"), read("main/static/settings_tab.js")
 check("설정 → AI 웹 작업: 로그인 유지·지우기", 'id="set-agentweb-keep"' in html and 'id="set-agentweb-clear"' in html)
 check("설정 fill·collect 짝", "fillAgentWeb(_fullConfig)" in st_js and "next.agent_web.keep_login = _checked('set-agentweb-keep')" in st_js)
-appsrc = read("main/app.py")
+appsrc = app_source()
 check("기본 config: agent_web.keep_login = True", '"agent_web": {' in appsrc and '"keep_login": True' in appsrc)
 check("지시문: 로그인 화면이면 browser_ask_login, 비밀번호를 묻지 않는다",
       "browser_ask_login(site, reason)" in appsrc and "비밀번호를 묻지 말고" in appsrc)

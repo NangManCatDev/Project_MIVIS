@@ -15,6 +15,7 @@ import sys
 import threading
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 from main.llm import agent_tools as at
 from main.llm.llm_client import LLMClient
 
@@ -120,7 +121,7 @@ check("닫을 수 있는 종류에 대화·통화·설정·캐릭터가 없다",
       closable)
 check("사용자 브라우저에 임의 주소를 열지 않는다(앱 타일만)", "openBrowserTab" not in code and "args.url" not in code)
 check("index.html 에 실린다", '<script src="ui_remote.js"></script>' in open("main/static/index.html", encoding="utf-8").read())
-check("앱 지시문: 화면 다루기 안내", "[MIVIS 화면 다루기]" in open("main/app.py", encoding="utf-8").read())
+check("앱 지시문: 화면 다루기 안내", "[MIVIS 화면 다루기]" in app_source())
 
 print()
 print("결과:", "전부 통과" if ok else "*** 실패 있음 ***")

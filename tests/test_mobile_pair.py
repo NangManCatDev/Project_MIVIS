@@ -21,6 +21,7 @@ import os
 import sys
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 
 from main.mobile import mobile_pair as P  # noqa: E402
 from main.mobile.mobile_gateway import MobileGateway, _firewall_state   # noqa: E402
@@ -119,7 +120,7 @@ check("**프로그램으로 먼저 거른다**(전체 규칙을 훑으면 8초�
 
 print("=== ⑦ 배선 — 네 곳 ===")
 srcs = {
-    "app.register": io.open("main/app.py", encoding="utf-8").read(),
+    "app.register": app_source(),
     "JsApi": io.open("main/gui/webview_gui.py", encoding="utf-8").read(),
     "_WS_RETURN": io.open("main/gui/ws_gui.py", encoding="utf-8").read(),
     "preload": io.open("electron_poc/preload.js", encoding="utf-8").read(),

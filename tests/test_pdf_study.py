@@ -26,6 +26,7 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 
 _STATE = tempfile.mkdtemp(prefix="pdfstudy-test-")
 os.environ["MIVIS_STATE_DIR"] = _STATE
@@ -257,7 +258,7 @@ else:
 # 배선 — 이름이 한 곳이라도 빠지면 Electron 경로에서 조용히 죽는다
 # ═══════════════════════════════════════════════════════════════════════════
 print("=== ⑩ 브리지 배선 (네 곳) ===")
-app_src = io.open("main/app.py", encoding="utf-8").read()
+app_src = app_source()
 wv = io.open("main/gui/webview_gui.py", encoding="utf-8").read()
 ws = io.open("main/gui/ws_gui.py", encoding="utf-8").read()
 pl = io.open("electron_poc/preload.js", encoding="utf-8").read()

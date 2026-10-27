@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 from main.features.health_store import HealthStore, today_key, KINDS, LIMITS, UPDATABLE
 
 logging.disable(logging.CRITICAL)
@@ -206,13 +207,13 @@ places = [
     ("preload.js", "electron_poc/preload.js", "'%s'"),
 ]
 for label, path, pat in places:
-    body = io.open(path, encoding="utf-8").read()
+    body = app_source() if path == "main/app.py" else io.open(path, encoding="utf-8").read()
     miss = [n for n in NAMES if (pat % n) not in body]
     check("%s 6개 전부" % label, not miss, miss or "")
 
 # ═══ ⑨ 기동 순서에 의존하지 않는가 ═════════════════════════════════════════
 print("=== ⑨ 다른 초기화가 실패해도 Health 는 열리는가 ===")
-app = io.open("main/app.py", encoding="utf-8").read()
+app = app_source()
 check("**_health_ready 가 저장소를 지연 초기화한다**",
       "_health_ready" in app and app.split("def _health_ready")[1].split("def ")[0]
       .count("_init_health_store()") == 1)
@@ -433,7 +434,7 @@ check("**직접 고치면 추정 표시가 사라진다**",
 check("편집도 한글 조합을 막는다", "composing(ev)" in js)
 check("운동 소모 칼로리도 추정한다", "savedKind === 'exercise'" in js)
 
-appsrc = io.open("main/app.py", encoding="utf-8").read()
+appsrc = app_source()
 check("운동 추정은 프롬프트가 따로다(판단 근거가 다르다)", "HEALTH_BURN_PROMPT" in appsrc)
 check("운동 추정에는 탄단지를 붙이지 않는다", "if not burn:" in appsrc)
 check("health_day 가 목표·진행을 같이 실어 보낸다(두 번 왕복하지 않게)",

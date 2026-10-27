@@ -15,6 +15,7 @@ import threading
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 from main.llm import llm_claude_code as cc
 from main.llm.llm_client import create_llm_client
 
@@ -338,7 +339,7 @@ check("retire 뒤 이벤트 루프가 멈춘다(설정 저장마다 루프 스�
 
 # ═══ 11) 배선 ═══════════════════════════════════════════════════════════
 print("=== 11) 배선 ===")
-app = open("main/app.py", encoding="utf-8").read()
+app = app_source()
 check("claude_code 는 API 키 없이도 초기화된다", 'needs_key = llm_config.get("provider", "openai") != "claude_code"' in app)
 check("설정 저장 때 옛 클라이언트를 정리한다(claude.exe 누수 방지)", "self._retire_llm_client(_old)" in app)
 check("새 클라이언트는 initialize() 가 성공했을 때만 바꿔 끼운다",

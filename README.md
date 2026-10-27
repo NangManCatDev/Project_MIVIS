@@ -309,6 +309,7 @@ Project_Javis/
 │
 ├── main/                           # 메인 애플리케이션 (Python 백엔드)
 │   ├── app.py                      # 애플리케이션 코어 — 초기화·콜백 연결·대화 턴
+│   ├── app_parts/                  # MivisApp 을 기능별로 나눈 조각(mixin) — Health·PDF·예약·폰·점검·세션·추적·BDI·화면 브리지
 │   ├── core/                       # 상태 경로(%APPDATA%\MIVIS)·비밀 저장
 │   ├── gui/                        # ws_gui(Electron WS 어댑터)·webview_gui(JsApi 브리지)
 │   ├── llm/                        # LLM 클라이언트(OpenAI·Anthropic·Claude Code)·에이전트 도구·RAG·프롬프트

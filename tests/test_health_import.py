@@ -18,6 +18,7 @@ import tempfile
 import zipfile
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 from main.features import health_import as HI
 from main.features.health_store import HealthStore
 
@@ -412,7 +413,7 @@ print("=== ⑩ 보안 경계 ===")
 agent_src = io.open("main/llm/agent_tools.py", encoding="utf-8").read()
 check("**agent_tools 에 가져오기를 추가하지 않았다**(1MB 게이트·deny-list 우회가 된다)",
       "health_import" not in agent_src and "zipfile" not in agent_src)
-app_src = io.open("main/app.py", encoding="utf-8").read()
+app_src = app_source()
 check("**LLM 도구로 등록하지 않았다**(가져오기는 사람의 클릭에서만 시작한다)",
       'name="health_import' not in app_src and "func=self._health_import" not in app_src)
 imp_src = io.open("main/features/health_import.py", encoding="utf-8").read()
@@ -887,7 +888,7 @@ check("**자라는 중인 파일은 안 읽는다**(반쯤 받은 zip 을 '손�
 HW.SETTLE_SEC = _OLD_SETTLE
 
 # 배선 — 이름 하나가 네 곳에 다 있는가
-_app = io.open("main/app.py", encoding="utf-8").read()
+_app = app_source()
 _wv = io.open("main/gui/webview_gui.py", encoding="utf-8").read()
 _ws = io.open("main/gui/ws_gui.py", encoding="utf-8").read()
 _pl = io.open("electron_poc/preload.js", encoding="utf-8").read()
@@ -914,7 +915,7 @@ check("폴더를 바꾸면 옛 결과를 지운다(다른 폴더의 결과가 �
 # 알림 이름은 렌더러의 전역 함수와 **글자 그대로** 같아야 한다. push_js(fn) 은 window[fn] 을
 # 부르는데, 자바스크립트는 대소문자를 가린다. 여기가 어긋나면 자동 가져오기가 도는지조차
 # 사용자가 모른다 — 화면을 안 보는 기능이라 알림이 유일한 창구다.
-_app2 = io.open("main/app.py", encoding="utf-8").read()
+_app2 = app_source()
 _ntf = io.open("main/static/notify.js", encoding="utf-8").read()
 import re as _re2
 _names = set(_re2.findall(r"window\.(Mivis\w+)\s*=", _ntf))
@@ -995,7 +996,7 @@ check("os.walk 의 열거 오류를 받아 사유를 남긴다(드라이브 로�
 check("순회 중에 꺼지면 즉시 멈춘다", "or not self.enabled" in _wsrc)
 
 # ⑦ 감시 작업이 화면의 수동 작업 손잡이를 덮어쓰던 문제
-_app3 = io.open("main/app.py", encoding="utf-8").read()
+_app3 = app_source()
 _auto = _app3.split("def _health_auto_import")[1].split("\n    def ")[0]
 check("**감시 작업은 _health_job 을 건드리지 않는다**(덮어쓰면 사용자의 '중단' 이 엉뚱한 "
       "작업을 가리키고 리포트가 고른 적 없는 파일로 바뀐다)",

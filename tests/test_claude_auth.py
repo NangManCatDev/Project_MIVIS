@@ -18,6 +18,7 @@ import tempfile
 import time
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 ok = True
 
 
@@ -141,7 +142,7 @@ check("모르는 동작", a._claude_auth("hack")["ok"] is False)
 ca.status, ca.logout, ca.LoginFlow, ca._cli_cmd = _orig_status, _orig_logout, _orig_flow, real_cmd
 
 print("=== 다리 · 화면 ===")
-appsrc, wv, ws, pre = read("main/app.py"), read("main/gui/webview_gui.py"), read("main/gui/ws_gui.py"), read("electron_poc/preload.js")
+appsrc, wv, ws, pre = app_source(), read("main/gui/webview_gui.py"), read("main/gui/ws_gui.py"), read("electron_poc/preload.js")
 js, html, src = read("main/static/claude_account.js"), read("main/static/index.html"), read("main/llm/claude_auth.py")
 check("다리 네 곳 이름 일치", 'register_callback("claude_auth", self._claude_auth)' in appsrc and "def claude_auth(self, action: str, arg: str = \"\")" in wv
       and '"claude_auth",' in ws and "'claude_auth'," in pre)

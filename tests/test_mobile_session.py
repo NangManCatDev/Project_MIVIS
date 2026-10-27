@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
+from _appsrc import app_source  # main/app.py + main/app_parts/*.py
 
 _STATE = tempfile.mkdtemp(prefix="mivis-sesstest-")
 import os
@@ -201,7 +202,7 @@ tracker.conn.commit()
 check("메타가 깨져 있으면 null(추측해서 채우지 않는다)",
       store.restore(cid_jp, turns=1)["restored"][0]["jp"] is None)
 
-appsrc = io.open("main/app.py", encoding="utf-8").read()
+appsrc = app_source()
 check("본체가 그 값을 실제로 남긴다(여기만 고치면 영원히 빈칸이다)",
       'attach_event_metadata(ai_row_id, {"speech_jp": jp})' in appsrc)
 
